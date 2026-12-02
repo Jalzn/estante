@@ -1,0 +1,908 @@
+id: cap24
+kind: chapter
+number: "24"
+title: 'Otimização direta de preferências (DPO) e teoria de métodos *offline*'
+summary: 'Derivação completa da perda da *Direct Preference Optimization* (DPO) pelo cancelamento exato da função de partição $Z(x)$, cálculo do gradiente adaptativo $\sigma(\hat{r}_l - \hat{r}_w)$, diagnóstico formal e numérico de *likelihood displacement* e *off-policy distribution shift*, variantes modernas (IPO e SimPO) e contraste estrutural com PPO e GRPO.'
+status: revisado
+reading_time_min: 14
+blocks:
+  - type: chapter_contract
+    context: 'Nos dois capítulos anteriores construímos o ciclo clássico de alinhamento por aprendizado por reforço: modelagem de preferências via Bradley–Terry e política ótima fechada $\pi^\star$ no [Capítulo 22](cap22), seguida dos algoritmos *on-policy* PPO e GRPO no [Capítulo 23](cap23). Agora investigamos se é possível **eliminar o treinamento separado do modelo de recompensa e o laço de aprendizado por reforço**, otimizando diretamente a política sobre pares estáticos de preferência.'
+    prerequisites:
+      - 'Modelo probabilístico de Bradley–Terry e solução fechada $\pi^\star(y \mid x)$ do objetivo variacional do RLHF regularizado por KL ([Capítulo 22](cap22)).'
+      - 'Otimização de políticas *on-policy* via PPO e GRPO, e custo de memória de manter múltiplos modelos em VRAM ([Capítulo 23](cap23) e [Capítulo 16](cap16)).'
+      - 'Entropia cruzada binária, regra da cadeia e propriedades da função sigmoide logística $\sigma(z) = (1 + e^{-z})^{-1}$ ([Capítulo 01](cap01)).'
+    objectives:
+      - 'Derivar a perda fechada da *Direct Preference Optimization* (DPO) invertendo $\pi^\star$ e provando o cancelamento algébrico exato de $Z(x)$ sob o modelo de Bradley–Terry.'
+      - 'Derivar o gradiente exato de DPO e interpretar o peso adaptativo $\sigma(\hat{r}_l - \hat{r}_w)$ em função das recompensas implícitas.'
+      - 'Provar e reproduzir computacionalmente a patologia de *likelihood displacement* e explicar o papel do *off-policy distribution shift* na motivação de DPO iterativo, IPO, SimPO e PPO/GRPO *on-policy*.'
+      - 'Implementar em PyTorch puro a perda DPO, confrontar o gradiente analítico com `torch.autograd` e comparar custos de memória entre métodos de alinhamento.'
+    key_terms:
+      - term: '*Direct Preference Optimization* (DPO)'
+        role: 'Método *offline* que reparametriza a recompensa em termos da razão de políticas $\pi_{\boldsymbol{\theta}}/\pi_{\text{ref}}$, convertendo o alinhamento em classificação logística direta sobre pares $(x, y_w, y_l)$.'
+      - term: 'Recompensa implícita ($\hat{r}_{\boldsymbol{\theta}}(x, y)$)'
+        role: 'Escalar $\beta \log \frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ induzido pela própria política de linguagem sob a correspondência exata do RLHF regularizado por KL.'
+      - term: 'Classe de equivalência de recompensas ($r \sim r''$)'
+        role: 'Conjunto de funções de recompensa que diferem apenas por uma função $f(x)$ dependente do *prompt*, induzindo preferências e política ótima idênticas.'
+      - term: '*Likelihood displacement* (deslocamento de verossimilhança)'
+        role: 'Patologia de otimização em que $\log \pi_{\boldsymbol{\theta}}(y_w \mid x)$ e $\log \pi_{\boldsymbol{\theta}}(y_l \mid x)$ caem simultaneamente enquanto a margem $\Delta_w - \Delta_l$ cresce, deslocando massa para respostas fora do par.'
+      - term: '*Off-policy distribution shift*'
+        role: 'Descolamento entre a distribuição estática que gerou os pares de preferência ($\pi_{\text{ref}}$) e a distribuição corrente da política atualizada ($\pi_{\boldsymbol{\theta}}$).'
+
+  - type: paragraph
+    lead: true
+    text: 'O *pipeline* clássico de *Reinforcement Learning from Human Feedback* (RLHF) baseado em *Proximal Policy Optimization* (PPO) [@ouyang2022instructgpt; @schulman2017ppo], estudado no [Capítulo 23](cap23), funciona — mas carrega uma fatura pesada de engenharia e estabilidade. Alinhar um único modelo de $7$ bilhões de parâmetros exige treinar primeiro um *Reward Model* separado, carregar simultaneamente até quatro grandes redes na memória de vídeo (política ativa $\pi_{\boldsymbol{\theta}}$, referência congelada $\pi_{\text{ref}}$, modelo de recompensa $r_\phi$ e rede crítica $V_\psi$), amostrar respostas *on-policy* a cada iteração e equilibrar hiperparâmetros frágeis. Uma pergunta matemática natural então se impõe: *como já conhecemos em forma fechada a política ótima $\pi^\star$ do problema variacional do RLHF ([Capítulo 22](cap22)), podemos eliminar o modelo de recompensa explícito e o laço de aprendizado por reforço de uma só vez?*'
+
+  - type: paragraph
+    text: 'A resposta afirmativa foi formalizada por Rafailov et al. [@rafailov2023dpo] sob o nome de **Otimização Direta de Preferências** (*Direct Preference Optimization*, DPO). A ideia central é uma mudança de variáveis exata: em vez de estimar uma recompensa $r_\phi(x, y)$ e depois resolver uma otimização estocástica por reforço para aproximar $\pi^\star$, expressamos a recompensa desconhecida diretamente como função da própria política $\pi_{\boldsymbol{\theta}}$ e substituímos essa expressão na verossimilhança de Bradley–Terry [@bradley1952paired]. O resultado é uma perda supervisionada simples, estável e fechada — que, entretanto, introduz patologias sutis próprias de métodos *offline* cujo diagnóstico matemático é indispensável para usá-la corretamente.'
+
+  - type: heading
+    id: cap24-derivacao-perda-dpo
+    level: 2
+    text: 'Reparametrização da recompensa e derivação exata da perda DPO'
+
+  - type: paragraph
+    text: 'Construamos primeiro a imagem conceitual antes da álgebra. No [Capítulo 22](cap22), provamos que maximizar a recompensa esperada penalizada pela divergência de Kullback–Leibler (KL) em relação a uma política de referência congelada $\pi_{\text{ref}}$ possui solução ótima única em forma fechada:'
+  - type: formula
+    id: cap24-eq-pi-estrela
+    label: "(24.1)"
+    latex: |
+      \pi^\star(y \mid x)
+      = \frac{1}{Z(x)}\,\pi_{\text{ref}}(y \mid x)\,\exp\!\left(\frac{1}{\beta}\,r(x, y)\right),
+      \qquad
+      Z(x) = \sum_{y \in \mathcal{V}^*} \pi_{\text{ref}}(y \mid x)\,\exp\!\left(\frac{1}{\beta}\,r(x, y)\right).
+    annotations:
+      - symbol: '\beta > 0'
+        meaning: 'Coeficiente que controla a força da penalização KL entre $\pi_{\boldsymbol{\theta}}$ e $\pi_{\text{ref}}$.'
+      - symbol: 'Z(x)'
+        meaning: 'Função de partição normalizadora sobre todas as sequências possíveis $y \in \mathcal{V}^*$ — computacionalmente intratável, mas dependente apenas do *prompt* $x$.'
+
+  - type: paragraph
+    text: 'Por que não podemos usar a Equação (24.1) diretamente para amostrar da política ótima mesmo se conhecêssemos $r(x, y)$? Exatamente por causa da soma exponencial intratável em $Z(x)$. Porém, o modelo de comparações pareadas de Bradley–Terry [@bradley1952paired] não avalia recompensas absolutas: ele depende exclusivamente da **diferença** $r(x, y_w) - r(x, y_l)$ entre uma resposta preferida $y_w$ (*winner*) e uma rejeitada $y_l$ (*loser*) geradas para o **mesmo *prompt* $x$**. Logo, qualquer parcela aditiva que dependa apenas de $x$ — exatamente o caso de $\beta \log Z(x)$ — anula-se por completo na subtração.'
+
+  - type: callout
+    variant: definition
+    id: cap24-def-recompensa-implicita
+    title: 'Recompensa implícita e classe de equivalência sob Bradley–Terry'
+    blocks:
+      - type: paragraph
+        text: 'Dadas uma política parametrizada $\pi_{\boldsymbol{\theta}}$ e uma política de referência congelada $\pi_{\text{ref}}$ com o mesmo suporte, definimos a **recompensa implícita** induzida por $\pi_{\boldsymbol{\theta}}$ como:'
+      - type: formula
+        id: cap24-eq-recompensa-implicita
+        label: "(24.2)"
+        latex: |
+          \hat{r}_{\boldsymbol{\theta}}(x, y)
+          \triangleq \beta \log \frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+          = \beta\,\Delta_{\boldsymbol{\theta}}(x, y),
+          \qquad
+          \Delta_{\boldsymbol{\theta}}(x, y) \triangleq \log \pi_{\boldsymbol{\theta}}(y \mid x) - \log \pi_{\text{ref}}(y \mid x).
+        annotations:
+          - symbol: '\Delta_{\boldsymbol{\theta}}(x, y)'
+            meaning: 'Razão logarítmica de probabilidades entre a política atual e a política de referência para a resposta completa $y$.'
+          - symbol: '\hat{r}_{\boldsymbol{\theta}}(x, y)'
+            meaning: 'Recompensa escalar implícita atribuída ao par $(x, y)$: positiva quando $\pi_{\boldsymbol{\theta}}$ torna $y$ mais provável que $\pi_{\text{ref}}$, negativa caso contrário.'
+      - type: paragraph
+        text: 'Dizemos ainda que duas funções de recompensa $r$ e $r''$ são **equivalentes** ($r \sim r''$) se existir uma função $f(x)$ dependente apenas do *prompt* tal que $r''(x, y) = r(x, y) + f(x)$ para todo $(x, y)$. Como demonstrado em Rafailov et al. [@rafailov2023dpo], funções na mesma classe de equivalência induzem exatamente a mesma distribuição de preferências de Bradley–Terry e exatamente a mesma política ótima $\pi^\star(y \mid x)$ na Equação (24.1).'
+
+  - type: paragraph
+    text: 'Com a Definição 24.1 em mãos, estamos prontos para o teorema fundador do capítulo: a derivação sem saltos da função de perda DPO e a garantia de que a reparametrização pela recompensa implícita $\hat{r}_{\boldsymbol{\theta}}$ não restringe a classe de soluções ótimas do RLHF.'
+
+  - type: callout
+    variant: theorem
+    id: cap24-thm-perda-dpo
+    title: 'Derivação fechada da perda da *Direct Preference Optimization* (DPO)'
+    blocks:
+      - type: paragraph
+        text: 'Sob o modelo de preferências de Bradley–Terry $P(y_w \succ y_l \mid x) = \sigma\!\bigl(r(x, y_w) - r(x, y_l)\bigr)$ [@bradley1952paired] e o objetivo variacional do RLHF com regularização $\beta D_{\mathrm{KL}}(\pi \,\|\, \pi_{\text{ref}})$ ([Capítulo 22](cap22)), toda classe de equivalência de recompensas admite um representante único da forma $\hat{r}(x, y) = \beta \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$, e a máxima verossimilhança negativa sobre um conjunto de preferências $\mathcal{D} = \{(x, y_w, y_l)\}$ reduz-se exatamente à perda fechada em função da política $\pi_{\boldsymbol{\theta}}$ [@rafailov2023dpo]:'
+      - type: formula
+        id: cap24-eq-perda-dpo
+        label: "(24.3)"
+        latex: |
+          \mathcal{L}_{\text{DPO}}(\pi_{\boldsymbol{\theta}}; \pi_{\text{ref}})
+          = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+            \log \sigma\!\left(
+              \beta \log \frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+              - \beta \log \frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+            \right)
+          \right].
+        annotations:
+          - symbol: '\sigma(z) = (1 + e^{-z})^{-1}'
+            meaning: 'Função sigmoide logística convertendo a margem de recompensas implícitas em probabilidade de preferência.'
+          - symbol: '(x, y_w, y_l) \sim \mathcal{D}'
+            meaning: 'Tripla composta pelo *prompt* $x$, resposta preferida $y_w$ e resposta rejeitada $y_l$ coletadas *offline*.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Inversão algébrica da política ótima $\pi^\star$:** Partimos da Equação (24.1) supondo $\pi_{\text{ref}}(y \mid x) > 0$ no suporte de interesse (condição assegurada por uma *softmax* estritamente positiva sobre o vocabulário finito). Dividimos ambos os lados por $\pi_{\text{ref}}(y \mid x)$ e multiplicamos por $Z(x) > 0$:'
+        - type: formula
+          id: cap24-eq-prova-passo1
+          numbered: false
+          latex: |
+            \exp\!\left(\frac{1}{\beta}\,r(x, y)\right)
+            = Z(x)\,\frac{\pi^\star(y \mid x)}{\pi_{\text{ref}}(y \mid x)}.
+        - type: paragraph
+          text: 'Aplicando o logaritmo natural a ambos os lados e multiplicando por $\beta > 0$, isolamos exatamente a recompensa desconhecida $r(x, y)$ em termos da política ótima $\pi^\star$, da referência $\pi_{\text{ref}}$ e da função de partição $Z(x)$:'
+        - type: formula
+          id: cap24-eq-recompensa-invertida
+          label: "(24.4)"
+          latex: |
+            r(x, y)
+            = \beta \log \frac{\pi^\star(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+            + \beta \log Z(x).
+        - type: paragraph
+          text: '**Passo 2 — Cancelamento algébrico exato de $\beta \log Z(x)$ em Bradley–Terry:** Avaliamos a Equação (24.4) na resposta preferida $y_w$ e na resposta rejeitada $y_l$ condicionadas ao **mesmo *prompt* $x$**, e subtraímos as duas expressões:'
+        - type: formula
+          id: cap24-eq-cancelamento-zx
+          label: "(24.5)"
+          latex: |
+            \begin{aligned}
+            r(x, y_w) - r(x, y_l)
+            &= \left(\beta \log \frac{\pi^\star(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} + \beta \log Z(x)\right)
+             - \left(\beta \log \frac{\pi^\star(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} + \beta \log Z(x)\right) \\
+            &= \beta \log \frac{\pi^\star(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+             - \beta \log \frac{\pi^\star(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}.
+            \end{aligned}
+        - type: paragraph
+          text: 'Como $Z(x)$ depende exclusivamente de $x$ e não da resposta $y$, o termo intratável $+\beta \log Z(x) - \beta \log Z(x)$ cancela-se identicamente. Substituindo a Equação (24.5) na verossimilhança de Bradley–Terry, obtemos a probabilidade ótima de preferência inteiramente expressa em termos de $\pi^\star$:'
+        - type: formula
+          id: cap24-eq-bt-politica
+          numbered: false
+          latex: |
+            P^\star(y_w \succ y_l \mid x)
+            = \sigma\!\left(
+              \beta \log \frac{\pi^\star(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+              - \beta \log \frac{\pi^\star(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+            \right).
+        - type: paragraph
+          text: '**Passo 3 — Ausência de perda de generalidade (bijeção com classes de equivalência):** Pela Equação (24.4), $r(x, y)$ e $\hat{r}^\star(x, y) = \beta \log \frac{\pi^\star(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ diferem apenas por $f(x) = \beta \log Z(x)$, logo pertencem à mesma classe de equivalência ($r \sim \hat{r}^\star$). Reciprocamente, para qualquer política válida $\pi(\cdot \mid x)$, a recompensa implícita $\hat{r}(x, y) = \beta \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ satisfaz automaticamente a normalização unitária:'
+        - type: formula
+          id: cap24-eq-normalizacao-unitaria
+          numbered: false
+          latex: |
+            Z_{\hat{r}}(x)
+            = \sum_{y \in \mathcal{V}^*} \pi_{\text{ref}}(y \mid x)\,\exp\!\left(\frac{1}{\beta}\,\hat{r}(x, y)\right)
+            = \sum_{y \in \mathcal{V}^*} \pi_{\text{ref}}(y \mid x)\,\frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+            = \sum_{y \in \mathcal{V}^*} \pi(y \mid x) = 1.
+        - type: paragraph
+          text: 'Assim, se $\hat{r}_1$ e $\hat{r}_2$ representam a mesma classe de equivalência ($\hat{r}_2(x, y) = \hat{r}_1(x, y) + f(x)$), então $1 = Z_{\hat{r}_2}(x) = e^{f(x)/\beta} Z_{\hat{r}_1}(x) = e^{f(x)/\beta}$, forçando $f(x) = 0$. Portanto, cada classe de equivalência de recompensas possui um **único** representante normalizado da forma $\hat{r}(x, y)$, correspondente à política ótima $\pi^\star$.'
+        - type: paragraph
+          text: '**Passo 4 — Estimador de máxima verossimilhança negativa:** Parametrizando a política candidata por $\pi_{\boldsymbol{\theta}}$ e minimizando a *Negative Log-Likelihood* (NLL) empírica $-\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}[\log P_{\boldsymbol{\theta}}(y_w \succ y_l \mid x)]$, obtemos imediatamente a Equação (24.3). $\square$'
+
+  - type: callout
+    variant: intuition
+    id: cap24-int-cancelamento-zx
+    title: 'Analogia do desnível topográfico — e onde ela deixa de valer'
+    blocks:
+      - type: paragraph
+        text: 'Calcular a diferença de altura entre dois picos de uma mesma cordilheira não exige saber a distância até o centro da Terra: qualquer referencial de base comum cancela-se na subtração. Na Equação (24.5), $\beta \log Z(x)$ funciona como esse nível de referência comum para todas as respostas ao *prompt* $x$, permitindo comparar $y_w$ e $y_l$ sem jamais somar sobre o espaço exponencial $\mathcal{V}^*$.'
+      - type: paragraph
+        text: '**Onde a analogia deixa de valer:** na topografia física, o terreno permanece rígido; em uma distribuição probabilística normalizada ($\sum_y \pi_{\boldsymbol{\theta}}(y \mid x) = 1$), manter o desnível positivo entre dois pontos não impede que **ambos afundem simultaneamente** enquanto a massa probabilística escapa para uma terceira região $y_{\text{out}} \notin \{y_w, y_l\}$. Esse fenômeno — o *likelihood displacement* — é uma consequência direta do cancelamento de $Z(x)$ e será dissecado adiante neste capítulo.'
+
+  - type: heading
+    id: cap24-gradiente-dpo
+    level: 2
+    text: 'Gradiente exato de DPO e ponderação adaptativa do erro'
+
+  - type: paragraph
+    text: 'Uma perda aparentemente tão simples levanta uma dúvida legítima: por que DPO não degenera rapidamente como a heurística ingênua de simplesmente maximizar $\log \pi_{\boldsymbol{\theta}}(y_w \mid x) - \log \pi_{\boldsymbol{\theta}}(y_l \mid x)$? Em testes empíricos, essa heurística sem ponderação colapsa o modelo em poucas iterações porque continua empurrando indefinidamente pares já separados e destrói a fluência linguística. O segredo estabilizador de DPO aparece com clareza cristalina quando derivamos seu gradiente exato em relação aos parâmetros $\boldsymbol{\theta}$.'
+
+  - type: callout
+    variant: theorem
+    id: cap24-thm-gradiente-dpo
+    title: 'Gradiente exato da perda DPO com ponderação adaptativa'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\hat{r}_{\boldsymbol{\theta}}(x, y) = \beta \log \frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ a recompensa implícita da Definição 24.1. Para a perda $\mathcal{L}_{\text{DPO}}(\pi_{\boldsymbol{\theta}}; \pi_{\text{ref}})$ da Equação (24.3), com $\pi_{\text{ref}}$ mantida congelada ($\nabla_{\boldsymbol{\theta}} \log \pi_{\text{ref}} = \mathbf{0}$), o gradiente exato em relação a $\boldsymbol{\theta}$ é [@rafailov2023dpo]:'
+      - type: formula
+        id: cap24-eq-gradiente-dpo
+        label: "(24.6)"
+        latex: |
+          \nabla_{\boldsymbol{\theta}} \mathcal{L}_{\text{DPO}}(\pi_{\boldsymbol{\theta}}; \pi_{\text{ref}})
+          = -\beta\,\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\Bigl[
+            \sigma\!\bigl(\hat{r}_{\boldsymbol{\theta}}(x, y_l) - \hat{r}_{\boldsymbol{\theta}}(x, y_w)\bigr)\,
+            \bigl(\nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_w \mid x)
+            - \nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_l \mid x)\bigr)
+          \Bigr].
+        annotations:
+          - symbol: '\sigma(\hat{r}_{\boldsymbol{\theta}}(x, y_l) - \hat{r}_{\boldsymbol{\theta}}(x, y_w))'
+            meaning: 'Peso escalar adaptativo em $(0, 1)$: aproxima-se de $1$ quando a política ordena o par de forma errada ($\hat{r}_l \gg \hat{r}_w$) e decai exponencialmente para $0$ quando a margem correta já é grande.'
+          - symbol: '\nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_w \mid x) - \nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_l \mid x)'
+            meaning: 'Direção de atualização: aumenta a log-verossimilhança de $y_w$ e reduz a de $y_l$ (note o sinal negativo global na descida de gradiente $-\eta \nabla_{\boldsymbol{\theta}} \mathcal{L}_{\text{DPO}}$).'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Definição da margem escalar:** Para uma tripla fixa $(x, y_w, y_l)$, definimos a margem implícita:'
+        - type: formula
+          id: cap24-eq-margem-u
+          numbered: false
+          latex: |
+            u_{\boldsymbol{\theta}}
+            \triangleq \hat{r}_{\boldsymbol{\theta}}(x, y_w) - \hat{r}_{\boldsymbol{\theta}}(x, y_l)
+            = \beta\left(\log \frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+            - \log \frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right),
+        - type: paragraph
+          text: 'de modo que a contribuição individual do par à perda é $\ell(u_{\boldsymbol{\theta}}) = -\log \sigma(u_{\boldsymbol{\theta}})$.'
+        - type: paragraph
+          text: '**Passo 2 — Derivada da perda logística $-\log\sigma(u)$:** Pela derivada da função sigmoide $\sigma''(u) = \sigma(u)\bigl(1 - \sigma(u)\bigr)$ e pela regra da cadeia:'
+        - type: formula
+          id: cap24-eq-derivada-logsig
+          numbered: false
+          latex: |
+            \frac{\mathrm{d}}{\mathrm{d}u}\bigl[-\log \sigma(u)\bigr]
+            = -\frac{\sigma'(u)}{\sigma(u)}
+            = -\frac{\sigma(u)\bigl(1 - \sigma(u)\bigr)}{\sigma(u)}
+            = -\bigl(1 - \sigma(u)\bigr).
+        - type: paragraph
+          text: 'Usamos agora a identidade de simetria exata da sigmoide, verificada diretamente por álgebra elementar:'
+        - type: formula
+          id: cap24-eq-simetria-sig
+          numbered: false
+          latex: |
+            1 - \sigma(u)
+            = 1 - \frac{1}{1 + e^{-u}}
+            = \frac{e^{-u}}{1 + e^{-u}}
+            = \frac{1}{e^{u} + 1}
+            = \sigma(-u).
+        - type: paragraph
+          text: 'Logo, $\frac{\mathrm{d}}{\mathrm{d}u}[-\log \sigma(u)] = -\sigma(-u) = -\sigma\!\bigl(\hat{r}_{\boldsymbol{\theta}}(x, y_l) - \hat{r}_{\boldsymbol{\theta}}(x, y_w)\bigr)$.'
+        - type: paragraph
+          text: '**Passo 3 — Gradiente da margem $u_{\boldsymbol{\theta}}$:** Expandindo os logaritmos das razões e usando que $\pi_{\text{ref}}$ não depende de $\boldsymbol{\theta}$:'
+        - type: formula
+          id: cap24-eq-grad-u
+          numbered: false
+          latex: |
+            \begin{aligned}
+            \nabla_{\boldsymbol{\theta}} u_{\boldsymbol{\theta}}
+            &= \beta\,\nabla_{\boldsymbol{\theta}}\bigl(\log \pi_{\boldsymbol{\theta}}(y_w \mid x) - \log \pi_{\text{ref}}(y_w \mid x)
+             - \log \pi_{\boldsymbol{\theta}}(y_l \mid x) + \log \pi_{\text{ref}}(y_l \mid x)\bigr) \\
+            &= \beta\,\bigl(\nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_w \mid x)
+             - \nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_l \mid x)\bigr).
+            \end{aligned}
+        - type: paragraph
+          text: '**Passo 4 — Composição pela regra da cadeia e linearidade da esperança:** Multiplicando os resultados dos Passos 2 e 3 e aplicando a linearidade da esperança sobre o conjunto finito $\mathcal{D}$ (permutando $\nabla_{\boldsymbol{\theta}}$ e $\mathbb{E}$), obtemos exatamente a Equação (24.6). $\square$'
+
+  - type: paragraph
+    text: 'Observe o papel mecânico do fator $w_{\text{grad}} = \sigma(\hat{r}_l - \hat{r}_w) = \sigma(-u)$ na Equação (24.6). Embora $\pi_{\text{ref}}$ desapareça do termo de direção $\nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_w \mid x) - \nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_l \mid x)$, ela governa o **peso escalar adaptativo** de cada exemplo:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Erro grave ($\hat{r}_l \gg \hat{r}_w$, isto é, $u \ll 0$):'
+        text: 'a política prefere a resposta rejeitada mais fortemente que a referência; então $w_{\text{grad}} = \sigma(-u) \to 1$, aplicando força máxima para corrigir a inversão.'
+      - title: 'Ponto inicial ($\pi_{\boldsymbol{\theta}} = \pi_{\text{ref}}$, isto é, $u = 0$):'
+        text: 'ambas as recompensas implícitas valem $0$, a perda começa exatamente em $-\log(0{,}5) = \log 2 \approx 0{,}6931$ e o peso do gradiente vale $w_{\text{grad}} = 0{,}5$.'
+      - title: 'Par já bem separado ($\hat{r}_w \gg \hat{r}_l$, isto é, $u \gg 0$):'
+        text: 'o peso decai exponencialmente como $w_{\text{grad}} \approx e^{-u} \to 0$, freando atualizações redundantes e impedindo que a política se afaste sem controle de $\pi_{\text{ref}}$ — exatamente a função que a perda ingênua sem ponderação falha em cumprir.'
+
+  - type: worked_example
+    id: cap24-ex-trab-dpo-margem
+    title: 'Exemplo 24.1: Margem implícita, perda DPO e peso do gradiente em três regimes'
+    setup: 'Considere o ajuste DPO com $\beta = 0{,}2$ em três pares de preferência com razões logarítmicas $\Delta_w = \log\frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}$ e $\Delta_l = \log\frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}$ dadas por: **Par A** ($\Delta_w = +2{,}0,\; \Delta_l = -1{,}5$), **Par B** ($\Delta_w = -1{,}0,\; \Delta_l = +2{,}5$) e **Par C** ($\Delta_w = -1{,}5,\; \Delta_l = -5{,}0$). Calcule em cada caso $\hat{r}_w$, $\hat{r}_l$, a margem $u = \hat{r}_w - \hat{r}_l$, a perda $\ell_{\text{DPO}} = -\log\sigma(u)$ e o peso do gradiente $w_{\text{grad}} = \sigma(-u)$.'
+    steps:
+      - label: 'Passo 1 — Par A (bem alinhado: escolhida sobe, rejeitada cai)'
+        text: 'Multiplicando as razões logarítmicas por $\beta = 0{,}2$, obtemos $\hat{r}_w = 0{,}2 \times 2{,}0 = +0{,}40$ e $\hat{r}_l = 0{,}2 \times (-1{,}5) = -0{,}30$. A margem implícita é $u_A = 0{,}40 - (-0{,}30) = +0{,}70$, indicando ordenação correta com probabilidade prevista $\sigma(0{,}70) \approx 0{,}6682$:'
+        formula: |
+          \ell_{\text{DPO}}^{(A)} = -\log\sigma(0{,}70) = \log(1 + e^{-0{,}70}) \approx 0{,}4032,
+          \qquad
+          w_{\text{grad}}^{(A)} = \sigma(-0{,}70) \approx 0{,}3318.
+      - label: 'Passo 2 — Par B (ordenação invertida: erro da política)'
+        text: 'Aqui $\hat{r}_w = 0{,}2 \times (-1{,}0) = -0{,}20$ e $\hat{r}_l = 0{,}2 \times 2{,}5 = +0{,}50$, gerando margem negativa $u_B = -0{,}20 - 0{,}50 = -0{,}70$. Note que $\sigma(-0{,}70) \approx 0{,}3318$, logo o peso do gradiente mais que dobra em relação ao Par A:'
+        formula: |
+          \ell_{\text{DPO}}^{(B)} = -\log\sigma(-0{,}70) = \log(1 + e^{0{,}70}) \approx 1{,}1032,
+          \qquad
+          w_{\text{grad}}^{(B)} = \sigma(+0{,}70) \approx 0{,}6682 \approx 2{,}01 \times w_{\text{grad}}^{(A)}.
+      - label: 'Passo 3 — Par C (caso de *likelihood displacement*)'
+        faded: true
+        prompt: 'Calcule $\hat{r}_w$, $\hat{r}_l$, $u_C$, $\ell_{\text{DPO}}^{(C)}$ e $w_{\text{grad}}^{(C)}$ para $\Delta_w = -1{,}5$ e $\Delta_l = -5{,}0$. Compare o valor da perda com o Par A e calcule o fator multiplicativo $e^{\Delta_w}$ que descreve o que aconteceu com a probabilidade absoluta da resposta preferida $y_w$.'
+        text: 'Obtemos $\hat{r}_w = 0{,}2 \times (-1{,}5) = -0{,}30$ e $\hat{r}_l = 0{,}2 \times (-5{,}0) = -1{,}00$. Surpreendentemente, a margem é $u_C = -0{,}30 - (-1{,}00) = +0{,}70$ — **idêntica à do Par A!** Consequentemente, a perda ($\approx 0{,}4032$) e o peso do gradiente ($\approx 0{,}3318$) são indistinguíveis dos do Par A, mesmo com a probabilidade absoluta da resposta preferida tendo **caído** por um fator $e^{-1{,}5} \approx 0{,}2231$ (uma redução de $77{,}7\%$ em relação a $\pi_{\text{ref}}$):'
+        formula: |
+          \frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} = e^{-1{,}5} \approx 0{,}2231,
+          \qquad
+          \frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} = e^{-5{,}0} \approx 0{,}0067,
+          \qquad
+          \ell_{\text{DPO}}^{(C)} = \ell_{\text{DPO}}^{(A)} \approx 0{,}4032.
+    takeaway: 'A perda DPO é cega ao nível absoluto de $\Delta_w$ e $\Delta_l$: ela enxerga apenas a diferença $\Delta_w - \Delta_l$. O Par A e o Par C produzem exatamente a mesma perda e o mesmo peso de gradiente, embora no Par C o modelo tenha quase destruído a probabilidade da resposta preferida.'
+    verified_by: "verification/cap24_verify.py::test_worked_example_24_1"
+
+  - type: interactive_lab
+    id: cap24-lab-dpo-alinhamento
+    title: 'Laboratório de DPO: margem implícita, peso adaptativo e *likelihood displacement*'
+    widget: "dpo-alignment-lab"
+    props:
+      beta: 0.1
+      deltaChosen: 1.2
+      deltaRejected: -0.8
+    predict_prompt: 'Quando o modelo erra a preferência ($\hat{r}_l > \hat{r}_w$), o fator de ponderação do gradiente de DPO aumenta ou diminui? E, antes de clicar no *preset* “Likelihood displacement”, preveja se a margem pode permanecer positiva mesmo com $\Delta_w < 0$.'
+    instructions: 'Varie $\beta$, $\Delta_w$ e $\Delta_l$ e compare os três *presets* (Bem alinhado, Erro invertido e *Likelihood displacement*), observando como a perda e o peso do gradiente dependem exclusivamente da margem $u = \beta(\Delta_w - \Delta_l)$.'
+    fallback_summary: 'Visualiza a recompensa implícita da resposta preferida e da rejeitada, a margem beta*(Delta_w - Delta_l), a perda logística de DPO e o peso adaptativo do gradiente sigma(r_l - r_w), evidenciando tanto a amplificação em pares invertidos quanto a cegueira da perda ao regime de likelihood displacement.'
+
+  - type: checkpoint
+    id: cap24-chk-dpo-beta
+    title: 'Papel duplo de $\beta$ na inicialização do treino DPO'
+    prompt: 'No instante inicial do treinamento DPO ($\pi_{\boldsymbol{\theta}} = \pi_{\text{ref}}$), suponha que dobramos o hiperparâmetro $\beta$ de $0{,}1$ para $0{,}2$ mantendo a mesma taxa de aprendizado $\eta$. O que ocorre com: (a) o valor inicial da perda $\mathcal{L}_{\text{DPO}}$, (b) o peso adaptativo inicial $w_{\text{grad}}$, e (c) a norma do passo de gradiente $\|\eta \nabla_{\boldsymbol{\theta}} \mathcal{L}_{\text{DPO}}\|$?'
+    answer:
+      - type: paragraph
+        text: 'Em $\pi_{\boldsymbol{\theta}} = \pi_{\text{ref}}$, temos $\Delta_w = \Delta_l = 0$, logo $u = \beta(0 - 0) = 0$ independentemente de $\beta$. Portanto: **(a)** a perda inicial permanece idêntica em $\log 2 \approx 0{,}6931$; **(b)** o peso adaptativo permanece idêntico em $w_{\text{grad}} = \sigma(0) = 0{,}5$; mas **(c)** pela Equação (24.6), o fator externo $-\beta$ multiplica diretamente o gradiente, **dobrando** a norma do primeiro passo! Após esse passo, $\beta$ maior também acelera a saturação de $w_{\text{grad}} = \sigma(-\beta(\Delta_w - \Delta_l))$, freando desvios grandes de $\pi_{\text{ref}}$ mais cedo. *Critério de autoavaliação:* sua resposta está completa se distinguiu a invariância inicial de $\mathcal{L}_{\text{DPO}}$ e $w_{\text{grad}}$ do escalonamento linear do gradiente pelo fator $\beta$ externo.'
+
+  - type: heading
+    id: cap24-patologias-offline
+    level: 2
+    text: 'Patologias dos métodos *offline* e variantes modernas (IPO e SimPO)'
+
+  - type: paragraph
+    text: 'Se DPO resolve o mesmo problema ótimo que o RLHF em forma fechada e dispensa o *Reward Model* e o crítico, por que a indústria não abandonou PPO e GRPO? A resposta envolve duas patologias matemáticas inerentes à otimização *offline* sobre pares fixos — **deslocamento de verossimilhança** (*likelihood displacement*) e **deslocamento de distribuição** (*off-policy distribution shift*) — além de um defeito estrutural da função logística quando as preferências são quase determinísticas.'
+
+  - type: heading
+    id: cap24-likelihood-displacement
+    level: 3
+    text: 'Patologia 1: *Likelihood displacement* (queda simultânea de $y_w$ e $y_l$)'
+
+  - type: paragraph
+    text: 'No Exemplo 24.1 (Par C), vimos que DPO pode atingir perda baixa mesmo com $\pi_{\boldsymbol{\theta}}(y_w \mid x) \ll \pi_{\text{ref}}(y_w \mid x)$. Mas essa configuração não é apenas um ponto estacionário hipotético: **o próprio fluxo de gradiente de DPO pode conduzir a política a reduzir ativamente a probabilidade da resposta preferida $y_w$!** A proposição seguinte estabelece a condição geométrica exata para que isso ocorra em primeira ordem.'
+
+  - type: callout
+    variant: proposition
+    id: cap24-prop-likelihood-displacement
+    title: 'Condição geométrica de *likelihood displacement* em um passo de DPO'
+    blocks:
+      - type: paragraph
+        text: 'Considere uma atualização de descida de gradiente DPO $\boldsymbol{\theta}'' = \boldsymbol{\theta} - \eta \nabla_{\boldsymbol{\theta}} \ell_{\text{DPO}}(\boldsymbol{\theta})$ com taxa de aprendizado infinitesimal $\eta > 0$ aplicada a um par $(x, y_w, y_l)$. Sejam $\mathbf{g}_w \triangleq \nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_w \mid x)$ e $\mathbf{g}_l \triangleq \nabla_{\boldsymbol{\theta}} \log \pi_{\boldsymbol{\theta}}(y_l \mid x)$. Então a variação de primeira ordem das log-probabilidades satisfaz:'
+      - type: formula
+        id: cap24-eq-likelihood-displacement
+        label: "(24.7)"
+        latex: |
+          \begin{aligned}
+          \delta \log \pi_{\boldsymbol{\theta}}(y_w \mid x)
+          &= \eta \beta\, w_{\text{grad}}\,\bigl(\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top \mathbf{g}_l\bigr) + O(\eta^2), \\
+          \delta \log \pi_{\boldsymbol{\theta}}(y_l \mid x)
+          &= \eta \beta\, w_{\text{grad}}\,\bigl(\mathbf{g}_w^\top \mathbf{g}_l - \|\mathbf{g}_l\|_2^2\bigr) + O(\eta^2),
+          \end{aligned}
+        annotations:
+          - symbol: 'w_{\text{grad}} = \sigma(\hat{r}_l - \hat{r}_w) > 0'
+            meaning: 'Peso adaptativo estritamente positivo do passo de gradiente.'
+          - symbol: '\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2'
+            meaning: 'Condição suficiente para que $\delta \log \pi_{\boldsymbol{\theta}}(y_w \mid x) < 0$: o passo reduz a probabilidade da resposta preferida enquanto ainda aumenta a margem $\delta(\log \pi_w - \log \pi_l) = \eta\beta w_{\text{grad}}\|\mathbf{g}_w - \mathbf{g}_l\|_2^2 \ge 0$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Pelo Teorema 24.2 (Equação (24.6)), o passo de atualização de parâmetros para o par $(x, y_w, y_l)$ é:'
+        - type: formula
+          id: cap24-eq-prova-ld-passo
+          numbered: false
+          latex: |
+            \Delta \boldsymbol{\theta}
+            = -\eta \nabla_{\boldsymbol{\theta}} \ell_{\text{DPO}}(\boldsymbol{\theta})
+            = \eta \beta\, w_{\text{grad}}\,(\mathbf{g}_w - \mathbf{g}_l).
+        - type: paragraph
+          text: 'Aplicando a expansão de Taylor de primeira ordem à função escalar $\boldsymbol{\theta} \mapsto \log \pi_{\boldsymbol{\theta}}(y_w \mid x)$:'
+        - type: formula
+          id: cap24-eq-prova-ld-w
+          numbered: false
+          latex: |
+            \log \pi_{\boldsymbol{\theta} + \Delta\boldsymbol{\theta}}(y_w \mid x) - \log \pi_{\boldsymbol{\theta}}(y_w \mid x)
+            = \mathbf{g}_w^\top \Delta\boldsymbol{\theta} + O(\eta^2)
+            = \eta \beta\, w_{\text{grad}}\,\bigl(\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top \mathbf{g}_l\bigr) + O(\eta^2).
+        - type: paragraph
+          text: 'De modo idêntico, para $y_l$, temos $\mathbf{g}_l^\top \Delta\boldsymbol{\theta} = \eta \beta w_{\text{grad}} (\mathbf{g}_l^\top \mathbf{g}_w - \|\mathbf{g}_l\|_2^2)$. Subtraindo as duas variações, verificamos que a variação da margem é sempre não negativa:'
+        - type: formula
+          id: cap24-eq-prova-ld-margem
+          numbered: false
+          latex: |
+            \delta\bigl(\log \pi_{\boldsymbol{\theta}}(y_w \mid x) - \log \pi_{\boldsymbol{\theta}}(y_l \mid x)\bigr)
+            = \eta \beta\, w_{\text{grad}}\,\bigl(\|\mathbf{g}_w\|_2^2 - 2\mathbf{g}_w^\top \mathbf{g}_l + \|\mathbf{g}_l\|_2^2\bigr) + O(\eta^2)
+            = \eta \beta\, w_{\text{grad}}\,\|\mathbf{g}_w - \mathbf{g}_l\|_2^2 + O(\eta^2) \ge 0.
+        - type: paragraph
+          text: 'Entretanto, sempre que $\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2$ (o que implica automaticamente $\|\mathbf{g}_l\|_2 > \|\mathbf{g}_w\|_2$ por Cauchy–Schwarz, logo também $\mathbf{g}_w^\top \mathbf{g}_l < \|\mathbf{g}_l\|_2^2$ quando os vetores não são idênticos), **ambas** as variações de primeira ordem são estritamente negativas: $\delta \log \pi(y_w \mid x) < 0$ e $\delta \log \pi(y_l \mid x) < 0$, mesmo com a perda DPO diminuindo estritamente. Como $\sum_y \pi_{\boldsymbol{\theta}}(y \mid x) = 1$, a probabilidade removida de $y_w$ e $y_l$ migra necessariamente para respostas $y_{\text{out}} \notin \{y_w, y_l\}$. $\square$'
+
+  - type: paragraph
+    text: 'Quando ocorre $\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2$ em LLMs reais? Exatamente nos pares mais valiosos de pós-treino — por exemplo, quando $y_w$ e $y_l$ são **muito semelhantes** (compartilham o mesmo prefixo, estilo e quase todos os tokens, diferindo apenas em um passo algébrico errado ou em um fato alucinado) e o gradiente da resposta rejeitada possui maior norma (por ser menos provável ou mais longa). Como os gradientes $\mathbf{g}_w$ e $\mathbf{g}_l$ apontam em direções altamente alinhadas, empurrar $-\mathbf{g}_l$ para baixo arrasta $\log\pi_{\boldsymbol{\theta}}(y_w \mid x)$ junto, transferindo massa probabilística para respostas fora do suporte do conjunto de preferências.'
+
+  - type: callout
+    variant: pitfall
+    id: cap24-pitfall-margem-nao-e-qualidade
+    title: 'Armadilha operacional: monitorar apenas a margem de DPO mascara a degradação'
+    blocks:
+      - type: paragraph
+        text: 'Em treinamentos práticos de DPO, acompanhar apenas a queda da perda $\mathcal{L}_{\text{DPO}}$ ou o crescimento da margem $\hat{r}_w - \hat{r}_l$ cria uma falsa sensação de sucesso: ambos podem melhorar monotonicamente enquanto $\log \pi_{\boldsymbol{\theta}}(y_w \mid x)$ despenca e a qualidade gerada em decodificação colapsa. Sempre registre separadamente as trajetórias de $\log \pi_{\boldsymbol{\theta}}(y_w \mid x)$ e $\log \pi_{\boldsymbol{\theta}}(y_l \mid x)$ (ou combine DPO com um pequeno termo auxiliar de NLL sobre $y_w$, como explorado no Exercício 3).'
+
+  - type: heading
+    id: cap24-distribution-shift-variantes
+    level: 3
+    text: 'Patologia 2: *Off-policy distribution shift*, DPO iterativo, IPO e SimPO'
+
+  - type: paragraph
+    text: 'A segunda limitação estrutural do DPO puro é sua natureza estritamente ***offline*** (fora da política). Os pares $(x, y_w, y_l) \in \mathcal{D}$ são amostrados uma única vez a partir de $\pi_{\text{ref}}$ (ou de outros modelos) e permanecem congelados. Conforme $\pi_{\boldsymbol{\theta}}$ é atualizada — especialmente se houver *likelihood displacement* —, a distribuição de respostas geradas por $\pi_{\boldsymbol{\theta}}$ descola-se da distribuição que gerou $\mathcal{D}$. Respostas defeituosas que agora recebem alta probabilidade sob $\pi_{\boldsymbol{\theta}}$ nunca aparecem como $y_l$ no conjunto estático e, portanto, jamais recebem sinal corretivo.'
+
+  - type: paragraph
+    text: 'Essa diferença explica dois movimentos fundamentais da literatura contemporânea de pós-treino:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'DPO iterativo (*online* / em rodadas):'
+        text: 'em vez de rodar um único passo *offline*, o pós-treino de famílias como o Llama 3 [@dubey2024llama3] executa múltiplas rodadas: ao final da rodada $k$, atualiza-se a referência $\pi_{\text{ref}} \leftarrow \pi^{(k)}$, amostram-se novas respostas candidatas diretamente da política corrente $\pi^{(k)}$, selecionam-se novos pares $(y_w, y_l)$ com um *Reward Model* ou verificador e aplica-se nova rodada de DPO. Isso fecha parcialmente a lacuna de *distribution shift* preservando a simplicidade de treinamento supervisionado.'
+      - title: 'Quando PPO e GRPO *on-policy* superam DPO puro:'
+        text: 'em tarefas de raciocínio longo (matemática e programação) ou quando se dispõe de um sinal confiável em tempo real ([Capítulo 23](cap23)), métodos *on-policy* como PPO [@schulman2017ppo] e GRPO [@shao2024deepseekmath] amostram continuamente da política corrente $\pi_{\boldsymbol{\theta}}$, corrigindo no ato qualquer modo espúrio antes que ele domine a geração.'
+
+  - type: paragraph
+    text: 'Além do regime *offline*, dois refinamentos da própria função objetivo tornaram-se referências teóricas para corrigir defeitos específicos da Equação (24.3):'
+
+  - type: list
+    style: numbered
+    items:
+      - title: '*Identity Preference Optimization* (IPO, Azar et al., 2024):'
+        text: 'em um conjunto finito sem ruído onde $y_w$ é sempre preferido a $y_l$ ($P(y_w \succ y_l) = 1$), minimizar $-\log \sigma(\beta(\Delta_w - \Delta_l))$ empurra $\Delta_w - \Delta_l \to +\infty$, gerando sobreajuste severo mesmo para $\beta > 0$ (pois a função logística só atinge perda zero no infinito). O IPO substitui a perda log-sigmoide por uma penalização quadrática centrada no alvo finito $\frac{1}{2\beta}$:'
+      - title: '*Simple Preference Optimization* (SimPO, Meng et al., 2024):'
+        text: 'a recompensa implícita de DPO soma log-probabilidades ao longo de todos os $|y|$ tokens, criando descompasso com a inferência (que normaliza por comprimento na avaliação média por token) e favorecendo viés de verbosidade; além disso, DPO exige manter $\pi_{\text{ref}}$ em memória. O SimPO define a recompensa pela log-verossimilhança média por token, adiciona uma margem alvo $\gamma > 0$ e dispensa $\pi_{\text{ref}}$ por completo.'
+
+  - type: formula
+    id: cap24-eq-ipo-simpo
+    label: "(24.8)"
+    latex: |
+      \begin{aligned}
+      \mathcal{L}_{\text{IPO}}(\pi_{\boldsymbol{\theta}}; \pi_{\text{ref}})
+      &= \mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+        \left(
+          \log \frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+          - \log \frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+          - \frac{1}{2\beta}
+        \right)^2
+      \right], \\[6pt]
+      \mathcal{L}_{\text{SimPO}}(\pi_{\boldsymbol{\theta}})
+      &= -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+        \log \sigma\!\left(
+          \frac{\beta}{|y_w|}\log \pi_{\boldsymbol{\theta}}(y_w \mid x)
+          - \frac{\beta}{|y_l|}\log \pi_{\boldsymbol{\theta}}(y_l \mid x)
+          - \gamma
+        \right)
+      \right].
+      \end{aligned}
+    annotations:
+      - symbol: '\frac{1}{2\beta}'
+        meaning: 'Margem alvo finita no IPO: ultrapassá-la gera penalidade crescente, impedindo a divergência dos *logits* mesmo em dados perfeitamente separáveis.'
+      - symbol: '\frac{\beta}{|y|}\log \pi_{\boldsymbol{\theta}}(y \mid x)'
+        meaning: 'Recompensa normalizada pelo comprimento no SimPO: elimina $\pi_{\text{ref}}$ e combate respostas artificialmente longas, ao custo de perder a âncora KL explícita.'
+
+  - type: checkpoint
+    id: cap24-chk-ipo-simpo-offline
+    title: 'Diferenças operacionais entre DPO, IPO e SimPO'
+    prompt: 'Suponha que, durante o treino em um par $(x, y_w, y_l)$ sem ruído, a diferença de razões logarítmicas $\Delta_w - \Delta_l$ já atingiu $\frac{1}{\beta}$ (o dobro do alvo do IPO). (a) Qual é o sinal do gradiente em relação a $(\Delta_w - \Delta_l)$ no DPO versus no IPO? (b) Por que a normalização $\frac{1}{|y|}$ do SimPO ajuda quando a resposta preferida é concisa ($|y_w| = 40$) e a rejeitada é prolixa ($|y_l| = 120$)?'
+    answer:
+      - type: paragraph
+        text: '**(a)** No DPO, a derivada $-\beta \sigma(-\beta(\Delta_w - \Delta_l)) = -\beta \sigma(-1) < 0$ continua empurrando $\Delta_w - \Delta_l$ para cima rumo a $+\infty$. No IPO, como $\Delta_w - \Delta_l = \frac{1}{\beta} > \frac{1}{2\beta}$, a derivada $2\bigl((\Delta_w - \Delta_l) - \frac{1}{2\beta}\bigr) = +\frac{1}{\beta} > 0$ **inverte o sinal** e puxa a margem de volta para o alvo $\frac{1}{2\beta}$, impedindo sobreajuste. **(b)** Como $\log \pi_{\boldsymbol{\theta}}(y \mid x) = \sum_{t=1}^{|y|} \log \pi_{\boldsymbol{\theta}}(y_t \mid x, y_{<t})$ é uma soma de números negativos, uma resposta $3\times$ mais longa tende a acumular uma soma $3\times$ mais negativa mesmo com qualidade média por token similar; dividir por $|y|$ compara a **confiança média por token** independentemente do comprimento. *Critério de autoavaliação:* sua resposta é satisfatória se identificou a inversão de sinal da derivada no IPO e explicou a escala linear da soma de log-probabilidades com $|y|$.'
+
+  - type: table
+    id: cap24-tab-comparacao-alinhamento
+    caption: 'Comparação estrutural entre os principais métodos de alinhamento de políticas em LLMs: PPO, GRPO, DPO e SimPO.'
+    columns:
+      - 'Método'
+      - 'Regime de dados'
+      - 'Modelos em memória'
+      - 'Sinal de recompensa'
+      - 'Vantagem central'
+      - 'Risco / limitação principal'
+    align:
+      - left
+      - left
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '**PPO** [@schulman2017ppo; @ouyang2022instructgpt]'
+        - '*On-policy* (amostragem contínua)'
+        - '4 ($\pi_{\boldsymbol{\theta}}, \pi_{\text{ref}}, r_\phi, V_\psi$)'
+        - 'Explícito ($r_\phi$) + GAE via crítico $V_\psi$'
+        - 'Corrige erros no suporte ativo de $\pi_{\boldsymbol{\theta}}$'
+        - 'Custo de memória máximo ($36\text{ B/param}$), alta sensibilidade a hiperparâmetros e *reward hacking*'
+      - - '**GRPO** [@shao2024deepseekmath]'
+        - '*On-policy* em grupos de $G$ amostras'
+        - '2 ($\pi_{\boldsymbol{\theta}}, \pi_{\text{ref}}$) + verificador ou $r_\phi$'
+        - 'Vantagem relativa intragrupo $\hat{A}_i$'
+        - 'Elimina a rede crítica $V_\psi$ mantendo exploração *on-policy*'
+        - 'Sinal nulo quando todas as $G$ amostras empatam; custo de gerar $G$ trajetórias por *prompt*'
+      - - '**DPO** [@rafailov2023dpo]'
+        - '*Offline* (ou iterativo em rodadas)'
+        - '2 ($\pi_{\boldsymbol{\theta}}, \pi_{\text{ref}}$)'
+        - 'Implícito $\beta\log(\pi_{\boldsymbol{\theta}}/\pi_{\text{ref}})$'
+        - 'Perda supervisionada fechada, estável e sem *Reward Model*'
+        - '*Likelihood displacement*, *off-policy distribution shift* e sobreajuste sem ruído (mitigado por IPO)'
+      - - '**SimPO**'
+        - '*Offline* sobre pares $(x, y_w, y_l)$'
+        - '1 ($\pi_{\boldsymbol{\theta}}$ apenas)'
+        - 'Log-probabilidade média $\frac{\beta}{|y|}\log\pi_{\boldsymbol{\theta}}$ com margem $\gamma$'
+        - 'Dispensa $\pi_{\text{ref}}$ e reduz viés de comprimento'
+        - 'Sem restrição KL explícita a $\pi_{\text{ref}}$; maior risco de deriva se $\gamma$ ou $\eta$ forem altos'
+
+  - type: heading
+    id: cap24-implementacao-pytorch
+    level: 2
+    text: 'Implementação verificável em PyTorch e demonstração de *likelihood displacement*'
+
+  - type: paragraph
+    text: 'O bloco de código executável a seguir coloca toda a teoria do capítulo sob verificação numérica direta em PyTorch puro: primeiro, calcula a perda DPO de forma numericamente estável via `F.logsigmoid`; segundo, valida o Teorema 24.2 comparando o gradiente analítico da Equação (24.6) com `torch.autograd.grad`; terceiro, instancia um modelo *softmax* mínimo sobre 4 respostas $\{y_w, y_l, y_3, y_4\}$ com vetores de características correlacionados satisfazendo $\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2$, reproduzindo em 5 passos o vazamento de probabilidade do *likelihood displacement*.'
+
+  - type: codewalk
+    id: cap24-code-dpo-pytorch
+    title: 'Perda DPO, verificação do gradiente analítico e demonstração real de *likelihood displacement*'
+    language: python
+    executable: true
+    code: |
+      from typing import Dict, Tuple
+      import torch
+      import torch.nn.functional as F
+
+
+      def dpo_loss_and_metrics(
+          logp_w: torch.Tensor,
+          logp_l: torch.Tensor,
+          ref_logp_w: torch.Tensor,
+          ref_logp_l: torch.Tensor,
+          beta: float = 0.1,
+      ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+          """Calcula perda DPO (Eq. 24.3), recompensas implícitas e peso do gradiente."""
+          delta_w = logp_w - ref_logp_w
+          delta_l = logp_l - ref_logp_l
+          r_w = beta * delta_w
+          r_l = beta * delta_l
+          margin = r_w - r_l
+          loss = -F.logsigmoid(margin).mean()
+          grad_weight = torch.sigmoid(-margin).detach()
+          metrics = {
+              "r_w": r_w.detach(),
+              "r_l": r_l.detach(),
+              "margin": margin.detach(),
+              "grad_weight": grad_weight,
+          }
+          return loss, metrics
+
+
+      # 1) Modelo softmax sobre 4 respostas: y_0 = y_w, y_1 = y_l, y_2 = y_3, y_3 = y_4
+      # y_w e y_l compartilham direção similar, mas ||h_l|| > ||h_w|| -> g_w . g_l > ||g_w||^2
+      H = torch.tensor(
+          [
+              [1.0, 0.2],    # y_w (preferida)
+              [1.8, 0.3],    # y_l (rejeitada, fortemente alinhada a y_w)
+              [-1.2, 0.5],   # y_3 (fora do par)
+              [-0.4, -1.0],  # y_4 (fora do par)
+          ],
+          dtype=torch.float64,
+      )
+      theta_ref = torch.tensor([0.5, 0.0], dtype=torch.float64)
+      beta = 0.5
+
+      with torch.no_grad():
+          ref_logp = F.log_softmax(H @ theta_ref, dim=0)
+
+      # 2) Verificação do Teorema 24.2: gradiente analítico (Eq. 24.6) vs. autograd
+      theta_test = torch.tensor([0.35, -0.15], dtype=torch.float64, requires_grad=True)
+      logp_test = F.log_softmax(H @ theta_test, dim=0)
+      loss_test, met_test = dpo_loss_and_metrics(
+          logp_test[0:1], logp_test[1:2], ref_logp[0:1], ref_logp[1:2], beta=beta
+      )
+      (grad_auto,) = torch.autograd.grad(loss_test, theta_test, retain_graph=True)
+
+      # Gradiente exato de log softmax(H theta)_k é h_k - E_pi[h]
+      probs_test = logp_test.detach().exp()
+      expected_h = (probs_test[:, None] * H).sum(dim=0)
+      g_w = H[0] - expected_h
+      g_l = H[1] - expected_h
+      grad_analytic = -beta * met_test["grad_weight"][0] * (g_w - g_l)
+
+      max_err = (grad_auto - grad_analytic).abs().max().item()
+      assert max_err < 1e-12, f"Erro inesperado no gradiente: {max_err}"
+
+      # 3) Demonstração de likelihood displacement partindo de theta = theta_ref
+      theta = theta_ref.clone().detach().requires_grad_(True)
+      lr = 0.4
+      probs_init = ref_logp.exp()
+      h_bar0 = (probs_init[:, None] * H).sum(dim=0)
+      gw0, gl0 = H[0] - h_bar0, H[1] - h_bar0
+      assert float(gw0 @ gl0) > float(gw0 @ gw0), "Condição da Prop. 24.1 deve valer"
+
+      for step in range(6):
+          logp = F.log_softmax(H @ theta, dim=0)
+          loss, met = dpo_loss_and_metrics(
+              logp[0:1], logp[1:2], ref_logp[0:1], ref_logp[1:2], beta=beta
+          )
+          probs = logp.detach().exp()
+          if step in (0, 1, 5):
+              print(
+                  f"passo={step} | perda={loss.item():.4f} | margem={met['margin'].item():+.4f} "
+                  f"| p(y_w)={probs[0].item():.4f} | p(y_l)={probs[1].item():.4f} "
+                  f"| p(y_3+y_4)={(probs[2] + probs[3]).item():.4f}"
+              )
+          if step < 5:
+              loss.backward()
+              with torch.no_grad():
+                  theta -= lr * theta.grad
+                  theta.grad.zero_()
+
+      assert probs[0].item() < probs_init[0].item(), "Esperado likelihood displacement em y_w!"
+    annotations:
+      - lines: "14-20"
+        note: 'Calcula $\Delta_w$, $\Delta_l$, recompensas implícitas $\hat{r}_w, \hat{r}_l$, margem $u$ e perda estável $-\log\sigma(u)$ via `F.logsigmoid`.'
+        shape: '(B,) -> escalar'
+        eq_ref: "#cap24-eq-perda-dpo"
+      - lines: "32-40"
+        note: 'Constrói uma distribuição discreta sobre 4 respostas em que $y_w$ e $y_l$ compartilham estrutura vetorial similar, reproduzindo pares quase idênticos de pós-treino.'
+        shape: 'H: (4, 2), theta: (2,)'
+      - lines: "53-63"
+        note: 'Compara o gradiente analítico $-\beta \sigma(\hat{r}_l - \hat{r}_w)(\mathbf{g}_w - \mathbf{g}_l)$ com `torch.autograd.grad`, confirmando concordância até precisão de máquina ($< 10^{-12}$).'
+        eq_ref: "#cap24-eq-gradiente-dpo"
+      - lines: "66-91"
+        note: 'Verifica a condição $\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2$ da Proposição 24.1 e executa 5 passos de DPO: a perda cai de $0{,}6931$ para $0{,}6176$, mas $p(y_w)$ cai de $0{,}3011$ para $0{,}2657$ enquanto $p(y_3 + y_4)$ salta de $0{,}2497$ para $0{,}4448$.'
+        eq_ref: "#cap24-eq-likelihood-displacement"
+
+  - type: divider
+    label: "Prática e consolidação"
+
+  - type: heading
+    id: cap24-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap24-ex-01
+    number: 1
+    level: warmup
+    title: 'Cálculo direto da perda DPO e sensibilidade a $\beta$'
+    prompt:
+      - type: paragraph
+        text: 'Para um *prompt* $x$ e um par de respostas $(y_w, y_l)$, as log-probabilidades totais sob a política atual $\pi_{\boldsymbol{\theta}}$ e a política de referência $\pi_{\text{ref}}$ são: $\log \pi_{\boldsymbol{\theta}}(y_w \mid x) = -12{,}0$, $\log \pi_{\text{ref}}(y_w \mid x) = -13{,}5$, $\log \pi_{\boldsymbol{\theta}}(y_l \mid x) = -14{,}0$ e $\log \pi_{\text{ref}}(y_l \mid x) = -13{,}0$.'
+      - type: paragraph
+        text: 'Calcule $\Delta_w$, $\Delta_l$, as recompensas implícitas $\hat{r}_w$ e $\hat{r}_l$, a margem $u$, a probabilidade prevista de preferência $\sigma(u)$, a perda $\ell_{\text{DPO}}$ e o peso adaptativo do gradiente $w_{\text{grad}}$ para dois valores de regularização: **(a)** $\beta = 0{,}1$ e **(b)** $\beta = 0{,}5$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule primeiro as razões logarítmicas $\Delta_w = \log\pi_{\boldsymbol{\theta}}(y_w \mid x) - \log\pi_{\text{ref}}(y_w \mid x)$ e $\Delta_l = \log\pi_{\boldsymbol{\theta}}(y_l \mid x) - \log\pi_{\text{ref}}(y_l \mid x)$, que não dependem de $\beta$. Em seguida, multiplique por $\beta$ e use $\ell_{\text{DPO}} = \log(1 + e^{-u})$ e $w_{\text{grad}} = 1 - \sigma(u)$.'
+    solution:
+      strategy: 'Separamos as razões logarítmicas intrínsecas $(\Delta_w, \Delta_l)$ do fator de escala $\beta$ e aplicamos diretamente a Definição 24.1 e os Teoremas 24.1 e 24.2.'
+      steps:
+        - type: paragraph
+          text: '**Razões logarítmicas:** $\Delta_w = -12{,}0 - (-13{,}5) = +1{,}5$ e $\Delta_l = -14{,}0 - (-13{,}0) = -1{,}0$. A diferença bruta é $\Delta_w - \Delta_l = 1{,}5 - (-1{,}0) = 2{,}5$.'
+        - type: paragraph
+          text: '**(a) Para $\beta = 0{,}1$:** $\hat{r}_w = +0{,}15$, $\hat{r}_l = -0{,}10$, margem $u = 0{,}1 \times 2{,}5 = 0{,}25$. Logo:'
+        - type: formula
+          numbered: false
+          latex: |
+            \sigma(0{,}25) \approx 0{,}5622,
+            \qquad
+            \ell_{\text{DPO}} = -\log\sigma(0{,}25) \approx 0{,}5759,
+            \qquad
+            w_{\text{grad}} = \sigma(-0{,}25) \approx 0{,}4378.
+        - type: paragraph
+          text: '**(b) Para $\beta = 0{,}5$:** $\hat{r}_w = +0{,}75$, $\hat{r}_l = -0{,}50$, margem $u = 0{,}5 \times 2{,}5 = 1{,}25$. Logo:'
+        - type: formula
+          numbered: false
+          latex: |
+            \sigma(1{,}25) \approx 0{,}7773,
+            \qquad
+            \ell_{\text{DPO}} = -\log\sigma(1{,}25) \approx 0{,}2519,
+            \qquad
+            w_{\text{grad}} = \sigma(-1{,}25) \approx 0{,}2227.
+      sanity_check: 'Como $\Delta_w - \Delta_l > 0$, aumentar $\beta$ de $0{,}1$ para $0{,}5$ aumenta a margem $u$ em $5\times$, elevando $\sigma(u)$ acima de $0{,}5$, reduzindo $\ell_{\text{DPO}}$ abaixo de $\log 2 \approx 0{,}6931$ e cortando o peso do gradiente $w_{\text{grad}}$ quase pela metade; além disso, $\sigma(u) + w_{\text{grad}} = 1$ em ambos os casos.'
+      insight: 'Um valor maior de $\beta$ faz o peso $w_{\text{grad}}$ saturar mais rapidamente para zero quando a política já separa o par, mantendo $\pi_{\boldsymbol{\theta}}$ mais próxima de $\pi_{\text{ref}}$ (maior força de penalização KL).'
+      verified_by: "verification/cap24_verify.py::test_exercise_24_1"
+
+  - type: exercise
+    id: cap24-ex-02
+    number: 2
+    level: fading
+    title: 'Rastreamento manual completo de *likelihood displacement*'
+    prompt:
+      - type: paragraph
+        text: 'Considere um modelo *softmax* escalar com um único parâmetro $\theta \in \mathbb{R}$ sobre três respostas possíveis $\{y_w, y_l, y_{\text{out}}\}$ cujas características unidimensionais são $h = (1,\; 2,\; -1)$, isto é, $\pi_\theta(y_k) = \frac{\exp(h_k \theta)}{\sum_{j=1}^3 \exp(h_j \theta)}$. A política de referência é $\theta_0 = 0$ (distribuição uniforme $\pi_{\text{ref}} = (\frac{1}{3}, \frac{1}{3}, \frac{1}{3})$), e os hiperparâmetros são $\beta = 0{,}4$ e taxa de aprendizado $\eta = 1{,}0$.'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Passo inicial dado:'
+            text: 'em $\theta_0 = 0$, a média de características sob $\pi_{\text{ref}}$ é $\bar{h}_0 = \frac{1 + 2 - 1}{3} = \frac{2}{3}$, portanto os gradientes escalares da log-probabilidade valem $g_w = h_1 - \bar{h}_0 = \frac{1}{3}$ e $g_l = h_2 - \bar{h}_0 = \frac{4}{3}$.'
+          - title: 'Complete o diagnóstico:'
+            text: 'verifique a condição da Proposição 24.1 ($g_w g_l > g_w^2$), calcule o gradiente $\nabla_\theta \ell_{\text{DPO}}(0)$ e o parâmetro atualizado $\theta_1 = \theta_0 - \eta \nabla_\theta \ell_{\text{DPO}}(0)$.'
+          - title: 'Verifique o deslocamento:'
+            text: 'calcule a distribuição completa $\pi_{\theta_1} = (\pi_{\theta_1}(y_w), \pi_{\theta_1}(y_l), \pi_{\theta_1}(y_{\text{out}}))$, a nova margem $u_1$ e a nova perda $\ell_{\text{DPO}}(\theta_1)$, comprovando numericamente que $\pi_{\theta_1}(y_w) < \pi_{\text{ref}}(y_w)$ apesar de a perda cair.'
+    hint:
+      - type: paragraph
+        text: 'Em $\theta_0 = 0$, temos $w_{\text{grad}} = \sigma(0) = 0{,}5$ e $g_w - g_l = \frac{1}{3} - \frac{4}{3} = -1$. Aplique $\nabla_\theta \ell_{\text{DPO}}(0) = -\beta w_{\text{grad}}(g_w - g_l)$ com cuidado nos sinais!'
+    solution:
+      strategy: 'Conferimos primeiro a desigualdade de primeira ordem da Proposição 24.1, executamos um passo exato de descida de gradiente e avaliamos a nova *softmax* em $\theta_1$.'
+      steps:
+        - type: paragraph
+          text: '**1. Condição de *likelihood displacement*:** temos $g_w^2 = \left(\frac{1}{3}\right)^2 = \frac{1}{9} \approx 0{,}1111$ e $g_w g_l = \frac{1}{3}\cdot\frac{4}{3} = \frac{4}{9} \approx 0{,}4444$. Como $g_w g_l = \frac{4}{9} > \frac{1}{9} = g_w^2$, a Proposição 24.1 prevê redução de $\pi(y_w)$.'
+        - type: paragraph
+          text: '**2. Gradiente e atualização:** em $\theta_0 = 0$, $w_{\text{grad}} = 0{,}5$ e $g_w - g_l = -1$. Pelo Teorema 24.2:'
+        - type: formula
+          numbered: false
+          latex: |
+            \nabla_\theta \ell_{\text{DPO}}(0)
+            = -0{,}4 \times 0{,}5 \times (-1)
+            = +0{,}2,
+            \qquad
+            \theta_1 = 0 - 1{,}0 \times 0{,}2 = -0{,}2.
+        - type: paragraph
+          text: '**3. Nova distribuição, margem e perda:** os *logits* em $\theta_1 = -0{,}2$ são $h\theta_1 = (-0{,}2,\; -0{,}4,\; +0{,}2)$, cujas exponenciais valem $e^{-0{,}2} \approx 0{,}81873$, $e^{-0{,}4} \approx 0{,}67032$ e $e^{+0{,}2} \approx 1{,}22140$, somando $Z_1 \approx 2{,}71045$. Dividindo por $Z_1$:'
+        - type: formula
+          numbered: false
+          latex: |
+            \pi_{\theta_1} \approx (0{,}3021,\; 0{,}2473,\; 0{,}4506).
+        - type: paragraph
+          text: 'Como $\pi_{\text{ref}}(y_w) = \pi_{\text{ref}}(y_l) = \frac{1}{3}$, a diferença de razões logarítmicas é exatamente $\log\frac{\pi_{\theta_1}(y_w)}{\pi_{\theta_1}(y_l)} = (-0{,}2) - (-0{,}4) = +0{,}2$, dando margem $u_1 = 0{,}4 \times 0{,}2 = +0{,}08$ e perda $\ell_{\text{DPO}}(\theta_1) = -\log\sigma(0{,}08) \approx 0{,}6539 < \log 2 \approx 0{,}6931$. Contudo, $\pi_{\theta_1}(y_w) \approx 0{,}3021 < 0{,}3333 = \pi_{\text{ref}}(y_w)$: a massa escapou para a resposta fora do par $y_{\text{out}}$, que saltou de $33{,}33\%$ para $45{,}06\%$!'
+      sanity_check: 'As probabilidades somam $0{,}3021 + 0{,}2473 + 0{,}4506 = 1{,}0000$; a perda caiu estritamente ($\approx -0{,}0392$), e a previsão de primeira ordem $\delta\log\pi(y_w) \approx 0{,}4 \times 0{,}5 \times (\frac{1}{9} - \frac{4}{9}) = -0{,}0667$ concorda em sinal e ordem de grandeza com o valor exato $\log(0{,}3021 / 0{,}3333) \approx -0{,}0985$.'
+      insight: 'Basta um único parâmetro escalar e três respostas para provar que o *likelihood displacement* não é um artefato de otimizadores complexos, mas uma propriedade geométrica intrínseca de qualquer perda contrastiva pareada sobre distribuições normalizadas.'
+      verified_by: "verification/cap24_verify.py::test_exercise_24_2"
+
+  - type: exercise
+    id: cap24-ex-03
+    number: 3
+    level: engineering
+    title: 'Perda híbrida DPO+NLL, variante SimPO e orçamento de memória no `modelo-7B`'
+    prompt:
+      - type: paragraph
+        text: 'Em produção, engenheiros frequentemente mitigam o *likelihood displacement* adicionando um termo regularizador de NLL sobre a resposta preferida ($\mathcal{L}_{\text{DPO+NLL}} = \mathcal{L}_{\text{DPO}} + \lambda_{\text{nll}}\,\mathcal{L}_{\text{NLL}}(y_w \mid x)$) ou migrando para SimPO quando a VRAM é restrita.'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Contrato de implementação (sequência com máscara de *prompt*):'
+            text: 'especifique exatamente como calcular $\log \pi_{\boldsymbol{\theta}}(y \mid x)$ e a versão normalizada $\frac{1}{|y|}\log \pi_{\boldsymbol{\theta}}(y \mid x)$ a partir de *logits* de formato `(B, T, V)` e rótulos `labels` de formato `(B, T)` onde tokens de *prompt* e *padding* possuem valor `-100` (sem confundir o deslocamento causal de 1 posição), e escreva a expressão exata de $\mathcal{L}_{\text{DPO+NLL}}$ e $\mathcal{L}_{\text{SimPO}}$.'
+          - title: 'Orçamento de memória para pesos e estados de otimizador:'
+            text: 'usando o modelo de referência `modelo-7B` com $N = 7{,}0 \times 10^9$ parâmetros e o orçamento de $16\text{ bytes/parâmetro}$ do AdamW em precisão mista `BF16` ([Capítulo 16](cap16)) mais $2\text{ bytes/parâmetro}$ por modelo congelado em `BF16`, calcule a memória estática total (em GiB, onde $1\text{ GiB} = 2^{30}\text{ B}$) exigida por: **(i)** PPO completo (política e crítico treináveis + referência e RM congelados), **(ii)** DPO completo (política treinável + referência congelada) e **(iii)** SimPO completo (apenas política treinável).'
+    hint:
+      - type: paragraph
+        text: 'Na previsão causal, `logits[:, :-1, :]` prediz `labels[:, 1:]`. Para a memória, conte quantos modelos têm estados completos de AdamW ($16\text{ B/param}$) e quantos ficam congelados apenas para inferência em `BF16` ($2\text{ B/param}$).'
+    solution:
+      strategy: 'Primeiro formalizamos o cálculo vetorizado e mascarado das log-probabilidades por sequência (excluindo o *prompt* para evitar contaminar $\Delta_w$ e $|y|$); depois aplicamos diretamente o modelo aditivo de memória de treino do Capítulo 16.'
+      steps:
+        - type: paragraph
+          text: '**1. Contrato de log-probabilidade mascarada e perdas:** Deslocamos os tensores em 1 passo (`shift_logits = logits[:, :-1, :]`, `shift_labels = labels[:, 1:]`), construímos a máscara booleana `mask = (shift_labels != -100)` e substituímos `-100` por `0` antes do `gather` sobre `log_probs = F.log_softmax(shift_logits, dim=-1)`. Então, para cada sequência $b \in \{1, \dots, B\}$:'
+        - type: formula
+          numbered: false
+          latex: |
+            \log \pi_{\boldsymbol{\theta}}(y^{(b)} \mid x^{(b)})
+            = \sum_{t=1}^{T-1} m_{b,t}\,\log p_{b, t, y_{b, t+1}},
+            \qquad
+            |y^{(b)}| = \sum_{t=1}^{T-1} m_{b,t},
+            \qquad
+            \mathcal{L}_{\text{NLL}}(y_w \mid x) = -\frac{1}{B}\sum_{b=1}^B \frac{\log \pi_{\boldsymbol{\theta}}(y_w^{(b)} \mid x^{(b)})}{|y_w^{(b)}|}.
+        - type: paragraph
+          text: 'Note que excluir o *prompt* via `mask` é obrigatório: se o *prompt* fosse somado, seu comprimento distorceria $|y|$ no SimPO e adicionaria ruído de gradiente na NLL (no DPO puro, $\log \pi_{\boldsymbol{\theta}}(x) - \log \pi_{\text{ref}}(x)$ cancela entre $y_w$ e $y_l$, mas desperdiça computação e numeração). Combinando $\mathcal{L}_{\text{DPO}} + \lambda_{\text{nll}} \mathcal{L}_{\text{NLL}}(y_w \mid x)$ ancora diretamente $\log \pi_{\boldsymbol{\theta}}(y_w \mid x)$ para cima, combatendo o *likelihood displacement*.'
+        - type: paragraph
+          text: '**2. Orçamento estático de VRAM no `modelo-7B` ($N = 7{,}0 \times 10^9$):**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'PPO completo (2 treináveis + 2 congelados):'
+              text: '$(2 \times 16 + 2 \times 2) = 36\text{ B/param} \implies 36 \times 7{,}0 \times 10^9 / 2^{30} \approx \mathbf{234{,}69\text{ GiB}}$ ($252{,}0\text{ GB}$).'
+            - title: 'DPO completo (1 treinável + 1 congelado):'
+              text: '$(16 + 2) = 18\text{ B/param} \implies 18 \times 7{,}0 \times 10^9 / 2^{30} \approx \mathbf{117{,}35\text{ GiB}}$ ($126{,}0\text{ GB}$) — exatamente $50\%$ menos memória estática que PPO.'
+            - title: 'SimPO completo (1 treinável apenas):'
+              text: '$16\text{ B/param} \implies 16 \times 7{,}0 \times 10^9 / 2^{30} \approx \mathbf{104{,}31\text{ GiB}}$ ($112{,}0\text{ GB}$), economizando os $13{,}04\text{ GiB}$ da referência congelada.'
+      sanity_check: 'Para $N = 7{,}0 \times 10^9$, cada $2\text{ B/param}$ equivale a $14 \times 10^9 / 2^{30} \approx 13{,}04\text{ GiB}$; logo $16\text{ B/param} = 8 \times 13{,}04 \approx 104{,}31\text{ GiB}$, $18\text{ B/param} = 9 \times 13{,}04 \approx 117{,}35\text{ GiB}$ e $36\text{ B/param} = 18 \times 13{,}04 \approx 234{,}69\text{ GiB}$.'
+      insight: 'Além de simplificar o algoritmo, DPO e GRPO (com verificador) cortam pela metade o orçamento estático de memória de modelos em relação ao PPO tradicional; em seguida, técnicas como LoRA reduzem ainda mais esse custo por quase uma ordem de grandeza (ver Exercício 5).'
+      verified_by: "verification/cap24_verify.py::test_exercise_24_3"
+
+  - type: exercise
+    id: cap24-ex-04
+    number: 4
+    level: proof
+    title: 'Convexidade sem mínimo finito em DPO vs. ótimo finito único no IPO'
+    prompt:
+      - type: paragraph
+        text: 'Considere um conjunto de preferências sobre um par único $(x, y_w, y_l)$ com preferência determinística ($y_w \succ y_l$ sem ruído) e denote $m = \Delta_w - \Delta_l \in \mathbb{R}$ a diferença de razões logarítmicas.'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Análise de DPO:'
+            text: 'prove que $f_{\text{DPO}}(m) = -\log\sigma(\beta m)$ é **estritamente convexa** e estritamente decrescente em $m \in \mathbb{R}$ para todo $\beta > 0$, mas **não possui minimizador finito** $m^\star \in \mathbb{R}$, explicando por que isso causa sobreajuste em dados determinísticos.'
+          - title: 'Análise de IPO:'
+            text: 'prove que $f_{\text{IPO}}(m) = \bigl(m - \frac{1}{2\beta}\bigr)^2$ é estritamente convexa com **minimizador finito único** $m^\star = \frac{1}{2\beta}$ e determine o valor exato da razão de políticas $\frac{\pi^\star(y_w \mid x) / \pi^\star(y_l \mid x)}{\pi_{\text{ref}}(y_w \mid x) / \pi_{\text{ref}}(y_l \mid x)}$ nesse ótimo.'
+          - title: 'Identidade de normalização implícita:'
+            text: 'prove que, para qualquer política válida $\pi_{\boldsymbol{\theta}}(\cdot \mid x)$, vale $\mathbb{E}_{y \sim \pi_{\text{ref}}(\cdot \mid x)}\!\bigl[\exp(\hat{r}_{\boldsymbol{\theta}}(x, y) / \beta)\bigr] = 1$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule as derivadas primeira e segunda de $f_{\text{DPO}}(m)$ usando $\sigma''(z) = \sigma(z)(1 - \sigma(z)) > 0$. Para a parte (3), reescreva a esperança como soma explícita sobre $y \in \mathcal{V}^*$.'
+    solution:
+      strategy: 'Usamos cálculo diferencial elementar sobre a variável escalar $m$ para contrastar a geometria assintótica da perda logística com a quadrática, e aplicamos a definição de esperança discreta na terceira parte.'
+      steps:
+        - type: paragraph
+          text: '**1. Convexidade estrita e ausência de mínimo finito no DPO:** Derivando $f_{\text{DPO}}(m) = -\log\sigma(\beta m)$ duas vezes em relação a $m$:'
+        - type: formula
+          numbered: false
+          latex: |
+            f'_{\text{DPO}}(m) = -\beta\,\bigl(1 - \sigma(\beta m)\bigr) = -\beta\,\sigma(-\beta m) < 0,
+            \qquad
+            f''_{\text{DPO}}(m) = \beta^2\,\sigma(\beta m)\bigl(1 - \sigma(\beta m)\bigr) > 0 \quad \forall m \in \mathbb{R}.
+        - type: paragraph
+          text: 'Como $f''''_{\text{DPO}}(m) > 0$ em todo $\mathbb{R}$, $f_{\text{DPO}}$ é estritamente convexa. Porém, $f''_{\text{DPO}}(m) < 0$ estritamente para todo $m$ finito (jamais se anula), com $\inf_{m \in \mathbb{R}} f_{\text{DPO}}(m) = \lim_{m \to +\infty} f_{\text{DPO}}(m) = 0$. Portanto, não existe $m^\star \in \mathbb{R}$ atingindo o ínfimo: minimizar indefinidamente DPO em um par determinístico obriga $\Delta_w - \Delta_l \to +\infty$, forçando $\pi_{\boldsymbol{\theta}}(y_l \mid x) \to 0$ e produzindo divergência dos *logits* mesmo com $\beta > 0$.'
+        - type: paragraph
+          text: '**2. Mínimo finito único no IPO:** Para $f_{\text{IPO}}(m) = \bigl(m - \frac{1}{2\beta}\bigr)^2$, temos $f''_{\text{IPO}}(m) = 2\bigl(m - \frac{1}{2\beta}\bigr)$ e $f''''_{\text{IPO}}(m) = 2 > 0$. Logo $f_{\text{IPO}}$ é estritamente convexa e seu único ponto estacionário e mínimo global finito é $m^\star = \frac{1}{2\beta}$. Como $m = \log\frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log\frac{\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} = \log\!\left(\frac{\pi_{\boldsymbol{\theta}}(y_w \mid x)/\pi_{\boldsymbol{\theta}}(y_l \mid x)}{\pi_{\text{ref}}(y_w \mid x)/\pi_{\text{ref}}(y_l \mid x)}\right)$, exponenciando $m^\star$ obtemos:'
+        - type: formula
+          numbered: false
+          latex: |
+            \frac{\pi^\star(y_w \mid x) / \pi^\star(y_l \mid x)}{\pi_{\text{ref}}(y_w \mid x) / \pi_{\text{ref}}(y_l \mid x)}
+            = \exp\!\left(\frac{1}{2\beta}\right).
+        - type: paragraph
+          text: '**3. Normalização unitária da recompensa implícita:** Substituindo $\hat{r}_{\boldsymbol{\theta}}(x, y) = \beta \log \frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ na esperança sob $\pi_{\text{ref}}$:'
+        - type: formula
+          numbered: false
+          latex: |
+            \mathbb{E}_{y \sim \pi_{\text{ref}}(\cdot \mid x)}\!\left[\exp\!\left(\frac{\hat{r}_{\boldsymbol{\theta}}(x, y)}{\beta}\right)\right]
+            = \sum_{y \in \mathcal{V}^*} \pi_{\text{ref}}(y \mid x)\,\frac{\pi_{\boldsymbol{\theta}}(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+            = \sum_{y \in \mathcal{V}^*} \pi_{\boldsymbol{\theta}}(y \mid x)
+            = 1. \qquad \square
+      sanity_check: 'Para $\beta = 0{,}5$, o IPO fixa a razão de chances relativa em $e^{1/(2 \times 0{,}5)} = e^1 \approx 2{,}7183$; quanto maior $\beta$ (regularização mais forte), mais próxima de $1$ fica essa razão, recuperando $\pi^\star \to \pi_{\text{ref}}$ quando $\beta \to \infty$.'
+      insight: 'A ausência de mínimo finito do DPO explica por que, na prática, o treinamento DPO exige poucas épocas (tipicamente $1$ a $3$) e parada antecipada rigorosa, enquanto o IPO regulariza o tamanho da margem diretamente na função objetivo.'
+      verified_by: "verification/cap24_verify.py::test_exercise_24_4"
+
+  - type: exercise
+    id: cap24-ex-05
+    number: 5
+    level: interleaved
+    title: 'Síntese intercalada: DPO com adaptadores *LoRA* e temperatura de amostragem'
+    prompt:
+      - type: paragraph
+        text: 'Combine DPO (este capítulo), adaptação de posto baixo *LoRA* ([Capítulo 21](cap21) e [Capítulo 16](cap16)) e decodificação com temperatura ([Capítulo 17](cap17)) para resolver dois problemas de projeto:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'DPO com uma única cópia dos pesos base em VRAM:'
+            text: 'explique como usar adaptadores *LoRA* ($\mathbf{W} = \mathbf{W}_0 + \frac{\alpha}{r}\mathbf{B}\mathbf{A}$, com $\mathbf{W}_0$ congelado em `BF16`) permite executar DPO mantendo **apenas uma cópia** dos pesos do `modelo-7B` na GPU (obtendo $\pi_{\text{ref}}$ ao desativar os adaptadores e $\pi_{\boldsymbol{\theta}}$ ao ativá-los). Calcule a memória estática total (pesos base + estados AdamW dos adaptadores) para *LoRA* de posto $r = 16$ aplicado às projeções $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$ das $L = 32$ camadas do `modelo-7B` ($d = 4096$, $H = 32$, $H_{\text{kv}} = 8$, $d_k = 128$, $N = 7{,}0 \times 10^9$), comparando com os $117{,}35\text{ GiB}$ do DPO completo.'
+          - title: 'Acoplamento entre temperatura $\tau$ e escala $\beta$:'
+            text: 'suponha que uma política alinhada por DPO $\pi_{\boldsymbol{\theta}}(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\exp(\hat{r}(x, y)/\beta)$ seja amostrada com temperatura $\tau > 0$ sobre uma referência uniforme $\pi_{\text{ref}}(y \mid x) = \text{const.}$ Prove qual valor efetivo $\beta_{\text{ef}}$ governa a distribuição amostrada $p_\tau(y \mid x) \propto \pi_{\boldsymbol{\theta}}(y \mid x)^{1/\tau}$ e interprete o que ocorre com o equilíbrio recompensa–entropia quando $\tau < 1$.'
+    hint:
+      - type: paragraph
+        text: 'No `modelo-7B` com GQA ($H_{\text{kv}} = 8, d_k = 128$), $\mathbf{W}_Q$ e $\mathbf{W}_O$ têm formato $4096 \times 4096$, mas $\mathbf{W}_K$ e $\mathbf{W}_V$ têm formato $4096 \times 1024$! Em *LoRA*, uma matriz $d_{\text{in}} \times d_{\text{out}}$ adiciona $r(d_{\text{in}} + d_{\text{out}})$ parâmetros treináveis.'
+    solution:
+      strategy: 'Primeiro contabilizamos os parâmetros *LoRA* sob GQA e aplicamos a economia de desativar adaptadores para avaliar $\pi_{\text{ref}}$ sem duplicar $\mathbf{W}_0$; em seguida, substituímos a expressão exponencial da política alinhada na definição de decodificação com temperatura do Capítulo 17.'
+      steps:
+        - type: paragraph
+          text: '**1. DPO + *LoRA* em cópia única dos pesos base:** Como $\mathbf{W}_0$ permanece congelado durante todo o treino *LoRA* ([Capítulo 21](cap21)), o modelo sem adaptadores ($\mathbf{B}\mathbf{A} = \mathbf{0}$) coincide **exatamente** com a política de referência $\pi_{\text{ref}}$! Em cada passo DPO, faz-se um *forward* sem gradiente com adaptadores desativados para obter $\log \pi_{\text{ref}}$ e um *forward/backward* com adaptadores ativos para obter $\log \pi_{\boldsymbol{\theta}}$, usando apenas os $13{,}04\text{ GiB}$ da cópia única de $\mathbf{W}_0$ em `BF16`.'
+        - type: paragraph
+          text: 'Contagem de parâmetros *LoRA* ($r = 16$) por camada sob GQA ($d = 4096$, $H_{\text{kv}} d_k = 1024$):'
+        - type: formula
+          numbered: false
+          latex: |
+            N_{\text{LoRA, camada}}
+            = r\bigl(\underbrace{(4096+4096)}_{\mathbf{W}_Q} + \underbrace{(4096+1024)}_{\mathbf{W}_K} + \underbrace{(4096+1024)}_{\mathbf{W}_V} + \underbrace{(4096+4096)}_{\mathbf{W}_O}\bigr)
+            = 16 \times 26\,624 = 425\,984.
+        - type: paragraph
+          text: 'Nas $L = 32$ camadas, $N_{\text{LoRA}} = 32 \times 425\,984 = 13\,631\,488$ parâmetros ($\approx 13{,}63\text{ M}$). Seus estados completos de AdamW ($16\text{ B/param}$) consomem apenas $16 \times 13\,631\,488 / 2^{30} \approx 0{,}2031\text{ GiB}$. Somados aos $2 \times 7{,}0 \times 10^9 / 2^{30} \approx 13{,}0385\text{ GiB}$ da base congelada, o total estático é **$\mathbf{13{,}24\text{ GiB}}$** — uma redução de **$88{,}72\%$** (fator **$8{,}86\times$**) em relação aos $117{,}35\text{ GiB}$ do DPO completo!'
+        - type: paragraph
+          text: '**2. Equivalência entre temperatura $\tau$ e regularização efetiva $\beta_{\text{ef}}$:** Sob $\pi_{\text{ref}}(y \mid x) = c$ constante, temos $\pi_{\boldsymbol{\theta}}(y \mid x) \propto \exp\bigl(\hat{r}(x, y) / \beta\bigr)$. Elevando à potência $1/\tau$ (o que equivale a dividir os *logits* da sequência por $\tau$ na decodificação):'
+        - type: formula
+          numbered: false
+          latex: |
+            p_\tau(y \mid x)
+            \propto \bigl(\pi_{\boldsymbol{\theta}}(y \mid x)\bigr)^{1/\tau}
+            \propto \exp\!\left(\frac{\hat{r}(x, y)}{\beta \tau}\right)
+            = \exp\!\left(\frac{\hat{r}(x, y)}{\beta_{\text{ef}}}\right),
+            \qquad
+            \beta_{\text{ef}} = \beta \tau.
+        - type: paragraph
+          text: 'Reduzir a temperatura ($\tau < 1$) diminui $\beta_{\text{ef}} = \beta\tau$, o que equivale a **afrouxar a penalização de entropia/KL** e concentrar massa nos máximos da recompensa implícita (aumentando a exploração gananciosa da recompensa, mas reduzindo a diversidade e elevando o risco de *over-optimization* se $\hat{r}$ tiver imperfeições).'
+      sanity_check: 'Para $\tau = 1$, recuperamos $\beta_{\text{ef}} = \beta$; para $\tau \to 0^+$, $\beta_{\text{ef}} \to 0^+$ e $p_\tau$ concentra toda a massa em $\arg\max_y \hat{r}(x, y)$ (consistente com o teorema de monotonicidade da entropia do Capítulo 17). Nos cálculos de memória, $13{,}63\text{ M} / 7{,}0\text{ B} \approx 0{,}195\%$ dos parâmetros, confirmando que os estados AdamW de LoRA são desprezíveis diante da base `BF16`.'
+      insight: 'A sinergia entre DPO e *LoRA* viabiliza alinhar modelos de 7B em uma única GPU de $24\text{ GiB}$, e o vínculo $\beta_{\text{ef}} = \beta\tau$ mostra que hiperparâmetros de treinamento ($\beta$) e de decodificação ($\tau$) operam sobre o mesmo eixo matemático de regularização entrópica.'
+      verified_by: "verification/cap24_verify.py::test_exercise_24_5"
+
+  - type: paragraph
+    text: 'Com a derivação do DPO, o diagnóstico de *likelihood displacement* e o mapeamento das fronteiras entre métodos *offline* e *on-policy*, concluímos o estudo das técnicas que melhoram os pesos $\boldsymbol{\theta}$ durante o treinamento. Resta, porém, uma alavanca igualmente poderosa e ortogonal: em vez de gastar toda a computação antes do lançamento do modelo, podemos alocar computação dinamicamente **no momento da inferência** — gerando cadeias de raciocínio, combinando múltiplas trajetórias, guiando buscas com verificadores e treinando diretamente essa capacidade via recompensas verificáveis. É exatamente essa revolução que investigaremos no capítulo seguinte.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: rafailov2023dpo
+        context: 'Artigo fundador que deriva a perda fechada da *Direct Preference Optimization* (DPO), a análise do gradiente adaptativo e a correspondência com classes de equivalência de recompensas.'
+      - cite: bradley1952paired
+        context: 'Formulação original do modelo probabilístico de comparações pareadas cuja invariância a translações permite o cancelamento exato de $Z(x)$.'
+      - cite: ouyang2022instructgpt
+        context: 'Referência clássica do *pipeline* RLHF em três estágios com PPO contra o qual o DPO elimina o modelo de recompensa e a rede crítica.'
+      - cite: schulman2017ppo
+        context: 'Algoritmo *on-policy* de otimização proximal de políticas usado como referência de comparação estrutural com DPO.'
+      - cite: shao2024deepseekmath
+        context: 'Introduz GRPO, alternativa *on-policy* sem rede crítica que preserva exploração ativa em tarefas de raciocínio.'
+      - cite: dubey2024llama3
+        context: 'Documenta o emprego em larga escala de DPO iterativo em múltiplas rodadas para mitigar *off-policy distribution shift*.'
+      - cite: hu2022lora
+        context: 'Fundamenta a adaptação de posto baixo que viabiliza DPO com cópia única dos pesos base em VRAM.'

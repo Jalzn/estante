@@ -1,0 +1,723 @@
+id: cap22
+kind: chapter
+number: "22"
+title: 'Modelagem de preferências (Bradley–Terry) e o problema variacional do RLHF'
+summary: 'Por que o SFT não basta para o alinhamento, como o modelo de Bradley–Terry traduz comparações pareadas em um *Reward Model* e a demonstração rigorosa da política ótima fechada do RLHF sob penalização de divergência KL.'
+status: revisado
+reading_time_min: 14
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 21](cap21) transformamos um modelo pré-treinado em assistente por ajuste fino supervisionado (SFT) e adaptação eficiente (*LoRA*/*QLoRA*). Agora enfrentamos a limitação estrutural da clonagem comportamental: como otimizar diretamente preferências humanas sem destruir a fluência do modelo base?'
+    prerequisites:
+      - 'Entropia de Shannon, entropia cruzada, divergência de Kullback–Leibler (KL) e desigualdade de Gibbs/Jensen ([Capítulo 01](cap01)).'
+      - 'Decodificação autorregressiva e temperatura $\tau$ ([Capítulo 17](cap17)).'
+      - 'Ajuste fino supervisionado (SFT) com mascaramento de perda e *LoRA* ([Capítulo 21](cap21)).'
+    objectives:
+      - 'Explicar por que o SFT por estimativa de máxima verossimilhança (*Maximum Likelihood Estimation*, MLE) é insuficiente para alinhar preferências globais de qualidade e segurança.'
+      - 'Derivar a perda do *Reward Model* (RM) a partir do modelo de Bradley–Terry e provar sua invariância a translações dependentes do *prompt*.'
+      - 'Demonstrar sem saltos a política ótima em forma fechada $\pi^\star(y \mid x)$ do funcional variacional do RLHF regularizado por KL e diagnosticar *reward hacking* via Lei de Goodhart.'
+    key_terms:
+      - term: 'Modelo de Bradley–Terry'
+        role: 'Modelo probabilístico de comparações pareadas que expressa $P(y_w \succ y_l \mid x) = \sigma(r^\star(x, y_w) - r^\star(x, y_l))$ a partir de pontuações latentes de recompensa.'
+      - term: '*Reward Model* (RM, $r_\phi$)'
+        role: 'Rede neural (tipicamente inicializada do modelo SFT com cabeça linear escalar) treinada por log-verossimilhança negativa para atribuir recompensa escalar a pares $(x, y)$.'
+      - term: '*Reinforcement Learning from Human Feedback* (RLHF)'
+        role: 'Estrutura de alinhamento que maximiza a recompensa esperada sob uma política $\pi$ sujeita à penalização $-\beta D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}})$.'
+      - term: '*Reward hacking* (Lei de Goodhart)'
+        role: 'Fenômeno no qual otimizar agressivamente um modelo de recompensa imperfeito $r_\phi$ eleva a pontuação *proxy* enquanto degrada a qualidade real $r^\star$.'
+
+  - type: paragraph
+    lead: true
+    text: 'Considere duas respostas candidatas a uma consulta médica: a primeira é ligeiramente prolixa mas clinicamente correta; a segunda é elegante e concisa, porém inverte a dosagem de um medicamento por um único dígito. Sob a perda de entropia cruzada do SFT ([Capítulo 21](cap21)), um erro fatal concentrado em um único token contribui quase nada para a perda média de uma resposta de $200$ tokens — muito menos do que pequenas variações inofensivas de estilo espalhadas ao longo do texto. Para ensinar ao modelo o que separa uma resposta útil e segura de uma resposta plausível porém incorreta, precisamos migrar da imitação passiva de demonstrações para a **otimização explícita de preferências** [@ouyang2022instructgpt].'
+
+  - type: heading
+    id: cap22-limites-sft
+    level: 2
+    text: 'Por que o SFT não basta: os três limites da clonagem comportamental'
+
+  - type: paragraph
+    text: 'O ajuste fino supervisionado é formalmente uma instância de **clonagem comportamental por estimativa de máxima verossimilhança (MLE)**: dado um conjunto de demonstrações $(x, y^\star)$, maximizamos $\log \pi_{\boldsymbol{\theta}}(y^\star \mid x)$ somando a log-probabilidade token a token. Essa formulação carrega três limitações estruturais que justificam o ciclo completo de ***Reinforcement Learning from Human Feedback* (RLHF)**:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Cegueira à gravidade semântica (peso uniforme por token):'
+        text: 'A entropia cruzada atribui o mesmo peso de $1 / |y|$ a cada token da sequência. Um erro de raciocínio, uma alucinação factual ou um conselho perigoso em dois tokens recebe penalidade menor do que parafrasear dez conectivos estilisticamente válidos.'
+      - title: 'Ausência de sinal negativo explícito:'
+        text: 'O SFT eleva a probabilidade das respostas presentes no conjunto de demonstrações, mas nunca recebe exemplos explicitamente marcados como **piores** ($y_l$) para empurrar para baixo sua verossimilhança relativa. Como o vocabulário é gigantesco, respostas indesejadas com alta plausibilidade linguística continuam retendo massa probabilística.'
+      - title: 'Descasamento de exposição (*exposure bias*):'
+        text: 'Durante o SFT (*teacher forcing*), o modelo sempre prevê $y_t$ condicionado no prefixo humano perfeito $y^\star_{<t}$. Na inferência, porém, ele condiciona-se nos **próprios tokens amostrados** $\hat{y}_{<t}$; pequenos desvios acumulam-se ao longo da geração sem que o modelo tenha sido treinado para se recuperar ou julgar a qualidade global da sequência completa $y$.'
+
+  - type: diagram
+    id: cap22-diag-ciclo-rlhf
+    title: 'Os três estágios do *pipeline* clássico de alinhamento por RLHF'
+    engine: mermaid
+    source: |
+      flowchart TD
+        A["Modelo Base Pré-Treinado"] --> B["Estágio 1: SFT<br/>(Demonstrações curadas)"]
+        B --> C["Política π_SFT"]
+        C --> D["Estágio 2: Preferências (x, y_w, y_l)<br/>Treino do Reward Model r_φ (Bradley–Terry)"]
+        C --> E["Referência congelada π_ref"]
+        D --> F["Modelo de Recompensa r_φ"]
+        C --> G["Estágio 3: Otimização de Política π_θ<br/>max E[r_φ(x,y)] - β D_KL(π_θ || π_ref)"]
+        E --> G
+        F --> G
+        G --> H["Assistente Alinhado π_RLHF"]
+    caption: 'Arquitetura de três estágios consagrada no *InstructGPT* [@ouyang2022instructgpt]: o modelo SFT serve simultaneamente de ponto de partida para a política $\pi_{\boldsymbol{\theta}}$, de referência congelada $\pi_{\text{ref}}$ para regularização KL e (frequentemente) de espinha dorsal inicial para o *Reward Model* $r_\phi$.'
+    alt: 'Fluxograma de cima para baixo mostrando o Modelo Base Pré-Treinado passando pelo Estágio 1 (SFT com demonstrações curadas) para produzir a política pi_SFT. A partir de pi_SFT saem três caminhos: o Estágio 2 (coleta de preferências pareadas e treinamento do Reward Model r_phi via Bradley–Terry), a cópia congelada de referência pi_ref e a inicialização da política otimizada no Estágio 3. No Estágio 3, r_phi e pi_ref alimentam a maximização da recompensa esperada penalizada por beta vezes a divergência KL, produzindo o Assistente Alinhado pi_RLHF.'
+
+  - type: heading
+    id: cap22-bradley-terry-rm
+    level: 2
+    text: 'Modelagem de preferências (Bradley–Terry) e treinamento do *Reward Model*'
+
+  - type: callout
+    variant: intuition
+    title: 'Imagem conceitual: por que comparar pares supera atribuir notas absolutas'
+    blocks:
+      - type: paragraph
+        text: 'Se pedirmos a dois especialistas que deem uma nota de $0$ a $10$ para uma explicação técnica, um avaliador rigoroso pode dar $6{,}5$ e outro benevolente pode dar $8{,}5$ ao mesmo texto. Contudo, se apresentarmos **duas respostas lado a lado** para o mesmo *prompt* $x$ e perguntarmos apenas “qual das duas é melhor?”, a concordância entre avaliadores sobe drasticamente. O modelo estatístico de Bradley–Terry converte essas comparações binárias relativas ($y_w \succ y_l$, onde $w$ indica *winner* e $l$ indica *loser*) em uma escala contínua latente de recompensa $r(x, y)$.'
+      - type: paragraph
+        text: '**Limite explícito desta modelagem:** o modelo de Bradley–Terry pressupõe preferências **transitivas** representáveis por um único escalar $r^\star(x, y)$. Preferências humanas agregadas de populações heterogêneas podem apresentar ciclos (intransitividade, como no paradoxo de Condorcet) ou múltiplos critérios conflitantes (concisão vs. detalhamento), que um escalar único comprime em uma média implícita.'
+
+  - type: callout
+    variant: definition
+    id: cap22-def-bradley-terry
+    title: 'Modelo de Bradley–Terry e função de perda do *Reward Model*'
+    blocks:
+      - type: paragraph
+        text: 'No modelo probabilístico de comparações pareadas de Bradley e Terry [@bradley1952paired], dado um *prompt* $x$ e duas respostas candidatas $(y_w, y_l)$, supõe-se a existência de uma função de recompensa latente $r^\star(x, y) \in \mathbb{R}$ tal que a probabilidade de $y_w$ ser preferida a $y_l$ é:'
+      - type: formula
+        id: cap22-eq-bradley-terry
+        label: "(22.1)"
+        latex: |
+          P^\star(y_w \succ y_l \mid x)
+          = \frac{\exp\bigl(r^\star(x, y_w)\bigr)}{\exp\bigl(r^\star(x, y_w)\bigr) + \exp\bigl(r^\star(x, y_l)\bigr)}
+          = \sigma\!\bigl(r^\star(x, y_w) - r^\star(x, y_l)\bigr),
+        annotations:
+          - symbol: '\sigma(z) = (1 + e^{-z})^{-1}'
+            meaning: 'Função logística (sigmoide), que mapeia a diferença de recompensas $\Delta \in \mathbb{R}$ para uma probabilidade em $(0, 1)$.'
+      - type: paragraph
+        text: 'Dado um conjunto de preferências anotadas $\mathcal{D}_{\text{pref}} = \{(x^{(i)}, y_w^{(i)}, y_l^{(i)})\}_{i=1}^{M}$, parametrizamos um ***Reward Model* (RM)** $r_\phi(x, y) \in \mathbb{R}$ — construído substituindo a cabeça de *unembedding* $\mathbf{W}_U \in \mathbb{R}^{V \times d}$ do LLM pós-SFT por uma única projeção linear escalar $\mathbf{w}_{\text{RM}}^\top \mathbf{h}_T \in \mathbb{R}$ aplicada ao estado oculto do último token — e estimamos $\phi$ minimizando a **log-verossimilhança negativa (NLL)** binária:'
+      - type: formula
+        id: cap22-eq-rm-loss
+        label: "(22.2)"
+        latex: |
+          \mathcal{L}_{\text{RM}}(\phi)
+          = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}_{\text{pref}}}\!\Bigl[
+            \log \sigma\!\bigl(r_\phi(x, y_w) - r_\phi(x, y_l)\bigr)
+          \Bigr].
+
+  - type: paragraph
+    text: 'Uma propriedade estrutural decisiva da Equação [(22.1)](#cap22-eq-bradley-terry) — com consequências diretas tanto na normalização do RM quanto na teoria de métodos diretos — é que o nível absoluto de $r_\phi(x, y)$ para um *prompt* $x$ **não é identificável** a partir de preferências pareadas.'
+
+  - type: callout
+    variant: proposition
+    id: cap22-prop-invariancia-translacao
+    title: 'Invariância a translação dependente do *prompt* no modelo de Bradley–Terry'
+    blocks:
+      - type: paragraph
+        text: 'Duas funções de recompensa $r_1(x, y)$ e $r_2(x, y)$ induzem exatamente a mesma distribuição de preferências de Bradley–Terry $P(y_a \succ y_b \mid x)$ para todo par de respostas $(y_a, y_b)$ condicionado ao mesmo *prompt* $x$ **se e somente se** existe uma função arbitrária $c(x)$ (independente de $y$) tal que:'
+      - type: formula
+        id: cap22-eq-invariancia-bt
+        label: "(22.3)"
+        latex: |
+          r_2(x, y) = r_1(x, y) + c(x) \qquad \forall\, y.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**($\Leftarrow$ Suficiência):** suponha $r_2(x, y) = r_1(x, y) + c(x)$ para todo $y$. Então, para qualquer par $(y_a, y_b)$ sob o mesmo *prompt* $x$, o termo aditivo $c(x)$ cancela-se identicamente na diferença:'
+        - type: formula
+          latex: |
+            r_2(x, y_a) - r_2(x, y_b)
+            = \bigl(r_1(x, y_a) + c(x)\bigr) - \bigl(r_1(x, y_b) + c(x)\bigr)
+            = r_1(x, y_a) - r_1(x, y_b).
+        - type: paragraph
+          text: 'Aplicando $\sigma(\cdot)$ a ambos os lados, resulta $P_{r_2}(y_a \succ y_b \mid x) = P_{r_1}(y_a \succ y_b \mid x)$ para todos $(y_a, y_b)$.'
+        - type: paragraph
+          text: '**($\Rightarrow$ Necessidade):** suponha que $\sigma(r_2(x, y_a) - r_2(x, y_b)) = \sigma(r_1(x, y_a) - r_1(x, y_b))$ para todo par $(y_a, y_b)$. Como a função logística $\sigma : \mathbb{R} \to (0, 1)$ é estritamente crescente (sua derivada $\sigma''(z) = \sigma(z)(1 - \sigma(z)) > 0$ em todo $\mathbb{R}$), ela é **injetora**. Portanto:'
+        - type: formula
+          latex: |
+            r_2(x, y_a) - r_2(x, y_b) = r_1(x, y_a) - r_1(x, y_b)
+            \iff
+            r_2(x, y_a) - r_1(x, y_a) = r_2(x, y_b) - r_1(x, y_b).
+        - type: paragraph
+          text: 'Fixando uma resposta de referência arbitrária $y_0$ e definindo $c(x) \triangleq r_2(x, y_0) - r_1(x, y_0)$ (que não depende de $y$), concluímos que $r_2(x, y) - r_1(x, y) = c(x)$, isto é, $r_2(x, y) = r_1(x, y) + c(x)$ para todo $y$. $\square$'
+
+  - type: paragraph
+    text: 'Consequência prática imediata da Proposição 22.1: nunca compare valores absolutos de $r_\phi(x_1, y_1)$ e $r_\phi(x_2, y_2)$ entre **dois *prompts* diferentes** $x_1 \neq x_2$ sem centralizar ou normalizar $r_\phi$ por *prompt* — pois dois *Reward Models* igualmente perfeitos podem atribuir $r = +10$ ou $r = -10$ ao mesmo *prompt* sem alterar um único *bit* da perda $\mathcal{L}_{\text{RM}}$! Além disso, como $c(x)$ não depende de $y$, somar $c(x)$ à recompensa na otimização de política altera o objetivo por uma constante aditiva e **não muda a política ótima $\pi^\star(\cdot \mid x)$**.'
+
+  - type: worked_example
+    id: cap22-ex-trab-bt-rm
+    title: 'Exemplo 22.1: Probabilidades Bradley–Terry, perda NLL e sensibilidade do gradiente'
+    setup: 'Para um *prompt* $x$, o *Reward Model* $r_\phi$ atribui pontuações a três respostas candidatas: $r_\phi(x, y_1) = 2{,}1$, $r_\phi(x, y_2) = 0{,}7$ e $r_\phi(x, y_3) = -0{,}9$. Avalie as previsões, a perda $\mathcal{L}_{\text{RM}}$ e o gradiente em relação à margem $\Delta = r_\phi(x, y_w) - r_\phi(x, y_l)$.'
+    steps:
+      - label: 'Passo 1 — Par bem ordenado $(y_w = y_1,\; y_l = y_2)$'
+        text: 'A margem é $\Delta_{12} = 2{,}1 - 0{,}7 = +1{,}4$. Usando $\frac{d}{d\Delta}[-\log \sigma(\Delta)] = -(1 - \sigma(\Delta)) = -\sigma(-\Delta)$, obtemos:'
+        formula: |
+          P(y_1 \succ y_2 \mid x) = \sigma(1{,}4) \approx \mathbf{0{,}8022},
+          \quad
+          \mathcal{L}_{\text{RM}} = -\log(0{,}8022) \approx \mathbf{0{,}2204\text{ nat}},
+          \quad
+          \frac{\partial \mathcal{L}_{\text{RM}}}{\partial r_\phi(y_1)} = -(1 - 0{,}8022) \approx \mathbf{-0{,}1978}.
+      - label: 'Passo 2 — Verificação da invariância a translação ($c(x) = +10$)'
+        text: 'Somando $c(x) = +10$ a todas as pontuações ($\tilde{r}_1 = 12{,}1,\; \tilde{r}_2 = 10{,}7$), a margem permanece $\tilde{r}_1 - \tilde{r}_2 = 1{,}4$, logo $P_{\tilde{r}}(y_1 \succ y_2 \mid x) = \sigma(1{,}4) \approx 0{,}8022$ e $\mathcal{L}_{\text{RM}}$ não se altera em nenhum dígito.'
+      - label: 'Passo 3 — Par invertido pelo modelo $(y_w = y_3,\; y_l = y_2)$'
+        faded: true
+        prompt: 'Suponha agora que os anotadores humanos prefiram $y_3$ a $y_2$ ($y_w = y_3,\; y_l = y_2$), contrariando o RM atual ($r_3 = -0{,}9 < r_2 = 0{,}7$). Calcule a margem $\Delta$, a probabilidade $P(y_3 \succ y_2 \mid x)$, a perda NLL e o gradiente $\partial \mathcal{L}_{\text{RM}} / \partial r_\phi(y_3)$. Compare a magnitude do gradiente com o Passo 1.'
+        text: 'A margem é negativa: $\Delta = -0{,}9 - 0{,}7 = -1{,}6$. Logo $P(y_3 \succ y_2 \mid x) = \sigma(-1{,}6) \approx \mathbf{0{,}1680}$, a perda salta para $-\log(0{,}1680) \approx \mathbf{1{,}7839\text{ nats}}$ ($8{,}1\times$ maior!), e o gradiente é $-(1 - 0{,}1680) \approx \mathbf{-0{,}8320}$ — mais de $4{,}2\times$ mais forte para corrigir a inversão!'
+        formula: |
+          \Delta = -1{,}6 \implies
+          P = \sigma(-1{,}6) \approx \mathbf{0{,}1680},
+          \quad
+          \mathcal{L}_{\text{RM}} \approx \mathbf{1{,}7839},
+          \quad
+          \frac{\partial \mathcal{L}_{\text{RM}}}{\partial r_\phi(y_3)} \approx \mathbf{-0{,}8320}.
+    takeaway: 'O gradiente logístico $\partial \mathcal{L}_{\text{RM}}/\partial \Delta = -\sigma(-\Delta)$ age como um ponderador automático de erro: pares já corretamente separados recebem gradientes pequenos, enquanto pares invertidos recebem correção intensa.'
+    verified_by: "verification/cap22_verify.py::test_worked_example_bt_rm"
+
+  - type: checkpoint
+    id: cap22-chk-bt-escala
+    title: 'Invariância a translação vs. sensibilidade à escala $k \cdot r$'
+    prompt: 'Acabamos de provar que o modelo de Bradley–Terry é invariante a **translações** $r(x, y) \mapsto r(x, y) + c(x)$. Ele também é invariante a **multiplicações por constante positiva** $r(x, y) \mapsto k \cdot r(x, y)$ ($k > 0$)? Preveja o que acontece com $P(y_w \succ y_l \mid x)$ para uma margem inicial positiva $\Delta = +1{,}0$ quando $k = 3$ e quando $k \to 0^+$.'
+    answer:
+      - type: paragraph
+        text: '**Não** — o modelo de Bradley–Terry **não é invariante a escala**! Multiplicar as recompensas por $k > 0$ transforma $\sigma(\Delta)$ em $\sigma(k\Delta)$. Para $\Delta = +1{,}0$: em $k = 1$, $P = \sigma(1) \approx 0{,}731$; em $k = 3$, $P = \sigma(3) \approx 0{,}953$ (preferências muito mais determinísticas/confiantes); e quando $k \to 0^+$, $P = \sigma(0) = 0{,}500$ (indiferença total). É por isso que, sem regularização (*weight decay*), um *Reward Model* sobreajustado tende a inflar a escala $|r_\phi|$ para empurrar $\sigma(\Delta) \to 1$ nos dados de treino.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se negou a invariância de escala, mostrou que $k$ multiplica diretamente a margem dentro de $\sigma(k\Delta)$ e previu corretamente os dois limites ($k = 3 \implies$ maior confiança perto de $1$; $k \to 0^+ \implies 0{,}5$).'
+
+  - type: heading
+    id: cap22-variacional-rlhf
+    level: 2
+    text: 'O problema variacional do RLHF e a política ótima em forma fechada'
+
+  - type: paragraph
+    text: 'De posse de um modelo de recompensa treinado $r(x, y)$ (no caso prático, $r_\phi$), queremos agora encontrar uma política de geração $\pi(y \mid x)$ que produza respostas de alta recompensa. Contudo, maximizar $\mathbb{E}_{y \sim \pi(\cdot \mid x)}[r(x, y)]$ **sem nenhuma restrição** levaria $\pi$ a colapsar sobre a única sequência degenerada $\arg\max_y r(x, y)$ — explorando falhas do *Reward Model* e destruindo a competência linguística adquirida no pré-treino e no SFT. A formulação canônica do RLHF [@ouyang2022instructgpt] ancora a política otimizada à política de referência congelada $\pi_{\text{ref}} = \pi_{\text{SFT}}$ por meio de uma penalização de **divergência KL reversa** controlada pelo hiperparâmetro $\beta > 0$:'
+
+  - type: formula
+    id: cap22-eq-rlhf-obj
+    label: "(22.4)"
+    latex: |
+      \max_{\pi}\; \mathcal{J}(\pi)
+      \triangleq \mathbb{E}_{x \sim \mathcal{D},\; y \sim \pi(\cdot \mid x)}\bigl[r(x, y)\bigr]
+      - \beta\, \mathbb{E}_{x \sim \mathcal{D}}\Bigl[D_{\mathrm{KL}}\bigl(\pi(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x)\bigr)\Bigr],
+    annotations:
+      - symbol: '\pi_{\text{ref}}(\cdot \mid x)'
+        meaning: 'Política de referência congelada (geralmente o modelo SFT); define o suporte admissível e preserva fluência e conhecimento.'
+      - symbol: '\beta > 0'
+        meaning: 'Coeficiente de regularização KL (em unidades de recompensa por *nat*): controla o compromisso entre ganho de recompensa e fidelidade a $\pi_{\text{ref}}$.'
+
+  - type: paragraph
+    text: 'Um dos resultados matemáticos mais belos da teoria moderna de alinhamento é que, no espaço irrestrito de todas as distribuições de probabilidade válidas $\pi(\cdot \mid x)$, o problema variacional [(22.4)](#cap22-eq-rlhf-obj) admite uma **solução global única em forma fechada** — uma distribuição de Gibbs (ou Boltzmann) que repondera exponencialmente $\pi_{\text{ref}}$ pela recompensa.'
+
+  - type: callout
+    variant: theorem
+    id: cap22-thm-politica-otima-rlhf
+    title: 'Política ótima em forma fechada do problema variacional do RLHF'
+    blocks:
+      - type: paragraph
+        text: 'Para cada *prompt* $x$ fixo, seja $\mathcal{Y}_x = \{y : \pi_{\text{ref}}(y \mid x) > 0\}$ o suporte da política de referência, e suponha que a função de partição $Z(x) \triangleq \sum_{y \in \mathcal{Y}_x} \pi_{\text{ref}}(y \mid x)\exp\!\bigl(r(x, y)/\beta\bigr)$ seja finita e estritamente positiva para $\beta > 0$. Então, sobre o conjunto de todas as distribuições de probabilidade $\pi(\cdot \mid x)$ com suporte contido em $\mathcal{Y}_x$, o funcional pontual $\mathcal{J}_x(\pi) = \mathbb{E}_{y \sim \pi(\cdot \mid x)}[r(x, y)] - \beta D_{\mathrm{KL}}(\pi(\cdot \mid x) \| \pi_{\text{ref}}(\cdot \mid x))$ possui um **único maximizador global** dado por:'
+      - type: formula
+        id: cap22-eq-politica-otima
+        label: "(22.5)"
+        latex: |
+          \pi^\star(y \mid x)
+          = \frac{1}{Z(x)}\, \pi_{\text{ref}}(y \mid x)\, \exp\!\left(\frac{r(x, y)}{\beta}\right),
+          \qquad
+          Z(x) = \sum_{y \in \mathcal{Y}_x} \pi_{\text{ref}}(y \mid x)\, \exp\!\left(\frac{r(x, y)}{\beta}\right),
+      - type: paragraph
+        text: 'e o valor ótimo do funcional para o *prompt* $x$ é exatamente $\mathcal{J}_x(\pi^\star) = \beta \log Z(x)$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Verificação de que $\pi^\star(\cdot \mid x)$ é uma distribuição válida:** como $\pi_{\text{ref}}(y \mid x) > 0$ e $\exp(r(x, y)/\beta) > 0$ em $\mathcal{Y}_x$, temos $\pi^\star(y \mid x) > 0$ para todo $y \in \mathcal{Y}_x$ e $\sum_{y \in \mathcal{Y}_x} \pi^\star(y \mid x) = \frac{1}{Z(x)} \sum_{y \in \mathcal{Y}_x} \pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta) = \frac{Z(x)}{Z(x)} = 1$.'
+        - type: paragraph
+          text: '**Passo 2 — Reescrita exata do funcional em termos de $D_{\mathrm{KL}}(\pi \| \pi^\star)$:** expandindo a definição da divergência KL e colocando $-\beta$ em evidência (usando $r(x, y) = \beta \log \exp(r(x, y)/\beta)$):'
+        - type: formula
+          id: cap22-eq-prova-variacional
+          label: "(22.6)"
+          latex: |
+            \begin{aligned}
+              \mathcal{J}_x(\pi)
+              &= \mathbb{E}_{y \sim \pi(\cdot \mid x)}\!\left[
+                r(x, y) - \beta \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)}
+              \right] \\
+              &= -\beta\,\mathbb{E}_{y \sim \pi(\cdot \mid x)}\!\left[
+                \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)} - \log \exp\!\left(\frac{r(x, y)}{\beta}\right)
+              \right] \\
+              &= -\beta\,\mathbb{E}_{y \sim \pi(\cdot \mid x)}\!\left[
+                \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)\,\exp\bigl(r(x, y)/\beta\bigr)}
+              \right].
+            \end{aligned}
+        - type: paragraph
+          text: 'Substituindo $\pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta) = Z(x)\,\pi^\star(y \mid x)$ da Equação [(22.5)](#cap22-eq-politica-otima) no denominador do logaritmo e usando $\log(a / (Z b)) = \log(a / b) - \log Z$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \mathcal{J}_x(\pi)
+              &= -\beta\,\mathbb{E}_{y \sim \pi(\cdot \mid x)}\!\left[
+                \log \frac{\pi(y \mid x)}{\pi^\star(y \mid x)} - \log Z(x)
+              \right] \\
+              &= -\beta\, D_{\mathrm{KL}}\bigl(\pi(\cdot \mid x) \,\|\, \pi^\star(\cdot \mid x)\bigr) + \beta \log Z(x),
+            \end{aligned}
+        - type: paragraph
+          text: 'pois $\log Z(x)$ não depende de $y$ e sai da esperança $\mathbb{E}_{y \sim \pi}[\cdot]$.'
+        - type: paragraph
+          text: '**Passo 3 — Aplicação da Desigualdade de Gibbs:** recordemos a prova direta de $D_{\mathrm{KL}}(\pi \| \pi^\star) \ge 0$: como a função $f(u) = -\log u$ é estritamente convexa em $(0, +\infty)$ ($f^{\prime\prime}(u) = 1/u^2 > 0$), a desigualdade de Jensen aplicada sobre o suporte $\{y : \pi(y \mid x) > 0\}$ fornece:'
+        - type: formula
+          latex: |
+            D_{\mathrm{KL}}(\pi \| \pi^\star)
+            = \sum_{y: \pi(y|x) > 0} \pi(y \mid x)\left(-\log \frac{\pi^\star(y \mid x)}{\pi(y \mid x)}\right)
+            \ge -\log\!\left(\sum_{y: \pi(y|x) > 0} \pi(y \mid x)\,\frac{\pi^\star(y \mid x)}{\pi(y \mid x)}\right)
+            = -\log\!\left(\sum_{y: \pi(y|x) > 0} \pi^\star(y \mid x)\right)
+            \ge -\log 1 = 0,
+        - type: paragraph
+          text: 'com igualdade **se e somente se** a razão $\pi^\star(y \mid x)/\pi(y \mid x)$ for constante em $\{y : \pi(y \mid x) > 0\}$ e $\sum_{y : \pi(y|x) > 0} \pi^\star(y \mid x) = 1$, o que equivale a $\pi(y \mid x) = \pi^\star(y \mid x)$ para todo $y \in \mathcal{Y}_x$.'
+        - type: paragraph
+          text: 'Como $\beta > 0$ e $\beta \log Z(x)$ é constante em relação a $\pi$, segue de $\mathcal{J}_x(\pi) = -\beta D_{\mathrm{KL}}(\pi \| \pi^\star) + \beta \log Z(x) \le \beta \log Z(x)$ que $\pi^\star(\cdot \mid x)$ é o **único maximizador global** de $\mathcal{J}_x(\pi)$, atingindo o valor máximo exato $\mathcal{J}_x(\pi^\star) = \beta \log Z(x)$. Como a otimização de $\mathcal{J}(\pi) = \mathbb{E}_{x \sim \mathcal{D}}[\mathcal{J}_x(\pi)]$ desacopla-se independentemente para cada $x$, o resultado estende-se imediatamente ao objetivo global [(22.4)](#cap22-eq-rlhf-obj). $\square$'
+
+  - type: paragraph
+    text: 'Se conhecemos $\pi^\star(y \mid x)$ em forma fechada, **por que não amostramos diretamente da Equação [(22.5)](#cap22-eq-politica-otima)?** A barreira está na constante de normalização $Z(x) = \sum_{y \in \mathcal{V}^T} \pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$: ela exige somar sobre **todas as sequências possíveis** no espaço combinatório $|\mathcal{V}|^T$. Para o `modelo-7B` ($V = 128\,256$) e respostas de apenas $T = 512$ tokens, $|\mathcal{V}|^T > 10^{2\,600}$ termos — um número astronomicamente maior que os átomos no universo observável! Por isso, em modelos de linguagem reais, somos forçados a escolher uma de duas grandes vias: (1) aproximar $\pi^\star$ iterativamente por **Aprendizado por Reforço** (PPO e GRPO, tema do [Capítulo 23](cap23)), ou (2) inverter a Equação [(22.5)](#cap22-eq-politica-otima) de modo a cancelar $Z(x)$ algebricamente no modelo de Bradley–Terry (otimização direta de preferências, tema que desenvolveremos adiante nesta Parte VI).'
+
+  - type: worked_example
+    id: cap22-ex-trab-politica-otima
+    title: 'Exemplo 22.2: Política ótima fechada $\pi^\star$ e efeito de $\beta$ em um espaço discreto finito'
+    setup: 'Para ilustrar exatamente o Teorema 22.1 sem a barreira combinatória de $|\mathcal{V}|^T$, considere um *prompt* $x$ com apenas $4$ respostas candidatas $\mathcal{Y} = \{y_1, y_2, y_3, y_4\}$, política de referência $\pi_{\text{ref}} = (0{,}40;\; 0{,}30;\; 0{,}20;\; 0{,}10)$ e recompensas $r = (0{,}5;\; 1{,}5;\; 2{,}5;\; -0{,}5)$ (recompensa média inicial $\mathbb{E}_{\pi_{\text{ref}}}[r] = 1{,}10$).'
+    steps:
+      - label: 'Passo 1 — Pesos não normalizados e $Z(x)$ para $\beta = 1{,}0$'
+        text: 'Calculamos $w_i = \pi_{\text{ref}}(y_i)\exp(r_i / 1{,}0)$ para cada resposta:'
+        formula: |
+          \begin{aligned}
+            w_1 &= 0{,}40\, e^{0{,}5} \approx 0{,}6595, &
+            w_2 &= 0{,}30\, e^{1{,}5} \approx 1{,}3445, \\
+            w_3 &= 0{,}20\, e^{2{,}5} \approx 2{,}4365, &
+            w_4 &= 0{,}10\, e^{-0{,}5} \approx 0{,}0607,
+          \end{aligned}
+          \qquad
+          Z(x) = \sum_{i=1}^{4} w_i \approx \mathbf{4{,}5011}.
+      - label: 'Passo 2 — Distribuição ótima $\pi^\star$, divergência KL e funcional $\mathcal{J}_x(\pi^\star)$ ($\beta = 1{,}0$)'
+        text: 'Dividindo cada $w_i$ por $Z(x) = 4{,}5011$, obtemos $\pi^\star \approx (0{,}1465;\; 0{,}2987;\; 0{,}5413;\; 0{,}0135)$ — a melhor resposta $y_3$ salta de $20\%$ para $54{,}1\%$, enquanto $y_4$ cai de $10\%$ para $1{,}35\%$:'
+        formula: |
+          \mathbb{E}_{\pi^\star}[r] \approx \mathbf{1{,}8678},
+          \quad
+          D_{\mathrm{KL}}(\pi^\star \| \pi_{\text{ref}}) \approx \mathbf{0{,}3635\text{ nat}},
+          \quad
+          \mathcal{J}_x(\pi^\star) = 1{,}8678 - 1{,}0 \cdot 0{,}3635 = \mathbf{1{,}5043} = 1{,}0 \cdot \log(4{,}5011).
+      - label: 'Passo 3 — Reduzindo a regularização para $\beta = 0{,}2$'
+        faded: true
+        prompt: 'Agora reduza $\beta$ de $1{,}0$ para $0{,}2$ (multiplicando os expoentes $r_i/\beta$ por $5$: $(2{,}5;\; 7{,}5;\; 12{,}5;\; -2{,}5)$). Calcule a nova probabilidade aproximada de $y_3$, a nova recompensa esperada $\mathbb{E}_{\pi^\star}[r]$, a divergência $D_{\mathrm{KL}}(\pi^\star \| \pi_{\text{ref}})$ e o valor ótimo $\mathcal{J}_x(\pi^\star)$.'
+        text: 'Em $\beta = 0{,}2$, o termo dominante $w_3 = 0{,}20\,e^{12{,}5} \approx 53\,667{,}5$ domina $Z(x) \approx 54\,214{,}75$, concentrando quase toda a massa em $y_3$: $\pi^\star \approx (0{,}0001;\; 0{,}0100;\; \mathbf{0{,}9899};\; 0{,}0000)$. A recompensa esperada sobe para $\mathbf{2{,}4898}$ (próxima ao máximo $2{,}50$), mas a divergência KL dispara mais de $4\times$ para $\mathbf{1{,}5484\text{ nats}}$ (quase o limite $-\log(0{,}20) = 1{,}6094\text{ nats}$ de uma política determinística em $y_3$!), com $\mathcal{J}_x(\pi^\star) = 0{,}2 \log(54\,214{,}75) \approx \mathbf{2{,}1801}$.'
+        formula: |
+          \pi^\star_{\beta=0{,}2} \approx (0{,}0001;\; 0{,}0100;\; \mathbf{0{,}9899};\; 0{,}0000),
+          \quad
+          \mathbb{E}[r] \approx \mathbf{2{,}4898},
+          \quad
+          D_{\mathrm{KL}} \approx \mathbf{1{,}5484\text{ nats}}.
+    takeaway: 'A identidade $\mathcal{J}_x(\pi^\star) = \beta \log Z(x)$ fecha até a última casa decimal, e reduzir $\beta$ troca diretamente diversidade/proximidade à referência por concentração agressiva no máximo de $r(x, y)$.'
+    verified_by: "verification/cap22_verify.py::test_worked_example_rlhf_closed_form"
+
+  - type: heading
+    id: cap22-reward-hacking
+    level: 2
+    text: '*Reward hacking*, Lei de Goodhart e o papel regulador de $\beta$'
+
+  - type: paragraph
+    text: 'Se diminuir $\beta$ sempre eleva $\mathbb{E}_{\pi^\star}[r]$, por que não simplesmente escolher $\beta \to 0^+$? A razão reside na diferença entre a **recompensa verdadeira** $r^\star(x, y)$ (a preferência humana genuína, inacessível em larga escala) e o ***Reward Model* aproximado (*proxy*)** $r_\phi(x, y)$ treinado em um conjunto finito de pares:'
+
+  - type: formula
+    id: cap22-eq-proxy-erro
+    label: "(22.7)"
+    latex: |
+      r_\phi(x, y) = r^\star(x, y) + \epsilon_\phi(x, y),
+    annotations:
+      - symbol: '\epsilon_\phi(x, y)'
+        meaning: 'Erro de estimação do *Reward Model*: pequeno na região bem amostrada por $\pi_{\text{ref}}$, mas potencialmente grande e positivo fora da distribuição (*out-of-distribution*).'
+
+  - type: paragraph
+    text: 'Quando a política $\pi$ permanece próxima de $\pi_{\text{ref}}$ ($D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}})$ moderada), $r_\phi$ é bem calibrado e aumentar $r_\phi$ também aumenta $r^\star$. Contudo, conforme $\beta$ diminui e a distância $d \triangleq \sqrt{D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}})}$ cresce, a otimização de $\pi$ atua como uma busca sistemática por pontos extremos onde o **erro positivo $\epsilon_\phi(x, y)$ é máximo** — gerando respostas artificiosamente longas, excessivamente bajuladoras (*sycophancy*), repletas de formatação superficial ou até sequências adversariais sem sentido que enganam $r_\phi$. Esse colapso é a manifestação exata da **Lei de Goodhart** em aprendizado de máquina: *quando uma medida imperfeita se torna um alvo de otimização extrema, ela deixa de ser uma boa medida*. O parâmetro $\beta$ é o freio variacional que mantém $\pi$ dentro do raio de confiança onde $r_\phi \approx r^\star$.'
+
+  - type: checkpoint
+    id: cap22-chk-limites-beta
+    title: 'Os dois extremos de $\beta$ na solução fechada $\pi^\star$'
+    prompt: 'Analise a Equação [(22.5)](#cap22-eq-politica-otima), $\pi^\star(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$, supondo que existe uma única resposta $y_{\max} = \arg\max_{y \in \mathcal{Y}_x} r(x, y)$ no suporte de $\pi_{\text{ref}}$. Para quais distribuições exatas $\pi^\star(\cdot \mid x)$ converge quando (a) $\beta \to +\infty$ e (b) $\beta \to 0^+$?'
+    answer:
+      - type: paragraph
+        text: '**(a) $\beta \to +\infty$:** $r(x, y)/\beta \to 0$, logo $\exp(r(x, y)/\beta) \to 1$ para todo $y$, $Z(x) \to \sum_y \pi_{\text{ref}}(y \mid x) = 1$ e **$\pi^\star(y \mid x) \to \pi_{\text{ref}}(y \mid x)$** (penalidade KL infinita impede qualquer afastamento do modelo SFT).'
+      - type: paragraph
+        text: '**(b) $\beta \to 0^+$:** dividindo numerador e denominador por $\exp(r(x, y_{\max})/\beta)$, todos os termos com $r(x, y) < r(x, y_{\max})$ têm $\exp((r(x, y) - r(x, y_{\max}))/\beta) \to 0$, logo **$\pi^\star(y \mid x) \to \mathbb{I}[y = y_{\max}]$** (colapso determinístico sobre a única sequência que maximiza $r$ — o cenário extremo de *reward hacking* se $r = r_\phi$ for imperfeito!).'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está completa se derivou ambos os limites diretamente de $\exp(r/\beta)$ e identificou a distribuição de referência $\pi_{\text{ref}}$ em $\beta \to +\infty$ e a delta de Dirac em $y_{\max}$ em $\beta \to 0^+$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap22-pitfall-kl-direcao
+    title: 'Por que o RLHF usa KL reversa $D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}})$ e não KL direta $D_{\mathrm{KL}}(\pi_{\text{ref}} \| \pi)$?'
+    blocks:
+      - type: paragraph
+        text: 'A divergência KL é **assimétrica** ([Capítulo 01](cap01)): $D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}}) \neq D_{\mathrm{KL}}(\pi_{\text{ref}} \| \pi)$. Na **KL reversa** usada no RLHF, $D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}}) = \sum_y \pi(y)\log\frac{\pi(y)}{\pi_{\text{ref}}(y)}$, qualquer sequência $y$ que tenha $\pi_{\text{ref}}(y) \approx 0$ (texto incoerente ou fora da distribuição do idioma) recebe penalidade $\to +\infty$ se $\pi(y) > 0$. Ela é portanto ***zero-forcing* / *mode-seeking***: permite que $\pi$ descarte modos ruins de $\pi_{\text{ref}}$ (comportamento desejável no alinhamento!), mas proíbe $\pi$ de inventar saídas fora do suporte fluente de $\pi_{\text{ref}}$. Já a KL direta $D_{\mathrm{KL}}(\pi_{\text{ref}} \| \pi)$ é *mass-covering*: obrigaria $\pi$ a manter probabilidade alta inclusive nas respostas tóxicas ou incorretas geradas por $\pi_{\text{ref}}$!'
+
+  - type: heading
+    id: cap22-verificacao-numerica
+    level: 2
+    text: 'Verificação computacional: otimalidade global de $\pi^\star$ e simulação de *reward hacking*'
+
+  - type: paragraph
+    text: 'O código executável em NumPy abaixo valida numericamente os dois pilares deste capítulo em um espaço discreto de $20$ respostas: primeiro, comprova que entre $6\,000$ políticas candidatas (amostradas globalmente no simplex e em perturbações locais ao redor de $\pi^\star$), **nenhuma** atinge objetivo superior a $\mathcal{J}_x(\pi^\star) = \beta \log Z(x)$; segundo, simula um *Reward Model* *proxy* contaminado na cauda de $\pi_{\text{ref}}$ e varre $\beta \in [0{,}05;\; 5{,}0]$, expondo quantitativamente a curva de Goodhart.'
+
+  - type: codewalk
+    id: cap22-code-rlhf-variacional
+    title: 'Validação da política ótima fechada $\pi^\star$ e simulação da Lei de Goodhart em NumPy'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Tuple
+      import numpy as np
+
+
+      def kl_div(p: np.ndarray, q: np.ndarray) -> float:
+          mask = p > 0.0
+          return float(np.sum(p[mask] * np.log(p[mask] / q[mask])))
+
+
+      def rlhf_closed_form(
+          pi_ref: np.ndarray, rewards: np.ndarray, beta: float
+      ) -> Tuple[np.ndarray, float, float, float, float]:
+          """Resolve o problema variacional do RLHF em forma fechada (Teorema 22.1)."""
+          log_u = np.log(pi_ref) + rewards / beta
+          m = float(np.max(log_u))
+          log_z = m + math.log(float(np.sum(np.exp(log_u - m))))
+          pi_star = np.exp(log_u - log_z)
+          exp_r = float(np.sum(pi_star * rewards))
+          kl = kl_div(pi_star, pi_ref)
+          obj = exp_r - beta * kl
+          assert math.isclose(obj, beta * log_z, abs_tol=1e-10)
+          return pi_star, math.exp(log_z), exp_r, kl, obj
+
+
+      if __name__ == "__main__":
+          rng = np.random.default_rng(42)
+          n = 20
+          logits_ref = np.linspace(2.2, -2.5, n)
+          pi_ref = np.exp(logits_ref - np.max(logits_ref))
+          pi_ref /= pi_ref.sum()
+
+          r_true = np.array([
+              0.4, 0.8, 1.3, 1.8, 2.1, 1.9, 1.4, 0.9, 0.3, -0.1,
+              -0.4, -0.6, -0.8, -1.0, -1.2, -1.5, -1.8, -2.0, -2.2, -2.5,
+          ], dtype=np.float64)
+          # Erro positivo do proxy nas respostas raras da cauda de pi_ref
+          proxy_bias = np.zeros(n, dtype=np.float64)
+          proxy_bias[-4:] = np.array([3.6, 4.4, 5.1, 5.8])
+          r_proxy = r_true + proxy_bias
+
+          # 1. Prova numérica de otimalidade global de pi* em beta = 0.5
+          beta = 0.5
+          pi_star, _, _, _, j_star = rlhf_closed_form(pi_ref, r_proxy, beta)
+          rand_pis = rng.dirichlet(np.ones(n), size=5000)
+          local_pis = np.clip(pi_star + rng.normal(0.0, 0.01, (1000, n)), 1e-12, None)
+          local_pis /= local_pis.sum(axis=1, keepdims=True)
+          cands = np.vstack([rand_pis, local_pis])
+          objs = np.sum(cands * r_proxy[None, :], axis=1) - beta * np.sum(
+              cands * np.log(cands / pi_ref[None, :]), axis=1
+          )
+          assert float(np.max(objs)) < j_star - 1e-6
+          print(f"Otimalidade global: J(pi*)={j_star:.6f} > max(6000 outras)={np.max(objs):.6f}")
+
+          # 2. Lei de Goodhart: r_proxy sobe sempre, mas r_true cai para beta muito pequeno
+          print("beta  |  D_KL   | E[r_proxy] | E[r_true]")
+          r_trues = []
+          for b in [5.0, 2.0, 1.0, 0.5, 0.25, 0.12, 0.05]:
+              pi_b, _, er_p, kl_b, _ = rlhf_closed_form(pi_ref, r_proxy, b)
+              er_t = float(np.sum(pi_b * r_true))
+              r_trues.append(er_t)
+              print(f"{b:4.2f}  | {kl_b:7.4f} |   {er_p:7.4f}  |  {er_t:7.4f}")
+          assert max(r_trues) > r_trues[0] and r_trues[-1] < r_trues[0]
+    annotations:
+      - lines: "15-22"
+        note: 'Usa o truque *log-sum-exp* numericamente estável para computar $\log Z(x)$ e verifica a identidade exata $\mathcal{J}_x(\pi^\star) = \beta \log Z(x)$ do Teorema 22.1.'
+        eq_ref: "#cap22-eq-politica-otima"
+      - lines: "37-40"
+        note: 'Modela $r_\phi = r^\star + \epsilon_\phi$ com erro positivo concentrado nas 4 ações raras da cauda de $\pi_{\text{ref}}$.'
+        eq_ref: "#cap22-eq-proxy-erro"
+      - lines: "43-53"
+        note: 'Testa $5\,000$ políticas globais (Dirichlet) + $1\,000$ perturbações locais ao redor de $\pi^\star$, confirmando que $\pi^\star$ é o máximo estrito global.'
+      - lines: "56-63"
+        note: 'Ao reduzir $\beta$ de $5{,}0 \to 0{,}05$, $\mathbb{E}[r_\phi]$ sobe de $1{,}09$ para $3{,}30$, enquanto $\mathbb{E}[r^\star]$ sobe de $1{,}02$ ao pico em $\beta = 1{,}0$ ($1{,}272$) e despenca para $-2{,}500$ sob superotimização!'
+
+  - type: divider
+    label: "Exercícios graduados"
+
+  - type: heading
+    id: cap22-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap22-ex-01
+    number: 1
+    level: warmup
+    title: 'Perda e gradientes do *Reward Model* de Bradley–Terry'
+    prompt:
+      - type: paragraph
+        text: 'Um minilote de treinamento do *Reward Model* contém dois pares de preferência com pontuações atuais: Par A ($r_\phi(y_w) = 1{,}8$, $r_\phi(y_l) = 0{,}3$) e Par B ($r_\phi(y_w) = -0{,}2$, $r_\phi(y_l) = 0{,}8$).'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule $P(y_w \succ y_l \mid x)$, a perda NLL individual e a perda média do minilote segundo a Equação [(22.2)](#cap22-eq-rm-loss).'
+          - text: 'Calcule o gradiente $\partial \mathcal{L} / \partial r_\phi(y_w)$ em cada par e determine a razão entre suas magnitudes $|\partial \mathcal{L}_B / \partial r_\phi(y_w)| / |\partial \mathcal{L}_A / \partial r_\phi(y_w)|$.'
+    hint:
+      - type: paragraph
+        text: 'Use a derivada $\frac{d}{d\Delta}[-\log \sigma(\Delta)] = -(1 - \sigma(\Delta)) = -\sigma(-\Delta)$ para $\Delta_A = +1{,}5$ e $\Delta_B = -1{,}0$.'
+    solution:
+      strategy: 'Avaliamos diretamente $\sigma(\Delta)$, $-\log \sigma(\Delta)$ e $-(1 - \sigma(\Delta))$ em cada par.'
+      steps:
+        - type: paragraph
+          text: '**(1) Probabilidades e perdas individuais:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \text{Par A } (\Delta_A = +1{,}5): &\quad P_A = \sigma(1{,}5) \approx \mathbf{0{,}8176}, \quad \mathcal{L}_A = -\log P_A \approx \mathbf{0{,}2014}, \\
+              \text{Par B } (\Delta_B = -1{,}0): &\quad P_B = \sigma(-1{,}0) \approx \mathbf{0{,}2689}, \quad \mathcal{L}_B = -\log P_B \approx \mathbf{1{,}3133}.
+            \end{aligned}
+        - type: paragraph
+          text: 'A perda média do minilote é $\mathcal{L}_{\text{média}} = \frac{0{,}2014 + 1{,}3133}{2} \approx \mathbf{0{,}7573\text{ nat}}$.'
+        - type: paragraph
+          text: '**(2) Gradientes em relação a $r_\phi(y_w)$:** pela regra da cadeia ($\partial \Delta / \partial r_\phi(y_w) = +1$ e $\partial \Delta / \partial r_\phi(y_l) = -1$):'
+        - type: formula
+          latex: |
+            g_A = -(1 - 0{,}8176) \approx \mathbf{-0{,}1824},
+            \qquad
+            g_B = -(1 - 0{,}2689) \approx \mathbf{-0{,}7311},
+            \qquad
+            \frac{|g_B|}{|g_A|} = \frac{0{,}7311}{0{,}1824} \approx \mathbf{4{,}01\times}.
+      sanity_check: 'Observe a simetria de sinais: o gradiente em $r_\phi(y_l)$ é exatamente $-g > 0$, de modo que o passo de descida $-\eta\nabla$ sempre **sobe** $r_\phi(y_w)$ e **desce** $r_\phi(y_l)$ na mesma magnitude, preservando a média da soma $r_\phi(y_w) + r_\phi(y_l)$!'
+      insight: 'O par invertido (Par B) exerce um peso $4\times$ maior no gradiente do que o par corretamente classificado (Par A), concentrando o aprendizado exatamente nas comparações onde o RM ainda discorda dos anotadores.'
+      verified_by: "verification/cap22_verify.py::test_ex_22_1"
+
+  - type: exercise
+    id: cap22-ex-02
+    number: 2
+    level: fading
+    title: 'Resolução completa do funcional variacional do RLHF em $3$ respostas'
+    prompt:
+      - type: paragraph
+        text: 'Considere $\mathcal{Y} = \{y_1, y_2, y_3\}$ com política de referência $\pi_{\text{ref}} = (0{,}50;\; 0{,}30;\; 0{,}20)$, recompensas $r = (0{,}0;\; 1{,}0;\; 2{,}0)$ e regularização $\beta = 0{,}5$.'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Passo 1 (dado — expoentes $r_i / \beta$):'
+            text: 'Os expoentes são $r / \beta = (0{,}0;\; 2{,}0;\; 4{,}0)$, com $e^0 = 1$, $e^2 \approx 7{,}3891$ e $e^4 \approx 54{,}5982$.'
+          - title: 'Passo 2 (dado — função de partição $Z(x)$):'
+            text: '$Z(x) = 0{,}50(1) + 0{,}30(7{,}3891) + 0{,}20(54{,}5982) = 0{,}5000 + 2{,}2167 + 10{,}9196 \approx 13{,}6363$.'
+          - title: 'Passo 3 (complete — $\pi^\star$, KL e identidade ótima):'
+            text: 'Calcule as probabilidades exatas de $\pi^\star$, a recompensa esperada $\mathbb{E}_{\pi^\star}[r]$, a divergência $D_{\mathrm{KL}}(\pi^\star \| \pi_{\text{ref}})$ e verifique que $\mathbb{E}_{\pi^\star}[r] - \beta D_{\mathrm{KL}}(\pi^\star \| \pi_{\text{ref}}) = \beta \log Z(x)$.'
+    hint:
+      - type: paragraph
+        text: 'Divida $(0{,}5000;\; 2{,}2167;\; 10{,}9196)$ por $13{,}6363$ para obter $\pi^\star$, depois avalie $\sum_i \pi^\star_i \log(\pi^\star_i / \pi_{\text{ref}, i})$ em logaritmos naturais.'
+    solution:
+      strategy: 'Normalizamos os pesos exponenciais pelo $Z(x)$ fornecido e computamos os dois termos do funcional variacional para confrontar com $\beta \log Z(x)$.'
+      steps:
+        - type: paragraph
+          text: '**Política ótima $\pi^\star$:**'
+        - type: formula
+          latex: |
+            \pi^\star = \left(\frac{0{,}5000}{13{,}6363},\; \frac{2{,}2167}{13{,}6363},\; \frac{10{,}9196}{13{,}6363}\right)
+            \approx (\mathbf{0{,}0367};\; \mathbf{0{,}1626};\; \mathbf{0{,}8008}).
+        - type: paragraph
+          text: '**Recompensa esperada e divergência KL:**'
+        - type: formula
+          latex: |
+            \mathbb{E}_{\pi^\star}[r] = 0{,}0367(0) + 0{,}1626(1) + 0{,}8008(2) \approx \mathbf{1{,}7641},
+        - type: formula
+          latex: |
+            \begin{aligned}
+              D_{\mathrm{KL}}(\pi^\star \| \pi_{\text{ref}})
+              &= 0{,}0367\log\!\frac{0{,}0367}{0{,}50} + 0{,}1626\log\!\frac{0{,}1626}{0{,}30} + 0{,}8008\log\!\frac{0{,}8008}{0{,}20} \\
+              &\approx -0{,}0958 - 0{,}0996 + 1{,}1109 = \mathbf{0{,}9155\text{ nat}}.
+            \end{aligned}
+        - type: paragraph
+          text: '**Verificação da identidade do Teorema 22.1:**'
+        - type: formula
+          latex: |
+            \mathcal{J}_x(\pi^\star) = 1{,}7641 - 0{,}5 \cdot 0{,}9155 \approx \mathbf{1{,}3064},
+            \qquad
+            \beta \log Z(x) = 0{,}5 \cdot \log(13{,}6363) \approx \mathbf{1{,}3064}.
+      sanity_check: 'Compare com a política de referência: $\mathcal{J}_x(\pi_{\text{ref}}) = \mathbb{E}_{\pi_{\text{ref}}}[r] - 0 = 0{,}7000 < 1{,}3064$. E com a política gulosa $\delta_{y_3}$: $\mathcal{J}_x(\delta_{y_3}) = 2{,}0 - 0{,}5\log(1/0{,}2) \approx 1{,}1953 < 1{,}3064$, confirmando numericamente que $\pi^\star$ supera ambos os extremos!'
+      insight: 'A política gulosa pura perde para $\pi^\star$ no funcional variacional porque pagar a penalidade KL para zerar totalmente $y_1$ e $y_2$ custa mais ($+0{,}694\text{ nat} \times 0{,}5$) do que o ganho residual de recompensa ($+0{,}236$).'
+      verified_by: "verification/cap22_verify.py::test_ex_22_2"
+
+  - type: exercise
+    id: cap22-ex-03
+    number: 3
+    level: application
+    title: 'Modelagem quantitativa da Lei de Goodhart e escolha ótima de $\beta$'
+    prompt:
+      - type: paragraph
+        text: 'Em estudos empíricos de superotimização de *Reward Models*, modela-se a distância da política à referência como $d = \sqrt{D_{\mathrm{KL}}(\pi \| \pi_{\text{ref}})} \ge 0$ (de modo que $D_{\mathrm{KL}} = d^2$). Suponha um cenário sintético onde o ganho de recompensa *proxy* cresce linearmente com $d$, $r_\phi(d) = 2{,}0\, d$, enquanto o ganho de recompensa **verdadeira** sofre queda quadrática por *reward hacking*, $r^\star(d) = 1{,}6\, d - 0{,}20\, d^2$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Determine a distância ótima $d^\star$ (e o correspondente orçamento $D_{\mathrm{KL}}^\star$ em *nats*) que maximiza a recompensa verdadeira $r^\star(d)$, bem como os valores $r^\star(d^\star)$ e $r_\phi(d^\star)$ nesse ponto.'
+          - text: 'A partir de qual divergência $D_{\mathrm{KL}}^{\text{colapso}}$ a política otimizada se torna **pior** do que a política SFT inicial ($r^\star(d) < 0$), e qual valor enganosamente alto o *proxy* $r_\phi$ exibe nesse exato ponto?'
+          - text: 'Se o otimizador RLHF maximizar o funcional regularizado sobre o *proxy*, $\mathcal{J}_{\text{proxy}}(d) = r_\phi(d) - \beta d^2 = 2{,}0\, d - \beta d^2$, qual valor exato de $\beta^\star$ faz o otimizador estacionar precisamente no ótimo real $d^\star$?'
+    hint:
+      - type: paragraph
+        text: 'Derive $r^\star(d)$ e $\mathcal{J}_{\text{proxy}}(d)$ em relação a $d$ e iguale a zero: $\mathcal{J}''_{\text{proxy}}(d) = 2{,}0 - 2\beta d = 0 \implies d_{\text{opt}}(\beta) = 1 / \beta$.'
+    solution:
+      strategy: 'Resolvemos os pontos estacionários e raízes das duas funções quadráticas em $d$ e acoplamos o ponto estacionário do otimizador *proxy* ao ótimo real $d^\star$.'
+      steps:
+        - type: paragraph
+          text: '**(1) Ótimo real $d^\star$:** derivando $r^\star(d) = 1{,}6 d - 0{,}20 d^2$:'
+        - type: formula
+          latex: |
+            \frac{dr^\star}{dd} = 1{,}6 - 0{,}40\, d = 0
+            \implies d^\star = \mathbf{4{,}0},
+            \qquad
+            D_{\mathrm{KL}}^\star = (d^\star)^2 = \mathbf{16{,}0\text{ nats}}.
+        - type: paragraph
+          text: 'Nesse ponto, a recompensa verdadeira atinge seu máximo $r^\star(4{,}0) = 1{,}6(4) - 0{,}20(16) = \mathbf{3{,}20}$, enquanto o *proxy* marca $r_\phi(4{,}0) = \mathbf{8{,}00}$.'
+        - type: paragraph
+          text: '**(2) Ponto de colapso ($r^\star(d) = 0$ com $d > 0$):**'
+        - type: formula
+          latex: |
+            1{,}6\, d - 0{,}20\, d^2 = 0 \implies d_{\text{colapso}} = \mathbf{8{,}0},
+            \qquad
+            D_{\mathrm{KL}}^{\text{colapso}} = \mathbf{64{,}0\text{ nats}},
+            \qquad
+            r_\phi(8{,}0) = \mathbf{16{,}00}.
+        - type: paragraph
+          text: 'Acima de $64\text{ nats}$, a política é pior do que o SFT original ($r^\star < 0$), embora o painel de métricas do *Reward Model* exiba uma recompensa $r_\phi > 16$ ($2\times$ maior do que no ótimo real!).'
+        - type: paragraph
+          text: '**(3) Escolha ótima de $\beta^\star$:** o otimizador maximiza $\mathcal{J}_{\text{proxy}}(d) = 2{,}0 d - \beta d^2$, cuja solução estacionária é $d_{\text{opt}}(\beta) = \frac{2{,}0}{2\beta} = \frac{1}{\beta}$. Impondo $d_{\text{opt}}(\beta^\star) = d^\star = 4{,}0$:'
+        - type: formula
+          latex: |
+            \frac{1}{\beta^\star} = 4{,}0 \implies \beta^\star = \mathbf{0{,}25}.
+      sanity_check: 'Para $\beta < 0{,}125$, obtemos $d_{\text{opt}} > 8{,}0$, entrando diretamente na zona destrutiva ($r^\star < 0$); para $\beta = 0{,}25$, a segunda derivada $\mathcal{J}''''_{\text{proxy}} = -2\beta = -0{,}5 < 0$ confirma máximo global estrito.'
+      insight: 'Esse modelo analítico explica por que equipes de alinhamento monitoram continuamente $D_{\mathrm{KL}}(\pi_{\boldsymbol{\theta}} \| \pi_{\text{ref}})$ e aplicam parada antecipada ou controle adaptativo de $\beta$ em vez de simplesmente maximizar $r_\phi$ indefinidamente.'
+      verified_by: "verification/cap22_verify.py::test_ex_22_3"
+
+  - type: exercise
+    id: cap22-ex-04
+    number: 4
+    level: proof
+    title: 'Estática comparativa de $\pi^\star_\beta$: derivadas exatas em relação a $\beta$'
+    prompt:
+      - type: paragraph
+        text: 'Para um *prompt* $x$ fixo com espaço finito de respostas $\mathcal{Y}_x$, considere a família de políticas ótimas $\pi^\star_\beta(y \mid x) = \frac{1}{Z(\beta)}\pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$ e o valor ótimo $J^\star(\beta) \triangleq \mathcal{J}_x(\pi^\star_\beta) = \beta \log Z(\beta)$ como funções diferenciáveis de $\beta > 0$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Prove rigorosamente que $\frac{d J^\star}{d\beta} = -D_{\mathrm{KL}}\bigl(\pi^\star_\beta(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x)\bigr) \le 0$.'
+          - text: 'Prove rigorosamente que $\frac{d}{d\beta}\mathbb{E}_{y \sim \pi^\star_\beta}[r(x, y)] = -\frac{1}{\beta^2}\operatorname{Var}_{y \sim \pi^\star_\beta}\bigl(r(x, y)\bigr) \le 0$ — demonstrando que reduzir $\beta$ **sempre** aumenta (ou mantém) a recompensa esperada!'
+    hint:
+      - type: paragraph
+        text: 'No item (1), derive $Z(\beta) = \sum_y \pi_{\text{ref}}(y)\exp(r(y)/\beta)$ para obter $\frac{d}{d\beta}\log Z(\beta) = -\frac{1}{\beta^2}\mathbb{E}_{\pi^\star_\beta}[r]$ e aplique a regra do produto em $\beta \log Z(\beta)$. No item (2), derive $\pi^\star_\beta(y)$ usando $\frac{d}{d\beta}\log \pi^\star_\beta(y) = -\frac{r(y)}{\beta^2} - \frac{d}{d\beta}\log Z(\beta)$.'
+    solution:
+      strategy: 'Diferenciamos $\log Z(\beta)$ e $\pi^\star_\beta(y)$ diretamente em relação a $\beta$, explorando a estrutura da família exponencial.'
+      steps:
+        - type: paragraph
+          text: '**(1) Derivada de $J^\star(\beta) = \beta \log Z(\beta)$:** primeiro calculamos $\frac{d}{d\beta}\log Z(\beta)$:'
+        - type: formula
+          latex: |
+            \frac{d}{d\beta}\log Z(\beta)
+            = \frac{1}{Z(\beta)} \sum_{y} \pi_{\text{ref}}(y)\exp\!\left(\frac{r(y)}{\beta}\right)\left(-\frac{r(y)}{\beta^2}\right)
+            = -\frac{1}{\beta^2}\sum_{y} \pi^\star_\beta(y)\, r(y)
+            = -\frac{1}{\beta^2}\,\mathbb{E}_{\pi^\star_\beta}[r].
+        - type: paragraph
+          text: 'Pela regra do produto aplicada a $J^\star(\beta) = \beta \log Z(\beta)$, usando a identidade do Teorema 22.1 ($\beta \log Z(\beta) = \mathbb{E}_{\pi^\star_\beta}[r] - \beta D_{\mathrm{KL}}(\pi^\star_\beta \| \pi_{\text{ref}}) \implies \log Z(\beta) = \frac{1}{\beta}\mathbb{E}_{\pi^\star_\beta}[r] - D_{\mathrm{KL}}(\pi^\star_\beta \| \pi_{\text{ref}})$):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \frac{d J^\star}{d\beta}
+              &= \log Z(\beta) + \beta \left(-\frac{1}{\beta^2}\,\mathbb{E}_{\pi^\star_\beta}[r]\right) \\
+              &= \left(\frac{1}{\beta}\mathbb{E}_{\pi^\star_\beta}[r] - D_{\mathrm{KL}}(\pi^\star_\beta \| \pi_{\text{ref}})\right) - \frac{1}{\beta}\mathbb{E}_{\pi^\star_\beta}[r]
+              = -D_{\mathrm{KL}}\bigl(\pi^\star_\beta \,\|\, \pi_{\text{ref}}\bigr) \le 0.
+            \end{aligned}
+        - type: paragraph
+          text: '**(2) Derivada de $\mathbb{E}_{\pi^\star_\beta}[r]$:** usando $\frac{d\pi^\star_\beta(y)}{d\beta} = \pi^\star_\beta(y)\frac{d\log \pi^\star_\beta(y)}{d\beta}$ e $\log \pi^\star_\beta(y) = \log \pi_{\text{ref}}(y) + \frac{r(y)}{\beta} - \log Z(\beta)$:'
+        - type: formula
+          latex: |
+            \frac{d \log \pi^\star_\beta(y)}{d\beta}
+            = -\frac{r(y)}{\beta^2} - \left(-\frac{1}{\beta^2}\mathbb{E}_{\pi^\star_\beta}[r]\right)
+            = -\frac{1}{\beta^2}\bigl(r(y) - \mathbb{E}_{\pi^\star_\beta}[r]\bigr).
+        - type: paragraph
+          text: 'Substituindo na derivada da esperança $\sum_y r(y)\frac{d\pi^\star_\beta(y)}{d\beta}$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \frac{d}{d\beta}\mathbb{E}_{\pi^\star_\beta}[r]
+              &= -\frac{1}{\beta^2}\sum_{y} \pi^\star_\beta(y)\, r(y)\bigl(r(y) - \mathbb{E}_{\pi^\star_\beta}[r]\bigr) \\
+              &= -\frac{1}{\beta^2}\Bigl(\mathbb{E}_{\pi^\star_\beta}[r^2] - \bigl(\mathbb{E}_{\pi^\star_\beta}[r]\bigr)^2\Bigr)
+              = -\frac{1}{\beta^2}\operatorname{Var}_{\pi^\star_\beta}(r) \le 0,
+            \end{aligned}
+        - type: paragraph
+          text: 'com desigualdade estrita sempre que $r(x, y)$ não for constante no suporte de $\pi_{\text{ref}}$. $\square$'
+      sanity_check: 'Em `cap22_verify.py::test_ex_22_4`, diferenças finitas centrais ($h = 10^{-6}$) em $\beta = 0{,}8$ confirmam ambas as identidades com precisão de $8$ dígitos significativos ($-0{,}56486629$ e $-0{,}71580345$).'
+      insight: 'O item (1) é uma instância elegante do Teorema da Envoltória (*Envelope Theorem*): como $\pi^\star_\beta$ já é estacionário em $\pi$, a variação marginal do ótimo em relação a $\beta$ depende apenas da derivada parcial explícita $-D_{\mathrm{KL}}$.'
+      verified_by: "verification/cap22_verify.py::test_ex_22_4"
+
+  - type: exercise
+    id: cap22-ex-05
+    number: 5
+    level: interleaved
+    title: 'Conexão entre $\beta$ do RLHF, temperatura $\tau$ ([Capítulo 17](cap17)) e *Reward Model* com *LoRA* ([Capítulo 21](cap21))'
+    prompt:
+      - type: list
+        style: numbered
+        items:
+          - title: 'RLHF com referência uniforme $\leftrightarrow$ temperatura $\tau$ ([Capítulo 17](cap17)):'
+            text: 'Suponha um espaço finito de $K$ respostas $\mathcal{Y}$ com política de referência uniforme $\pi_{\text{ref}}(y) = 1/K$ e recompensas $r = (2{,}0;\; 1{,}0;\; 0{,}0)$ ($K = 3$). Mostre algebricamente que a política ótima $\pi^\star_\beta$ da Equação [(22.5)](#cap22-eq-politica-otima) coincide **exatamente** com a distribuição *softmax* com temperatura $\tau = \beta$ aplicada aos *logits* $r$, e que $D_{\mathrm{KL}}(\pi^\star_\beta \| \pi_{\text{ref}}) = \log K - H(\pi^\star_\beta)$ (em *nats*). Calcule esse valor para $\beta = 0{,}5$.'
+          - title: 'Treinamento de *Reward Model* com *LoRA* ([Capítulo 21](cap21)):'
+            text: 'Ao inicializar o *Reward Model* a partir do `modelo-7B` ($d = 4\,096$) e treiná-lo com *LoRA* em todas as camadas lineares ($r = 16$, Tabela [21.1](cap21#cap21-tab-lora-7b)) mais a nova cabeça linear escalar $\mathbf{w}_{\text{RM}} \in \mathbb{R}^{4096}$ (sem viés), quantos parâmetros treináveis totais o RM possui e qual fração percentual corresponde à cabeça escalar?'
+    hint:
+      - type: paragraph
+        text: 'No item (1), o fator constante $1/K$ sai da soma em $Z(x)$ e cancela-se com o $1/K$ do numerador! No item (2), some $4\,096$ aos $41\,943\,040$ parâmetros *LoRA* da Tabela 21.1.'
+    solution:
+      strategy: 'Cancelamos a constante uniforme $1/K$ na Equação (22.5) para conectar diretamente com o Teorema 17.1 e somamos a cabeça linear escalar ao orçamento *LoRA* do Capítulo 21.'
+      steps:
+        - type: paragraph
+          text: '**(1) Equivalência com temperatura $\tau = \beta$:** substituindo $\pi_{\text{ref}}(y) = 1/K$ na Equação [(22.5)](#cap22-eq-politica-otima):'
+        - type: formula
+          latex: |
+            \pi^\star_\beta(y)
+            = \frac{\frac{1}{K}\exp(r(y)/\beta)}{\sum_{y'} \frac{1}{K}\exp(r(y')/\beta)}
+            = \frac{\exp(r(y)/\beta)}{\sum_{y'} \exp(r(y')/\beta)}
+            = \operatorname{softmax}\!\left(\frac{\mathbf{r}}{\beta}\right)_y = p_{\tau = \beta}(y).
+        - type: paragraph
+          text: 'Ademais, expandindo a KL contra a uniforme $1/K$:'
+        - type: formula
+          latex: |
+            D_{\mathrm{KL}}(\pi^\star_\beta \| \text{Unif}_K)
+            = \sum_{y} \pi^\star_\beta(y)\log\bigl(K\,\pi^\star_\beta(y)\bigr)
+            = \log K + \sum_{y} \pi^\star_\beta(y)\log \pi^\star_\beta(y)
+            = \log K - H(\pi^\star_\beta).
+        - type: paragraph
+          text: 'Para $r = (2{,}0;\; 1{,}0;\; 0{,}0)$ e $\beta = 0{,}5$, temos $r / \beta = (4;\; 2;\; 0)$, $\pi^\star_{0{,}5} \approx (0{,}8668;\; 0{,}1173;\; 0{,}0159)$, entropia $H \approx 0{,}4410\text{ nat}$ e $D_{\mathrm{KL}} = \log 3 - 0{,}4410 \approx \mathbf{0{,}6576\text{ nat}}$. Como $H(p_\tau)$ é estritamente crescente em $\tau = \beta$ ([Capítulo 17](cap17)), segue que $D_{\mathrm{KL}}(\pi^\star_\beta \| \text{Unif}_K)$ é estritamente decrescente em $\beta$!'
+        - type: paragraph
+          text: '**(2) Parâmetros treináveis do RM com *LoRA*:** somando os $41\,943\,040$ parâmetros dos adaptadores *LoRA* (`all_linear`, $r = 16$) aos $4\,096$ pesos da cabeça linear $\mathbf{w}_{\text{RM}}$:'
+        - type: formula
+          latex: |
+            N_{\text{RM, treinável}} = 41\,943\,040 + 4\,096 = \mathbf{41\,947\,136},
+            \qquad
+            \frac{4\,096}{41\,947\,136} \approx \mathbf{0{,}00976\%}.
+      sanity_check: 'Observe a coerência entre capítulos: no Exercício 22.4 provamos $\frac{d}{d\beta}\mathbb{E}[r] = -\frac{1}{\beta^2}\operatorname{Var}(r)$, que é exatamente o mesmo mecanismo de variância que provou $\frac{d}{d\tau}H(p_\tau) > 0$ no Capítulo 17!'
+      insight: 'O regularizador KL do RLHF desempenha o papel exato de uma temperatura termodinâmica generalizada em relação a uma distribuição *a priori* não uniforme $\pi_{\text{ref}}$; e treinar o *Reward Model* com *LoRA* permite reutilizar a mesma base congelada SFT com menos de $0{,}01\%$ de sobrecarga na cabeça de recompensa.'
+      verified_by: "verification/cap22_verify.py::test_ex_22_5"
+
+  - type: paragraph
+    text: 'Construímos neste capítulo toda a arquitetura estatística e variacional do alinhamento: derivamos o *Reward Model* pelo modelo de Bradley–Terry, provamos sua invariância a translação, demonstramos a política ótima fechada $\pi^\star(y \mid x)$ do RLHF e explicamos formalmente o *reward hacking* pela Lei de Goodhart. Resta agora o desafio algorítmico central: como otimizar na prática os parâmetros $\boldsymbol{\theta}$ de um LLM rumo a $\pi^\star$ quando $Z(x)$ é intratável? No [Capítulo 23](cap23), formulamos a geração de texto como Processo de Decisão de Markov (MDP) e derivamos os algoritmos de gradiente de política que movem o alinhamento moderno — REINFORCE, GAE, PPO e GRPO.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: bradley1952paired
+        context: 'Artigo clássico que formula o modelo probabilístico de comparações pareadas adotado no treinamento de Reward Models em RLHF.'
+      - cite: ouyang2022instructgpt
+        context: 'Consolida o pipeline de três estágios (SFT, Reward Model e RL regularizado por KL) e documenta empiricamente o impacto do alinhamento sobre utilidade e veracidade.'
+      - cite: shannon1948communication
+        context: 'Fornece os fundamentos de entropia e divergência KL sobre os quais repousam a Desigualdade de Gibbs e a demonstração do Teorema 22.1.'
+      - cite: dubey2024llama3
+        context: 'Descreve o treinamento de Reward Models em larga escala e a calibração do compromisso entre recompensa e divergência KL no pós-treino moderno.'

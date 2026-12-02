@@ -12,6 +12,16 @@ import { chinaInequalityLabWidget } from './china-moderna/china-inequality-lab';
 import { chinaMacroRebalanceLabWidget } from './china-moderna/china-macro-rebalance-lab';
 import { dualTrackPriceLabWidget } from './china-moderna/dual-track-price-lab';
 import { geoeconomicChokepointLabWidget } from './china-moderna/geoeconomic-chokepoint-lab';
+import { attentionCircuitLabWidget } from './transformers-llms/attention-circuit-lab';
+import { bpeTokenizerLabWidget } from './transformers-llms/bpe-tokenizer-lab';
+import { decodingSamplingLabWidget } from './transformers-llms/decoding-sampling-lab';
+import { dpoAlignmentLabWidget } from './transformers-llms/dpo-alignment-lab';
+import { kvCacheRooflineLabWidget } from './transformers-llms/kv-cache-roofline-lab';
+import { loraRankLabWidget } from './transformers-llms/lora-rank-lab';
+import { ropeRotationLabWidget } from './transformers-llms/rope-rotation-lab';
+import { scalingLawsLabWidget } from './transformers-llms/scaling-laws-lab';
+import { sdpaScaleLabWidget } from './transformers-llms/sdpa-scale-lab';
+import { unigramViterbiLabWidget } from './transformers-llms/unigram-viterbi-lab';
 import type { WidgetDefinition } from './types';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
@@ -28,6 +38,16 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [chinaInequalityLabWidget.id]: chinaInequalityLabWidget,
   [chinaDemographicPyramidLabWidget.id]: chinaDemographicPyramidLabWidget,
   [geoeconomicChokepointLabWidget.id]: geoeconomicChokepointLabWidget,
+  [bpeTokenizerLabWidget.id]: bpeTokenizerLabWidget,
+  [unigramViterbiLabWidget.id]: unigramViterbiLabWidget,
+  [sdpaScaleLabWidget.id]: sdpaScaleLabWidget,
+  [ropeRotationLabWidget.id]: ropeRotationLabWidget,
+  [attentionCircuitLabWidget.id]: attentionCircuitLabWidget,
+  [scalingLawsLabWidget.id]: scalingLawsLabWidget,
+  [decodingSamplingLabWidget.id]: decodingSamplingLabWidget,
+  [kvCacheRooflineLabWidget.id]: kvCacheRooflineLabWidget,
+  [loraRankLabWidget.id]: loraRankLabWidget,
+  [dpoAlignmentLabWidget.id]: dpoAlignmentLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

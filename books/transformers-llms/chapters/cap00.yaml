@@ -1,0 +1,406 @@
+id: cap00
+kind: chapter
+number: "00"
+title: "O mapa da jornada: do MLP aos Grandes Modelos de Linguagem"
+summary: 'Ponte direta com o Volume 01, por que sequências de comprimento variável quebram MLPs fixos, o mapa arquitetural das sete Partes, os contratos de `micro_llm` e as convenções unificadas de notação.'
+status: revisado
+reading_time_min: 9
+blocks:
+  - type: chapter_contract
+    context: >-
+      No Volume 01 (*Fundamentos de Deep Learning via MLPs*, `fundamentos-dl-mlp`), consolidamos a
+      base matemática e algorítmica de redes neurais sobre vetores de dimensão fixa. Este volume
+      abre o próximo salto: compreender, com rigor completo, como *Transformers* e Grandes Modelos
+      de Linguagem (*Large Language Models*, LLMs) modelam, treinam, inferem e alinham sequências
+      simbólicas de comprimento arbitrário.
+    prerequisites:
+      - 'Álgebra linear matricial (espaços vetoriais, projeções, normas, Teorema Espectral e Decomposição em Valores Singulares — *Singular Value Decomposition*, SVD) e cálculo matricial (Jacobianas, regra da cadeia e Produtos Vetor–Jacobiano — *Vector–Jacobian Products*, VJPs).'
+      - 'Probabilidade e teoria da informação (entropia de Shannon, entropia cruzada e divergência de Kullback–Leibler — KL).'
+      - 'Fundamentos de Aprendizado Profundo (*Deep Learning*): retropropagação, inicialização de pesos (Glorot e He), normalização por camada (*LayerNorm* e *RMSNorm*), conexões residuais *Pre-Norm*, otimizadores estocásticos (SGD e AdamW) e ativações modernas (incluindo *SwiGLU*).'
+      - 'Fluência em Python (funções, classes e operações vetorizadas com tensores em NumPy e PyTorch básico, sem depender de bibliotecas de alto nível).'
+    objectives:
+      - 'Diagnosticar com precisão estrutural por que sequências de comprimento variável e dependências de longo alcance quebram Perceptrons Multicamadas (*Multilayer Perceptrons*, MLPs) de entrada fixa.'
+      - 'Navegar pelo mapa das sete Partes do livro (Capítulos 00 a 27) e situar o papel de cada mecanismo — da tokenização ao alinhamento e à fronteira pós-*Transformer*.'
+      - 'Adotar os contratos de referência do projeto condutor `micro_llm` (`micro-config` e `modelo-7B`) e as convenções unificadas de notação, *shapes* de tensores e unidades.'
+    key_terms:
+      - term: 'Grande Modelo de Linguagem (*Large Language Model*, LLM)'
+        role: 'Modelo probabilístico paramétrico de larga escala — hoje predominantemente baseado na arquitetura *Transformer* — treinado para estimar distribuições condicionais sobre sequências de tokens.'
+      - term: 'Arquitetura *Transformer*'
+        role: 'Família de redes sequenciais que substitui recorrência temporal por mecanismos de atenção dependentes do conteúdo, combinados a blocos *Feed-Forward* e normalização em um fluxo residual.'
+      - term: 'Fluxo residual (*residual stream*)'
+        role: 'Espaço vetorial compartilhado $\mathbb{R}^d$ ao longo das camadas, no qual cada sub-bloco de atenção ou *Feed-Forward* lê representações normalizadas e soma atualizações aditivas.'
+      - term: 'Projeto condutor `micro_llm`'
+        role: 'Implementação minimalista, modular e executável de um *Transformer Decoder-Only* moderno em PyTorch puro, acompanhada dos perfis fixos `micro-config` e `modelo-7B`.'
+
+  - type: paragraph
+    lead: true
+    text: >-
+      Ao concluir o estudo de Perceptrons Multicamadas (*Multilayer Perceptrons*, MLPs) no Volume 01,
+      você dominou os pilares universais do Aprendizado Profundo: diferenciação automática, dinâmica
+      de sinais em profundidade, otimização não convexa e generalização. Contudo, a linguagem humana,
+      o código-fonte e o raciocínio simbólico impõem um desafio estrutural que nenhum MLP denso de
+      entrada fixa resolve de forma satisfatória. A arquitetura *Transformer* [@vaswani2017attention]
+      e os Grandes Modelos de Linguagem (*Large Language Models*, LLMs) em larga escala
+      [@brown2020gpt3] nascem exatamente dessa ruptura — e este livro existe para abrir cada uma de
+      suas engrenagens sem resumos apressados.
+
+  - type: heading
+    id: cap00-por-que-mlps-quebram
+    level: 2
+    text: "Por que sequências de comprimento variável quebram MLPs fixos"
+
+  - type: paragraph
+    text: >-
+      Considere uma frase simples em português: “O teorema que os autores daquele artigo extenso
+      demonstraram com tanto cuidado finalmente **convergiu** para a forma desejada.” O sujeito
+      (“O teorema”) e o núcleo verbal (“convergiu”) encontram-se separados por nove palavras — e, em
+      um documento técnico ou repositório de código, a declaração de uma variável e seu uso podem
+      estar separados por milhares de tokens. Como alimentar essa sequência a um MLP clássico?
+  - type: paragraph
+    text: >-
+      Em um MLP denso, a primeira transformação afim $\mathbf{z}^{(1)} = \mathbf{W}^{(1)}\mathbf{x} +
+      \mathbf{b}^{(1)}$ exige um vetor de entrada $\mathbf{x} \in \mathbb{R}^{d_{\text{in}}}$ de
+      dimensão rígida. Se tentarmos concatenar $T$ vetores de palavras de dimensão $d$ em um único
+      vetor de tamanho $T \cdot d$, a arquitetura falha simultaneamente em três frentes fundamentais:
+
+  - type: list
+    style: numbered
+    items:
+      - title: "Rigidez de comprimento e explosão paramétrica:"
+        text: >-
+          A matriz $\mathbf{W}^{(1)} \in \mathbb{R}^{m_1 \times (T \cdot d)}$ amarra os parâmetros
+          a um comprimento máximo fixo $T$. Estender o contexto de $128$ para $128\,000$ tokens
+          multiplicaria por mil o número de parâmetros apenas na primeira camada, além de impedir
+          generalização natural para comprimentos não vistos no treinamento.
+      - title: "Ausência de compartilhamento entre posições:"
+        text: >-
+          No MLP concatenado, os pesos que processam a posição $3$ são inteiramente distintos dos
+          pesos que processam a posição $47$. A rede precisaria reaprender separadamente, em cada
+          coordenada da janela, que “não” inverte o sentido do verbo seguinte ou que um parêntese
+          aberto exige fechamento posterior.
+      - title: "Roteamento estático diante de dependências de longo alcance:"
+        text: >-
+          Os pesos de um MLP são fixos após o treinamento: o acoplamento entre a posição $i$ e a
+          posição $j$ não se adapta ao conteúdo da frase atual. Na linguagem natural, porém, a posição
+          relevante para resolver um pronome ou concordância verbal muda dinamicamente a cada sentença,
+          exigindo pesos de combinação calculados em função dos próprios tokens de entrada.
+
+  - type: paragraph
+    text: >-
+      Essa limitação explica por que o MLP não desaparece nos LLMs modernos, mas muda de papel: em
+      vez de atuar sobre a sequência inteira concatenada, blocos MLP modernos (como *SwiGLU*)
+      operam **posição a posição** de forma idêntica sobre cada token, enquanto um mecanismo novo —
+      a **autoatenção** — encarrega-se de rotear informação dinamicamente entre quaisquer pares de
+      posições da sequência.
+
+  - type: callout
+    variant: pitfall
+    id: cap00-pitfall-antropomorfismo
+    title: "Armadilha conceitual: precisão epistemológica sem antropomorfismo"
+    blocks:
+      - type: paragraph
+        text: >-
+          A literatura informal frequentemente afirma que “o LLM entende a pergunta”, “pensa passo a
+          passo”, “presta atenção como um cérebro humano” ou “tenta enganar o usuário”. Neste volume,
+          rejeitamos rigorosamente esse vocabulário antropomórfico: ele obscurece o que os algoritmos
+          realmente calculam e induz diagnósticos errados de falhas.
+      - type: paragraph
+        text: >-
+          Trataremos cada mecanismo por sua definição operacional exata: o modelo **atribui
+          probabilidades condicionais** sobre um vocabulário finito; uma cabeça de atenção
+          **concentra massa de pesos convexos** sobre posições de chave; o aprendizado em contexto
+          (*In-Context Learning*, ICL) condiciona ativações no *forward pass* **sem** atualizar os
+          pesos permanentes $\boldsymbol{\theta}$; e algoritmos de alinhamento **otimizam uma
+          política** sob restrição de divergência de Kullback–Leibler (KL).
+
+  - type: heading
+    id: cap00-mapa-sete-partes
+    level: 2
+    text: "O mapa arquitetural das sete Partes"
+
+  - type: paragraph
+    text: >-
+      Para evitar resumos apressados que comprimem três algoritmos distintos em poucas páginas,
+      estruturamos este livro em **sete Partes** e **vinte e oito capítulos atômicos** (além de
+      três apêndices técnicos). Os capítulos formam um Grafo Acíclico Dirigido (DAG) estrito: cada
+      conceito, algoritmo ou teorema aparece apenas depois de todas as suas dependências terem sido
+      construídas com demonstração completa e verificação computacional.
+
+  - type: diagram
+    id: cap00-diag-mapa-livro
+    title: "Mapa arquitetural das sete Partes do livro"
+    engine: svg_asset
+    src: "assets/diagrams/mapa-livro.svg"
+    caption: >-
+      Arco completo do volume: da modelagem probabilística, tokenização e *embeddings* (Parte I) ao
+      mecanismo de atenção e geometria posicional (Parte II), anatomia e circuitos (Parte III),
+      pré-treino em escala (Parte IV), algoritmos de inferência *IO-aware* (Parte V), pós-treino e
+      raciocínio (Parte VI) e avaliação científica e fronteiras pós-*Transformer* (Parte VII).
+    alt: >-
+      Diagrama arquitetural em sete módulos sequenciais conectados por setas de dependência
+      representando as sete Partes do livro: Parte I Modelagem de Linguagem, Tokenização e
+      Embeddings (Capítulos 00 a 04); Parte II Mecanismo de Atenção e Geometria Posicional
+      (Capítulos 05 a 09); Parte III Anatomia Completa, Arquiteturas, Expressividade e Circuitos
+      (Capítulos 10 a 13); Parte IV Pré-Treinamento, Leis de Escala, Estabilidade e Sistemas
+      (Capítulos 14 a 16); Parte V Decodificação, Algoritmos IO-Aware e Engenharia de Inferência
+      (Capítulos 17 a 20); Parte VI Pós-Treinamento, Alinhamento e Raciocínio (Capítulos 21 a 25);
+      e Parte VII Avaliação Científica, Limitações Fundamentais e Fronteiras (Capítulos 26 e 27).
+
+  - type: table
+    id: cap00-tab-mapa-partes
+    caption: "Síntese das sete Partes do volume, seus capítulos e a pergunta central de cada etapa."
+    columns:
+      - "Parte"
+      - "Capítulos"
+      - "Conteúdo central"
+      - "Pergunta orientadora"
+    align:
+      - left
+      - center
+      - left
+      - left
+    rows:
+      - - "**Parte I** — Modelagem, Tokenização e *Embeddings*"
+        - "00–04"
+        - 'Modelagem autorregressiva, entropia cruzada, perplexidade, *bits-per-byte* (BPB), *Byte-Pair Encoding* (BPE), *WordPiece*, *Unigram LM* (EM e Viterbi), *embeddings* e *weight tying*.'
+        - "Como converter texto bruto em sequências discretas e vetores sob uma métrica probabilística justa?"
+      - - "**Parte II** — Atenção e Geometria Posicional"
+        - "05–09"
+        - 'Atenção escalonada e seu VJP exato, atenção multicabeça e circuitos QK/OV, MQA, GQA, *Multi-Head Latent Attention* (MLA), equivariância a permutações, sinusoides, ALiBi, *RoPE* e *YaRN*.'
+        - "Como tokens trocam informação seletivamente respeitando distâncias relativas e custos de memória?"
+      - - "**Parte III** — Anatomia, Expressividade e Circuitos"
+        - "10–13"
+        - 'Bloco *Pre-Norm* (*RMSNorm* + *SwiGLU*), contagem de FLOPs ($6ND$), famílias arquiteturais, *Mixture of Experts* (MoE), limites em $\text{TC}^0$, *attention sinks* e *induction heads*.'
+        - "O que um *Transformer* consegue computar formalmente e que circuitos emergem em seu fluxo residual?"
+      - - "**Parte IV** — Pré-Treinamento, Escala e Sistemas"
+        - "14–16"
+        - 'Leis de escala (Kaplan, Chinchilla e escalonamento ótimo para inferência), precisão mista (`BF16`/`FP8`), *loss spikes*, $\mu$P, curadoria MinHash/LSH, memória AdamW e ZeRO/TP/PP.'
+        - "Como alocar computação, dados e memória para treinar modelos estáveis em milhares de aceleradores?"
+      - - "**Parte V** — Decodificação e Inferência *IO-Aware*"
+        - "17–20"
+        - 'Busca gulosa, *beam search*, temperatura, *top-$k$*, *top-$p$*, *prefill* vs. *decode*, *KV cache*, *Roofline*, quantização, *FlashAttention*, *PagedAttention* e decodificação especulativa.'
+        - "Por que gerar texto estrangula a largura de banda de memória e como acelerar inferência com exatidão?"
+      - - "**Parte VI** — Pós-Treinamento, Alinhamento e Raciocínio"
+        - "21–25"
+        - 'SFT, *LoRA*/*QLoRA*, Bradley–Terry e RLHF variacional, PPO e GRPO, derivação e gradiente de DPO, computação em tempo de teste (ORM/PRM) e raciocínio via RLVR.'
+        - "Como transformar um preditor de próximo token em um assistente alinhado e verificável?"
+      - - "**Parte VII** — Avaliação, Limitações e Fronteiras"
+        - "26–27"
+        - 'Estimador `pass@k`, arenas Elo, vieses de *LLM-as-a-Judge*, alucinação e calibração, RAG, *State Space Models* (SSMs/Mamba), arquiteturas híbridas e ponte para modelos visão–linguagem.'
+        - "Como avaliar rigorosamente LLMs, onde falham estruturalmente e o que vem além da atenção quadrática?"
+
+  - type: heading
+    id: cap00-projeto-micro-llm
+    level: 2
+    text: "Fio condutor computacional: `micro_llm`, `micro-config` e `modelo-7B`"
+
+  - type: paragraph
+    text: >-
+      Teoria sem implementação oculta detalhes críticos de estabilidade numérica e *shapes* de
+      tensores; código sem demonstração reduz a engenharia a receitas frágeis. Todo o código
+      executável deste volume usa **Python 3.9+, NumPy e PyTorch puro** — sem *wrappers* opacos de
+      bibliotecas comerciais — e ancora-se em três contratos fixos revisitados da Parte I à Parte VII:
+
+  - type: list
+    style: bullet
+    items:
+      - title: "Projeto integrador `micro_llm`:"
+        text: >-
+          Construiremos incrementalmente um *Transformer Decoder-Only* moderno e inspecionável — com
+          tokenizador BPE em nível de *bytes*, *RMSNorm*, *RoPE*, *Grouped-Query Attention* (GQA),
+          *SwiGLU*, *KV cache*, *softmax online* em blocos, adaptadores *LoRA* e amostragem com
+          temperatura e *top-$p$*. A versão consolidada e testada vive no Apêndice C.
+      - title: "Perfil didático `micro-config` (contas rastreadas à mão):"
+        text: >-
+          Para acompanhar cada multiplicação matricial, rotação e gradiente no papel sem perder a
+          clareza, usamos um modelo reduzido com $d = 8$, $H = 2$ cabeças ($d_k = 4$) e sequências
+          curtas $T \le 6$, acompanhado de minicorpus sintéticos em português.
+      - title: "Perfil realista `modelo-7B` (engenharia em escala):"
+        text: >-
+          Para exercícios quantitativos de contagem de parâmetros, operações de ponto flutuante
+          (*Floating-Point Operations*, FLOPs), orçamento de memória AdamW e tamanho de *KV cache*,
+          adotamos uma configuração representativa da geração moderna de modelos abertos de sete
+          bilhões de parâmetros [@dubey2024llama3].
+
+  - type: table
+    id: cap00-tab-perfis-referencia
+    caption: "Contratos dimensionais fixos dos perfis `micro-config` e `modelo-7B` usados ao longo do livro."
+    columns:
+      - "Hiperparâmetro"
+      - "Símbolo"
+      - "`micro-config`"
+      - "`modelo-7B`"
+    align:
+      - left
+      - center
+      - right
+      - right
+    rows:
+      - - "Camadas (blocos *Transformer*)"
+        - '$L$'
+        - '$2$'
+        - '$32$'
+      - - "Dimensão do fluxo residual"
+        - '$d$'
+        - '$8$'
+        - '$4\,096$'
+      - - "Cabeças de consulta"
+        - '$H$'
+        - '$2$'
+        - '$32$'
+      - - "Cabeças de chave e valor (GQA)"
+        - '$H_{\text{kv}}$'
+        - '$2$'
+        - '$8$'
+      - - "Dimensão por cabeça"
+        - '$d_k = d / H$'
+        - '$4$'
+        - '$128$'
+      - - "Dimensão interna *SwiGLU*"
+        - '$d_{\text{ff}}$'
+        - '$16$'
+        - '$14\,336$'
+      - - "Tamanho do vocabulário"
+        - '$V$'
+        - '$256 + M$'
+        - '$128\,256$'
+
+  - type: heading
+    id: cap00-convencoes-notacao
+    level: 2
+    text: "Convenções unificadas de notação, *shapes* e escrita numérica"
+
+  - type: paragraph
+    text: >-
+      Nossa notação preserva compatibilidade integral com o Volume 01 (`fundamentos-dl-mlp`) e
+      estende-a naturalmente para tensores sequenciais e multicabeça. Em derivações para um único
+      token, vetores são sempre **vetores coluna** ($\mathbf{x} \in \mathbb{R}^d$). Ao representar
+      uma sequência de $T$ tokens, empilhamos cada vetor de token como uma **linha** da matriz
+      $\mathbf{X} \in \mathbb{R}^{T \times d}$; em minilote de tamanho $B$, o tensor assume o
+      *shape* `(B, T, d)`.
+  - type: paragraph
+    text: >-
+      Nos blocos de atenção da Parte II em diante, tensores multicabeça seguem a convenção padrão do
+      PyTorch: consultas em `(B, H, T, d_k)`, chaves e valores em `(B, H_kv, T, d_k)`, matrizes de
+      *scores* e pesos de atenção em `(B, H, T, T)` e *logits* de saída em `(B, T, V)`. Jacobianas
+      seguem o *layout* numerador ($\mathbf{J}_{g \circ f} = \mathbf{J}_g \mathbf{J}_f$), e todo
+      gradiente matricial $\nabla_{\mathbf{W}} \mathcal{L}$ possui exatamente o mesmo *shape* de
+      $\mathbf{W}$ (todos os símbolos são consolidados para consulta rápida no Apêndice A).
+
+  - type: table
+    id: cap00-tab-notacao
+    caption: "Símbolos globais e convenções de unidades adotados em todas as sete Partes."
+    columns:
+      - "Símbolo"
+      - "Significado"
+      - "Escopo / Observação"
+    align:
+      - center
+      - left
+      - left
+    rows:
+      - - '$V,\; \mathcal{V}$'
+        - 'Tamanho do vocabulário e conjunto de tokens $\mathcal{V} = \{1, \dots, V\}$.'
+        - 'Global (no BPE em *bytes*, IDs $0$–$255$ representam *bytes* brutos).'
+      - - '$B,\; T,\; L$'
+        - 'Tamanho do minilote (*batch*), comprimento da sequência (contexto) e número de camadas.'
+        - 'Global.'
+      - - '$d,\; H,\; H_{\text{kv}},\; d_k,\; d_{\text{ff}}$'
+        - 'Dimensão residual, cabeças de consulta, cabeças de chave/valor, dimensão por cabeça e largura interna *Feed-Forward*.'
+        - 'MHA: $H_{\text{kv}} = H$; MQA: $H_{\text{kv}} = 1$; GQA: $1 < H_{\text{kv}} < H$.'
+      - - '$\mathbf{X},\; \mathbf{Q},\; \mathbf{K},\; \mathbf{V}$'
+        - 'Representações da sequência ($\mathbb{R}^{T \times d}$) e projeções de consulta, chave e valor.'
+        - 'Tokens empilhados por linha (compatível com o Volume 01).'
+      - - '$\mathbf{A},\; \mathbf{M}$'
+        - 'Matriz de pesos de atenção pós-*softmax* ($\mathbf{A} \in [0, 1]^{T \times T}$) e máscara aditiva causal ($M_{ij} \in \{0, -\infty\}$).'
+        - 'Cada linha de $\mathbf{A}$ soma exatamente $1$.'
+      - - '$N,\; D,\; C$'
+        - 'Número de parâmetros, número de tokens de treinamento e orçamento computacional em FLOPs ($C \approx 6ND$).'
+        - 'Leis de escala e sistemas (Parte IV em diante).'
+      - - '$\log(\cdot)$ vs. $\log_2(\cdot)$'
+        - 'Logaritmo natural (base $e$, em *nats*) para perdas e derivadas; $\log_2$ explícito para quantidades em *bits* (como BPB).'
+        - 'Seguindo a tradição de teoria da informação [@shannon1948communication].'
+
+  - type: paragraph
+    text: >-
+      Na grafia numérica, seguimos o padrão do Português Brasileiro (PT-BR) na prosa, tabelas e
+      fórmulas matemáticas — usando vírgula decimal (por exemplo, $0{,}95$ ou $14\,336$) e espaço
+      fino para separar milhares —, reservando o ponto decimal (`0.95`) e o sublinhado (`128_256`)
+      estritamente para blocos de código Python e valores estruturados. Unidades binárias de memória
+      (KiB, MiB, GiB para $2^{10}, 2^{20}, 2^{30}$ *bytes*) serão distinguidas explicitamente de
+      múltiplos decimais (MB, GB) sempre que a diferença importar.
+
+  - type: heading
+    id: cap00-perguntas-orientadoras
+    level: 2
+    text: "Perguntas orientadoras da jornada"
+
+  - type: paragraph
+    text: >-
+      Antes de entrarmos nas primeiras demonstrações da Parte I, registre suas intuições iniciais
+      para duas questões que atravessam todo o livro. Estes exercícios são **perguntas orientadoras**:
+      não têm gabarito fechado neste momento — servem para tornar explícitas suas hipóteses de
+      partida para confronto posterior com a teoria.
+
+  - type: exercise
+    id: cap00-ex-01
+    level: guiding
+    title: "Da predição do próximo token às limitações da supervisão estatística"
+    prompt:
+      - type: paragraph
+        text: >-
+          Um LLM pré-treinado é otimizado por um único objetivo aparentemente modesto: prever o
+          próximo token dado o prefixo anterior. Ainda assim, quando escalado a bilhões de parâmetros
+          e trilhões de tokens, esse mesmo objetivo produz modelos capazes de traduzir idiomas,
+          escrever código compilável e acompanhar cadeias de argumentos em contexto.
+      - type: paragraph
+        text: >-
+          Formule uma hipótese inicial em duas frentes: (1) por que comprimir com máxima precisão a
+          distribuição condicional do próximo token força o modelo a capturar regularidades
+          sintáticas, factuais e algorítmicas do mundo descrito no corpus? (2) Por outro lado, em que
+          tipos de tarefas — como seguir instruções com segurança ou recusar fatos desconhecidos —
+          minimizar apenas a perda de predição no corpus da internet mostra-se estruturalmente
+          insuficiente? Guarde sua resposta para revisitá-la nas Partes I, IV e VI.
+
+  - type: exercise
+    id: cap00-ex-02
+    level: guiding
+    title: "Paralelismo no treinamento versus gargalo sequencial na geração"
+    prompt:
+      - type: paragraph
+        text: >-
+          Imagine duas fases opostas do ciclo de vida de um modelo de linguagem de contexto longo
+          ($T = 128\,000$ tokens). Durante o treinamento, o texto completo já está disponível de uma
+          só vez e queremos aproveitar o paralelismo massivo das GPUs; durante a geração (inferência),
+          cada novo token $x_{t+1}$ depende do token $x_t$ recém-amostrado, impondo execução passo a
+          passo.
+      - type: paragraph
+        text: >-
+          Antes de ver qualquer equação de atenção ou *KV cache*, reflita: se cada token puder
+          consultar todos os tokens anteriores, como o custo computacional e o consumo de memória
+          devem crescer quando $T$ passa de $1\,000$ para $100\,000$? Que tipo de armazenamento
+          intermediário evitaria recalcular todo o histórico a cada novo token gerado? Confrontaremos
+          suas previsões nas Partes II e V.
+
+  - type: divider
+    label: "Início da Parte I"
+
+  - type: paragraph
+    text: >-
+      Com o mapa das sete Partes, a fronteira entre MLPs fixos e modelos sequenciais, os contratos
+      de `micro_llm` e nossas convenções notacionais estabelecidos, inauguramos a Parte I. Antes de
+      projetar tokenizadores ou camadas de atenção, precisamos formalizar com precisão o objeto
+      estatístico que todo modelo de linguagem estima — e provar qual métrica permite comparar dois
+      modelos de forma honesta. É exatamente o que faremos no [Capítulo 01](cap01).
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: vaswani2017attention
+        context: "Artigo fundador da arquitetura Transformer, que substitui recorrência por autoatenção paralelizável e abre a linhagem moderna de LLMs."
+      - cite: brown2020gpt3
+        context: "Demonstra o comportamento de modelos Decoder-Only em escala de 175 bilhões de parâmetros e o fenômeno de aprendizado em contexto."
+      - cite: dubey2024llama3
+        context: "Relatório técnico de referência moderna que inspirou o perfil dimensional `modelo-7B` adotado nos exercícios de sistemas deste volume."
+      - cite: shannon1948communication
+        context: "Obra fundadora da teoria da informação que estabelece entropia e compressão probabilística de fontes simbólicas."

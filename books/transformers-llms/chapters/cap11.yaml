@@ -1,0 +1,731 @@
+id: cap11
+kind: chapter
+number: "11"
+title: 'Famílias arquiteturais e *Mixture of Experts* (MoE) esparsos'
+summary: 'Análise formal das quatro matrizes de visibilidade (*Encoder-Only*, *Encoder-Decoder*, *Decoder-Only* e *Prefix-LM*) e de por que o *Causal Language Modeling* dominou os LLMs, seguida da teoria e implementação de camadas *Mixture of Experts* (MoE) esparsas: roteamento *top-$k$*, prova via Cauchy–Schwarz da perda auxiliar *Switch*, *expert capacity*, segmentação fina e especialistas compartilhados (DeepSeekMoE).'
+status: revisado
+reading_time_min: 14
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 10](cap10) montamos o bloco *Transformer Pre-Norm* moderno completo e descobrimos que mais de $70\%$ dos seus parâmetros e FLOPs vivem na subcamada *SwiGLU*. Examinamos agora duas decisões macroarquiteturais que definem os Grandes Modelos de Linguagem (LLMs) modernos: a matriz de visibilidade de atenção (e seu objetivo de pré-treino) e a substituição do FFN denso por camadas *Mixture of Experts* (MoE) esparsas.'
+    prerequisites:
+      - 'Bloco *Transformer Pre-Norm* moderno, *SwiGLU* e contagem de parâmetros e FLOPs ($2N$ e $6ND$, [Capítulo 10](cap10)).'
+      - 'Máscara aditiva de atenção $\mathbf{M} \in \{0, -\infty\}^{T \times T}$ ([Capítulo 05](cap05)) e *KV cache* ([Capítulo 07](cap07)).'
+      - 'Modelagem autorregressiva e entropia cruzada ([Capítulo 01](cap01)), além da desigualdade de Cauchy–Schwarz e combinatória elementar.'
+    objectives:
+      - 'Formalizar as matrizes de visibilidade e os objetivos de pré-treino de *Encoder-Only* (MLM), *Encoder-Decoder* (*Span Corruption*), *Decoder-Only* (CLM) e *Prefix-LM*, justificando quantitativamente o domínio do *Decoder-Only*.'
+      - 'Formular uma camada *Mixture of Experts* (MoE) esparsa *top-$k$* e quantificar o desacoplamento entre parâmetros totais ($N_{\text{total}}$) e parâmetros/FLOPs ativos por token ($N_{\text{ativo}}$, $6 N_{\text{ativo}} D$).'
+      - 'Diagnosticar o colapso de roteamento (*routing collapse*) e provar formalmente, via desigualdade de Cauchy–Schwarz, a otimalidade da distribuição uniforme na perda auxiliar de balanceamento (*Switch Transformer*).'
+      - 'Analisar *expert capacity* (*token dropping*), especialização fina e especialistas compartilhados (DeepSeekMoE), implementando e validando uma camada MoE completa em PyTorch puro.'
+    key_terms:
+      - term: 'Matriz de visibilidade ($\mathbf{M} \in \{0, -\infty\}^{T \times T}$)'
+        role: 'Máscara aditiva pré-*softmax* que determina quais tokens-chave $j$ cada token-consulta $i$ pode consultar, distinguindo as quatro famílias arquiteturais.'
+      - term: '*Masked* vs. *Causal Language Modeling* (MLM / CLM)'
+        role: 'Objetivos de pré-treino contrastantes: reconstrução bidirecional de $\approx 15\%$ dos tokens mascarados (MLM) versus predição autorregressiva de $100\%$ dos tokens (CLM).'
+      - term: 'Roteador *top-$k$* e esparsidade condicional'
+        role: 'Projeção linear leve $\mathbf{W}_r \in \mathbb{R}^{d \times E}$ que seleciona apenas $k \ll E$ especialistas ativos por token, desacoplando capacidade total de FLOPs.'
+      - term: 'Perda auxiliar de balanceamento ($\mathcal{L}_{\text{aux}}$)'
+        role: 'Termo diferenciável $\alpha E \sum_e f_e P_e$ que impede o colapso de roteamento em poucos especialistas.'
+      - term: '*Expert capacity* e *shared experts*'
+        role: 'Teto de *buffer* por especialista ($C_f$) para execução paralela estática e especialistas sempre ativos (DeepSeekMoE) dedicados a conhecimento comum.'
+
+  - type: paragraph
+    lead: true
+    text: 'Com o bloco *Transformer* do [Capítulo 10](cap10) em mãos, uma mesma engrenagem matemática — *RMSNorm*, atenção escalonada e *SwiGLU* — pode originar arquiteturas radicalmente distintas bastando alterar duas peças: **a matriz de visibilidade $\mathbf{M}$** que define o fluxo de informação entre posições e **a estrutura do FFN**, que pode ser densa (ativada integralmente por todo token) ou condicionalmente esparsa em um *Mixture of Experts* (MoE). Entender essas duas escolhas explica tanto por que o paradigma *Decoder-Only* unificou o campo dos LLMs quanto como modelos de centenas de bilhões de parâmetros treinam com o orçamento computacional de um modelo pequeno.'
+
+  - type: diagram
+    id: cap11-diag-familias-moe
+    title: 'As quatro matrizes de visibilidade e anatomia de uma camada MoE esparsa com especialista compartilhado'
+    engine: svg_asset
+    src: "assets/diagrams/familias-mascaras-moe.svg"
+    caption: 'Dois painéis integrados: **(a)** as quatro matrizes de visibilidade (*Encoder-Only*, *Encoder-Decoder*, *Decoder-Only* em destaque e *Prefix-LM*), indicando pares visíveis ($M_{ij} = 0$) versus mascarados ($M_{ij} = -\infty$); **(b)** uma camada MoE esparsa *top-$k$* ($k = 2$ de $6$ especialistas roteados, ativando $E_2$ e $E_5$ com pesos $0{,}62$ e $0{,}38$) somada a um especialista compartilhado sempre ativo ($\operatorname{FFN}_{\text{comp}}$).'
+    alt: "Diagrama em dois painéis lado a lado. O painel esquerdo (a) apresenta quatro matrizes de visibilidade de atenção: Encoder-Only 5x5 totalmente preenchida (bidirecional, BERT), Encoder-Decoder 6x6 dividida em bloco bidirecional do codificador, bloco nulo onde o codificador não vê o decodificador, bloco de atenção cruzada e bloco triangular causal do decodificador (T5), Decoder-Only 5x5 triangular inferior (GPT e LLaMA) e Prefix-LM 5x5 com prefixo 3x3 bidirecional seguido de duas linhas causais. O painel direito (b) mostra um vetor de token h_t entrando simultaneamente em um especialista compartilhado sempre ativo e em um roteador Top-k que seleciona apenas os especialistas E2 (peso 0,62) e E5 (peso 0,38) dentre seis especialistas E1 a E6, somando as saídas em y_t = FFN_comp(h_t) + 0,62 E2(h_t) + 0,38 E5(h_t)."
+
+  - type: heading
+    id: cap11-familias-arquiteturais
+    level: 2
+    text: 'As quatro matrizes de visibilidade e por que *Decoder-Only* dominou'
+
+  - type: paragraph
+    text: 'No [Capítulo 05](cap05) introduzimos a máscara aditiva $\mathbf{M} \in \{0, -\infty\}^{T \times T}$ dentro de $\operatorname{softmax}(\mathbf{Q}\mathbf{K}^\top / \sqrt{d_k} + \mathbf{M})$. Ao variar o padrão de zeros e $-\infty$ em $\mathbf{M}$ (e o acoplamento entre pilhas), obtemos as quatro famílias arquiteturais clássicas de *Transformers*:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: '*Encoder-Only* (BERT [@devlin2019bert]):'
+        text: 'Usa máscara totalmente aberta $M_{ij} = 0$ para todo $(i, j)$, permitindo atenção bidirecional plena. Como cada token enxerga o futuro, não se pode prever o próximo token sem vazamento de resposta; adota-se o ***Masked Language Modeling* (MLM)**, substituindo uma fração $p_{\text{mask}} \approx 15\%$ das posições $\mathcal{M} \subset \{1, \dots, T\}$ por um token especial `[MASK]` (ou perturbações aleatórias) e minimizando $-\frac{1}{|\mathcal{M}|}\sum_{t \in \mathcal{M}} \log p_{\boldsymbol{\theta}}(x_t \mid \mathbf{x}_{\setminus \mathcal{M}})$. Produz representações bidirecionais excelentes para classificação e recuperação densa, mas sofre de duas limitações estruturais: apenas $\approx 15\%$ dos tokens geram sinal de gradiente por passada, e a dependência de `[MASK]` impede geração autorregressiva fluida.'
+      - title: '*Encoder-Decoder* (Transformer original [@vaswani2017attention] e T5 [@raffel2020t5]):'
+        text: 'Combina duas pilhas distintas: um codificador bidirecional sobre a entrada $\mathbf{x}_{1:T_{\text{enc}}}$ e um decodificador causal sobre o alvo $\mathbf{y}_{1:T_{\text{dec}}}$, conectados por uma subcamada extra de **atenção cruzada (*cross-attention*)** na qual as consultas $\mathbf{Q}_{\text{dec}}$ vêm do decodificador enquanto chaves e valores $(\mathbf{K}_{\text{enc}}, \mathbf{V}_{\text{enc}})$ vêm da saída final do codificador. No T5 [@raffel2020t5], o pré-treino usa *Span Corruption*: trechos contíguos da entrada são substituídos por sentinelas e o decodificador gera apenas os trechos removidos. Embora excelente em tradução e tarefas sequência-a-sequência delimitadas, duplica parâmetros entre duas pilhas assimétricas e exige gerir duas caches separadas na inferência.'
+      - title: '*Decoder-Only* (GPT-3 [@brown2020gpt3] e LLaMA 3 [@dubey2024llama3]):'
+        text: 'Usa uma única pilha homogênea com máscara causal triangular inferior ($M_{ij} = 0$ se $j \le i$, $-\infty$ se $j > i$) e pré-treino por ***Causal Language Modeling* (CLM)**, minimizando a entropia cruzada autorregressiva do [Capítulo 01](cap01):'
+      - title: '*Prefix-LM* (analisado em Raffel et al. [@raffel2020t5]):'
+        text: 'Tenta conciliar as duas anteriores em uma única pilha de pesos: aplica atenção bidirecional dentro de um prefixo de comprimento $T_p$ ($M_{ij} = 0$ para $1 \le i, j \le T_p$) e máscara causal estrita para os tokens gerados $i > T_p$ ($M_{ij} = 0$ se $j \le i$, $-\infty$ se $j > i$). Evita duplicar parâmetros, mas cria uma fronteira rígida em $T_p$ que quebra a reutilização incremental de representações quando o contexto cresce.'
+
+  - type: formula
+    id: cap11-eq-clm-vs-mlm
+    label: "(11.1)"
+    latex: |
+      \mathcal{L}_{\text{CLM}}(\boldsymbol{\theta})
+      = -\frac{1}{T - 1}\sum_{t=2}^{T} \log p_{\boldsymbol{\theta}}(x_t \mid x_{<t}),
+      \qquad
+      \mathcal{L}_{\text{MLM}}(\boldsymbol{\theta})
+      = -\frac{1}{|\mathcal{M}|}\sum_{t \in \mathcal{M}} \log p_{\boldsymbol{\theta}}(x_t \mid \mathbf{x}_{\setminus \mathcal{M}}),
+    annotations:
+      - symbol: 'T - 1\text{ termos}'
+        meaning: 'No CLM, praticamente $100\%$ das posições da sequência fornecem supervisão e gradiente simultaneamente em uma única passagem paralela.'
+      - symbol: '|\mathcal{M}| \approx 0{,}15\,T'
+        meaning: 'No MLM, apenas $\approx 15\%$ dos tokens entram na perda por passada, apesar de o modelo gastar $100\%$ dos FLOPs processando toda a sequência.'
+
+  - type: paragraph
+    text: 'Por que a comunidade convergiu quase unanimemente para arquiteturas ***Decoder-Only*** em LLMs de fronteira? Três razões estruturais e quantitativas se reforçam mutuamente:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Densidade de sinal de gradiente ($\approx 6{,}7\times$ mais tokens supervisionados por passada):'
+        text: 'Para a mesma sequência de $T$ tokens, a Equação [(11.1)](#cap11-eq-clm-vs-mlm) gera $T - 1$ termos de perda no CLM contra $\approx 0{,}15\,T$ no MLM — aproveitando cada FLOP de pré-treino de forma muito mais densa.'
+      - title: 'Invariância incremental e reutilização direta do *KV cache*:'
+        text: 'Como a representação $\mathbf{h}_t^{(\ell)}$ depende estritamente de $x_{\le t}$, acrescentar novos tokens ao final nunca altera chaves nem valores passados. Isso viabiliza decodificação autorregressiva $O(1)$ por passo em relação ao prefixo já calculado e compartilhamento imediato de *KV cache* entre turnos de diálogo.'
+      - title: 'Unificação universal via *prompting* e simplicidade de escalonamento:'
+        text: 'Como demonstrado em escala pelo GPT-3 [@brown2020gpt3], tradução, resumo, classificação, geração de código e raciocínio reduzem-se a continuação condicional de um único *prompt*, eliminando o desbalanceamento de capacidade entre codificador e decodificador sob paralelismo distribuído.'
+
+  - type: table
+    id: cap11-tab-familias
+    caption: 'Comparação estrutural das quatro famílias arquiteturais de *Transformers*.'
+    columns:
+      - "Família"
+      - 'Máscara $\mathbf{M}$'
+      - "Objetivo típico"
+      - "Tokens com perda / passada"
+      - "*KV cache* multiturno"
+      - "Exemplos e nicho"
+    align: ["left", "left", "left", "center", "center", "left"]
+    rows:
+      - ['*Encoder-Only*', 'Bidirecional ($M_{ij} = 0$)', 'MLM', '$\approx 15\%$', 'Não aplicável', 'BERT [@devlin2019bert]; *embeddings* e classificação']
+      - ['*Encoder-Decoder*', 'Enc bidir. $+$ Cruzada $+$ Dec causal', '*Span Corruption* / Seq2Seq', 'Trechos alvo', 'Parcial (2 caches)', 'T5 [@raffel2020t5]; tradução e *seq2seq*']
+      - ['*Decoder-Only*', 'Causal triangular ($j \le i$)', 'CLM', '$\approx 100\%$', 'Total (reuso exato)', 'GPT-3 [@brown2020gpt3], LLaMA 3 [@dubey2024llama3]; LLMs gerais']
+      - ['*Prefix-LM*', 'Prefixo bidir. $+$ cauda causal', 'CLM condicional ao prefixo', 'Apenas cauda ($T - T_p$)', 'Quebra ao expandir prefixo', 'Variantes de T5 [@raffel2020t5]; nicho híbrido']
+
+  - type: checkpoint
+    id: cap11-chk-prefix-vs-decoder
+    title: 'Por que o *Prefix-LM* invalida o *KV cache* em conversas multiturno?'
+    prompt: 'Imagine um assistente em um diálogo de dois turnos: turno 1 tem *prompt* $P_1$ e resposta $R_1$; no turno 2, o usuário envia uma nova pergunta $P_2$ anexada ao histórico $[P_1, R_1, P_2]$. Explique geometricamente por que um modelo *Decoder-Only* reaproveita $100\%$ do *KV cache* de $[P_1, R_1]$, enquanto um *Prefix-LM* que trata toda a entrada $[P_1, R_1, P_2]$ como prefixo bidirecional precisa descartar e recalcular as chaves e valores de $P_1$ e $R_1$.'
+    answer:
+      - type: paragraph
+        text: 'No *Prefix-LM*, o bloco bidirecional permite que todo token do prefixo atenda a **todos os demais tokens do prefixo**, inclusive aos futuros. Quando a nova pergunta $P_2$ é incorporada ao prefixo bidirecional, os vetores de saída dos tokens de $P_1$ e $R_1$ passam a depender também das chaves e valores de $P_2$ — alterando suas representações em todas as $L$ camadas e invalidando o *KV cache* previamente salvo.'
+      - type: paragraph
+        text: 'Já no *Decoder-Only*, a máscara triangular inferior impede rigorosamente que qualquer token em $P_1$ ou $R_1$ atenda a $P_2$; suas representações em todas as $L$ camadas são matematicamente idênticas antes e depois da chegada de $P_2$, permitindo reutilizar o *KV cache* intacto. *Critério de autoavaliação:* sua resposta está correta se apontou que a atenção bidirecional acopla tokens anteriores aos novos tokens de $P_2$, violando a invariância causal do cache.'
+
+  - type: heading
+    id: cap11-moe-esparsos
+    level: 2
+    text: '*Mixture of Experts* (MoE) esparsos: desacoplando $N_{\text{total}}$ de $N_{\text{ativo}}$'
+
+  - type: paragraph
+    text: 'No [Capítulo 10](cap10) vimos que, em um modelo denso como o `modelo-7B`, a subcamada *SwiGLU* concentra $70{,}2\%$ de todos os parâmetros e quase $75\%$ dos FLOPs matriciais de treinamento — e **cada token** atravessa $100\%$ desses pesos. As arquiteturas ***Mixture of Experts* (MoE) esparsas** [@fedus2022switch; @dai2024deepseekmoe; @deepseek2024v2] quebram esse acoplamento substituindo o FFN único por um banco de $E$ FFNs paralelos (**especialistas**) dos quais apenas $k \ll E$ são executados para cada token.'
+
+  - type: callout
+    variant: intuition
+    id: cap11-int-clinica-especialistas
+    title: 'Analogia da clínica com triador e especialistas — e onde ela deixa de valer'
+    blocks:
+      - type: paragraph
+        text: 'Imagine um hospital com $E = 64$ consultórios especializados (cardiologia, ortopedia, dermatologia etc.) e um triador extremamente rápido na recepção. Em vez de cada paciente (token) passar pelos $64$ médicos em sequência (modelo denso), o triador encaminha o paciente apenas aos $k = 2$ ou $k = 6$ especialistas mais pertinentes. O hospital retém o conhecimento total dos $64$ médicos ($N_{\text{total}}$), mas o tempo de atendimento por paciente depende apenas dos $k$ consultórios visitados ($N_{\text{ativo}}$).'
+      - type: paragraph
+        text: '**Onde a analogia deixa de valer:** em primeiro lugar, o roteador não faz um diagnóstico simbólico de alto nível — ele aplica um único produto interno linear $\mathbf{W}_r^\top \mathbf{x}$ sobre a representação contínua do token, aprendendo partições estatísticas frequentemente ligadas a padrões sintáticos, pontuação ou subespaços locais. Em segundo lugar, todos os $E$ especialistas precisam permanecer **residentes na memória VRAM das GPUs** durante a inferência e o treinamento, mesmo os $E - k$ que ficam ociosos para aquele token.'
+
+  - type: callout
+    variant: definition
+    id: cap11-def-moe
+    title: 'Camada *Mixture of Experts* (MoE) esparsa *top-$k$*'
+    blocks:
+      - type: paragraph
+        text: 'Uma camada MoE esparsa substitui a subcamada FFN do bloco *Transformer* por um conjunto de $E$ redes especialistas paralelas $\{E_1, \dots, E_E\}$ (tipicamente FFNs *SwiGLU* de largura $d_{\text{ff}}^{\text{exp}}$) e uma matriz de roteamento linear $\mathbf{W}_r \in \mathbb{R}^{d \times E}$. Para cada token $\mathbf{x} \in \mathbb{R}^d$ (linha $\mathbf{x} \in \mathbb{R}^{1 \times d}$), o roteador calcula os *logits* $\mathbf{r} = \mathbf{x}\mathbf{W}_r \in \mathbb{R}^E$, seleciona o conjunto $\mathcal{T}_k(\mathbf{x}) \subset \{1, \dots, E\}$ dos $k$ maiores *logits* ($1 \le k \ll E$) e forma os pesos de combinação:'
+      - type: formula
+        id: cap11-eq-moe-forward
+        label: "(11.2)"
+        latex: |
+          \mathbf{p}(\mathbf{x}) = \operatorname{softmax}(\mathbf{x}\mathbf{W}_r),
+          \qquad
+          g_e(\mathbf{x}) =
+          \begin{cases}
+            \dfrac{p_e(\mathbf{x})}{\sum_{j \in \mathcal{T}_k(\mathbf{x})} p_j(\mathbf{x})}, & \text{se } e \in \mathcal{T}_k(\mathbf{x}), \\[6pt]
+            0, & \text{se } e \notin \mathcal{T}_k(\mathbf{x}),
+          \end{cases}
+          \qquad
+          \mathbf{y}(\mathbf{x}) = \sum_{e \in \mathcal{T}_k(\mathbf{x})} g_e(\mathbf{x})\,E_e(\mathbf{x}).
+        annotations:
+          - symbol: '\mathbf{g}(\mathbf{x}) = \operatorname{softmax}(\operatorname{TopK}(\mathbf{x}\mathbf{W}_r, k))'
+            meaning: 'Note que renormalizar $\mathbf{p}(\mathbf{x})$ sobre $\mathcal{T}_k$ é matematicamente idêntico a aplicar $\operatorname{softmax}$ após mascarar para $-\infty$ todos os índices fora de $\mathcal{T}_k(\mathbf{x})$ (pois o denominador $\sum_{j=1}^E e^{r_j}$ cancela-se na razão).'
+          - symbol: 'N_{\text{total}}\text{ vs. }N_{\text{ativo}}'
+            meaning: 'A camada armazena $E \cdot 3 d d_{\text{ff}}^{\text{exp}} + d E$ parâmetros totais, mas executa apenas $k \cdot 3 d d_{\text{ff}}^{\text{exp}} + d E$ parâmetros ativos por token — reduzindo os FLOPs lineares de treinamento para $6 N_{\text{ativo}} D$.'
+
+  - type: paragraph
+    text: 'Observe a elegância da equivalência anotada na Equação [(11.2)](#cap11-eq-moe-forward): como $\frac{e^{r_e} / Z}{\sum_{j \in \mathcal{T}_k} e^{r_j} / Z} = \frac{e^{r_e}}{\sum_{j \in \mathcal{T}_k} e^{r_j}}$, tanto faz aplicar `softmax` antes e renormalizar sobre os $k$ vencedores ou aplicar `softmax` diretamente sobre os *logits* `TopK` (mascarando os demais com $-\infty$). Além disso, como cada $g_e(\mathbf{x})$ multiplica a saída $E_e(\mathbf{x})$ — inclusive quando $k = 1$, no qual $g_{e^\star}(\mathbf{x}) = p_{e^\star}(\mathbf{x})$ sem renormalização no *Switch Transformer* [@fedus2022switch] — o gradiente da perda principal flui diretamente através de $g_e(\mathbf{x})$ para treinar os pesos do roteador $\mathbf{W}_r$.'
+
+  - type: heading
+    id: cap11-colapso-e-perda-auxiliar
+    level: 2
+    text: 'Colapso de roteamento e prova da perda auxiliar de balanceamento (*Switch*)'
+
+  - type: paragraph
+    text: 'Treinar uma camada MoE apenas com a perda de modelagem de linguagem $\mathcal{L}_{\text{CLM}}$ conduz quase inevitavelmente a uma falha catastrófica conhecida como **colapso de roteamento (*routing collapse*)**. O mecanismo é um ciclo de retroalimentação positiva (*rich-get-richer*): se por ruído de inicialização o especialista $e^\star$ recebe mais tokens nos primeiros passos, ele recebe mais atualizações de gradiente, aprende mais rápido e produz menor erro; o roteador, ao minimizar $\mathcal{L}_{\text{CLM}}$, aumenta ainda mais o *logit* de $e^\star$ para enviar-lhe mais tokens — até que quase $100\%$ do lote caia em $1$ ou $2$ especialistas, deixando os demais $E - 1$ congelados sem gradiente e desperdiçando a capacidade da rede.'
+
+  - type: paragraph
+    text: 'Para forçar o uso equilibrado de todos os $E$ especialistas, Fedus et al. [@fedus2022switch] somam à perda principal uma **perda auxiliar diferenciável de balanceamento de carga**. Dado um lote $\mathcal{B}$ com $M = B \cdot T$ tokens, definimos para cada especialista $e \in \{1, \dots, E\}$ duas quantidades que somam $1$ sobre $e$:'
+
+  - type: formula
+    id: cap11-eq-switch-loss
+    label: "(11.3)"
+    latex: |
+      f_e = \frac{1}{k M}\sum_{\mathbf{x} \in \mathcal{B}} \mathbb{I}\!\bigl[e \in \mathcal{T}_k(\mathbf{x})\bigr],
+      \qquad
+      P_e = \frac{1}{M}\sum_{\mathbf{x} \in \mathcal{B}} p_e(\mathbf{x}),
+      \qquad
+      \mathcal{L}_{\text{aux}} = \alpha \cdot E \sum_{e=1}^{E} f_e\,P_e,
+    annotations:
+      - symbol: 'f_e \in [0, 1]'
+        meaning: 'Fração efetiva das $k M$ seleções *top-$k$* direcionadas ao especialista $e$ ($\sum_{e=1}^E f_e = 1$; não diferenciável em $\mathbf{W}_r$ devido ao operador discreto $\mathbb{I}[\cdot]$).'
+      - symbol: 'P_e \in [0, 1]'
+        meaning: 'Probabilidade média atribuída pelo roteador ao especialista $e$ no lote ($\sum_{e=1}^E P_e = 1$; totalmente diferenciável em $\mathbf{W}_r$!).'
+      - symbol: '\alpha > 0'
+        meaning: 'Hiperparâmetro de peso da regularização (tipicamente $\alpha = 10^{-2}$ no *Switch Transformer* [@fedus2022switch]).'
+
+  - type: paragraph
+    text: 'Por que multiplicar a fração discreta $f_e$ pela probabilidade suave $P_e$? Porque o gradiente $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial P_e} = \alpha E f_e$ é **proporcional à carga atual $f_e$**: especialistas sobrecarregados ($f_e$ alto) sofrem penalização forte em suas probabilidades médias $P_e$, empurrando o roteador a redistribuir massa para especialistas subutilizados. O teorema a seguir formaliza o comportamento exato dessa perda via desigualdade de Cauchy–Schwarz.'
+
+  - type: callout
+    variant: theorem
+    id: cap11-thm-switch-loss
+    title: 'Otimalidade uniforme da perda auxiliar *Switch* via Cauchy–Schwarz'
+    blocks:
+      - type: paragraph
+        text: 'Considere a perda auxiliar $\mathcal{L}_{\text{aux}} = \alpha E \sum_{e=1}^E f_e P_e$ da Equação [(11.3)](#cap11-eq-switch-loss), com $\alpha > 0$ e $\mathbf{f}, \mathbf{P} \in \Delta^{E-1}$ ($\sum_{e=1}^E f_e = \sum_{e=1}^E P_e = 1$, $f_e, P_e \ge 0$). Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Mínimo exato no regime acoplado ($f_e = P_e$):** quando a fração de atribuições acompanha a massa de probabilidade média ($f_e = P_e$ para todo $e \in \{1, \dots, E\}$), vale $\mathcal{L}_{\text{aux}} = \alpha E \sum_{e=1}^E f_e^2 \ge \alpha$, com **igualdade $\mathcal{L}_{\text{aux}} = \alpha$ se e somente se $f_e = P_e = \frac{1}{E}$ para todo $e$** (distribuição uniforme perfeita).'
+          - text: '**Valor fixo sob carga uniforme:** se $f_e = \frac{1}{E}$ para todo $e$, então $\mathcal{L}_{\text{aux}} = \alpha$ para qualquer $\mathbf{P} \in \Delta^{E-1}$ (e reciprocamente se $P_e = \frac{1}{E}$ para todo $e$).'
+          - text: '**Penalização por colapso em $m$ especialistas:** se o roteamento colapsar uniformemente em um subconjunto de $m \in \{1, \dots, E\}$ especialistas ($f_e = P_e = 1/m$ nos $m$ ativos e $0$ nos demais), então $\mathcal{L}_{\text{aux}} = \alpha \frac{E}{m}$ — atingindo o teto $\alpha E$ ($E\times$ maior que o mínimo balanceado) no colapso total $m = 1$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte (1) — Desigualdade de Cauchy–Schwarz:** considere os dois vetores em $\mathbb{R}^E$ dados por $\mathbf{f} = (f_1, \dots, f_E)^\top$ e $\mathbf{1} = (1, \dots, 1)^\top$. Pela desigualdade de Cauchy–Schwarz $|\mathbf{f}^\top \mathbf{1}|^2 \le \|\mathbf{f}\|_2^2\,\|\mathbf{1}\|_2^2$:'
+        - type: formula
+          latex: |
+            1 = \left(\sum_{e=1}^{E} f_e \cdot 1\right)^2
+            \le \left(\sum_{e=1}^{E} f_e^2\right)\left(\sum_{e=1}^{E} 1^2\right)
+            = E \sum_{e=1}^{E} f_e^2.
+        - type: paragraph
+          text: 'Multiplicando ambos os lados por $\alpha > 0$ e substituindo $P_e = f_e$, obtemos imediatamente:'
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{aux}} = \alpha\,E \sum_{e=1}^{E} f_e P_e = \alpha\,E \sum_{e=1}^{E} f_e^2 \ge \alpha.
+        - type: paragraph
+          text: 'Na desigualdade de Cauchy–Schwarz, a igualdade ocorre **se e somente se** os dois vetores são linearmente dependentes, isto é, existe uma constante $c \in \mathbb{R}$ tal que $f_e = c \cdot 1 = c$ para todo $e \in \{1, \dots, E\}$. Impondo a restrição do simplex $\sum_{e=1}^E f_e = E c = 1$, concluímos $c = \frac{1}{E}$, logo $f_e = P_e = \frac{1}{E}$ para todo $e$.'
+        - type: paragraph
+          text: '**Parte (2):** substituindo $f_e = \frac{1}{E}$ diretamente na Equação [(11.3)](#cap11-eq-switch-loss), temos $\mathcal{L}_{\text{aux}} = \alpha E \sum_{e=1}^E \frac{1}{E} P_e = \alpha \sum_{e=1}^E P_e = \alpha \cdot 1 = \alpha$.'
+        - type: paragraph
+          text: '**Parte (3):** sob colapso uniforme em $m$ especialistas ($f_e = P_e = 1/m$ em $m$ termos e $0$ nos $E - m$ restantes):'
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{aux}}
+            = \alpha\,E \sum_{e=1}^{m} \left(\frac{1}{m}\right)\left(\frac{1}{m}\right)
+            = \alpha\,E \cdot m \cdot \frac{1}{m^2}
+            = \alpha\,\frac{E}{m}.
+        - type: paragraph
+          text: 'Quando $m = 1$ (colapso total em um único especialista), $\mathcal{L}_{\text{aux}} = \alpha E$, concluindo a demonstração.'
+
+  - type: callout
+    variant: pitfall
+    id: cap11-pit-switch-assimetria
+    title: 'Por que a hipótese acoplada $f_e = P_e$ é indispensável no Teorema 11.1?'
+    blocks:
+      - type: paragraph
+        text: 'Muitos resumos informais afirmam que $\mathcal{L}_{\text{aux}} \ge \alpha$ valeria para *quaisquer* $\mathbf{f}, \mathbf{P} \in \Delta^{E-1}$. Isso é **falso** sem acoplamento! Mesmo em um roteador *top-$1$* perfeitamente válido com $E = 2$ e $3$ tokens — dois tokens com $\mathbf{p} = (0{,}51;\; 0{,}49)$ (escolhendo $E_1$) e um token com $\mathbf{p} = (0{,}01;\; 0{,}99)$ (escolhendo $E_2$) — temos $\mathbf{f} = (\frac{2}{3},\; \frac{1}{3})$ e $\mathbf{P} = (\frac{1{,}03}{3},\; \frac{1{,}97}{3})$, dando $E \sum_e f_e P_e = \frac{8{,}06}{9} \approx 0{,}8956 < 1$!'
+      - type: paragraph
+        text: 'Por que a perda ainda assim balanceia o treinamento? Porque na retropropagação $\mathbf{f}$ é tratado como constante e o passo de gradiente em $\mathbf{P}$ minimiza $\sum_e f_e P_e$, reduzindo $P_1$ (onde $f_1 = 2/3$ é alto) e elevando $P_2$ (onde $f_2 = 1/3$ é baixo) até inverter as decisões de fronteira em $E_1$ e estabilizar o sistema em torno do ponto fixo $f_e = P_e = 1/E$.'
+
+  - type: worked_example
+    id: cap11-ex-trabalhado-switch-loss
+    title: 'Exemplo 11.1: Diagnóstico da perda auxiliar *Switch* em três regimes ($E = 4$, $\alpha = 0{,}01$)'
+    setup: 'Considere uma camada MoE com $E = 4$ especialistas, roteamento *top-$1$* ($k = 1$), $\alpha = 0{,}01$ e um lote de $M = 8$ tokens.'
+    steps:
+      - label: "Passo 1: Regime balanceado (2 tokens por especialista)"
+        text: 'Cada especialista recebe exatamente $2$ tokens ($f_e = 2/8 = 0{,}25$) e probabilidade média $P_e = 0{,}25$. Pela Equação [(11.3)](#cap11-eq-switch-loss):'
+        formula: |
+          \mathcal{L}_{\text{aux}}^{\text{unif}}
+          = 0{,}01 \times 4 \times \bigl(4 \times 0{,}25 \times 0{,}25\bigr)
+          = 0{,}04 \times 0{,}25
+          = 0{,}0100 = \alpha.
+      - label: "Passo 2: Desbalanceamento severo (6 tokens em E1, 2 em E2, 0 em E3 e E4)"
+        text: 'Temos $\mathbf{f} = (0{,}75,\; 0{,}25,\; 0,\; 0)$ e probabilidades médias $\mathbf{P} = (0{,}70,\; 0{,}20,\; 0{,}05,\; 0{,}05)$:'
+        formula: |
+          \mathcal{L}_{\text{aux}}^{\text{desbal}}
+          = 0{,}01 \times 4 \times \bigl(0{,}75 \cdot 0{,}70 + 0{,}25 \cdot 0{,}20 + 0 + 0\bigr)
+          = 0{,}04 \times (0{,}525 + 0{,}050)
+          = 0{,}0230 = 2{,}3\,\alpha.
+      - label: "Passo 3: Colapso total em E1 (complete!)"
+        faded: true
+        prompt: 'Agora todos os $8$ tokens são enviados a $E_1$ ($\mathbf{f} = (1,\; 0,\; 0,\; 0)$) com probabilidades médias $\mathbf{P} = (0{,}97,\; 0{,}01,\; 0{,}01,\; 0{,}01)$. Calcule $\mathcal{L}_{\text{aux}}^{\text{colapso}}$ e compare com o teto teórico $\alpha E$ do [Teorema 11.1](#cap11-thm-switch-loss).'
+        text: 'Substituindo $\mathbf{f}$ e $\mathbf{P}$ na Equação [(11.3)](#cap11-eq-switch-loss):'
+        formula: |
+          \mathcal{L}_{\text{aux}}^{\text{colapso}}
+          = 0{,}01 \times 4 \times (1 \cdot 0{,}97)
+          = 0{,}0388 \approx 3{,}88\,\alpha \longrightarrow 0{,}0400 = 4\,\alpha = \alpha E.
+    takeaway: 'A razão $\mathcal{L}_{\text{aux}} / \alpha$ funciona como um termômetro imediato de saúde do roteamento durante o pré-treino: próxima de $1{,}0$ indica carga equilibrada; valores próximos de $E$ denunciam colapso.'
+    verified_by: "verification/cap11_verify.py::test_worked_example_switch_loss"
+
+  - type: heading
+    id: cap11-capacidade-e-deepseekmoe
+    level: 2
+    text: '*Expert capacity*, segmentação fina e especialistas compartilhados (DeepSeekMoE)'
+
+  - type: paragraph
+    text: 'Mesmo com $\mathcal{L}_{\text{aux}}$ ativa, o balanceamento de carga dentro de um minilote nunca é matematicamente idêntico para todos os especialistas. Em aceleradores com *shapes* estáticos, cada especialista aloca um *buffer* de tamanho fixo determinado pelo **fator de capacidade (*capacity factor*, $C_f \ge 1$)** [@fedus2022switch]:'
+
+  - type: formula
+    id: cap11-eq-expert-capacity
+    label: "(11.4)"
+    latex: |
+      \operatorname{Cap} = \left\lceil C_f \cdot \frac{k M}{E} \right\rceil,
+    annotations:
+      - symbol: 'k M / E'
+        meaning: 'Carga média esperada por especialista sob balanceamento perfeito ($M = B T$ tokens no lote).'
+      - symbol: 'C_f \in [1{,}0;\; 1{,}5]'
+        meaning: 'Margem de folga: se mais de $\operatorname{Cap}$ tokens forem roteados ao mesmo especialista, os excedentes sofrem ***token dropping*** (pulam o FFN e passam intactos pela conexão residual $\mathbf{x} + \mathbf{0}$).'
+
+  - type: paragraph
+    text: 'Escolher $C_f$ impõe um *trade-off* clássico de sistemas: $C_f$ grande ($1{,}5$–$2{,}0$) evita *token dropping* mas desperdiça memória e FLOPs computando zeros de *padding*; $C_f$ pequeno ($1{,}0$–$1{,}25$) maximiza a eficiência de GPU mas pode descartar tokens valiosos quando há picos locais de demanda.'
+
+  - type: heading
+    id: cap11-segmentacao-e-shared
+    level: 3
+    text: 'Segmentação fina e especialistas compartilhados (DeepSeekMoE)'
+
+  - type: paragraph
+    text: 'Arquiteturas MoE de primeira geração (como $E = 8, k = 2$ com especialistas grandes) sofrem de duas ineficiências estruturais identificadas por Dai et al. [@dai2024deepseekmoe] no **DeepSeekMoE** e levadas à produção no **DeepSeek-V2** [@deepseek2024v2]:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Segmentação fina de especialistas (*fine-grained expert segmentation*):'
+        text: 'Em vez de manter $E$ especialistas largos de dimensão $d_{\text{ff}}$, subdivide-se cada um em $m$ especialistas estreitos de largura $d_{\text{ff}} / m$, elevando o total para $mE$ e o número de ativos para $mk$. O número total de parâmetros $N_{\text{total}}$ e o custo ativo $N_{\text{ativo}}$ permanecem **exatamente iguais**, mas a flexibilidade combinatória de subconjuntos ativos explode de $\binom{E}{k}$ para $\binom{mE}{mk}$. Por exemplo, passar de $(E = 8, k = 2)$ para $m = 4$ ($E = 32, k = 8$) multiplica o número de combinações distintas de $\binom{8}{2} = 28$ para $\binom{32}{8} = 10\,518\,300$ — um salto de $375\,653\times$ sem acrescentar um único FLOP!'
+      - title: 'Isolamento de especialistas compartilhados (*shared experts*):'
+        text: 'Sem um canal comum, todos os $E_r$ especialistas roteados precisam duplicar conhecimento linguístico ubíquo (sintaxe básica, conectivos, pontuação) em seus próprios pesos, desperdiçando capacidade paramétrica. O DeepSeekMoE separa $E_s$ **especialistas compartilhados** sempre ativos para todo token e roteia apenas os $k_r$ especialistas mais pertinentes dentre $E_r$ especialistas especializados:'
+
+  - type: formula
+    id: cap11-eq-deepseekmoe
+    label: "(11.5)"
+    latex: |
+      \mathbf{y}(\mathbf{x})
+      = \sum_{s=1}^{E_s} E_s^{\text{comp}}(\mathbf{x})
+      + \sum_{e \in \mathcal{T}_{k_r}(\mathbf{x})} g_e(\mathbf{x})\,E_e^{\text{rot}}(\mathbf{x}),
+    annotations:
+      - symbol: 'E_s^{\text{comp}}'
+        meaning: 'Especialistas compartilhados sempre executados (capturam conhecimento transversal sem redundância entre especialistas roteados).'
+      - symbol: 'E_e^{\text{rot}},\; k_r \ll E_r'
+        meaning: 'Especialistas finos condicionalmente ativados pelo roteador *top-$k_r$*, livres para se especializar em nichos semânticos e sintáticos estreitos.'
+
+  - type: worked_example
+    id: cap11-ex-trabalhado-moe-contagem
+    title: 'Exemplo 11.2: Contagem $N_{\text{total}}$ vs. $N_{\text{ativo}}$ em um bloco MoE estilo DeepSeekMoE'
+    setup: 'Substitua o *SwiGLU* denso do `modelo-7B` do [Capítulo 10](cap10) ($L = 32$, $d = 4\,096$, GQA com $H = 32, H_{\text{kv}} = 8, d_k = 128$, $V = 128\,256$, sem *weight tying*) por uma camada MoE fina com $E_s = 2$ especialistas compartilhados, $E_r = 64$ especialistas roteados, $k_r = 6$ ativos por token e largura individual $d_{\text{ff}}^{\text{exp}} = 1\,536$ (múltiplo de $256$).'
+    steps:
+      - label: "Passo 1: Parâmetros de um especialista fino, do roteador e do bloco completo"
+        text: 'Cada especialista fino *SwiGLU* possui $3 d\,d_{\text{ff}}^{\text{exp}}$ pesos, e o roteador $\mathbf{W}_r \in \mathbb{R}^{d \times E_r}$ possui $d E_r$ pesos. Lembrando do [Capítulo 10](cap10) que $N_{\text{attn}} + N_{\text{RMSNorm}} = 41\,943\,040 + 8\,192 = 41\,951\,232$:'
+        formula: |
+          \begin{aligned}
+          N_{\text{exp}} &= 3 \times 4\,096 \times 1\,536 = 18\,874\,368, \qquad
+          N_{\text{rot}} = 4\,096 \times 64 = 262\,144, \\
+          N_{\text{bloco, total}} &= 41\,951\,232 + (2 + 64) \times 18\,874\,368 + 262\,144 = 1\,287\,921\,664 \approx 1{,}288\text{ B}, \\
+          N_{\text{bloco, ativo}} &= 41\,951\,232 + (2 + 6) \times 18\,874\,368 + 262\,144 = 193\,208\,320 \approx 193{,}2\text{ M}.
+          \end{aligned}
+      - label: "Passo 2: Razão de esparsidade e combinações distintas de especialistas"
+        text: 'Apenas $8$ dos $66$ especialistas (mais atenção e roteador) executam por token:'
+        formula: |
+          \frac{N_{\text{bloco, ativo}}}{N_{\text{bloco, total}}} = \frac{193\,208\,320}{1\,287\,921\,664} = 15{,}00\%,
+          \qquad
+          \binom{64}{6} = 74\,974\,368\text{ combinações distintas}.
+      - label: "Passo 3: Modelo inteiro de 32 camadas e FLOPs lineares de treino (complete!)"
+        faded: true
+        prompt: 'Somando $L = 32$ blocos MoE, a `RMSNorm` final ($4\,096$), $\mathbf{E}$ ($525\,336\,576$) e $\mathbf{W}_U$ ($525\,336\,576$), calcule $N_{\text{total}}$, $N_{\text{ativo}}$, $N_{\text{matmul, ativo}}$ e os FLOPs lineares de treinamento por token ($6 N_{\text{matmul, ativo}}$), comparando com os $45{,}03\text{ GFLOPs/token}$ do `modelo-7B` denso.'
+        text: 'Escalando para $32$ blocos e incluindo as camadas de entrada/saída:'
+        formula: |
+          \begin{aligned}
+          N_{\text{total}} &= 32 \times 1\,287\,921\,664 + 4\,096 + 2 \times 525\,336\,576 = 42\,264\,170\,496 \approx 42{,}26\text{ bilhões}, \\
+          N_{\text{ativo}} &= 32 \times 193\,208\,320 + 4\,096 + 2 \times 525\,336\,576 = 7\,233\,343\,488 \approx 7{,}23\text{ bilhões}, \\
+          N_{\text{matmul, ativo}} &= 32 \times (193\,208\,320 - 8\,192) + 525\,336\,576 = 6\,707\,740\,672 \approx 6{,}71\text{ bilhões}, \\
+          6 N_{\text{matmul, ativo}} &\approx 40{,}25\text{ GFLOPs/token}\quad (-10{,}6\%\text{ de FLOPs com } 5{,}26\times\text{ mais parâmetros que o denso!}).
+          \end{aligned}
+    takeaway: 'O modelo MoE armazena $42{,}26\text{ bilhões}$ de parâmetros ($5{,}26\times$ a capacidade do `modelo-7B` denso de $8{,}03\text{ B}$), mas gasta **menos FLOPs por token** ($40{,}25$ vs. $45{,}03\text{ GFLOPs}$) no pré-treino!'
+    verified_by: "verification/cap11_verify.py::test_worked_example_moe_contagem"
+
+  - type: checkpoint
+    id: cap11-chk-moe-memoria-vs-flops
+    title: 'O custo oculto do MoE: FLOPs de $7\text{ B}$, mas VRAM de $42\text{ B}$'
+    prompt: 'Um engenheiro propõe implantar o modelo MoE do [Exemplo 11.2](#cap11-ex-trabalhado-moe-contagem) ($N_{\text{total}} = 42{,}26\text{ B}$, $N_{\text{ativo}} = 7{,}23\text{ B}$) em uma única GPU de $24\text{ GB}$ em precisão de $16\text{ bits}$ ($2\text{ bytes/parâmetro}$), argumentando que “como apenas $7{,}23\text{ B}$ parâmetros estão ativos, bastam $\approx 14{,}5\text{ GB}$ de memória”. Onde está o erro fatal desse raciocínio?'
+    answer:
+      - type: paragraph
+        text: 'Em uma sequência ou lote de tokens, **diferentes tokens ativam diferentes subconjuntos de especialistas** — e o roteador decide em tempo de execução quais $6$ dos $64$ especialistas serão usados a cada passo. Portanto, **todos** os $N_{\text{total}} = 42{,}26\text{ B}$ parâmetros precisam residir na memória HBM da GPU simultaneamente, exigindo $\approx 84{,}5\text{ GB}$ apenas para os pesos em $16\text{ bits}$ (quase $3{,}5\times$ mais do que os $24\text{ GB}$ disponíveis!).'
+      - type: paragraph
+        text: 'A esparsidade MoE reduz **FLOPs** ($6 N_{\text{ativo}} D$) e **latência de *decode*** para um único token (pois lê da HBM apenas os pesos dos especialistas ativos para aquele token), mas **não** reduz a pegada total de memória dos pesos nem elimina o custo de comunicação *all-to-all* quando os especialistas são distribuídos entre múltiplas GPUs. *Critério de autoavaliação:* sua resposta está correta se distinguiu memória residente ($N_{\text{total}}$) de computação por token ($N_{\text{ativo}}$).'
+
+  - type: heading
+    id: cap11-implementacao-moe
+    level: 2
+    text: 'Implementação executável de camada MoE esparsa em PyTorch'
+
+  - type: paragraph
+    text: 'O bloco de código executável a seguir implementa uma camada `SparseMoELayer` completa em PyTorch puro combinando especialistas *SwiGLU*, roteamento linear *top-$k$*, especialista compartilhado sempre ativo (Equação [(11.5)](#cap11-eq-deepseekmoe)) e perda auxiliar *Switch* (Equação [(11.3)](#cap11-eq-switch-loss)), verificando automaticamente o [Teorema 11.1](#cap11-thm-switch-loss) (mínimo exato $\alpha$ na distribuição uniforme e teto $\alpha E$ no colapso) e o desacoplamento $N_{\text{ativo}}$ vs. $N_{\text{total}}$.'
+
+  - type: codewalk
+    id: cap11-code-moe-layer
+    title: 'Camada MoE esparsa *top-$k$* + especialista compartilhado + perda auxiliar *Switch*'
+    language: python
+    executable: true
+    code: |
+      from typing import Tuple
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      class SwiGLUExpert(nn.Module):
+          def __init__(self, d: int, d_ff: int) -> None:
+              super().__init__()
+              self.w_gate = nn.Linear(d, d_ff, bias=False)
+              self.w_up = nn.Linear(d, d_ff, bias=False)
+              self.w_down = nn.Linear(d_ff, d, bias=False)
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+      class SparseMoELayer(nn.Module):
+          def __init__(
+              self, d: int, d_ff_exp: int, num_experts: int, top_k: int,
+              num_shared: int = 1, aux_alpha: float = 0.01
+          ) -> None:
+              super().__init__()
+              assert 1 <= top_k <= num_experts
+              self.num_experts = num_experts
+              self.top_k = top_k
+              self.aux_alpha = aux_alpha
+              self.router = nn.Linear(d, num_experts, bias=False)
+              self.experts = nn.ModuleList([SwiGLUExpert(d, d_ff_exp) for _ in range(num_experts)])
+              self.shared = nn.ModuleList([SwiGLUExpert(d, d_ff_exp) for _ in range(num_shared)])
+
+          def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+              B, T, d = x.shape
+              flat_x = x.reshape(-1, d)  # (M, d) com M = B * T
+              M = flat_x.shape[0]
+              logits = self.router(flat_x)  # (M, E)
+              probs = F.softmax(logits, dim=-1)  # (M, E)
+              top_probs, top_idx = torch.topk(probs, k=self.top_k, dim=-1)  # (M, k)
+              gates = top_probs / top_probs.sum(dim=-1, keepdim=True)  # renormalização Eq. (11.2)
+
+              # Perda auxiliar Switch Eq. (11.3): L_aux = alpha * E * sum(f_e * P_e)
+              one_hot = F.one_hot(top_idx, num_classes=self.num_experts).to(probs.dtype)  # (M, k, E)
+              f_e = one_hot.sum(dim=(0, 1)) / (M * self.top_k)  # (E,), soma 1
+              p_e = probs.mean(dim=0)  # (E,), soma 1
+              aux_loss = self.aux_alpha * self.num_experts * torch.sum(f_e * p_e)
+
+              # Combinação esparsa dos especialistas roteados + especialistas compartilhados
+              out = torch.zeros_like(flat_x)
+              for e_idx, expert in enumerate(self.experts):
+                  mask_m, slot_k = torch.where(top_idx == e_idx)
+                  if mask_m.numel() > 0:
+                      w = gates[mask_m, slot_k].unsqueeze(-1)
+                      out.index_add_(0, mask_m, w * expert(flat_x[mask_m]))
+              for s_expert in self.shared:
+                  out = out + s_expert(flat_x)
+              return out.view(B, T, d), aux_loss
+
+      torch.manual_seed(7)
+      d, d_ff_exp, E, k, Es, alpha = 16, 24, 6, 2, 1, 0.01
+      moe = SparseMoELayer(d, d_ff_exp, num_experts=E, top_k=k, num_shared=Es, aux_alpha=alpha)
+
+      # 1) Verificação do Teorema 11.1 na distribuição uniforme perfeita (W_r = 0 -> p_e = 1/E)
+      with torch.no_grad():
+          moe.router.weight.zero_()
+      x_u = torch.randn(2, 6, d)
+      y_u, loss_u = moe(x_u)
+      assert y_u.shape == (2, 6, d)
+      assert abs(loss_u.item() - alpha) < 1e-7  # P_e = 1/E garante L_aux == alpha em float32!
+
+      # 2) Verificação do colapso em 1 especialista (top_k=1 com logit dominante)
+      moe_c = SparseMoELayer(d, d_ff_exp, num_experts=E, top_k=1, num_shared=Es, aux_alpha=alpha)
+      with torch.no_grad():
+          moe_c.router.weight.zero_()
+          moe_c.router.weight[0, 0] = 50.0
+      x_c = torch.ones(2, 6, d)
+      _, loss_c = moe_c(x_c)
+      assert abs(loss_c.item() - alpha * E) < 1e-6
+
+      # 3) Contagem N_total vs. N_ativo por token
+      n_exp = 3 * d * d_ff_exp
+      n_total = sum(p.numel() for p in moe.parameters())
+      n_active = (Es + k) * n_exp + d * E
+      assert n_total == (Es + E) * n_exp + d * E
+      print(f"OK | L_unif={loss_u.item():.4f} (==alpha), L_colapso={loss_c.item():.4f} (~{alpha*E:.4f}), ativo={n_active}/{n_total}")
+    annotations:
+      - lines: "34-37"
+        note: 'Roteador linear + *softmax* + seleção *top-$k$* com renormalização exata sobre o suporte ativo.'
+        shape: "(M, d) -> (M, E) -> (M, k)"
+        eq_ref: "#cap11-eq-moe-forward"
+      - lines: "39-43"
+        note: 'Cálculo exato da perda auxiliar *Switch* ($\mathcal{L}_{\text{aux}} = \alpha E \sum f_e P_e$) mantendo gradiente em `p_e`.'
+        eq_ref: "#cap11-eq-switch-loss"
+      - lines: "46-54"
+        note: 'Execução condicional apenas nos tokens atribuídos a cada especialista, somada aos especialistas compartilhados sempre ativos.'
+        shape: "(M, d) -> (B, T, d)"
+        eq_ref: "#cap11-eq-deepseekmoe"
+      - lines: "61-75"
+        note: 'Verifica computacionalmente as Partes (2) e (3) do Teorema 11.1: $\mathcal{L}_{\text{aux}} = \alpha$ sob uniformidade e $\approx \alpha E$ sob colapso.'
+
+  - type: heading
+    id: cap11-exercicios
+    level: 2
+    text: "Exercícios"
+
+  - type: exercise
+    id: cap11-ex-01
+    number: 1
+    level: warmup
+    title: 'Construção explícita das quatro matrizes de visibilidade ($T = 4$)'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma sequência curta de $T = 4$ tokens indexados por $i, j \in \{1, 2, 3, 4\}$. Escreva explicitamente as matrizes binárias de visibilidade $\mathbf{V} \in \{0, 1\}^{4 \times 4}$ (onde $V_{ij} = 1 \iff M_{ij} = 0$, e $V_{ij} = 0 \iff M_{ij} = -\infty$) e conte o número total de pares visíveis $\sum_{i,j} V_{ij}$ para:'
+      - type: list
+        style: bullet
+        items:
+          - text: '(a) *Encoder-Only* (bidirecional pleno);'
+          - text: '(b) *Decoder-Only* (causal triangular inferior);'
+          - text: '(c) *Prefix-LM* com prefixo bidirecional de comprimento $T_p = 2$ e geração causal nos tokens $3$ e $4$;'
+          - text: '(d) *Encoder-Decoder* com $2$ tokens de entrada no codificador e $2$ tokens de saída no decodificador (contando separadamente autoatenção do codificador, atenção cruzada e autoatenção causal do decodificador).'
+    hint:
+      - type: paragraph
+        text: 'Para *Decoder-Only*, uma matriz triangular inferior $T \times T$ tem exatamente $\frac{T(T+1)}{2}$ entradas iguais a $1$. No *Prefix-LM*, o bloco superior-esquerdo $T_p \times T_p$ é totalmente preenchido com $1$.'
+    solution:
+      strategy: 'Preenchemos cada matriz $4 \times 4$ (e os três blocos no *Encoder-Decoder*) diretamente a partir das regras de visibilidade da Seção 1 e somamos as entradas iguais a $1$.'
+      steps:
+        - type: paragraph
+          text: '**(a) *Encoder-Only*, (b) *Decoder-Only* e (c) *Prefix-LM* ($T_p = 2$):**'
+        - type: formula
+          latex: |
+            \mathbf{V}_{\text{Enc}} =
+            \begin{pmatrix}
+              1 & 1 & 1 & 1 \\
+              1 & 1 & 1 & 1 \\
+              1 & 1 & 1 & 1 \\
+              1 & 1 & 1 & 1
+            \end{pmatrix}\;(16),
+            \quad
+            \mathbf{V}_{\text{Dec}} =
+            \begin{pmatrix}
+              1 & 0 & 0 & 0 \\
+              1 & 1 & 0 & 0 \\
+              1 & 1 & 1 & 0 \\
+              1 & 1 & 1 & 1
+            \end{pmatrix}\;(10),
+            \quad
+            \mathbf{V}_{\text{Prefix}} =
+            \begin{pmatrix}
+              1 & 1 & 0 & 0 \\
+              1 & 1 & 0 & 0 \\
+              1 & 1 & 1 & 0 \\
+              1 & 1 & 1 & 1
+            \end{pmatrix}\;(11).
+        - type: paragraph
+          text: '**(d) *Encoder-Decoder* ($T_{\text{enc}} = 2$, $T_{\text{dec}} = 2$):** codificador bidirecional $2 \times 2$ ($4$ pares), atenção cruzada $2 \times 2$ ($4$ pares, todo token do decodificador vê todo token do codificador) e decodificador causal $2 \times 2$ ($3$ pares) — totalizando $4 + 4 + 3 = 11$ pares visíveis (idêntico à topologia de visibilidade do *Prefix-LM* em $T_p = 2$, porém executado com matrizes de pesos separadas!).'
+      sanity_check: 'Observe que $\mathbf{V}_{\text{Prefix}}$ difere de $\mathbf{V}_{\text{Dec}}$ apenas na entrada $(1, 2)$, que passa de $0$ para $1$ — logo $10 + 1 = 11$ pares, e em geral $10 \le 11 \le 16$.'
+      insight: 'O *Prefix-LM* possui exatamente o mesmo padrão global de visibilidade que um *Encoder-Decoder* ($T_p^2 + T_p T_{\text{dec}} + \frac{T_{\text{dec}}(T_{\text{dec}}+1)}{2}$ pares), mas compartilha uma única pilha de pesos entre prefixo e geração.'
+      verified_by: "verification/cap11_verify.py::test_ex_11_1"
+
+  - type: exercise
+    id: cap11-ex-02
+    number: 2
+    level: fading
+    title: 'Cálculo de *expert capacity*, *token dropping* e perda auxiliar *Switch*'
+    prompt:
+      - type: paragraph
+        text: 'Em uma camada MoE *top-$1$* ($k = 1$) com $E = 4$ especialistas, $\alpha = 0{,}01$ e fator de capacidade $C_f = 1{,}25$, um minilote de $M = 12$ tokens é roteado da seguinte forma: $6$ tokens escolhem $E_1$, $3$ escolhem $E_2$, $2$ escolhem $E_3$ e $1$ escolhe $E_4$. As probabilidades médias do roteador no lote são $\mathbf{P} = (0{,}48,\; 0{,}24,\; 0{,}18,\; 0{,}10)$.'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo dado:** pela Equação [(11.4)](#cap11-eq-expert-capacity), a capacidade de cada especialista é $\operatorname{Cap} = \lceil 1{,}25 \times (1 \times 12 / 4) \rceil = \lceil 3{,}75 \rceil = 4$ tokens.'
+          - text: '**Complete:** (i) quantos tokens sofrem *token dropping* neste lote e qual a taxa percentual de descarte? (ii) Calcule o vetor de frações $\mathbf{f}$, a perda auxiliar $\mathcal{L}_{\text{aux}}$ e a razão $\mathcal{L}_{\text{aux}} / \alpha$. (iii) Qual seria o menor fator $C_f$ inteiro ou múltiplo de $0{,}25$ capaz de eliminar completamente o *token dropping* neste lote?'
+    hint:
+      - type: paragraph
+        text: 'Em (i), um especialista com $c_e > \operatorname{Cap}$ descarta $c_e - \operatorname{Cap}$ tokens. Em (ii), lembre-se de que $f_e = c_e / (k M) = c_e / 12$.'
+    solution:
+      strategy: 'Comparamos a demanda $c_e$ de cada especialista com $\operatorname{Cap} = 4$ para contar descartes e aplicamos diretamente a Equação [(11.3)](#cap11-eq-switch-loss).'
+      steps:
+        - type: paragraph
+          text: '**(i) Contagem de *token dropping*:** apenas $E_1$ ultrapassa $\operatorname{Cap} = 4$ ($c_1 = 6 > 4$), descartando $6 - 4 = 2$ tokens ($E_2, E_3, E_4$ têm $3, 2, 1 \le 4$, logo $0$ descartes). A taxa de descarte do lote é $\frac{2}{12} = \frac{1}{6} \approx 16{,}67\%$.'
+        - type: paragraph
+          text: '**(ii) Frações $\mathbf{f}$ e perda auxiliar $\mathcal{L}_{\text{aux}}$:** dividindo $(6, 3, 2, 1)$ por $k M = 12$ obtemos $\mathbf{f} = (\frac{1}{2},\; \frac{1}{4},\; \frac{1}{6},\; \frac{1}{12})$. Substituindo na Equação [(11.3)](#cap11-eq-switch-loss):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \sum_{e=1}^{4} f_e P_e
+            &= \frac{1}{2}(0{,}48) + \frac{1}{4}(0{,}24) + \frac{1}{6}(0{,}18) + \frac{1}{12}(0{,}10)
+             = 0{,}2400 + 0{,}0600 + 0{,}0300 + 0{,}008333 \approx 0{,}338333, \\
+            \mathcal{L}_{\text{aux}}
+            &= 0{,}01 \times 4 \times 0{,}338333 \approx 0{,}013533 \quad (\mathcal{L}_{\text{aux}} / \alpha \approx 1{,}353).
+            \end{aligned}
+        - type: paragraph
+          text: '**(iii) Fator mínimo $C_f$ sem descarte:** para acomodar $c_1 = 6$ tokens em um especialista cuja média é $M / E = 3$, precisamos $\operatorname{Cap} \ge 6 \iff C_f \ge \frac{6}{3} = 2{,}0$ (dobrando o *buffer* e deixando $50\%$ dos *slots* ociosos nos demais especialistas!).'
+      sanity_check: 'Verificamos $\sum f_e = \frac{6+3+2+1}{12} = 1$, $\sum P_e = 0{,}48 + 0{,}24 + 0{,}18 + 0{,}10 = 1$, e $\mathcal{L}_{\text{aux}} = 0{,}013533 > \alpha = 0{,}01$, coerente com a sobrecarga em $E_1$.'
+      insight: 'Um desbalanceamento aparentemente moderado ($\mathcal{L}_{\text{aux}} = 1{,}35\alpha$) já causa $16{,}7\%$ de *token dropping* em $C_f = 1{,}25$ — por isso o balanceamento ativo e *kernels* dinâmicos sem descarte (*dropless MoE*) são decisivos na prática.'
+      verified_by: "verification/cap11_verify.py::test_ex_11_2"
+
+  - type: exercise
+    id: cap11-ex-03
+    number: 3
+    level: engineering
+    title: 'Projeto arquitetural: convertendo o `modelo-7B` denso em um MoE estilo DeepSeekMoE iso-FLOP'
+    prompt:
+      - type: paragraph
+        text: 'Você recebeu o requisito de reprojetar o `modelo-7B` denso do [Capítulo 10](cap10) ($L = 32$, $d = 4\,096$, GQA $H = 32, H_{\text{kv}} = 8$, $d_{\text{ff}}^{\text{denso}} = 14\,336$, $V = 128\,256$, sem *weight tying*, $N_{\text{total}}^{\text{denso}} = 8{,}030\text{ B}$) em uma versão MoE estilo DeepSeekMoE que cumpra **três especificações simultâneas**:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Manter a largura $d_{\text{ff}}^{\text{exp}}$ de cada especialista fino como **múltiplo exato de $256$** tal que $E_s = 2$ especialistas compartilhados + $k_r = 6$ especialistas roteados ativos igualem **exatamente** o número de parâmetros ativos do *SwiGLU* denso ($176\,160\,768$, exceto pelo roteador leve).'
+          - text: 'Adotar $E_r = 64$ especialistas roteados por bloco e calcular $N_{\text{total}}^{\text{MoE}}$, $N_{\text{ativo}}^{\text{MoE}}$, o ganho de capacidade paramétrica $N_{\text{total}}^{\text{MoE}} / N_{\text{total}}^{\text{denso}}$ e a sobrecarga relativa do roteador em $N_{\text{ativo}}^{\text{MoE}}$.'
+          - text: 'Estimar o número mínimo de GPUs de $80\text{ GB}$ (HBM) necessárias apenas para armazenar os pesos em `BF16` ($2\text{ bytes/parâmetro}$) durante a inferência desse MoE, contrastando com o `modelo-7B` denso.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), precisamos que $(E_s + k_r)\,d_{\text{ff}}^{\text{exp}} = d_{\text{ff}}^{\text{denso}}$! Teste $14\,336 / 8$ e verifique se é múltiplo de $256$.'
+    solution:
+      strategy: 'Impondo conservação exata da largura ativa total $(E_s + k_r)d_{\text{ff}}^{\text{exp}} = d_{\text{ff}}^{\text{denso}}$, derivamos $d_{\text{ff}}^{\text{exp}}$ e recalculamos o modelo de $32$ camadas e sua pegada de memória.'
+      steps:
+        - type: paragraph
+          text: '**(1) Largura exata do especialista fino:** como $E_s + k_r = 2 + 6 = 8$ especialistas executam por token, impomos $8 \cdot d_{\text{ff}}^{\text{exp}} = 14\,336 \implies d_{\text{ff}}^{\text{exp}} = \mathbf{1\,792} = 7 \times 256$ (múltiplo exato de $256$!). Cada especialista possui $N_{\text{exp}} = 3 \times 4\,096 \times 1\,792 = 22\,020\,096$ parâmetros, e $8 \times 22\,020\,096 = 176\,160\,768$ iguala ao dígito o *SwiGLU* denso.'
+        - type: paragraph
+          text: '**(2) Parâmetros totais, ativos e sobrecarga do roteador:** com $E_r = 64$ ($N_{\text{rot}} = 4\,096 \times 64 = 262\,144$ por bloco) e $E_s + E_r = 66$ especialistas por bloco:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{FFN, MoE, total}} &= 66 \times 22\,020\,096 + 262\,144 = 1\,453\,588\,480, \\
+            N_{\text{FFN, MoE, ativo}} &= 8 \times 22\,020\,096 + 262\,144 = 176\,422\,912, \\
+            N_{\text{total}}^{\text{MoE}} &= 32 \times (41\,951\,232 + 1\,453\,588\,480) + 4\,096 + 2 \times 525\,336\,576 = 48\,907\,948\,032 \approx 48{,}91\text{ B}, \\
+            N_{\text{ativo}}^{\text{MoE}} &= 32 \times (41\,951\,232 + 176\,422\,912) + 4\,096 + 2 \times 525\,336\,576 = 8\,038\,649\,856 \approx 8{,}039\text{ B}.
+            \end{aligned}
+        - type: paragraph
+          text: 'Assim, o projeto multiplica a capacidade paramétrica total por $\frac{48{,}908}{8{,}030} \approx \mathbf{6{,}09\times}$ com um acréscimo de apenas $\frac{32 \times 262\,144}{8\,030\,261\,248} \approx \mathbf{0{,}104\%}$ nos parâmetros ativos (praticamente iso-FLOP!) e $\binom{64}{6} = 74\,974\,368$ combinações de especialistas.'
+        - type: paragraph
+          text: '**(3) Memória de pesos em `BF16` ($2\text{ bytes/parâmetro}$):** o `modelo-7B` denso ocupa $\approx 16{,}06\text{ GB}$ (cabe com folga em **$1$ GPU de $80\text{ GB}$**), enquanto o MoE de $48{,}91\text{ B}$ ocupa $\approx 97{,}82\text{ GB}$ apenas em pesos — exigindo no mínimo **$2$ GPUs de $80\text{ GB}$** (mais margem para *KV cache* e ativações).'
+      sanity_check: 'Observe que $66 / 8 = 8{,}25\times$ é a expansão apenas nos FFNs; como atenção ($1{,}34\text{ B}$) e *embeddings*/*unembedding* ($1{,}05\text{ B}$) não se multiplicam por $66$, a razão global do modelo é $6{,}09\times < 8{,}25\times$, inteiramente consistente.'
+      insight: 'A segmentação fina de DeepSeekMoE permite converter quase cirurgicamente um modelo denso em um modelo esparso iso-FLOP, trocando memória de GPU adicional por um ganho massivo de capacidade paramétrica.'
+      verified_by: "verification/cap11_verify.py::test_ex_11_3"
+
+  - type: exercise
+    id: cap11-ex-04
+    number: 4
+    level: proof
+    title: 'Análise do gradiente da perda auxiliar *Switch* nos *logits* do roteador'
+    prompt:
+      - type: paragraph
+        text: 'Considere a perda auxiliar $\mathcal{L}_{\text{aux}} = \alpha E \sum_{e=1}^E f_e P_e$ da Equação [(11.3)](#cap11-eq-switch-loss), onde $P_e = \frac{1}{M}\sum_{m=1}^M p_{m, e}$ e $\mathbf{p}_m = \operatorname{softmax}(\mathbf{r}_m)$ para os *logits* $\mathbf{r}_m = \mathbf{x}_m \mathbf{W}_r \in \mathbb{R}^E$ do token $m$. Tratando $f_1, \dots, f_E$ como constantes (sem gradiente pelo operador discreto $\operatorname{TopK}$):'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Derive a fórmula fechada do gradiente $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}$ em relação ao $j$-ésimo *logit* do roteador para o token $m$, expressando-o em função de $p_{m, j}$, $f_j$ e da carga esperada sob o token $m$, $\bar{f}_m := \sum_{e=1}^E f_e p_{m, e}$.'
+          - text: 'Use o sinal dessa expressão para provar que um passo de descida de gradiente ($r_{m, j} \leftarrow r_{m, j} - \eta \frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}$) **diminui** estritamente o *logit* de todo especialista sobrecarregado em relação à média do token ($f_j > \bar{f}_m$, com $p_{m, j} > 0$) e **aumenta** o *logit* de todo especialista subutilizado ($f_j < \bar{f}_m$), preservando $\sum_{j=1}^E \frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}} = 0$.'
+          - text: 'Verifique que, quando a carga está perfeitamente balanceada ($f_e = 1/E$ para todo $e$), o gradiente $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}$ anula-se identicamente para todo token $m$ e todo especialista $j$, sem interferir na perda principal $\mathcal{L}_{\text{CLM}}$.'
+    hint:
+      - type: paragraph
+        text: 'Aplique a Jacobiana da *softmax* $\frac{\partial p_{m, e}}{\partial r_{m, j}} = p_{m, e}(\delta_{ej} - p_{m, j})$ dentro da regra da cadeia $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}} = \sum_{e=1}^E \frac{\partial \mathcal{L}_{\text{aux}}}{\partial P_e}\frac{\partial P_e}{\partial p_{m, e}}\frac{\partial p_{m, e}}{\partial r_{m, j}}$.'
+    solution:
+      strategy: 'Aplicamos diretamente a Jacobiana da *softmax* sobre $\mathcal{L}_{\text{aux}}$ e analisamos o sinal e a soma nula do gradiente resultante.'
+      steps:
+        - type: paragraph
+          text: '**Parte (1) — Derivada em relação aos *logits* $r_{m, j}$:** temos $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial P_e} = \alpha E f_e$ e $\frac{\partial P_e}{\partial p_{m, e}} = \frac{1}{M}$. Pela Jacobiana da *softmax*, $\frac{\partial p_{m, e}}{\partial r_{m, j}} = p_{m, e}(\delta_{ej} - p_{m, j})$. Aplicando a regra da cadeia:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}
+            &= \sum_{e=1}^{E} (\alpha E f_e)\,\frac{1}{M}\,p_{m, e}(\delta_{ej} - p_{m, j}) \\
+            &= \frac{\alpha E}{M}\left(f_j p_{m, j} - p_{m, j}\sum_{e=1}^{E} f_e p_{m, e}\right)
+             = \frac{\alpha E}{M}\,p_{m, j}\,(f_j - \bar{f}_m),
+            \end{aligned}
+        - type: paragraph
+          text: 'onde $\bar{f}_m = \sum_{e=1}^E f_e p_{m, e}$.'
+        - type: paragraph
+          text: '**Parte (2) — Sinal e soma zero:** como $\alpha, E, M > 0$ e $p_{m, j} > 0$, o sinal de $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}$ coincide exatamente com o sinal de $(f_j - \bar{f}_m)$. Logo, sob descida de gradiente ($\Delta r_{m, j} = -\eta \frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}$): se $f_j > \bar{f}_m$ (especialista sobrecarregado), $\Delta r_{m, j} < 0$ (seu *logit* cai); se $f_j < \bar{f}_m$ (subutilizado), $\Delta r_{m, j} > 0$ (seu *logit* sobe). Somando sobre $j = 1, \dots, E$:'
+        - type: formula
+          latex: |
+            \sum_{j=1}^{E} \frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}}
+            = \frac{\alpha E}{M}\left(\sum_{j=1}^{E} f_j p_{m, j} - \bar{f}_m \sum_{j=1}^{E} p_{m, j}\right)
+            = \frac{\alpha E}{M}(\bar{f}_m - \bar{f}_m \cdot 1) = 0.
+        - type: paragraph
+          text: '**Parte (3) — Anulamento sob balanceamento perfeito:** se $f_e = 1/E$ para todo $e$, então $\bar{f}_m = \sum_{e=1}^E \frac{1}{E} p_{m, e} = \frac{1}{E} = f_j$, logo $f_j - \bar{f}_m = 0$ e $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial r_{m, j}} = 0$ identicamente para todo $(m, j)$!'
+      sanity_check: 'A identidade de soma nula é consequência direta da invariância da *softmax* a deslocamentos constantes $\mathbf{r}_m \mapsto \mathbf{r}_m + c\mathbf{1}$, e o anulamento em $f_e = 1/E$ confirma que $\mathcal{L}_{\text{aux}}$ desliga-se automaticamente assim que a carga equilibra.'
+      insight: 'O termo $p_{m, j}(f_j - \bar{f}_m)$ tem exatamente a estrutura de um gradiente de política (*REINFORCE*) centrado na média $\bar{f}_m$, redistribuindo massa de probabilidade sem jamais corromper o aprendizado quando o balanceamento já foi atingido.'
+      verified_by: "verification/cap11_verify.py::test_ex_11_4"
+
+  - type: exercise
+    id: cap11-ex-05
+    number: 5
+    level: interleaved
+    title: 'FLOPs por token supervisionado: *Encoder-Only* (MLM) vs. *Decoder-Only* denso ([Capítulo 10](cap10)) vs. MoE'
+    prompt:
+      - type: paragraph
+        text: 'Integre a modelagem de perda do [Capítulo 01](cap01), a contagem exata de FLOPs do [Capítulo 10](cap10) e as arquiteturas deste capítulo em uma sequência de $T = 4\,096$ tokens ($B = 1$, $L = 32$, $d = 4\,096$, $V = 128\,256$):'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Considere três modelos de mesma largura e profundidade: **(I) *Encoder-Only* denso** (mesmos $N_{\text{matmul}} = 7\,504\,658\,432$ do `modelo-7B`, atenção bidirecional cheia $12 L T^2 d$ e MLM supervisionando $15\%$ dos tokens $\approx 614$ tokens); **(II) *Decoder-Only* denso** (`modelo-7B`, atenção causal $6 L T^2 d$ e CLM supervisionando $T - 1 = 4\,095$ tokens); e **(III) *Decoder-Only* MoE** do [Exemplo 11.2](#cap11-ex-trabalhado-moe-contagem) ($N_{\text{matmul, ativo}} = 6\,707\,740\,672$, $N_{\text{total}} = 42{,}26\text{ B}$, atenção causal $6 L T^2 d$ e CLM supervisionando $4\,095$ tokens).'
+          - text: 'Calcule os FLOPs totais de uma passada de treinamento e os **FLOPs por token efetivamente supervisionado** em cada um dos três modelos, quantificando o fator de eficiência de (II) sobre (I) e de (III) sobre (II).'
+    hint:
+      - type: paragraph
+        text: 'Use $\operatorname{FLOPs}_{\text{treino}} = 6 N_{\text{matmul, ativo}} T + c_{\text{attn}} L T^2 d$ com $c_{\text{attn}} = 12$ no *Encoder-Only* bidirecional e $c_{\text{attn}} = 6$ nos *Decoder-Only* causais; depois divida pelo número de tokens que efetivamente contribuem para a perda!'
+    solution:
+      strategy: 'Aplicamos a Equação [(10.8)](cap10#cap10-eq-flops-gerais) para o total de FLOPs de uma sequência $T = 4\,096$ e dividimos pelo número de termos da entropia cruzada em cada objetivo da Equação [(11.1)](#cap11-eq-clm-vs-mlm).'
+      steps:
+        - type: paragraph
+          text: '**(1) Termos comuns para $T = 4\,096$, $L = 32$, $d = 4\,096$:** o termo quadrático causal vale $6 L T^2 d = 6 \times 32 \times 4\,096^2 \times 4\,096 = 1{,}3194 \times 10^{13}\text{ FLOPs}$, e o termo bidirecional cheio vale o dobro: $12 L T^2 d = 2{,}6388 \times 10^{13}\text{ FLOPs}$.'
+        - type: paragraph
+          text: '**(2) FLOPs totais e FLOPs por token supervisionado:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{(I) Encoder-Only (MLM, }614\text{ tok):}&\quad
+            \operatorname{FLOPs}_{\text{I}} = 6(7\,504\,658\,432)(4\,096) + 2{,}6388 \times 10^{13} \approx 2{,}1082 \times 10^{14}, \\
+            &\quad \text{por token sup.: } \frac{2{,}1082 \times 10^{14}}{614} \approx 3{,}4336 \times 10^{11}\text{ FLOPs/tok sup.}, \\[4pt]
+            \text{(II) Decoder-Only denso (CLM, }4\,095\text{ tok):}&\quad
+            \operatorname{FLOPs}_{\text{II}} = 6(7\,504\,658\,432)(4\,096) + 1{,}3194 \times 10^{13} \approx 1{,}9763 \times 10^{14}, \\
+            &\quad \text{por token sup.: } \frac{1{,}9763 \times 10^{14}}{4\,095} \approx 4{,}8261 \times 10^{10}\text{ FLOPs/tok sup.}, \\[4pt]
+            \text{(III) Decoder-Only MoE (CLM, }4\,095\text{ tok):}&\quad
+            \operatorname{FLOPs}_{\text{III}} = 6(6\,707\,740\,672)(4\,096) + 1{,}3194 \times 10^{13} \approx 1{,}7804 \times 10^{14}, \\
+            &\quad \text{por token sup.: } \frac{1{,}7804 \times 10^{14}}{4\,095} \approx 4{,}3478 \times 10^{10}\text{ FLOPs/tok sup.}
+            \end{aligned}
+        - type: paragraph
+          text: '**(3) Razões de eficiência:** o *Decoder-Only* denso consome **$\frac{3{,}4336 \times 10^{11}}{4{,}8261 \times 10^{10}} \approx 7{,}11\times$ menos FLOPs por token supervisionado** do que o *Encoder-Only* em MLM (combinando $6{,}67\times$ mais tokens supervisionados e metade dos FLOPs de atenção pela triangularidade causal!). Já o *Decoder-Only* MoE reduz ainda outros $9{,}9\%$ os FLOPs por token supervisionado em relação ao denso enquanto disponibiliza **$5{,}26\times$ mais parâmetros** ($42{,}26\text{ B}$ vs. $8{,}03\text{ B}$).'
+      sanity_check: 'Note que $6{,}67 \times (2{,}1082 / 1{,}9763) \approx 6{,}67 \times 1{,}0667 \approx 7{,}11$, validando a decomposição multiplicativa entre densidade de supervisão ($6{,}67\times$) e economia de atenção causal ($1{,}067\times$).'
+      insight: 'A combinação *Decoder-Only* + MoE esparso ataca os dois gargalos do pré-treino simultaneamente: maximiza a taxa de sinal supervisionado por passada (CLM) e multiplica a capacidade paramétrica sob FLOPs ativos constantes.'
+      verified_by: "verification/cap11_verify.py::test_ex_11_5"
+
+  - type: paragraph
+    text: 'Completamos a anatomia estrutural dos LLMs modernos: sabemos agora tanto como empilhar blocos *Pre-Norm* com *RMSNorm*, GQA, RoPE e *SwiGLU* quanto como escolher a matriz de visibilidade adequada e escalar a capacidade paramétrica via *Mixture of Experts* esparsos com balanceamento formal e especialistas compartilhados. Mas surge uma questão teórica mais funda: **o que exatamente um *Transformer* de profundidade fixa $L$ consegue ou não consegue computar em uma única passagem direta?** No próximo capítulo, mudaremos da engenharia arquitetural para a teoria da computação, investigando a aproximação universal de *Transformers*, suas barreiras formais na classe de circuitos $\text{TC}^0$ e como gerar passos intermediários (*Chain-of-Thought*) rompe essa limitação.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: devlin2019bert
+        context: 'Define a família *Encoder-Only* e o objetivo *Masked Language Modeling* (MLM), referência para representações bidirecionais.'
+      - cite: raffel2020t5
+        context: 'Estudo sistemático comparando *Encoder-Decoder*, *Decoder-Only* e *Prefix-LM*, além do objetivo de *Span Corruption*.'
+      - cite: brown2020gpt3
+        context: 'Consolida o paradigma *Decoder-Only* em larga escala, demonstrando unificação de tarefas via *prompting*.'
+      - cite: dubey2024llama3
+        context: 'Referência contemporânea de LLM *Decoder-Only* denso em larga escala com GQA, RoPE e *SwiGLU*.'
+      - cite: fedus2022switch
+        context: 'Artigo fundamental de *Mixture of Experts* (MoE) esparsos em *Transformers*, formulando a perda auxiliar de balanceamento de carga e o fator de capacidade $C_f$.'
+      - cite: dai2024deepseekmoe
+        context: 'Introduz segmentação fina de especialistas e especialistas compartilhados (*shared experts*) para eliminar redundância de conhecimento.'
+      - cite: deepseek2024v2
+        context: 'Demonstra a integração em produção de DeepSeekMoE com *Multi-Head Latent Attention* (MLA) em escala de centenas de bilhões de parâmetros.'
+      - cite: vaswani2017attention
+        context: 'Introduz a arquitetura *Encoder-Decoder* original com atenção cruzada para tradução automática.'

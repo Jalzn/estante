@@ -1,0 +1,674 @@
+id: cap12
+kind: chapter
+number: "12"
+title: 'Expressividade formal e limites computacionais de *Transformers* ($\text{TC}^0$ e CoT)'
+summary: 'Aproximação universal sequência-a-sequência (Yun et al.), a barreira de circuitos $\text{TC}^0$ sob profundidade fixa e precisão logarítmica (Merrill e Sabharwal), por que problemas sequenciais como composição em $S_5$ falham em um único passo e como a cadeia de pensamento (*Chain-of-Thought*, CoT) amplia a expressividade.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: 'Nos capítulos anteriores da Parte III concluímos a anatomia do bloco *Transformer* moderno ([Capítulo 10](cap10)) e suas famílias arquiteturais. Agora respondemos à pergunta fundamental da teoria de arquiteturas: *quais funções um Transformer consegue representar em princípio e quais problemas permanecem fora do seu alcance em um único passo forward?*'
+    prerequisites:
+      - 'Anatomia do bloco *Transformer Pre-Norm*, conexões residuais e subcamadas *Feed-Forward* ([Capítulo 10](cap10)).'
+      - 'Teorema da equivariância a permutações e codificações posicionais ([Capítulo 08](cap08#cap08-thm-equivariancia-atencao)).'
+      - 'Continuidade uniforme em compactos, norma $L_p$ e noções elementares de circuitos booleanos (portas lógicas, tamanho e profundidade).'
+    objectives:
+      - 'Demonstrar a estrutura construtiva em 3 passos do Teorema de Aproximação Universal sequência-a-sequência de Yun et al. e explicitar o papel insubstituível da autoatenção e das camadas *Feed-Forward* (FFN).'
+      - 'Definir a hierarquia $\text{AC}^0 \subsetneq \text{TC}^0 \subseteq \text{NC}^1 \subseteq \text{P}$ e provar por que *Transformers* de profundidade fixa $L = O(1)$ e precisão logarítmica $p = O(\log T)$ *bits* residem em $\text{TC}^0$.'
+      - 'Distinguir rigorosamente problemas fora de $\text{AC}^0$ (como paridade) de problemas $\text{NC}^1$-completos fora de $\text{TC}^0$ (como composição iterada em $S_5$ e fórmulas booleanas aninhadas).'
+      - 'Provar como gerar $S(T)$ tokens de cadeia de pensamento (*Chain-of-Thought*, CoT) eleva a profundidade efetiva de $O(1)$ para $\Theta(S(T))$, superando a barreira $\text{TC}^0$ e simulando computações em $\text{P}$.'
+    key_terms:
+      - term: 'Aproximação universal em $L_p$'
+        role: 'Densidade da classe de funções representadas por *Transformers* no espaço de funções contínuas sequência-a-sequência em compactos sob a distância $d_p$.'
+      - term: 'Mapeamento contextual (*contextual mapping*)'
+        role: 'Função implementada por camadas de autoatenção que codifica a sequência inteira em uma assinatura escalar única para cada token.'
+      - term: '$\text{TC}^0$ (*Threshold Circuits of constant depth*)'
+        role: 'Classe de circuitos booleanos de profundidade constante, tamanho polinomial e portas de limiar majoritário (*MAJORITY*) de entrada ilimitada (*unbounded fan-in*).'
+      - term: 'Precisão logarítmica ($p = O(\log T)$ *bits*)'
+        role: 'Regime realista em que cada ativação usa $O(\log T)$ *bits*, o mínimo necessário para indexar $T$ posições e somar $T$ escalares sem *overflow*.'
+      - term: 'Cadeia de pensamento (*Chain-of-Thought*, CoT)'
+        role: 'Emissão autorregressiva de $S(T)$ tokens intermediários no contexto, funcionando como fita de memória externa que expande a profundidade efetiva do cálculo.'
+
+  - type: paragraph
+    lead: true
+    text: 'A teoria formal de *Transformers* apresenta um paradoxo aparente. De um lado, Yun et al. [@yun2020universal] provaram que *Transformers* com codificação posicional são **aproximadores universais** de qualquer função contínua sequência-a-sequência em domínios compactos. De outro, Grandes Modelos de Linguagem (LLMs) reais tropeçam de forma sistemática quando precisam resolver, em um único passo *forward* sem rascunho, tarefas estruturalmente sequenciais como avaliar expressões booleanas profundamente aninhadas ou compor dezenas de permutações. Como podem ambos os resultados ser simultaneamente verdadeiros?'
+
+  - type: paragraph
+    text: 'A resposta reside na diferença entre **expressividade não uniforme com profundidade ilimitada** e **computação paralela de profundidade fixa**. O teorema de aproximação universal permite que o número de camadas $L$ cresça arbitrariamente em função da precisão desejada $\varepsilon$ e do comprimento da sequência $T$. Um *Transformer* treinado, porém, possui profundidade $L = O(1)$ congelada no instante do treinamento e opera com precisão numérica finita sobre entradas de comprimento crescente $T$. Examinar essa tensão revela tanto o poder quanto o limite estrutural da arquitetura — e explica teoricamente por que gerar etapas intermediárias em texto (*Chain-of-Thought*, CoT) [@wei2022cot] muda a própria classe de complexidade computacional do modelo.'
+
+  - type: heading
+    id: cap12-aproximacao-universal
+    level: 2
+    text: 'Aproximação universal sequência-a-sequência (Yun et al.)'
+
+  - type: paragraph
+    text: 'Antes de formalizar o teorema, construamos sua imagem conceitual. Como vimos no [Teorema da Equivariância a Permutações](cap08#cap08-thm-equivariancia-atencao), uma pilha de blocos de autoatenção sem codificação posicional (e sem máscara causal) é cega à ordem das linhas da matriz $\mathbf{X} \in \mathbb{R}^{T \times d}$: se permutarmos os tokens de entrada por $\boldsymbol{\Pi}\mathbf{X}$, a saída sofre exatamente a mesma permutação $\boldsymbol{\Pi} f(\mathbf{X})$. Logo, sem informação posicional, nenhum número de camadas consegue aproximar funções que dependam da ordem — como inverter uma frase ou diferenciar “o cão mordeu o gato” de “o gato mordeu o cão”.'
+
+  - type: paragraph
+    text: 'Em contraste, ao somarmos uma matriz fixa de codificação posicional $\mathbf{P} \in \mathbb{R}^{T \times d}$ à entrada, quebramos a simetria de permutação. A pergunta de Yun et al. [@yun2020universal] é se a combinação alternada de camadas de autoatenção residuais e camadas *Feed-Forward* (FFN) residuais basta para aproximar *qualquer* mapeamento contínuo sequência-a-sequência. Para tornar essa afirmação precisa, fixamos primeiro os espaços de funções e a métrica $L_p$ (adotando a convenção matricial do livro $\mathbf{X} \in \mathbb{R}^{T \times d}$, equivalente por transposição à convenção $\mathbb{R}^{d \times T}$ do artigo original).'
+
+  - type: callout
+    variant: definition
+    id: cap12-def-espacos-funcoes
+    title: 'Classes $\mathcal{F}_{\text{PE}}$, $\mathcal{F}_{\text{CD}}$ e distância $L_p$'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathcal{F}_{\text{CD}}$ o conjunto de todas as funções contínuas $f : \mathbb{R}^{T \times d} \to \mathbb{R}^{T \times d}$ com suporte compacto (isto é, nulas fora de algum compacto $\mathcal{K} \subset \mathbb{R}^{T \times d}$), e seja $\mathcal{F}_{\text{PE}} \subset \mathcal{F}_{\text{CD}}$ o subconjunto das funções **equivariantes a permutações** de linhas: $f(\boldsymbol{\Pi}\mathbf{X}) = \boldsymbol{\Pi} f(\mathbf{X})$ para toda matriz de permutação $\boldsymbol{\Pi} \in \{0, 1\}^{T \times T}$. Para $1 \le p < \infty$, a distância $L_p$ entre $f_1$ e $f_2$ é:'
+      - type: formula
+        id: cap12-eq-distancia-lp
+        label: "(12.1)"
+        latex: |
+          d_p(f_1, f_2) = \left( \int_{\mathbb{R}^{T \times d}} \|f_1(\mathbf{X}) - f_2(\mathbf{X})\|_p^p \, \mathrm{d}\mathbf{X} \right)^{1/p},
+        annotations:
+          - symbol: '\|\mathbf{Z}\|_p = \bigl(\sum_{t=1}^T \sum_{j=1}^d |Z_{tj}|^p\bigr)^{1/p}'
+            meaning: 'Norma $\ell_p$ entrada a entrada da matriz de diferença $\mathbf{Z} \in \mathbb{R}^{T \times d}$.'
+          - symbol: '1 \le p < \infty'
+            meaning: 'A métrica $L_p$ tolera descontinuidades em conjuntos de medida arbitrária pequena (as faixas de transição entre células da grade).'
+
+  - type: paragraph
+    text: 'Denotamos por $\mathcal{T}^{H, d_k, d_{\text{ff}}}$ a família de funções computadas por composições finitas de blocos *Transformer* residuais sem codificação posicional (cada bloco composto por autoatenção de $H$ cabeças de dimensão $d_k$ seguida de uma FFN ponto a ponto com ativação *ReLU* e largura oculta $d_{\text{ff}}$), e por $\mathcal{T}_{\text{pos}}^{H, d_k, d_{\text{ff}}}$ a mesma família precedida pela soma de uma matriz posicional aprendível $\mathbf{P} \in \mathbb{R}^{T \times d}$. O resultado central de Yun et al. [@yun2020universal] exige apenas **duas cabeças unidimensionais** ($H = 2, d_k = 1$) e largura interna $d_{\text{ff}} = 4$ — desde que a profundidade $L$ possa crescer sem limite.'
+
+  - type: callout
+    variant: theorem
+    id: cap12-thm-aproximacao-universal
+    title: 'Aproximação universal sequência-a-sequência de *Transformers*'
+    blocks:
+      - type: paragraph
+        text: 'Para quaisquer $1 \le p < \infty$ e $\varepsilon > 0$ [@yun2020universal]:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Regime sem codificação posicional:'
+            text: 'Para toda $f \in \mathcal{F}_{\text{PE}}$, existe $g \in \mathcal{T}^{2, 1, 4}$ tal que $d_p(f, g) \le \varepsilon$.'
+          - title: 'Regime com codificação posicional:'
+            text: 'Para toda $f \in \mathcal{F}_{\text{CD}}$, existe $g \in \mathcal{T}_{\text{pos}}^{2, 1, 4}$ tal que $d_p(f, g) \le \varepsilon$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Sem perda de generalidade (por translação e reescala absorvíveis na primeira e última camadas afins), supomos que o suporte compacto de $f$ está contido no hipercubo $[0, 1)^{T \times d}$. Dividimos a prova na redução à aproximação constante por partes e nos **3 passos construtivos** que separam os papéis da FFN e da autoatenção:'
+        - type: paragraph
+          text: '**Passo 0 (Discretização do alvo):** Como $f$ é contínua em um compacto, ela é uniformemente contínua. Particionamos $[0, 1)$ em $M = 1/\delta$ subintervalos de largura $\delta > 0$, formando a grade $\mathbb{G}_\delta = \{0, \delta, 2\delta, \dots, 1 - \delta\}$. Definimos a função constante por partes $\bar{f}$ que, em cada hipercubo elementar $\prod_{t,j} [L_{tj}, L_{tj} + \delta)$ indexado por $\mathbf{L} \in \mathbb{G}_\delta^{T \times d}$, assume o valor constante $f(\mathbf{L})$. Escolhendo $\delta$ suficientemente pequeno, garantimos $d_p(f, \bar{f}) \le \varepsilon / 3$.'
+        - type: paragraph
+          text: '**Passo 1 (Quantização do domínio por camadas FFN ponto a ponto):** Construímos uma pilha de camadas FFN residuais (com blocos de autoatenção zerados via $\mathbf{W}_O = \mathbf{0}$) que aproxima a função degrau $x \mapsto \lfloor x / \delta \rfloor \delta$ em cada coordenada $x_{tj} \in [0, 1)$ e mapeia qualquer coordenada fora de $[0, 1)$ para um valor sentinela negativo. Cada degrau no ponto $k\delta$ é aproximado por um par de unidades *ReLU* formando uma rampa de largura estreita $\eta \ll \delta$:'
+        - type: formula
+          id: cap12-eq-rampa-relu
+          label: "(12.2)"
+          latex: |
+            \phi_{k, \eta}(x) = \frac{\delta}{\eta}\Bigl(\operatorname{ReLU}(x - k\delta + \eta) - \operatorname{ReLU}(x - k\delta)\Bigr).
+        - type: paragraph
+          text: 'Exceto nas faixas estreitas $[k\delta - \eta, k\delta)$ cuja medida total no hipercubo é $O(Td\eta / \delta)$ e pode ser tornada arbitrariamente pequena escolhendo $\eta \to 0$, a saída da pilha FFN coincide exatamente com o vértice quantizado $\mathbf{L} \in \mathbb{G}_\delta^{T \times d}$.'
+        - type: paragraph
+          text: '**Passo 2 (Mapeamento contextual único via camadas de autoatenção):** A etapa final atuará token a token; portanto, para produzir $\bar{f}(\mathbf{L})_t$ corretamente, cada linha $t$ precisa carregar uma assinatura numérica que identifique simultaneamente seu próprio vetor $\mathbf{L}_t$ e toda a matriz $\mathbf{L}$. Primeiro, um vetor fixo $\mathbf{u} = (1, \delta^{-1}, \delta^{-2}, \dots, \delta^{-(d-1)})^\top$ projeta cada linha quantizada $\mathbf{L}_t \in \mathbb{G}_\delta^d$ bijetivamente no escalar $\ell_t = \mathbf{L}_t^\top \mathbf{u} \in \{0, \delta, 2\delta, \dots, \delta^{-(d-1)} - \delta\}$, pois trata-se da representação em base $\delta^{-1}$. Em seguida, empilhamos $\delta^{-d}$ camadas de autoatenção com $H = 2$ cabeças unidimensionais ($d_k = 1$) que implementam **operações de deslocamento seletivo** (*selective shift*): para cada nível possível $b$ da grade escalar, uma camada ativa uma janela estreita em torno de $\ell_t = b$ e soma ao token um deslocamento proporcional à diferença entre o máximo e o mínimo dos valores escalares da sequência (obtida pela diferença entre duas cabeças com temperatura alta aproximando $\max$ e $\min$ via *softmax*). Aplicando esse deslocamento em escalas geométricas sucessivas (como dígitos de um número em base $\delta^{-d}$), cada par $(\mathbf{L}_t, \mathbf{L})$ recebe uma assinatura escalar única $\psi(\mathbf{L}_t; \mathbf{L})$:'
+        - type: formula
+          id: cap12-eq-mapeamento-contextual
+          label: "(12.3)"
+          latex: |
+            \psi(\mathbf{L}_t; \mathbf{L}) \neq \psi(\mathbf{L}'_{t'}; \mathbf{L}')
+            \quad \text{sempre que } \mathbf{L} \text{ e } \mathbf{L}' \text{ não forem permutações entre si (ou } \mathbf{L}_t \neq \mathbf{L}'_{t'}\text{).}
+        - type: paragraph
+          text: 'Para a Parte (2) — funções arbitrárias $f \in \mathcal{F}_{\text{CD}}$ sem equivariância — basta escolher a matriz de codificação posicional $\mathbf{P}$ cuja linha $t$ é $((t-1), (t-1), \dots, (t-1))$ (deslocando a linha $t$ para a faixa disjunta $[t-1, t)^d$). Como agora nenhuma linha $t$ pode coincidir com outra linha $t'' \neq t$, duas entradas $\mathbf{L} \neq \mathbf{L}''$ **nunca** são permutações entre si após somar $\mathbf{P}$, de modo que o mesmo mapeamento contextual produz assinaturas estritamente únicas para toda entrada ordenada.'
+        - type: paragraph
+          text: '**Passo 3 (Tabela de valores por camadas FFN ponto a ponto):** Como cada assinatura $\psi(\mathbf{L}_t; \mathbf{L})$ pertence a um conjunto finito de escalares estritamente separados por uma margem mínima $\gamma > 0$, uma pilha de camadas FFN residuais usa pares de unidades *ReLU* (funções “pulso” triangulares centradas em cada assinatura $\psi_m$ com suporte menor que $\gamma$) para associar a cada $\psi_m$ exatamente o vetor alvo $\bar{f}(\mathbf{L})_t$. A construção coincide com $\bar{f}$ fora das faixas de transição do Passo 1; controlando a medida dessas faixas por $\eta \to 0$ e a aproximação da *hardmax* pela *softmax* de alta temperatura, obtemos $d_p(g, \bar{f}) \le 2\varepsilon/3$. Pela desigualdade triangular, $d_p(g, f) \le d_p(g, \bar{f}) + d_p(\bar{f}, f) \le \varepsilon$. $\square$'
+
+  - type: callout
+    variant: intuition
+    id: cap12-int-divisao-trabalho
+    title: 'Divisão de trabalho insubstituível: por que autoatenção e FFN precisam uma da outra'
+    blocks:
+      - type: paragraph
+        text: 'A prova de Yun et al. [@yun2020universal] revela uma divisão funcional cristalina: as camadas **FFN** operam apenas ponto a ponto (como memórias associativas ou tabelas *lookup* sobre cada token isoladamente), incapazes de cruzar informações entre posições; já a **autoatenção** mistura informações entre tokens, construindo representações contextuais únicas, mas produz apenas combinações convexas das projeções lineares dos valores. Juntas — e com codificação posicional — tornam-se universais.'
+      - type: paragraph
+        text: '**Onde a metáfora de “tabela *lookup* universal” deixa de valer:** na construção do teorema, o número de camadas de autoatenção e de FFN cresce **exponencialmente** com o comprimento da sequência $T$ e com a resolução $1/\delta$ (da ordem de $\Omega(\delta^{-Td})$). Um *Transformer* real nunca implementa uma tabela gigante exponencial; ele tem profundidade $L$ fixa e precisa generalizar por circuitos compactos — exatamente o que impõe o limite da próxima seção.'
+
+  - type: worked_example
+    id: cap12-ex-trab-assinatura
+    title: 'Exemplo 12.1: Quebra de simetria e separação contextual em $T = 2, d = 2$'
+    setup: 'Considere a grade $\mathbb{G}_{1/2} = \{0,\; 0{,}5\}$ em $d = 2$ com vetor projetor em base $\delta^{-1} = 2$ dado por $\mathbf{u} = (1,\; 2)^\top$, e duas sequências com os mesmos dois tokens em posições invertidas: $\mathbf{X}^{(A)} = \begin{pmatrix} 0 & 0{,}5 \\ 0{,}5 & 0 \end{pmatrix}$ e $\mathbf{X}^{(B)} = \begin{pmatrix} 0{,}5 & 0 \\ 0 & 0{,}5 \end{pmatrix}$. Mostre como a codificação posicional $\mathbf{P} = \begin{pmatrix} 0 & 0 \\ 1 & 0 \end{pmatrix}$ separa as duas sequências via uma cabeça escalar de autoatenção ($q_t = \tilde{\ell}_t$, $k_j = \tilde{\ell}_j$, $v_j = \tilde{\ell}_j$, sem escala).'
+    steps:
+      - label: 'Passo 1 — Sem codificação posicional (colapso por equivariância)'
+        text: 'Projetando cada linha em $\mathbf{u} = (1,\; 2)^\top$, obtemos os vetores de códigos escalares $\boldsymbol{\ell}^{(A)} = \mathbf{X}^{(A)}\mathbf{u} = (1{,}0;\; 0{,}5)^\top$ e $\boldsymbol{\ell}^{(B)} = \mathbf{X}^{(B)}\mathbf{u} = (0{,}5;\; 1{,}0)^\top$. Como $\mathbf{X}^{(B)} = \boldsymbol{\Pi}\mathbf{X}^{(A)}$ para a permutação que troca as duas linhas, o multiconjunto de códigos $\{0{,}5,\; 1{,}0\}$ é idêntico e toda camada sem posição retorna apenas saídas permutadas.'
+      - label: 'Passo 2 — Separação de faixas pela matriz posicional $\mathbf{P}$'
+        text: 'Somando $\mathbf{P} = \begin{pmatrix} 0 & 0 \\ 1 & 0 \end{pmatrix}$, deslocamos a linha $t = 2$ em $+1$ na primeira coordenada, produzindo $\tilde{\mathbf{X}}^{(A)} = \begin{pmatrix} 0 & 0{,}5 \\ 1{,}5 & 0 \end{pmatrix}$ e $\tilde{\mathbf{X}}^{(B)} = \begin{pmatrix} 0{,}5 & 0 \\ 1{,}0 & 0{,}5 \end{pmatrix}$. As projeções escalares passam a ser estritamente disjuntas:'
+        formula: |
+          \tilde{\boldsymbol{\ell}}^{(A)} = \tilde{\mathbf{X}}^{(A)}\mathbf{u} = \begin{pmatrix} 1{,}0 \\ 1{,}5 \end{pmatrix},
+          \qquad
+          \tilde{\boldsymbol{\ell}}^{(B)} = \tilde{\mathbf{X}}^{(B)}\mathbf{u} = \begin{pmatrix} 0{,}5 \\ 2{,}0 \end{pmatrix}.
+      - label: 'Passo 3 — Mapeamento contextual na posição $t = 1$'
+        faded: true
+        prompt: 'Calcule os *logits* $s_{1, j} = \tilde{\ell}_1 \tilde{\ell}_j$, os pesos de atenção $A_{1, j} = \operatorname{softmax}(s_{1, \cdot})_j$ e a assinatura contextual $c_1 = \sum_{j=1}^2 A_{1, j}\tilde{\ell}_j$ para o token $t = 1$ em $\tilde{\mathbf{X}}^{(A)}$ e em $\tilde{\mathbf{X}}^{(B)}$, verificando que $c_1^{(A)} \neq c_1^{(B)}$.'
+        text: 'Para $\tilde{\mathbf{X}}^{(A)}$, temos $s_1^{(A)} = (1{,}0 \cdot 1{,}0,\; 1{,}0 \cdot 1{,}5) = (1{,}00,\; 1{,}50)$, logo $A_1^{(A)} = (0{,}3775,\; 0{,}6225)$ e $c_1^{(A)} = 0{,}3775(1{,}0) + 0{,}6225(1{,}5) = 1{,}3112$. Para $\tilde{\mathbf{X}}^{(B)}$, temos $s_1^{(B)} = (0{,}5 \cdot 0{,}5,\; 0{,}5 \cdot 2{,}0) = (0{,}25,\; 1{,}00)$, logo $A_1^{(B)} = (0{,}3208,\; 0{,}6792)$ e $c_1^{(B)} = 0{,}3208(0{,}5) + 0{,}6792(2{,}0) = 1{,}5188$. A separação $|c_1^{(B)} - c_1^{(A)}| = 0{,}2075 > 0$ permite que uma FFN posterior atribua valores completamente distintos às duas sequências.'
+        formula: |
+          c_1^{(A)} = \frac{1{,}0\,e^{1{,}0} + 1{,}5\,e^{1{,}5}}{e^{1{,}0} + e^{1{,}5}} \approx 1{,}3112
+          \;\neq\;
+          c_1^{(B)} = \frac{0{,}5\,e^{0{,}25} + 2{,}0\,e^{1{,}0}}{e^{0{,}25} + e^{1{,}0}} \approx 1{,}5188.
+    takeaway: 'A codificação posicional transforma a identidade de cada posição em uma faixa numérica disjunta, permitindo que até uma única cabeça escalar gere assinaturas contextuais estritamente distintas para permutações dos mesmos tokens.'
+    verified_by: "verification/cap12_verify.py::test_worked_example_1"
+
+  - type: checkpoint
+    id: cap12-chk-universalidade-profundidade
+    title: 'Por que aproximação universal não implica generalização em comprimento?'
+    prompt: 'Suponha que um aluno afirme: “Pelo Teorema 12.1, um *Transformer* fixo de $L = 12$ camadas e largura $d = 768$ consegue aproximar qualquer função booleana sobre sequências binárias de qualquer comprimento $T$, desde que treinado por tempo suficiente.” Identifique exatamente qual hipótese do teorema está sendo violada.'
+    answer:
+      - type: paragraph
+        text: 'O Teorema 12.1 vale para um **comprimento $T$ fixo** e permite que a **profundidade $L$ cresça livremente** com $T$ e com $1/\varepsilon$ (construção *não uniforme*). Com $L = 12$ e $d = 768$ fixos, o modelo pertence a uma família uniforme de profundidade constante $L = O(1)$, cujo poder sobre sequências de comprimento arbitrário $T$ é estritamente limitado por classes de circuitos rasos.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está completa se apontou ambos os elementos violados — (1) fixação de $L$ independente de $T$ e $\varepsilon$, e (2) exigência de operar uniformemente para $T$ crescente.'
+
+  - type: heading
+    id: cap12-limites-circuitos-tc0
+    level: 2
+    text: 'O reverso da moeda: limites de complexidade de circuitos ($\text{TC}^0$)'
+
+  - type: paragraph
+    text: 'Vimos no [Capítulo 01](cap01) por que *Transformers* substituíram Redes Neurais Recorrentes (RNNs) no treinamento em larga escala: em uma RNN, calcular o estado $\mathbf{h}_T$ exige propagar informação sequencialmente por $T$ passos, formando um grafo computacional de profundidade $\Omega(T)$. No *Transformer*, ao contrário, todas as $T$ posições de uma camada $\ell$ dependem exclusivamente das saídas da camada $\ell - 1$ e são computadas em paralelo. Isso confere enorme vantagem de *hardware*, mas impõe um custo teórico profundo analisado por Merrill e Sabharwal [@merrill2023parallelism]: **um *Transformer* de $L$ camadas fixas tem profundidade computacional constante $O(1)$**.'
+
+  - type: paragraph
+    text: 'Para medir com precisão o que um circuito paralelo de profundidade constante consegue computar, recorremos à teoria clássica de complexidade de circuitos booleanos. Um circuito booleano $C_T$ recebe $T$ *bits* de entrada e os combina em camadas de portas lógicas até produzir um *bit* de saída; seu **tamanho** é o número total de portas e sua **profundidade** é o maior caminho da entrada até a saída. O modelo realista de precisão para um *Transformer* sobre contexto de comprimento $T$ é a **precisão logarítmica** $p(T) = O(\log T)$ *bits* por ativação — pois qualquer modelo capaz de endereçar $T$ posições e somar $T$ pesos de atenção precisa de ao menos $\Omega(\log T)$ *bits*, ao passo que precisão polinomial $\operatorname{poly}(T)$ *bits* por número é fisicamente irrealista em GPUs.'
+
+  - type: callout
+    variant: definition
+    id: cap12-def-classes-circuitos
+    title: 'As classes de circuitos $\text{AC}^0$, $\text{TC}^0$, $\text{NC}^1$ e $\text{P}$'
+    blocks:
+      - type: paragraph
+        text: 'Para famílias de circuitos booleanos $\{C_T\}_{T \ge 1}$ de tamanho polinomial $\operatorname{poly}(T)$ (e, na versão uniforme, geráveis em espaço/tempo logarítmico):'
+      - type: list
+        style: definition
+        items:
+          - title: '$\text{AC}^0$ (*Alternating Circuits*, profundidade constante):'
+            text: 'Circuitos de profundidade $O(1)$ compostos por portas $\text{AND}$, $\text{OR}$ e $\text{NOT}$ de entrada ilimitada (*unbounded fan-in*).'
+          - title: '$\text{TC}^0$ (*Threshold Circuits*, profundidade constante):'
+            text: 'Circuitos de profundidade $O(1)$ que acrescentam a $\text{AC}^0$ portas de **limiar majoritário** $\operatorname{MAJ}(b_1, \dots, b_m) = \mathbb{I}\bigl[\sum_{i=1}^m b_i \ge m/2\bigr]$ (ou portas de limiar inteiro $\operatorname{TH}_\theta$) de entrada ilimitada.'
+          - title: '$\text{NC}^1$ (*Nick''s Class*, profundidade logarítmica):'
+            text: 'Circuitos de profundidade $O(\log T)$ compostos por portas $\text{AND}$, $\text{OR}$ e $\text{NOT}$ de entrada binária (*fan-in* $2$).'
+          - title: '$\text{P}$ (tempo polinomial sequencial):'
+            text: 'Problemas decidíveis por uma Máquina de Turing determinística em tempo $\operatorname{poly}(T)$, sem restrição de paralelismo.'
+      - type: formula
+        id: cap12-eq-cadeia-inclusoes
+        label: "(12.4)"
+        latex: |
+          \text{AC}^0 \;\subsetneq\; \text{TC}^0 \;\subseteq\; \text{NC}^1 \;\subseteq\; \text{P}.
+
+  - type: paragraph
+    text: 'A inclusão $\text{AC}^0 \subsetneq \text{TC}^0$ é um teorema clássico (Furst–Saxe–Sipser e Håstad): portas $\text{AND}/\text{OR}$ de profundidade constante não conseguem sequer contar se há maioria de uns (`MAJORITY`) ou calcular a paridade de $T$ *bits* (`PARITY`). Já $\text{TC}^0 \subsetneq \text{NC}^1$ é uma das conjecturas centrais mais consolidadas da ciência da computação teórica: acredita-se fortemente que computação de profundidade $O(1)$ com contagem não consegue simular árvores lógicas de profundidade $\Theta(\log T)$. É exatamente nessa fronteira que cai todo *Transformer* padrão de profundidade fixa.'
+
+  - type: callout
+    variant: theorem
+    id: cap12-thm-transformers-tc0
+    title: 'Limite de expressividade em $\text{TC}^0$ de *Transformers* de precisão logarítmica'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathcal{M}$ um *Transformer* de profundidade constante $L = O(1)$, largura fixa $d = O(1)$, número constante de cabeças $H = O(1)$ e precisão logarítmica $p(T) = c \log_2 T$ *bits* por ativação escalar (com $c > 0$ constante). Então toda função de decisão computada por $\mathcal{M}$ em um único passo *forward* pertence à classe de circuitos **$\text{TC}^0$** [@merrill2023parallelism].'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Demonstramos que cada operação de uma camada *Transformer* com operandos de $p = c\log_2 T$ *bits* pode ser simulada por um circuito de profundidade $O(1)$ e tamanho $\operatorname{poly}(T)$ em $\text{TC}^0$, utilizando três blocos aritméticos fundamentais:'
+        - type: paragraph
+          text: '**1. Primitivas aritméticas de $O(\log T)$ *bits* em $\text{TC}^0$:** Um resultado clássico de teoria de circuitos (Beame–Cook–Hoover e Hesse–Allender–Barrington) estabelece que a **soma iterada** de $T$ inteiros de $p = O(\log T)$ *bits*, a multiplicação e a divisão inteira com precisão $O(\log T)$ pertencem a $\text{TC}^0$. Para enxergar diretamente a soma iterada, observe que cada coluna de *bits* $k \in \{0, \dots, p-1\}$ soma no máximo $T$ *bits*; usando portas de limiar em paralelo, determinamos o valor exato da soma de cada coluna em representação binária de $\lceil \log_2(T+1)\rceil$ *bits* em profundidade $2$, reduzindo a soma de $T$ números à soma de apenas $p = O(\log T)$ parcelas parciais, cujo transporte paralelo (*carry-lookahead*) tem profundidade constante em $\text{TC}^0$.'
+        - type: paragraph
+          text: '**2. Simulação de uma camada *Transformer* em profundidade $O(1)$:**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Projeções lineares ($\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{W}_O$) e produtos internos:'
+              text: 'Para cada posição $i \in \{1, \dots, T\}$, calcular $\mathbf{q}_i = \mathbf{W}_Q^\top \mathbf{x}_i$ e cada *score* $s_{ij} = \mathbf{q}_i^\top \mathbf{k}_j / \sqrt{d_k}$ envolve somar um número constante ($d$ ou $d_k$) de produtos de números de $p$ *bits*. Executados em paralelo para todos os $T^2$ pares $(i, j)$, exigem profundidade $O(1)$ e tamanho $O(T^2 \cdot \operatorname{poly}(T)) = \operatorname{poly}(T)$.'
+            - title: 'Não linearidades escalares ($\exp$, $\operatorname{SiLU}$, $1/\sqrt{\cdot}$) por tabela de tamanho polinomial:'
+              text: 'Como cada escalar tem apenas $p = c\log_2 T$ *bits*, o número total de valores distintos representáveis por um escalar é $2^p = T^c = \operatorname{poly}(T)$. Logo, qualquer função unária de precisão $p$ (incluindo $\exp(s_{ij})$ na *softmax*, $\operatorname{SiLU}$ na *SwiGLU* e a inversa da raiz quadrada na *RMSNorm*) pode ser computada em profundidade $2$ por uma disjunção ($\text{OR}$) de no máximo $T^c$ conjunções ($\text{AND}$) verificando cada configuração possível dos $p$ *bits* — uma tabela booleana de tamanho $\operatorname{poly}(T)$!'
+            - title: 'Normalização *softmax* e agregação de valores:'
+              text: 'Para cada linha $i$, o denominador $Z_i = \sum_{j \le i} \exp(s_{ij})$ é uma soma iterada de até $T$ números de $O(\log T)$ *bits* ($\in \text{TC}^0$), seguida pela divisão $A_{ij} = \exp(s_{ij}) / Z_i$ ($\in \text{TC}^0$). Em seguida, cada coordenada da saída $\sum_{j \le i} A_{ij} \mathbf{v}_j$ é novamente uma soma iterada de até $T$ termos de $O(\log T)$ *bits* ($\in \text{TC}^0$).'
+            - title: 'Subcamada FFN e conexões residuais:'
+              text: 'Envolvem apenas combinações lineares de dimensão constante $d, d_{\text{ff}} = O(1)$ e não linearidades unárias por token em paralelo — todas em $\text{TC}^0$ com profundidade $O(1)$.'
+        - type: paragraph
+          text: '**3. Composição de $L = O(1)$ camadas:** Se cada camada é simulada por um circuito $\text{TC}^0$ de profundidade $D_0 = O(1)$ e tamanho $S_0(T) = \operatorname{poly}(T)$, encadear $L$ camadas produz um circuito de profundidade total $L \cdot D_0 = O(1)$ e tamanho total $L \cdot S_0(T) = \operatorname{poly}(T)$, portanto integralmente contido em $\text{TC}^0$. $\square$'
+
+  - type: paragraph
+    text: 'O impacto prático do Teorema 12.2 é direto: sob a conjectura padrão $\text{TC}^0 \subsetneq \text{NC}^1$, **nenhum *Transformer* de profundidade fixa e precisão logarítmica consegue resolver em um único passo *forward* qualquer problema $\text{NC}^1$-completo** — tampouco problemas ainda mais difíceis em $\text{NL}$ ou $\text{P}$. Entre os exemplos mais emblemáticos estão:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Composição iterada de permutações no grupo simétrico $S_5$:'
+        text: 'Dada uma sequência $(\sigma_1, \sigma_2, \dots, \sigma_T)$ de permutações de $5$ elementos, calcular o produto $\sigma_T \circ \cdots \circ \sigma_2 \circ \sigma_1$. Pelo Teorema de Barrington, como $S_5$ é um grupo não solúvel, esse problema é $\text{NC}^1$-completo.'
+      - title: 'Avaliação de fórmulas booleanas aninhadas (BFVP):'
+        text: 'Dada uma expressão bem formada com parênteses aninhados, como `((1 AND 0) OR (NOT (1 AND 1)))`, decidir seu valor lógico — também $\text{NC}^1$-completo.'
+      - title: 'Rastreamento de estado de autômatos finitos arbitrários e alcançabilidade em grafos:'
+        text: 'Simular autômatos cujo monoide sintático contém $S_5$ ($\text{NC}^1$-completo) ou decidir se existe caminho entre dois vértices $s$ e $t$ em um grafo direcionado ($\text{NL}$-completo).'
+
+  - type: callout
+    variant: pitfall
+    id: cap12-pitfall-paridade-ac0-tc0
+    title: 'Armadilha clássica: a fronteira exata entre $\text{AC}^0$ e $\text{TC}^0$ no problema da paridade'
+    blocks:
+      - type: paragraph
+        text: 'Um erro frequente em resumos apressados é afirmar que a paridade binária $\operatorname{PARITY}(x_1, \dots, x_T) = x_1 \oplus \cdots \oplus x_T$ estaria fora de $\text{TC}^0$. Isso é **falso** em teoria de circuitos: como a paridade depende apenas da contagem $S = \sum_{t=1}^T x_t$, duas camadas de portas de limiar testam se $S = k$ para cada inteiro ímpar $k \le T$ e uma porta $\text{OR}$ combina os resultados — logo $\text{PARITY} \in \text{TC}^0 \setminus \text{AC}^0$!'
+      - type: paragraph
+        text: 'Por que, então, *Transformers* padrão ainda falham dramaticamente ao extrapolar paridade para comprimentos longos $T$? Por duas razões complementares: (1) sob atenção *hard* única (*unique-hard attention*), o *Transformer* cai na classe menor **$\text{AC}^0$**, onde paridade é provadamente impossível; e (2) sob *softmax* contínua e precisão fixa/finita na prática, paridade possui **sensibilidade máxima** (inverter qualquer único *bit* dentre $T$ inverte a resposta), exigindo que a diferença de $1/T$ na média da atenção seja amplificada sem erro até o último *bit* — o que colapsa na extrapolação aprendida por gradiente descendente. Já para composição em $S_5$ e fórmulas booleanas aninhadas, a barreira é ainda mais forte: **nem mesmo $\text{TC}^0$ ideal consegue resolvê-los** (sob $\text{TC}^0 \subsetneq \text{NC}^1$).'
+
+  - type: table
+    id: cap12-tab-classes-complexidade
+    caption: 'Comparação estrutural das classes de complexidade de circuitos e suas contrapartidas em arquiteturas *Transformer*.'
+    columns:
+      - 'Classe'
+      - 'Profundidade e portas'
+      - 'Regime *Transformer* associado'
+      - 'Exemplos dentro da classe'
+      - 'Barreira (sob conjecturas padrão)'
+    align: ["left", "left", "left", "left", "left"]
+    rows:
+      - - '$\text{AC}^0$'
+        - '$O(1)$; $\text{AND}, \text{OR}, \text{NOT}$ (*fan-in* ilimitado)'
+        - 'Atenção *hard* única (sem contagem)'
+        - 'Busca de padrão local, existência de token'
+        - '`MAJORITY`, `PARITY` ($\text{AC}^0 \subsetneq \text{TC}^0$ provado)'
+      - - '$\text{TC}^0$'
+        - '$O(1)$; adiciona $\operatorname{MAJ}$ / limiar'
+        - 'Profundidade fixa $L = O(1)$, precisão $O(\log T)$, $1$ passo *forward* [@merrill2023parallelism]'
+        - 'Contagem, `MAJORITY`, soma/multiplicação iterada, `PARITY` teórica'
+        - 'Composição em $S_5$, fórmulas booleanas aninhadas ($\text{TC}^0 \subsetneq \text{NC}^1$)'
+      - - '$\text{NC}^1$'
+        - '$O(\log T)$; portas binárias (*fan-in* $2$)'
+        - 'Profundidade $O(\log T)$ ou CoT com $O(\log T)$ a $O(T)$ etapas'
+        - 'Fórmulas booleanas aninhadas, composição em $S_5$, autômatos regulares'
+        - 'Alcançabilidade em grafos ($\text{NL}$), problemas $\text{P}$-completos'
+      - - '$\text{P}$'
+        - 'Tempo $\operatorname{poly}(T)$ (sequencial)'
+        - 'Profundidade fixa $L = O(1)$ + CoT de comprimento $S(T) = \operatorname{poly}(T)$'
+        - 'Programação dinâmica, avaliação de circuitos gerais, simulação de Máquina de Turing'
+        - 'Problemas $\text{NP}$-completos (sob $\text{P} \neq \text{NP}$)'
+
+  - type: heading
+    id: cap12-cot-quebra-tc0
+    level: 2
+    text: 'Como a cadeia de pensamento (*Chain-of-Thought*, CoT) quebra a barreira $\text{TC}^0$'
+
+  - type: paragraph
+    text: 'Se um único passo *forward* está aprisionado em $\text{TC}^0$, como grandes modelos de linguagem resolvem problemas aritméticos de múltiplos dígitos, verificações lógicas e quebra-cabeças algorítmicos quando instruídos a “pensar passo a passo” [@wei2022cot]? A explicação matemática é surpreendentemente elegante: **cada token intermediário gerado autorregressivamente acrescenta $L$ novas camadas de profundidade sequencial ao grafo computacional e grava um estado intermediário legível no próprio contexto**.'
+
+  - type: paragraph
+    text: 'Em outras palavras, a geração autorregressiva transforma a janela de contexto em uma **fita de memória de trabalho externa** (*scratchpad*). Em vez de tentar comprimir $T$ composições não comutativas em $L = O(1)$ camadas paralelas, o modelo usa suas $L$ camadas apenas para executar **um único passo local de transição** — lendo o estado parcial escrito no token anterior e combinando-o com o próximo símbolo da entrada — e devolve o novo estado parcial ao contexto.'
+
+  - type: callout
+    variant: proposition
+    id: cap12-prop-cot-expressividade
+    title: 'Ruptura da barreira $\text{TC}^0$ via $S(T)$ passos de cadeia de pensamento'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathcal{M}$ um *Transformer* autorregressivo causal de profundidade fixa $L = O(1)$ e precisão logarítmica $p = O(\log T)$ que gera $S(T)$ tokens intermediários de rascunho antes da resposta final. Então a profundidade efetiva do circuito equivalente cresce de $O(1)$ para $\Theta(L \cdot S(T)) = \Theta(S(T))$. Em particular:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Com $S(T) = T$ tokens de rascunho:'
+            text: 'Existe um *Transformer* de profundidade e largura constantes capaz de resolver exatamente o problema da palavra em $S_5$ (um problema $\text{NC}^1$-completo) para qualquer comprimento $T$.'
+          - title: 'Com $S(T) = \operatorname{poly}(T)$ tokens de rascunho:'
+            text: 'Um *Transformer* de profundidade constante simula passo a passo qualquer Máquina de Turing determinística de tempo $S(T)$, alcançando toda a classe $\text{P}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte (1) — Composição iterada em $S_5$ com $S(T) = T$ tokens:** Dada uma entrada $(\sigma_1, \dots, \sigma_T, \langle\text{SEP}\rangle)$ com $\sigma_t \in S_5$, definimos o rascunho alvo como a sequência de estados parciais $r_1, r_2, \dots, r_T$, onde $r_0 = \mathrm{id}$ e $r_t = \sigma_t \circ r_{t-1}$ (adotando a composição funcional $(f \circ g)(x) = f(g(x))$). No instante em que o modelo precisa emitir $r_t$ (posição $T + 1 + t$), a arquitetura só precisa recuperar **dois** tokens específicos do passado:'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Cabeça 1 (estado imediatamente anterior):'
+              text: 'Atende à posição de deslocamento relativo $-1$, recuperando o vetor de *embedding* de $r_{t-1}$ (ou $\mathrm{id}$ quando $t = 1$).'
+            - title: 'Cabeça 2 (próxima permutação da entrada):'
+              text: 'Atende à posição $t$ na metade de entrada (identificável pelo deslocamento relativo $-(T + 1)$ ou por emparelhamento de contador de posição relativa), recuperando $\sigma_t$.'
+        - type: paragraph
+          text: 'Como a ordem do grupo simétrico é constante ($|S_5| = 5! = 120$), a tabela de multiplicação $S_5 \times S_5 \to S_5$ contém apenas $120 \times 120 = 14\,400$ pares finitos. Uma única camada FFN de largura fixa mapeia o par concatenado $(\mathbf{e}_{\sigma_t}, \mathbf{e}_{r_{t-1}})$ diretamente para os *logits* do produto $\sigma_t \circ r_{t-1}$, que é emitido como $r_t$. Após $T$ tokens gerados, $r_T = \sigma_T \circ \cdots \circ \sigma_1$ é exato para qualquer $T$, independentemente da profundidade constante $L = O(1)$.'
+        - type: paragraph
+          text: '**Parte (2) — Simulação de Máquina de Turing em tempo $S(T) = \operatorname{poly}(T)$:** Representamos cada passo $k \in \{1, \dots, S(T)\}$ da Máquina de Turing por um token de rascunho $r_k = (h_k, a_k, q_k)$ codificando a posição da cabeça $h_k \in \{-S(T), \dots, S(T)\}$ (calculável por soma de deslocamentos $\Delta h \in \{-1, 0, +1\}$ em $O(\log S(T)) = O(\log T)$ *bits*), o símbolo $a_k$ gravado na célula $h_k$ e o estado finito $q_k \in Q$. Para computar o passo $k+1$:'
+        - type: list
+          style: numbered
+          items:
+            - text: 'Uma cabeça de atenção lê o estado anterior $r_k = (h_k, a_k, q_k)$ na posição imediatamente precedente.'
+            - text: 'Uma segunda cabeça consulta todas as posições anteriores $j \le k$ cuja coordenada gravada coincide com a célula atual $h_k$ e seleciona a **mais recente** (combinando igualdade de chave com viés estrito de recência — operação em $\text{TC}^0$), recuperando o conteúdo vigente da fita sob a cabeça (ou o símbolo da entrada original se aquela célula nunca foi sobrescrita).'
+            - text: 'Como o conjunto de estados $Q$ e o alfabeto da fita $\Gamma$ são finitos e independentes de $T$, a função de transição determinística $\delta : Q \times \Gamma \to Q \times \Gamma \times \{-1, 0, +1\}$ é uma tabela constante implementada por uma FFN de tamanho fixo, emitindo $r_{k+1} = (h_k + \Delta h, a'', q'')$.'
+        - type: paragraph
+          text: 'Repetindo por $S(T)$ tokens, o modelo reproduz exatamente a configuração final da Máquina de Turing, demonstrando que CoT polinomial eleva *Transformers* de profundidade constante de $\text{TC}^0$ até toda a classe $\text{P}$. $\square$'
+
+  - type: worked_example
+    id: cap12-ex-trab-s5-cot
+    title: 'Exemplo 12.2: Rastreamento passo a passo (CoT) de composição no grupo não abeliano $S_5$'
+    setup: 'Considere quatro permutações em $S_5$ escritas em notação de imagem de $(1, 2, 3, 4, 5)$: $\sigma_1 = (2, 3, 1, 4, 5)$, $\sigma_2 = (1, 2, 4, 5, 3)$, $\sigma_3 = (5, 4, 3, 2, 1)$ e $\sigma_4 = (2, 1, 3, 5, 4)$. Adote a composição funcional $(f \circ g)(i) = f(g(i))$ e execute a recursão de CoT $g_t = \sigma_t \circ g_{t-1}$ (com $g_0 = \mathrm{id}$).'
+    steps:
+      - label: 'Passo 1 — Primeiro token de rascunho ($g_1$)'
+        text: 'Como $g_0 = (1, 2, 3, 4, 5)$, o primeiro estado parcial copia diretamente $\sigma_1$: $g_1 = (2, 3, 1, 4, 5)$.'
+      - label: 'Passo 2 — Composição $g_2 = \sigma_2 \circ g_1$'
+        text: 'Aplicamos $\sigma_2 = (1, 2, 4, 5, 3)$ a cada saída de $g_1$: $1 \mapsto 2 \mapsto 2$, $2 \mapsto 3 \mapsto 4$, $3 \mapsto 1 \mapsto 1$, $4 \mapsto 4 \mapsto 5$ e $5 \mapsto 5 \mapsto 3$. Assim:'
+        formula: |
+          g_2 = \sigma_2 \circ g_1 = (2, 4, 1, 5, 3).
+      - label: 'Passo 3 — Composição $g_3 = \sigma_3 \circ g_2$'
+        text: 'Como $\sigma_3 = (5, 4, 3, 2, 1)$ envia $k \mapsto 6 - k$, obtemos $2 \mapsto 4$, $4 \mapsto 2$, $1 \mapsto 5$, $5 \mapsto 1$ e $3 \mapsto 3$:'
+        formula: |
+          g_3 = \sigma_3 \circ g_2 = (4, 2, 5, 1, 3).
+      - label: 'Passo 4 — Último passo ($g_4$) e teste de não comutatividade'
+        faded: true
+        prompt: 'Calcule $g_4 = \sigma_4 \circ g_3$. Em seguida, verifique o que ocorre se trocarmos a ordem de $\sigma_1$ e $\sigma_2$ na entrada (isto é, $h_4 = \sigma_4 \circ \sigma_3 \circ \sigma_1 \circ \sigma_2$): o resultado muda? Por que isso impede soluções baseadas apenas em contagens ou histogramas?'
+        text: 'Aplicando $\sigma_4 = (2, 1, 3, 5, 4)$ (que troca $1 \leftrightarrow 2$ e $4 \leftrightarrow 5$) sobre $g_3 = (4, 2, 5, 1, 3)$, temos $4 \mapsto 5$, $2 \mapsto 1$, $5 \mapsto 4$, $1 \mapsto 2$ e $3 \mapsto 3$, logo $g_4 = (5, 1, 4, 2, 3)$. Se trocarmos $\sigma_1$ e $\sigma_2$, obtemos $h_2 = \sigma_1 \circ \sigma_2 = (2, 3, 4, 5, 1)$, $h_3 = \sigma_3 \circ h_2 = (4, 3, 2, 1, 5)$ e $h_4 = \sigma_4 \circ h_3 = (5, 3, 1, 2, 4) \neq g_4$. Como a multiplicação em $S_5$ é não comutativa, duas sequências com exatamente o mesmo multiconjunto de tokens produzem respostas diferentes — exigindo composição ordenada passo a passo.'
+        formula: |
+          g_4 = (5, 1, 4, 2, 3) \;\neq\; h_4 = (5, 3, 1, 2, 4).
+    takeaway: 'Cada token de CoT reduz um problema global $\text{NC}^1$-completo de comprimento arbitrário $T$ a uma única consulta em tabela constante $S_5 \times S_5 \to S_5$ executável em profundidade $O(1)$.'
+    verified_by: "verification/cap12_verify.py::test_worked_example_2"
+
+  - type: checkpoint
+    id: cap12-chk-cot-constante
+    title: 'Quantos tokens de rascunho realmente quebram a barreira $\text{TC}^0$?'
+    prompt: 'Um engenheiro propõe gerar sempre exatamente $S = 5$ tokens de rascunho (*Chain-of-Thought* de comprimento constante) para resolver composição em $S_5$ para qualquer $T$. Outro colega afirma que $S(T)$ precisa crescer com $T$ (ao menos $\Omega(\log T)$ ou $\Theta(T)$). Quem tem razão? Justifique formalmente.'
+    answer:
+      - type: paragraph
+        text: 'O **segundo colega** tem razão. Se $S = 5 = O(1)$, encadear $5$ passos *forward* de um circuito em $\text{TC}^0$ equivale a compor um número constante ($5$) de circuitos de profundidade constante — resultando em profundidade total $5 \cdot O(1) = O(1)$ e tamanho polinomial, que **ainda pertence a $\text{TC}^0$**! Para ultrapassar $\text{TC}^0$, o orçamento de tokens intermediários $S(T)$ precisa crescer com o tamanho da instância $T$.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se usou o fechamento de $\text{TC}^0$ sob composição de número constante de camadas/passos e concluiu que $S(T) = O(1)$ não altera a classe computacional.'
+
+  - type: heading
+    id: cap12-verificacao-computacional
+    level: 2
+    text: 'Verificação computacional: mapeamento contextual e CoT em $S_5$'
+
+  - type: paragraph
+    text: 'O código executável a seguir em Python e NumPy verifica os dois pilares deste capítulo em um único experimento autocontido: (1) o mapeamento contextual do Teorema 12.1 separando as duas sequências permutadas do Exemplo 12.1 apenas após a adição da codificação posicional $\mathbf{P}$; e (2) um experimento sintético em $S_5$ contrastando um modelo de profundidade fixa sem rascunho (agregação comutativa/rasa de 1 passo) com um decodificador CoT de profundidade constante executando a composição passo a passo até $T = 32$ com acurácia exata de $100\%$.'
+
+  - type: codewalk
+    id: cap12-code-expressividade-cot
+    title: 'Mapeamento contextual (Yun et al.) e composição em $S_5$: 1 passo vs. CoT'
+    language: python
+    executable: true
+    code: |
+      from itertools import permutations
+      from typing import Dict, List, Tuple
+      import numpy as np
+
+      def softmax_1d(logits: np.ndarray) -> np.ndarray:
+          shifted = logits - np.max(logits)
+          exp_v = np.exp(shifted)
+          return exp_v / np.sum(exp_v)
+
+      def contextual_signature_t0(X: np.ndarray, P: np.ndarray) -> float:
+          """Passo 2 de Yun et al.: projeção em base 2 + 1 cabeça escalar em t=0."""
+          u = np.array([1.0, 2.0], dtype=np.float64)
+          codes = (X + P) @ u                    # (T,) códigos escalares por posição
+          logits = codes[0] * codes              # (T,) scores q_0 * k_j
+          weights = softmax_1d(logits)           # (T,) pesos de atenção
+          return float(weights @ codes)
+
+      # (a) Separação de sequências permutadas com e sem P
+      XA = np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float64)
+      XB = np.array([[0.5, 0.0], [0.0, 0.5]], dtype=np.float64)
+      P_zero = np.zeros_like(XA)
+      P_pos = np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.float64)
+
+      # Sem P: conjunto de saídas de XA e XB é idêntico (equivariância)
+      cA_nopos = contextual_signature_t0(XA, P_zero)
+      cB_nopos_t1 = float(softmax_1d((XB @ np.array([1.0, 2.0]))[1] * (XB @ np.array([1.0, 2.0]))) @ (XB @ np.array([1.0, 2.0])))
+      assert abs(cA_nopos - cB_nopos_t1) < 1e-12
+      # Com P: assinaturas de t=0 em XA e XB ficam estritamente distintas
+      cA_pos = contextual_signature_t0(XA, P_pos)
+      cB_pos = contextual_signature_t0(XB, P_pos)
+      assert abs(cA_pos - cB_pos) > 0.20
+
+      # (b) Grupo simétrico S_5: composição em 1 passo raso vs. CoT passo a passo
+      ALL_S5: List[Tuple[int, ...]] = list(permutations((1, 2, 3, 4, 5)))
+      S5_TO_ID: Dict[Tuple[int, ...], int] = {p: i for i, p in enumerate(ALL_S5)}
+
+      def compose_s5(f: Tuple[int, ...], g: Tuple[int, ...]) -> Tuple[int, ...]:
+          return tuple(f[g[i] - 1] for i in range(5))
+
+      # Tabela constante S_5 x S_5 -> S_5 (implementada por FFN de tamanho fixo)
+      MUL_TABLE = np.zeros((120, 120), dtype=np.int64)
+      for i, f in enumerate(ALL_S5):
+          for j, g in enumerate(ALL_S5):
+              MUL_TABLE[i, j] = S5_TO_ID[compose_s5(f, g)]
+
+      def cot_decoder_s5(seq_ids: List[int]) -> List[int]:
+          """Decodificador CoT de profundidade O(1): lê r_{t-1} e sigma_t via tabela fixa."""
+          state = S5_TO_ID[(1, 2, 3, 4, 5)]      # r_0 = identidade
+          scratchpad: List[int] = []
+          for sigma_id in seq_ids:
+              state = int(MUL_TABLE[sigma_id, state])
+              scratchpad.append(state)
+          return scratchpad
+
+      # Experimento sintético: agregação de 1 passo (invariante à ordem) vs. CoT
+      rng = np.random.default_rng(42)
+      for T in (2, 4, 8, 16, 32):
+          n_trials = 50
+          cot_hits = 0
+          order_collisions = 0
+          for _ in range(n_trials):
+              seq = [int(x) for x in rng.integers(0, 120, size=T)]
+              # Referência exata pela composição iterada
+              truth = (1, 2, 3, 4, 5)
+              for sid in seq:
+                  truth = compose_s5(ALL_S5[sid], truth)
+              pred_cot = cot_decoder_s5(seq)[-1]
+              if pred_cot == S5_TO_ID[truth]:
+                  cot_hits += 1
+              # Testa se reordenar os mesmos tokens (mesmo histograma) muda a resposta
+              rev_truth = (1, 2, 3, 4, 5)
+              for sid in reversed(seq):
+                  rev_truth = compose_s5(ALL_S5[sid], rev_truth)
+              if rev_truth != truth:
+                  order_collisions += 1
+          assert cot_hits == n_trials
+          print(f"T={T:2d} | CoT exato: {cot_hits}/{n_trials} (100%) | "
+                f"Pares mesmo histograma com saída distinta: {order_collisions}/{n_trials}")
+    annotations:
+      - lines: "10-16"
+        note: 'Implementa a projeção escalar em base $\delta^{-1} = 2$ e a assinatura contextual de 1 cabeça para o token $t = 0$.'
+        shape: '(T, 2) -> scalar'
+        eq_ref: '#cap12-eq-mapeamento-contextual'
+      - lines: "24-31"
+        note: 'Confirma que sem $\mathbf{P}$ a permutação preserva as assinaturas, enquanto somar $\mathbf{P}$ separa estritamente $\mathbf{X}^{(A)}$ de $\mathbf{X}^{(B)}$ ($|c_1^{(B)} - c_1^{(A)}| \approx 0{,}2075$).'
+      - lines: "40-44"
+        note: 'Materializa a tabela de multiplicação constante $120 \times 120$ de $S_5$, correspondente à FFN fixa usada na prova da Proposição 12.1.'
+      - lines: "46-53"
+        note: 'Loop de CoT de profundidade constante: cada token de rascunho combina apenas o estado anterior `r_{t-1}` e a próxima permutação `sigma_t`.'
+      - lines: "57-78"
+        note: 'Comprova acurácia exata de $100\%$ do CoT até $T = 32$ e mede a fração de instâncias em que reordenar os mesmos tokens (invisível a agregações comutativas rasas) altera a resposta final.'
+
+  - type: heading
+    id: cap12-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap12-ex-01
+    number: 1
+    level: warmup
+    title: 'Injetividade da projeção escalar em base $\delta^{-1}$ (Passo 2 de Yun et al.)'
+    prompt:
+      - type: paragraph
+        text: 'Considere a grade $\mathbb{G}_{1/4} = \{0,\; 0{,}25,\; 0{,}50,\; 0{,}75\}$ em dimensão $d = 3$ e o vetor projetor $\mathbf{u} = (1,\; 4,\; 16)^\top$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule os escalares $\ell_1 = \mathbf{L}_1^\top \mathbf{u}$ e $\ell_2 = \mathbf{L}_2^\top \mathbf{u}$ para os vetores $\mathbf{L}_1 = (0{,}75,\; 0{,}25,\; 0{,}50)^\top$ e $\mathbf{L}_2 = (0{,}50,\; 0{,}75,\; 0{,}25)^\top$.'
+          - text: 'Determine o menor e o maior valor possível de $\mathbf{L}^\top \mathbf{u}$ sobre toda a grade $\mathbb{G}_{1/4}^3$ e o espaçamento mínimo $\Delta_{\min}$ entre dois códigos escalares distintos.'
+    hint:
+      - type: paragraph
+        text: 'Multiplique cada vetor por $4$ para enxergar que $4\mathbf{L}^\top \mathbf{u} = d_0 + 4 d_1 + 16 d_2$ é exatamente um inteiro de três dígitos na base $4$, com $d_j \in \{0, 1, 2, 3\}$.'
+    solution:
+      strategy: 'Usamos a correspondência exata com a representação posicional na base $\delta^{-1} = 4$ após multiplicar os vetores da grade por $4$.'
+      steps:
+        - type: paragraph
+          text: '**1. Cálculo direto dos escalares:**'
+        - type: formula
+          latex: |
+            \ell_1 = 0{,}75(1) + 0{,}25(4) + 0{,}50(16) = 0{,}75 + 1{,}00 + 8{,}00 = 9{,}75,
+        - type: formula
+          latex: |
+            \ell_2 = 0{,}50(1) + 0{,}75(4) + 0{,}25(16) = 0{,}50 + 3{,}00 + 4{,}00 = 7{,}50.
+        - type: paragraph
+          text: '**2. Extremos e espaçamento mínimo:** Escrevendo $L_j = d_j / 4$ com $d_j \in \{0, 1, 2, 3\}$, temos $\mathbf{L}^\top \mathbf{u} = \frac{1}{4}(d_0 + 4d_1 + 16d_2)$. Como a representação na base $4$ é bijetiva sobre $\{0, 1, \dots, 4^3 - 1\} = \{0, \dots, 63\}$, o valor mínimo é $0 / 4 = 0$, o valor máximo é $63 / 4 = 15{,}75$ (atingido em $(0{,}75,\; 0{,}75,\; 0{,}75)^\top$), e o espaçamento mínimo entre quaisquer dois códigos distintos é exatamente $\Delta_{\min} = 1/4 = 0{,}25$.'
+      sanity_check: 'Há $4^3 = 64$ vetores na grade $\mathbb{G}_{1/4}^3$, correspondendo aos $64$ múltiplos de $0{,}25$ de $0{,}00$ até $15{,}75$ ($64 \times 0{,}25 - 0{,}25 = 15{,}75$). Nenhuma colisão é possível.'
+      insight: 'A projeção em base $\delta^{-1}$ comprime um vetor de $d$ coordenadas quantizadas em um único escalar sem perda de informação — mas o intervalo dinâmico cresce exponencialmente como $\delta^{-(d-1)}$, explicando por que a construção de Yun et al. exige precisão e profundidade impraticáveis em altas dimensões.'
+      verified_by: "verification/cap12_verify.py::test_ex_12_1"
+
+  - type: exercise
+    id: cap12-ex-02
+    number: 2
+    level: fading
+    title: 'Quantização por rampas *ReLU* (Passo 1 de Yun et al.)'
+    prompt:
+      - type: paragraph
+        text: 'Considere o domínio escalar $[0, 1)$ particionado em $M = 3$ faixas de largura $\delta = 1/3$ ($\mathbb{G}_{1/3} = \{0,\; 1/3,\; 2/3\}$) e rampas *ReLU* $\phi_{k, \eta}(x)$ conforme a [Equação (12.2)](#cap12-eq-rampa-relu), com largura de transição $\eta = 0{,}01$.'
+      - type: paragraph
+        text: '**Passos já dados:** Para $k = 1$, a rampa $\phi_{1, 0{,}01}(x) = \frac{1/3}{0{,}01}\bigl(\operatorname{ReLU}(x - \frac{1}{3} + 0{,}01) - \operatorname{ReLU}(x - \frac{1}{3})\bigr)$ vale $0$ em $[0,\; \frac{1}{3} - 0{,}01]$ e $1/3$ em $[\frac{1}{3},\; 1)$. Somando a segunda rampa $\phi_{2, 0{,}01}(x)$ em $k = 2$, obtemos a quantizadora $q_\eta(x) = \phi_{1, \eta}(x) + \phi_{2, \eta}(x)$.'
+      - type: paragraph
+        text: '**Complete:** (a) Avalie $q_{0{,}01}(x)$ em $x = 0{,}20$, $x = 0{,}50$, $x = 0{,}80$ e no ponto interior da rampa $x = \frac{2}{3} - 0{,}005$; (b) calcule a fração do intervalo $[0, 1)$ ocupada pelas regiões de transição e o erro $L_1$ exato $\int_0^1 |q_{0{,}01}(x) - \lfloor 3x \rfloor / 3|\,\mathrm{d}x$.'
+    hint:
+      - type: paragraph
+        text: 'Em cada faixa de transição $[k\delta - \eta, k\delta)$, a função $q_\eta(x)$ cresce linearmente de $(k-1)\delta$ até $k\delta$, enquanto a função piso permanece em $(k-1)\delta$; a diferença forma um triângulo retângulo de base $\eta$ e altura $\delta$.'
+    solution:
+      strategy: 'Avaliamos as duas rampas *ReLU* diretamente nos pontos fornecidos e integramos a área geométrica dos dois triângulos de erro nas faixas de transição.'
+      steps:
+        - type: paragraph
+          text: '**(a) Avaliações pontuais de $q_{0{,}01}(x) = \phi_{1, 0{,}01}(x) + \phi_{2, 0{,}01}(x)$:**'
+        - type: list
+          style: bullet
+          items:
+            - text: 'Em $x = 0{,}20 < \frac{1}{3} - 0{,}01 \approx 0{,}3233$: ambas as rampas estão zeradas, logo $q_{0{,}01}(0{,}20) = 0$.'
+            - text: 'Em $x = 0{,}50 \in [\frac{1}{3},\; \frac{2}{3} - 0{,}01]$: $\phi_1 = 1/3$ e $\phi_2 = 0$, logo $q_{0{,}01}(0{,}50) = 1/3 \approx 0{,}3333$.'
+            - text: 'Em $x = 0{,}80 \ge \frac{2}{3}$: $\phi_1 = 1/3$ e $\phi_2 = 1/3$, logo $q_{0{,}01}(0{,}80) = 2/3 \approx 0{,}6667$.'
+            - text: 'No ponto médio da segunda rampa $x = \frac{2}{3} - 0{,}005$: $\phi_1 = 1/3$ e $\phi_2 = \frac{1/3}{0{,}01}(0{,}005 - 0) = 1/6$, logo $q_{0{,}01}(\frac{2}{3} - 0{,}005) = \frac{1}{3} + \frac{1}{6} = 0{,}5$.'
+        - type: paragraph
+          text: '**(b) Medida das faixas de transição e erro $L_1$:** Existem $M - 1 = 2$ faixas de transição, cada uma de comprimento $\eta = 0{,}01$, ocupando fração total $2\eta = 0{,}02$ ($2\%$ de $[0, 1)$). Em cada faixa, o erro $|q_\eta(x) - \lfloor 3x\rfloor/3|$ varia linearmente de $0$ até $\delta = 1/3$, formando um triângulo de área $\frac{1}{2}\eta\delta$. Somando os dois triângulos:'
+        - type: formula
+          latex: |
+            \int_0^1 \left|q_{0{,}01}(x) - \frac{\lfloor 3x \rfloor}{3}\right| \mathrm{d}x
+            = 2 \cdot \frac{1}{2}\,\eta\,\delta = \eta\,\delta = 0{,}01 \times \frac{1}{3} = \frac{1}{300} \approx 0{,}003333.
+      sanity_check: 'À medida que $\eta \to 0$, o erro $L_1 = (M - 1)\frac{\eta\delta}{2} \le \frac{\eta}{2}$ converge linearmente a zero, validando por que o Passo 1 torna o erro de quantização arbitrariamente pequeno em $L_p$ (para qualquer $p < \infty$), embora o erro em $L_\infty$ permaneça sempre igual a $\delta$.'
+      insight: 'Esse contraste $L_p$ ($p < \infty$) versus $L_\infty$ é crucial: redes contínuas com *ReLU* não podem aproximar funções descontínuas (como a função piso) uniformemente em $L_\infty$, mas aproximam-nas arbitrariamente bem em $L_p$ concentrando a discrepância em conjuntos de medida desprezível.'
+      verified_by: "verification/cap12_verify.py::test_ex_12_2"
+
+  - type: exercise
+    id: cap12-ex-03
+    number: 3
+    level: application
+    title: 'Precisão logarítmica $p = O(\log T)$ e tamanho da tabela booleana em $\text{TC}^0$'
+    prompt:
+      - type: paragraph
+        text: 'Considere um *Transformer* operando em uma janela longa de $T = 131\,072 = 2^{17}$ tokens sob precisão logarítmica $p(T) = c \log_2 T$ *bits* por escalar.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Qual é o número mínimo inteiro de *bits* para indexar sem ambiguidade cada posição $t \in \{0, \dots, T-1\}$? E se precisarmos armazenar uma soma iterada de $T$ inteiros sem sinal de $8$ *bits* (valores em $0 \dots 255$), quantos *bits* bastam sem *overflow*?'
+          - text: 'Na demonstração do Teorema 12.2, cada função unária escalar (como $\exp$) sobre $p = c\log_2 T$ *bits* é simulada em profundidade $2$ por uma tabela booleana de $2^p$ linhas. Calcule o número de linhas $2^p$ para $c = 1$ e $c = 2$ quando $T = 2^{17}$, e explique por que manter $c$ constante assegura tamanho polinomial $\operatorname{poly}(T)$, enquanto precisão linear $p = \Theta(T)$ quebraria a simulação em $\text{TC}^0$.'
+    hint:
+      - type: paragraph
+        text: 'Lembre-se de que $2^{c \log_2 T} = T^c$. Para a soma de $T$ valores no intervalo $[0, 255]$, o valor máximo é $255 T < 2^8 \cdot 2^{17} = 2^{25}$.'
+    solution:
+      strategy: 'Aplicamos diretamente as identidades de contagem binária e a relação $2^{c\log_2 T} = T^c$ para distinguir crescimento polinomial de exponencial.'
+      steps:
+        - type: paragraph
+          text: '**1. Orçamento mínimo de *bits*:** Para indexar $T = 2^{17}$ posições ($0$ a $2^{17} - 1$), bastam exatamente $\log_2 T = 17$ *bits*. Para somar $T = 2^{17}$ inteiros de $8$ *bits* (cada um $\le 255$), a soma máxima é $255 \times 131\,072 = 33\,423\,360$. Como $2^{24} = 16\,777\,216 < 33\,423\,360 < 2^{25} = 33\,554\,432$, são necessários exatamente **$25$ *bits*** (note que $17 + 8 = 25 = \log_2 T + O(1)$, ainda dentro do regime $O(\log T)$!).'
+        - type: paragraph
+          text: '**2. Tamanho da tabela booleana $2^p = T^c$:**'
+        - type: formula
+          latex: |
+            c = 1 \implies 2^{17} = 131\,072 = T,
+            \qquad
+            c = 2 \implies 2^{34} = 17\,179\,869\,184 = T^2.
+        - type: paragraph
+          text: 'Para qualquer constante $c > 0$, $2^{c\log_2 T} = T^c$ é estritamente polinomial em $T$, mantendo o circuito simulador dentro dos requisitos de tamanho $\operatorname{poly}(T)$ de $\text{TC}^0$. Em contrapartida, se a precisão crescesse linearmente ($p = \Theta(T)$), uma única tabela unária teria $2^{\Theta(T)}$ entradas — superpolinomial — e cada ativação poderia empacotar exponencialmente mais estado (o equivalente a uma fita oculta dentro de um único número real), invalidando o argumento de simulação em $\text{TC}^0$.'
+      sanity_check: 'Em `FP32` (32 *bits*) ou `BF16` (16 *bits*), a precisão fixa de *hardware* é até *menor* que $2 \log_2 T = 34$ *bits* para $T = 128\text{k}$, confirmando que o regime $p = O(\log T)$ é um limitante superior generoso e realista para LLMs atuais.'
+      insight: 'A hipótese de precisão logarítmica não é um detalhe técnico menor: é exatamente a fronteira que impede truques artificiais de codificar uma Máquina de Turing inteira nas infinitas casas decimais de um único número real.'
+      verified_by: "verification/cap12_verify.py::test_ex_12_3"
+
+  - type: exercise
+    id: cap12-ex-04
+    number: 4
+    level: proof
+    title: 'Por que autoatenção pura sem camadas FFN não é aproximadora universal'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma rede composta por $L$ camadas de autoatenção residual pura **sem** subcamadas FFN e sem termos de viés aditivo: $\mathbf{X}^{(\ell)} = \mathbf{X}^{(\ell-1)} + \sum_{h=1}^H \mathbf{A}^{(\ell, h)}(\mathbf{X}^{(\ell-1)})\,\mathbf{X}^{(\ell-1)}\mathbf{W}_{OV}^{(\ell, h)}$.'
+      - type: paragraph
+        text: 'Prove formalmente que, para sequências de comprimento $T = 1$ (um único vetor $\mathbf{x} \in \mathbb{R}^d$), essa rede colapsa para uma **transformação puramente linear** $\mathbf{M}\mathbf{x}$ — independente dos pesos $\mathbf{W}_Q, \mathbf{W}_K$ e da profundidade $L$ —, sendo portanto incapaz de aproximar a função contínua quadrática $f(\mathbf{x}) = \|\mathbf{x}\|_2^2 \mathbf{e}_1$ em $[-1, 1]^d$ com erro $L_2$ arbitrariamente pequeno.'
+    hint:
+      - type: paragraph
+        text: 'Para $T = 1$, qual é o único valor possível de $\mathbf{A}^{(\ell, h)} \in \mathbb{R}^{1 \times 1}$ após a normalização *softmax*?'
+    solution:
+      strategy: 'Exploramos o colapso trivial da matriz de atenção $1 \times 1$ para provar por indução a linearidade exata da rede e usamos a paridade da função $f(\mathbf{x}) = \|\mathbf{x}\|_2^2 \mathbf{e}_1$ (função par) contra a imparidade de qualquer mapa linear (função ímpar) para estabelecer uma cota inferior estrita de erro $L_2$.'
+      steps:
+        - type: paragraph
+          text: '**1. Colapso da atenção em $T = 1$:** Quando $T = 1$, cada matriz de atenção tem dimensão $1 \times 1$. Como a *softmax* sobre um único escalar $s_{11}$ vale sempre $\exp(s_{11}) / \exp(s_{11}) = 1$, temos $\mathbf{A}^{(\ell, h)}(\mathbf{X}^{(\ell-1)}) = [1]$ para toda camada $\ell$, toda cabeça $h$ e toda entrada $\mathbf{x}$.'
+        - type: paragraph
+          text: '**2. Indução na profundidade $L$:** A atualização da camada $\ell$ reduz-se a:'
+        - type: formula
+          latex: |
+            \mathbf{x}^{(\ell)} = \mathbf{x}^{(\ell-1)} + \sum_{h=1}^H \bigl(\mathbf{W}_{OV}^{(\ell, h)}\bigr)^\top \mathbf{x}^{(\ell-1)}
+            = \underbrace{\left(\mathbf{I}_d + \sum_{h=1}^H \bigl(\mathbf{W}_{OV}^{(\ell, h)}\bigr)^\top\right)}_{\mathbf{M}^{(\ell)}} \mathbf{x}^{(\ell-1)}.
+        - type: paragraph
+          text: 'Por indução em $\ell = 1, \dots, L$, a saída final é $\mathbf{x}^{(L)} = \mathbf{M}\mathbf{x}$ com a matriz fixa $\mathbf{M} = \mathbf{M}^{(L)} \cdots \mathbf{M}^{(1)} \in \mathbb{R}^{d \times d}$. Toda não linearidade desapareceu!'
+        - type: paragraph
+          text: '**3. Cota inferior estrita para o erro $L_2$:** Para qualquer mapa linear $g(\mathbf{x}) = \mathbf{M}\mathbf{x}$, vale a simetria ímpar $g(-\mathbf{x}) = -g(\mathbf{x})$, ao passo que $f(\mathbf{x}) = \|\mathbf{x}\|_2^2 \mathbf{e}_1$ é par ($f(-\mathbf{x}) = f(\mathbf{x})$). Pela ortogonalidade entre funções pares e ímpares no domínio simétrico $[-1, 1]^d$, o produto cruzado $\int_{[-1, 1]^d} f(\mathbf{x})^\top g(\mathbf{x})\,\mathrm{d}\mathbf{x} = 0$, donde:'
+        - type: formula
+          latex: |
+            d_2(f, g)^2 = \int_{[-1, 1]^d} \|f(\mathbf{x})\|_2^2 \,\mathrm{d}\mathbf{x} + \int_{[-1, 1]^d} \|g(\mathbf{x})\|_2^2 \,\mathrm{d}\mathbf{x}
+            \;\ge\; \int_{[-1, 1]^d} \|\mathbf{x}\|_2^4 \,\mathrm{d}\mathbf{x} > 0.
+        - type: paragraph
+          text: 'Para $d = 1$, por exemplo, $d_2(f, g)^2 \ge \int_{-1}^{1} x^4 \,\mathrm{d}x = \frac{2}{5} = 0{,}4$, logo $d_2(f, g) \ge \sqrt{0{,}4} \approx 0{,}6325$ independentemente de $L$, $H$ ou dos pesos escolhidos. $\square$'
+      sanity_check: 'Para $d = 1$, o ótimo linear $g(x) = mx$ que minimiza $\int_{-1}^{1} (x^2 - mx)^2\,\mathrm{d}x = \frac{2}{5} + \frac{2}{3}m^2$ ocorre exatamente em $m = 0$, confirmando a cota exata $\sqrt{2/5} \approx 0{,}632456$.'
+      insight: 'Essa prova curta confirma rigorosamente o papel estrutural das subcamadas FFN (*SwiGLU*/MLP) no bloco *Transformer* ([Capítulo 10](cap10)): a autoatenção mistura informações *entre* tokens, mas é a FFN que fornece o poder de aproximação não linear *dentro* de cada token.'
+      verified_by: "verification/cap12_verify.py::test_ex_12_4"
+
+  - type: exercise
+    id: cap12-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado (`cap08` + `cap10` + `cap12`): dobrar camadas $L$ vs. gerar $T$ tokens de CoT'
+    prompt:
+      - type: paragraph
+        text: 'Suponha um modelo *Transformer Decoder-Only* de $N = 7 \times 10^9$ parâmetros e $L = 32$ camadas que precisa resolver instâncias de composição iterada em $S_5$ de comprimento variável $T$ (com $T = 64$ ou $T = 512$). Considere duas intervenções de engenharia:'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Estratégia A (mais profundidade sem CoT):'
+            text: 'Dobrar a profundidade do modelo para $L'' = 64$ ($N'' = 14 \times 10^9$ parâmetros) e emitir diretamente a resposta final em $1$ único token após o *prompt* de $T$ tokens.'
+          - title: 'Estratégia B (profundidade fixa + CoT linear):'
+            text: 'Manter $L = 32$ ($N = 7 \times 10^9$) e gerar $S = T$ tokens intermediários de rascunho (seguindo a Proposição 12.1) mais $1$ token de resposta.'
+      - type: paragraph
+        text: 'Usando a aproximação de custo de inferência de $2N$ FLOPs por token processado do [Capítulo 10](cap10) (ignorando o termo quadrático de atenção para $T$ moderado) e os resultados de posição relativa do [Capítulo 08](cap08): (1) calcule o custo total em FLOPs de cada estratégia para $T = 64$ e $T = 512$; (2) analise qual estratégia realmente supera a barreira $\text{TC}^0$ e qual requisito posicional a Cabeça 2 da Proposição 12.1 exige quando $T$ varia.'
+    hint:
+      - type: paragraph
+        text: 'Na Estratégia A, o total de tokens processados (*prefill* + $1$ token de saída) é $T + 1$ a custo $2N''$ por token. Na Estratégia B, são processados $T$ tokens de entrada mais $T + 1$ tokens gerados ($2T + 1$ no total) a custo $2N$ por token.'
+    solution:
+      strategy: 'Calculamos exatamente o total de FLOPs $2N \cdot (\text{tokens totais})$ em cada estratégia, contrastamos a classe de complexidade assintótica e verificamos o papel da codificação posicional relativa.'
+      steps:
+        - type: paragraph
+          text: '**1. Custo computacional em FLOPs:**'
+        - type: formula
+          latex: |
+            C_A(T) = 2 N' (T + 1) = 2(2N)(T + 1) = 4N(T + 1),
+            \qquad
+            C_B(T) = 2N(T + T + 1) = 2N(2T + 1).
+        - type: paragraph
+          text: 'Substituindo $N = 7 \times 10^9$:'
+        - type: list
+          style: bullet
+          items:
+            - text: 'Para $T = 64$: $C_A(64) = 4(7\times 10^9)(65) = 1{,}820 \times 10^{12}\text{ FLOPs}$ ($1{,}820\text{ TFLOPs}$), enquanto $C_B(64) = 2(7\times 10^9)(129) = 1{,}806 \times 10^{12}\text{ FLOPs}$ ($1{,}806\text{ TFLOPs}$).'
+            - text: 'Para $T = 512$: $C_A(512) = 4(7\times 10^9)(513) = 14{,}364 \times 10^{12}\text{ FLOPs}$ ($14{,}364\text{ TFLOPs}$), enquanto $C_B(512) = 2(7\times 10^9)(1025) = 14{,}350 \times 10^{12}\text{ FLOPs}$ ($14{,}350\text{ TFLOPs}$).'
+        - type: paragraph
+          text: '**2. Classe computacional e requisito posicional:** Embora ambas as estratégias consumam praticamente o **mesmo orçamento de FLOPs** (com leve vantagem de $2N$ para a Estratégia B!), suas expressividades pertencem a mundos distintos. A Estratégia A apenas multiplica a profundidade constante por $2$ ($L'' = 64 = O(1)$), permanecendo estritamente presa em **$\text{TC}^0$** e falhando inevitavelmente para $T$ grande em $S_5$. A Estratégia B eleva a profundidade efetiva para $\Theta(T)$, resolvendo $S_5$ para qualquer $T$. Além disso, pelo [Capítulo 08](cap08), para que a Cabeça 1 leia sempre o deslocamento relativo $-1$ e a Cabeça 2 localize o token correspondente $\sigma_t$ quando $T$ varia fora do comprimento de treino, codificações posicionais absolutas aprendidas falham — exigindo mecanismos relativos (como RoPE ou contagem relativa robusta).'
+      sanity_check: 'Observe a identidade algébrica $C_A(T) - C_B(T) = 4N(T + 1) - 2N(2T + 1) = 2N > 0$ para todo $T \ge 1$: gerar $T$ tokens de CoT no modelo de $7\text{B}$ custa estritamente *menos* FLOPs totais do que dobrar o modelo para $14\text{B}$ em um único passo (embora a latência sequencial de CoT seja maior devido à geração token a token).'
+      insight: 'Escalar computação em tempo de teste via CoT não equivale apenas a “gastar mais FLOPs”: ela troca paralelismo raso ($\text{TC}^0$) por profundidade sequencial adaptativa ($\text{NC}^1$/$\text{P}$), uma ideia que retornará em escala de treinamento na Parte VI (RLVR).'
+      verified_by: "verification/cap12_verify.py::test_ex_12_5"
+
+  - type: paragraph
+    text: 'Estabelecemos o mapa teórico completo da expressividade dos *Transformers*: universais em profundidade ilimitada, restritos a $\text{TC}^0$ em profundidade fixa e precisão logarítmica, e capazes de alcançar $\text{P}$ ao usar tokens intermediários de CoT como memória externa. No [Capítulo 13](cap13), abrimos o interior de modelos treinados para inspecionar quais **circuitos algorítmicos concretos** emergem no fluxo residual — de *attention sinks* e *induction heads* à prova construtiva de que a atenção linear executa gradiente descendente em contexto.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: yun2020universal
+        context: 'Demonstra o teorema de aproximação universal sequência-a-sequência em $L_p$ via quantização FFN, mapeamento contextual por autoatenção e tabela FFN.'
+      - cite: merrill2023parallelism
+        context: 'Prova que *Transformers* de profundidade constante e precisão logarítmica pertencem à classe de circuitos $\text{TC}^0$, delimitando o *trade-off* fundamental do paralelismo.'
+      - cite: wei2022cot
+        context: 'Introduz empiricamente a cadeia de pensamento (*Chain-of-Thought*), que amplia a profundidade efetiva de computação por meio de tokens intermediários.'
+      - cite: vaswani2017attention
+        context: 'Artigo original da arquitetura *Transformer*, definindo a composição alternada de autoatenção e FFN analisada neste capítulo.'
