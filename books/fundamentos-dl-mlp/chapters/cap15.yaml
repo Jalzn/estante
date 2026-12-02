@@ -1,0 +1,571 @@
+id: cap15
+kind: chapter
+number: "15"
+title: 'Regularização explícita e viés implícito da otimização'
+summary: 'Como $L_2$, parada antecipada, *dropout* e *label smoothing* controlam o vão de generalização, e por que o GD sem penalidades converge para o separador de margem máxima.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: 'Na Parte V otimizamos MLPs profundos até quase zerar a perda empírica. Abrimos a Parte VI com a pergunta decisiva: o que garante que a solução encontrada generalize para dados inéditos?'
+    prerequisites:
+      - 'SVD ([Capítulo 01](cap01#cap01-thm-svd)), MAP/$L_2$ ([Capítulo 03](cap03#cap03-eq-map-l2)) e viés–variância ([Capítulo 04](cap04#cap04-thm-vies-variancia)).'
+      - 'Análise espectral do GD ([Capítulo 12](cap12#cap12-thm-gd-quadratica)) e AdamW ([Capítulo 14](cap14#cap14-prop-l2-vs-weight-decay)).'
+    objectives:
+      - 'Interpretar $L_2$ (*ridge*) e *early stopping* como filtros espectrais equivalentes na SVD de $\mathbf{X}$.'
+      - 'Derivar os momentos do *inverted dropout* e a diferença ótima de *logits* no *label smoothing*.'
+      - 'Explicar o teorema do viés implícito do GD para margem máxima em dados separáveis.'
+      - 'Verificar em NumPy os filtros espectrais e o alinhamento assintótico do GD com $\mathbf{w}_{\mathrm{SVM}}$.'
+    key_terms:
+      - term: 'Vão de generalização ($\Delta_{\text{gen}}$)'
+        role: 'Diferença $\mathcal{R}(\boldsymbol{\theta}) - \hat{\mathcal{R}}(\boldsymbol{\theta})$ entre risco populacional e empírico.'
+      - term: 'Regularização explícita'
+        role: 'Modificação direta na perda, nos alvos ou na arquitetura para restringir a complexidade efetiva.'
+      - term: 'Viés implícito'
+        role: 'Seleção estrutural operada pelo próprio otimizador entre soluções de mesma perda empírica.'
+      - term: '*Inverted dropout*'
+        role: 'Descarte estocástico de unidades no treino reescalado por $1/(1-p)$ para preservar a esperança.'
+      - term: 'Margem máxima ($\mathbf{w}_{\mathrm{SVM}}$)'
+        role: 'Hiperplano separador que maximiza a distância mínima até os exemplos de treino.'
+
+  - type: paragraph
+    lead: true
+    text: 'Zerar a perda empírica não basta: entre infinitos vetores de parâmetros compatíveis com os dados de treino, alguns capturam o sinal e outros memorizam ruído. Decompomos o risco populacional ([Capítulo 04](cap04#cap04-thm-vies-variancia)) em risco empírico mais **vão de generalização**:'
+
+  - type: formula
+    id: cap15-eq-vao-generalizacao
+    label: "(15.1)"
+    latex: |
+      \mathcal{R}(\boldsymbol{\theta})
+      = \hat{\mathcal{R}}(\boldsymbol{\theta})
+      + \Delta_{\text{gen}}(\boldsymbol{\theta}),
+      \qquad
+      \Delta_{\text{gen}}(\boldsymbol{\theta})
+      = \mathcal{R}(\boldsymbol{\theta}) - \hat{\mathcal{R}}(\boldsymbol{\theta})
+    annotations:
+      - symbol: '\hat{\mathcal{R}}(\boldsymbol{\theta})'
+        meaning: 'Risco empírico no conjunto de treino.'
+      - symbol: '\Delta_{\text{gen}}(\boldsymbol{\theta})'
+        meaning: 'Vão de generalização: degradação ao avaliar em amostras inéditas.'
+
+  - type: paragraph
+    text: 'Controlamos $\Delta_{\text{gen}}$ por duas vias complementares: **regularização explícita** (penalização $L_2$, *dropout*, *label smoothing*) e **viés implícito** (seleção exercida pelo otimizador via parada antecipada ou trajetória assintótica do GD) [@goodfellow2016dl; @prince2023udl].'
+
+  - type: heading
+    id: cap15-l2-filtro-espectral
+    level: 2
+    text: 'Regularização $L_2$ e parada antecipada como filtros espectrais'
+
+  - type: paragraph
+    text: 'Em regressão linear $\mathcal{L}(\mathbf{w}) = \frac{1}{2}\|\mathbf{X}\mathbf{w} - \mathbf{y}\|_2^2$ ($\mathbf{X} \in \mathbb{R}^{n \times d}$), colunas quase colineares geram valores singulares $\sigma_i \ll 1$, amplificando o ruído por $1/\sigma_i^2$. Somar $\frac{\lambda}{2}\|\mathbf{w}\|_2^2$ equivale ao estimador MAP gaussiano ([Capítulo 03](cap03#cap03-eq-map-l2)); usando a SVD reduzida $\mathbf{X} = \mathbf{U}\mathbf{\Sigma}\mathbf{V}^\top$ de posto $r$ ([Capítulo 01](cap01#cap01-thm-svd)), obtemos o filtro espectral *ridge*:'
+
+  - type: formula
+    id: cap15-eq-ridge-svd
+    label: "(15.2)"
+    latex: |
+      \hat{\mathbf{w}}_{\text{ridge}}(\lambda)
+      = (\mathbf{X}^\top\mathbf{X} + \lambda\mathbf{I}_d)^{-1}\mathbf{X}^\top\mathbf{y}
+      = \sum_{i=1}^{r}
+        \frac{\sigma_i^2}{\sigma_i^2 + \lambda}\,
+        \frac{\mathbf{u}_i^\top \mathbf{y}}{\sigma_i}\,\mathbf{v}_i
+    annotations:
+      - symbol: 'f_{\text{ridge}}(\sigma_i; \lambda) = \frac{\sigma_i^2}{\sigma_i^2 + \lambda}'
+        meaning: 'Preserva modos fortes ($\sigma_i^2 \gg \lambda$) e atenua modos ruidosos ($\sigma_i^2 \ll \lambda$).'
+      - symbol: '\mathbf{u}_i, \mathbf{v}_i'
+        meaning: 'Vetores singulares associados a $\sigma_i$.'
+
+  - type: paragraph
+    text: 'A penalização $L_2$ age, assim, como um filtro passa-baixas espectral. Surpreendentemente, interromper o GD após $t$ passos — **parada antecipada (*early stopping*)** — produz o mesmo efeito sem alterar a perda.'
+
+  - type: callout
+    variant: proposition
+    id: cap15-prop-early-stopping
+    title: 'Parada antecipada (*early stopping*) como filtro espectral equivalente a $L_2$'
+    blocks:
+      - type: paragraph
+        text: 'Em $\mathcal{L}(\mathbf{w}) = \frac{1}{2}\|\mathbf{X}\mathbf{w} - \mathbf{y}\|_2^2$ com SVD $\mathbf{X} = \mathbf{U}\mathbf{\Sigma}\mathbf{V}^\top$ de posto $r$, $t \ge 1$ passos de GD $\mathbf{w}_{k+1} = \mathbf{w}_k - \eta\mathbf{X}^\top(\mathbf{X}\mathbf{w}_k - \mathbf{y})$ a partir de $\mathbf{w}_0 = \mathbf{0}$ com $0 < \eta < 2/\sigma_1^2$ produzem:'
+      - type: formula
+        id: cap15-eq-early-stopping-svd
+        label: "(15.3)"
+        latex: |
+          \mathbf{w}_t
+          = \sum_{i=1}^{r}
+            \bigl(1 - (1 - \eta\sigma_i^2)^t\bigr)\,
+            \frac{\mathbf{u}_i^\top \mathbf{y}}{\sigma_i}\,\mathbf{v}_i
+      - type: paragraph
+        text: 'Para $\eta\sigma_i^2 \ll 1$, o fator aproxima-se de $1 - e^{-\eta t \sigma_i^2}$, equivalente qualitativamente ao filtro *ridge* (15.2) com penalidade efetiva $\lambda_{\text{eff}} \approx \frac{1}{\eta t}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Substituindo $\mathbf{X}^\top\mathbf{X} = \mathbf{V}\mathbf{\Sigma}^2\mathbf{V}^\top$ e $\mathbf{X}^\top\mathbf{y} = \mathbf{V}\mathbf{\Sigma}\mathbf{U}^\top\mathbf{y}$ no passo do GD, temos $\mathbf{w}_{k+1} = (\mathbf{I}_d - \eta\mathbf{V}\mathbf{\Sigma}^2\mathbf{V}^\top)\mathbf{w}_k + \eta\mathbf{V}\mathbf{\Sigma}\mathbf{U}^\top\mathbf{y}$. Como $\mathbf{w}_0 = \mathbf{0}$, cada iterado permanece em $\operatorname{Im}(\mathbf{V})$. Projetando em $\alpha_{i,k} = \mathbf{v}_i^\top \mathbf{w}_k$ com $c_i = \mathbf{u}_i^\top \mathbf{y}$ ([Capítulo 12](cap12#cap12-thm-gd-quadratica)):'
+        - type: formula
+          latex: |
+            \alpha_{i,k+1} = (1 - \eta\sigma_i^2)\,\alpha_{i,k} + \eta\sigma_i c_i,
+            \qquad \alpha_{i,0} = 0.
+        - type: paragraph
+          text: 'Desenrolando por $t$ passos e usando a soma geométrica $\sum_{j=0}^{t-1} q^j = \frac{1 - q^t}{1 - q}$ com $q = 1 - \eta\sigma_i^2 \neq 1$:'
+        - type: formula
+          latex: |
+            \alpha_{i,t}
+            = \eta\sigma_i c_i \sum_{j=0}^{t-1} (1 - \eta\sigma_i^2)^j
+            = \bigl(1 - (1 - \eta\sigma_i^2)^t\bigr)\frac{c_i}{\sigma_i}.
+        - type: paragraph
+          text: 'Recompondo $\mathbf{w}_t = \sum_{i=1}^r \alpha_{i,t}\mathbf{v}_i$ obtemos (15.3). Para $u = \eta\sigma_i^2 \ll 1$, $(1 - u)^t \approx e^{-tu} = e^{-x}$ ($x = \eta t\sigma_i^2$): $1 - e^{-x}$ comporta-se como $\frac{x}{x+1} = \frac{\sigma_i^2}{\sigma_i^2 + (\eta t)^{-1}}$, dando $\lambda_{\text{eff}} \approx 1/(\eta t)$.'
+
+  - type: worked_example
+    id: cap15-ex-trab-filtros
+    title: 'Exemplo 15.1: Fatores espectrais *ridge* vs. *early stopping*'
+    setup: 'Para $\mathbf{X}$ com valores singulares $\sigma_1 = 3{,}0$, $\sigma_2 = 1{,}0$ e $\sigma_3 = 0{,}2$, compare *early stopping* com $\eta = 0{,}05$ e $t = 20$ ($\eta < 2/9 \approx 0{,}222$) contra *ridge* com $\lambda_{\text{eff}} = \frac{1}{\eta t} = 1{,}0$.'
+    steps:
+      - label: 'Modo dominante ($\sigma_1 = 3{,}0$, $\sigma_1^2 = 9$)'
+        text: 'Avaliamos (15.2) e (15.3) no eixo principal:'
+        formula: |
+          f_{\text{ridge}}(\sigma_1) = \frac{9}{10} = 0{,}9000,
+          \qquad
+          f_{\text{ES}}(\sigma_1) = 1 - 0{,}55^{20} \approx 0{,}999994.
+      - label: 'Modo intermediário ($\sigma_2 = 1{,}0$, $\sigma_2^2 = 1$)'
+        text: 'No corte $\sigma_2^2 = \lambda_{\text{eff}} = 1{,}0$:'
+        formula: |
+          f_{\text{ridge}}(\sigma_2) = 0{,}5000,
+          \qquad
+          f_{\text{ES}}(\sigma_2) = 1 - 0{,}95^{20} \approx 0{,}6415.
+      - label: 'Modo ruidoso ($\sigma_3 = 0{,}2$, $\sigma_3^2 = 0{,}04$)'
+        faded: true
+        prompt: 'Calcule $f_{\text{ridge}}(\sigma_3)$ e $f_{\text{ES}}(\sigma_3)$ para $\sigma_3^2 = 0{,}04$ e verifique quanto do modo ruidoso é suprimido.'
+        text: 'Com $\eta\sigma_3^2 = 0{,}002$, ambos os filtros atenuam mais de $96\%$ desse modo:'
+        formula: |
+          f_{\text{ridge}}(\sigma_3) = \frac{0{,}04}{1{,}04} \approx 0{,}0385,
+          \qquad
+          f_{\text{ES}}(\sigma_3) = 1 - 0{,}998^{20} \approx 0{,}0392.
+    takeaway: 'Ambos preservam $\sigma_1$ e bloqueiam $\sigma_3$; o decaimento exponencial do *early stopping* oferece uma transição ainda mais nítida entre sinal e ruído.'
+    verified_by: 'verification/cap15_verify.py::verify_worked_example_filters'
+
+  - type: checkpoint
+    id: cap15-chk-early-stopping
+    title: 'Tempo efetivo $\eta t$ e inicialização fora da origem'
+    prompt: 'Na Proposição 15.1, o que ocorre com $\lambda_{\text{eff}} \approx 1/(\eta t)$ se dobrarmos $\eta$ (com $\eta < 2/\sigma_1^2$) e dividirmos $t$ por $2$? E se $\mathbf{w}_0 \neq \mathbf{0}$ tiver componente em $\ker(\mathbf{X})$?'
+    answer:
+      - type: paragraph
+        text: 'O produto $\tau = \eta t$ permanece constante, preservando $\lambda_{\text{eff}} = 1/\tau$ (salvo pequenos desvios de discretização). Já qualquer componente em $\ker(\mathbf{X})$ nunca entra no gradiente $\mathbf{X}^\top(\mathbf{X}\mathbf{w}_k - \mathbf{y})$ e fica congelada em $\mathbf{w}_t$, ao passo que *ridge* a encolheria a zero. Critério: manteve $\eta t$ invariante e identificou a invariância no núcleo $\ker(\mathbf{X})$.'
+
+  - type: heading
+    id: cap15-dropout-label-smoothing
+    level: 2
+    text: '*Dropout* estocástico e suavização de rótulos (*label smoothing*)'
+
+  - type: paragraph
+    text: 'Em MLPs largos, neurônios podem desenvolver coadaptações frágeis que compensam erros mútuos apenas no treino. O ***dropout*** [@srivastava2014dropout] quebra essa dependência desligando unidades aleatoriamente. Para evitar reescalar pesos na inferência, usa-se ***inverted dropout*** com taxa de descarte $p \in [0, 1)$:'
+
+  - type: formula
+    id: cap15-eq-inverted-dropout
+    label: "(15.4)"
+    latex: |
+      \tilde{\mathbf{h}} = \frac{1}{1 - p}\,(\mathbf{m} \odot \mathbf{h}),
+      \qquad
+      m_j \stackrel{\text{i.i.d.}}{\sim} \operatorname{Bernoulli}(1 - p)
+    annotations:
+      - symbol: 'p \in [0, 1)'
+        meaning: 'Probabilidade de zerar cada neurônio oculto durante o treino.'
+      - symbol: '\frac{1}{1 - p}'
+        meaning: 'Reescala aplicada apenas no treino para manter a rede intacta na inferência.'
+
+  - type: paragraph
+    text: 'Condicionada a $h_j$, a variável mascarada $\tilde{h}_j$ satisfaz:'
+
+  - type: formula
+    id: cap15-eq-dropout-momentos
+    label: "(15.5)"
+    latex: |
+      \mathbb{E}[\tilde{h}_j] = h_j,
+      \qquad
+      \operatorname{Var}(\tilde{h}_j)
+      = \frac{h_j^2}{(1 - p)^2}\,p(1 - p)
+      = \frac{p}{1 - p}\,h_j^2
+    annotations:
+      - symbol: '\mathbb{E}[\tilde{h}_j] = h_j'
+        meaning: 'Preserva a escala média ao remover a máscara na avaliação.'
+      - symbol: '\frac{p}{1 - p} h_j^2'
+        meaning: 'Variância injetada: em regressão linear sob MSE, gera penalidade $L_2$ ponderada pela diagonal de $\mathbf{X}^\top\mathbf{X}$ (Exercício 4).'
+
+  - type: callout
+    variant: intuition
+    id: cap15-int-dropout-ensemble
+    title: 'Analogia do comitê de $2^m$ sub-redes — e seu limite'
+    blocks:
+      - type: paragraph
+        text: 'Em uma camada de largura $m$, o *dropout* amostra entre $2^m$ sub-redes com pesos compartilhados; na inferência, a rede inteira aproxima a combinação média desse comitê [@srivastava2014dropout]. **Limite:** em camadas não lineares (ReLU, *softmax*), $\mathbb{E}[f(\tilde{\mathbf{h}})] \neq f(\mathbb{E}[\tilde{\mathbf{h}}])$ (desigualdade de Jensen, [Capítulo 03](cap03)), logo a passagem determinística é uma aproximação eficiente, não a média exata.'
+
+  - type: paragraph
+    text: 'Na classificação multiclasse com rótulos *one-hot* $\mathbf{y} \in \{0, 1\}^K$, zerar a entropia cruzada empurra o *logit* correto $z_c \to +\infty$, gerando pesos divergentes e sobreconfiança. O ***label smoothing*** mistura $\mathbf{y}$ com a distribuição uniforme, fixando uma separação ótima finita entre *logits*:'
+
+  - type: formula
+    id: cap15-eq-label-smoothing
+    label: "(15.6)"
+    latex: |
+      \tilde{\mathbf{y}} = (1 - \epsilon)\mathbf{y} + \frac{\epsilon}{K}\mathbf{1}_K,
+      \qquad
+      \Delta z^* = z_c^* - z_{j \neq c}^* = \ln\!\left(\frac{K(1 - \epsilon)}{\epsilon} + 1\right)
+    annotations:
+      - symbol: '\epsilon \in (0, 1)'
+        meaning: 'Fator de suavização (típico: $0{,}05\text{–}0{,}1$).'
+      - symbol: '\Delta z^*'
+        meaning: 'Separação ótima finita de *logits* ($K = 10, \epsilon = 0{,}1 \implies \Delta z^* = \ln 91 \approx 4{,}51$).'
+
+  - type: heading
+    id: cap15-vies-implicito-gd
+    level: 2
+    text: 'Viés implícito do GD: margem máxima sem penalidade explícita'
+
+  - type: paragraph
+    text: 'Removamos agora **toda** regularização explícita ($L_2$, *dropout*, *early stopping*) ao treinar $f(\mathbf{x}; \mathbf{w}) = \mathbf{w}^\top \mathbf{x}$ em dados linearmente separáveis $\{(\mathbf{x}_i, y_i)\}_{i=1}^n$ ($y_i \in \{-1, +1\}$) sob perda logística:'
+
+  - type: formula
+    id: cap15-eq-perda-logistica
+    label: "(15.7)"
+    latex: |
+      \mathcal{L}(\mathbf{w}) = \frac{1}{n}\sum_{i=1}^{n} \ln\!\bigl(1 + e^{-y_i \mathbf{w}^\top \mathbf{x}_i}\bigr)
+    annotations:
+      - symbol: 'y_i \mathbf{w}^\top \mathbf{x}_i'
+        meaning: 'Margem funcional da amostra $i$ (positiva quando classificada corretamente).'
+
+  - type: paragraph
+    text: 'Entre infinitos hiperplanos que zeram o erro de classificação, o separador de maior folga geométrica é a Máquina de Vetores de Suporte (*Support Vector Machine*, SVM) *hard-margin*. Como ilustra a figura abaixo, o GD puro converge assintoticamente para essa mesma direção.'
+
+  - type: diagram
+    id: cap15-diag-vies-implicito
+    title: 'Viés implícito do GD: convergência direcional para o separador de margem máxima'
+    engine: svg_asset
+    src: 'assets/diagrams/vies-implicito-margem.svg'
+    caption: 'À esquerda, separador arbitrário (pontilhado) vs. separador de margem máxima $\mathbf{w}_{\mathrm{SVM}}$ (sólido, faixa $2\gamma$ nos vetores de suporte). À direita, $\mathbf{w}_t / \|\mathbf{w}_t\|_2$ no GD sem regularização rotaciona sobre o círculo unitário até $\hat{\mathbf{w}}_{\mathrm{SVM}}$.'
+    alt: 'Diagrama em dois painéis: à esquerda, círculos azuis (+1) e triângulos laranjas (-1) separados por uma reta pontilhada de margem estreita e pela reta sólida de margem máxima com faixa hachurada 2 gama tocando os vetores de suporte; à direita, arco no círculo unitário mostrando a direção w_t / ||w_t||_2 convergindo de w_0 até w_SVM.'
+
+  - type: callout
+    variant: theorem
+    id: cap15-thm-vies-implicito-gd
+    title: 'Viés implícito do GD em dados separáveis (Soudry et al.)'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\{(\mathbf{x}_i, y_i)\}_{i=1}^n$ linearmente separáveis e $\mathcal{L}(\mathbf{w})$ a perda logística (15.7), minimizada por GD com $\eta < 2/\beta$ ($\beta = \frac{1}{4n}\sigma_{\max}^2(\mathbf{X})$). Para quase todo conjunto de dados e qualquer $\mathbf{w}_0$, $\|\mathbf{w}_t\|_2 \to \infty$ em escala $O(\ln t)$ e a direção converge para o separador SVM *hard-margin* [@soudry2018implicit]:'
+      - type: formula
+        id: cap15-eq-vies-implicito-svm
+        label: "(15.8)"
+        latex: |
+          \lim_{t \to \infty} \frac{\mathbf{w}_t}{\|\mathbf{w}_t\|_2}
+          = \frac{\mathbf{w}_{\mathrm{SVM}}}{\|\mathbf{w}_{\mathrm{SVM}}\|_2},
+          \qquad
+          \mathbf{w}_{\mathrm{SVM}}
+          = \arg\min_{\mathbf{w} \in \mathbb{R}^d} \frac{1}{2}\|\mathbf{w}\|_2^2
+            \;\;\text{sujeito a}\;\; y_i\mathbf{w}^\top\mathbf{x}_i \ge 1\;\forall i
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Apresentamos a seguir o argumento assintótico principal que resume a demonstração completa de Soudry et al. [@soudry2018implicit]. Como os dados são separáveis, $\inf_{\mathbf{w}} \mathcal{L}(\mathbf{w}) = 0$, mas $\ln(1 + e^{-z}) > 0$ para todo $z$ finito. Sendo $\mathcal{L}$ convexa e $\beta$-suave, o GD faz $\mathcal{L}(\mathbf{w}_t) \to 0$, obrigando $y_i\mathbf{w}_t^\top\mathbf{x}_i \to +\infty$ para todo $i$ e logo $\|\mathbf{w}_t\|_2 \to \infty$.'
+        - type: paragraph
+          text: 'No regime $y_i\mathbf{w}_t^\top\mathbf{x}_i \gg 1$, usamos $(1 + e^z)^{-1} \sim e^{-z}$ no gradiente negativo e escrevemos $\mathbf{w}_t = \hat{\mathbf{w}}\ln t + \boldsymbol{\rho}(t)$ com $\min_i y_i\hat{\mathbf{w}}^\top\mathbf{x}_i = 1$ e $\|\boldsymbol{\rho}(t)\|_2 = o(\ln t)$:'
+        - type: formula
+          latex: |
+            -\nabla\mathcal{L}(\mathbf{w}_t)
+            \approx \frac{1}{n}\sum_{i=1}^{n} e^{-y_i\mathbf{w}_t^\top\mathbf{x}_i}\,y_i\mathbf{x}_i
+            = \frac{1}{n}\sum_{i=1}^{n} t^{-y_i\hat{\mathbf{w}}^\top\mathbf{x}_i}\,e^{-y_i\boldsymbol{\rho}(t)^\top\mathbf{x}_i}\,y_i\mathbf{x}_i.
+        - type: paragraph
+          text: 'Para $t \to \infty$, termos com $y_i\hat{\mathbf{w}}^\top\mathbf{x}_i > 1$ decaem mais rápido que $t^{-1}$ e tornam-se desprezíveis frente ao conjunto de margem mínima $\mathcal{S} = \{i : y_i\hat{\mathbf{w}}^\top\mathbf{x}_i = 1\}$. Como o incremento $\mathbf{w}_{t+1} - \mathbf{w}_t \approx \hat{\mathbf{w}}/t$ deve alinhar-se a $-\nabla\mathcal{L}(\mathbf{w}_t)$, existem multiplicadores $\alpha_i \ge 0$ (estritamente positivos nos vetores de suporte ativos em $\mathcal{S}$) tais que:'
+        - type: formula
+          latex: |
+            \hat{\mathbf{w}} = \sum_{i \in \mathcal{S}} \alpha_i\, y_i \mathbf{x}_i,
+            \qquad y_i\hat{\mathbf{w}}^\top\mathbf{x}_i = 1\;\;(\forall i \in \mathcal{S}),
+            \qquad y_j\hat{\mathbf{w}}^\top\mathbf{x}_j > 1\;\;(\forall j \notin \mathcal{S}).
+        - type: paragraph
+          text: 'Essas são exatamente as condições de Karush–Kuhn–Tucker (KKT) do problema estritamente convexo (15.8) (com folga complementar $\alpha_j = 0$ para $j \notin \mathcal{S}$), cuja solução única é $\hat{\mathbf{w}} = \mathbf{w}_{\mathrm{SVM}}$. A análise completa de Soudry et al. [@soudry2018implicit] estabelece $\|\boldsymbol{\rho}(t)\|_2 = O(\ln\ln t)$ (limitado sob não degenerescência dos vetores de suporte), implicando $\mathbf{w}_t/\|\mathbf{w}_t\|_2 \to \mathbf{w}_{\mathrm{SVM}}/\|\mathbf{w}_{\mathrm{SVM}}\|_2$ à taxa $O(1/\ln t)$.'
+
+  - type: table
+    id: cap15-tab-regularizacao
+    caption: 'Comparação entre estratégias de regularização explícita e viés implícito.'
+    columns:
+      - 'Mecanismo'
+      - 'Tipo'
+      - 'Efeito matemático central'
+      - 'Hiperparâmetro'
+    align:
+      - left
+      - center
+      - left
+      - left
+    rows:
+      - - '$L_2$ / AdamW'
+        - 'Explícita'
+        - 'Filtro $\frac{\sigma_i^2}{\sigma_i^2 + \lambda}$ (ou contração $1 - \eta_t\lambda$)'
+        - '$\lambda > 0$'
+      - - '*Early stopping*'
+        - 'Implícita'
+        - 'Filtro $1 - (1 - \eta\sigma_i^2)^t$ ($\lambda_{\text{eff}} \approx 1/(\eta t)$)'
+        - 'Passo de parada $t$'
+      - - '*Inverted dropout*'
+        - 'Explícita'
+        - 'Variância $\frac{p}{1-p}h_j^2$; $L_2$ adaptativa em modelos lineares'
+        - 'Taxa $p \in (0, 1)$'
+      - - '*Label smoothing*'
+        - 'Explícita'
+        - 'Separação ótima finita $\Delta z^* = \ln(K(1-\epsilon)/\epsilon + 1)$'
+        - 'Fator $\epsilon \in (0, 1)$'
+      - - 'GD (perda logística)'
+        - 'Implícita'
+        - 'Direção converge para $\hat{\mathbf{w}}_{\mathrm{SVM}}$'
+        - 'Taxa $O(1/\ln t)$ em $t$'
+
+  - type: callout
+    variant: pitfall
+    id: cap15-pitfall-dropout-e-parada
+    title: 'Armadilhas práticas em *dropout* e parada no erro zero'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Manter *dropout* ativo na inferência:'
+            text: 'Injeta ruído artificial $\frac{p}{1-p}h_j^2$ nas ativações de teste e gera predições instáveis.'
+          - title: 'Parar assim que a acurácia de treino atinge $100\%$:'
+            text: 'Zerar o erro $0\text{–}1$ ocorre muito cedo; como o ganho de margem sob perda logística evolui em $O(1/\ln t)$, continuar treinando segue melhorando a margem e a generalização [@soudry2018implicit].'
+
+  - type: checkpoint
+    id: cap15-chk-margem-taxa
+    title: 'Perda logística vs. perda *hinge* sem $L_2$'
+    prompt: 'Se trocarmos a perda logística (15.7) pela perda *hinge* $\frac{1}{n}\sum_i \max(0, 1 - y_i\mathbf{w}^\top\mathbf{x}_i)$ sem penalização $L_2$, o GD continuará convergindo para o separador de margem máxima $\hat{\mathbf{w}}_{\mathrm{SVM}}$?'
+    answer:
+      - type: paragraph
+        text: 'Não. A perda *hinge* zera exatamente assim que **qualquer** separador satisfaz $y_i\mathbf{w}^\top\mathbf{x}_i \ge 1$, parando o GD em uma direção dependente de $\mathbf{w}_0$. A cauda exponencial estritamente positiva da perda logística é essencial para manter o gradiente ativo e dominado pelos vetores de suporte. Critério: contrastou o anulamento exato do gradiente na *hinge* com a cauda estritamente positiva da logística.'
+
+  - type: heading
+    id: cap15-codigo-verificacao
+    level: 2
+    text: 'Verificação em NumPy: filtro espectral e margem máxima'
+
+  - type: codewalk
+    id: cap15-code-filtros-e-vies
+    title: 'Equivalência espectral (*early stopping* vs. $L_2$) e alinhamento do GD a $\mathbf{w}_{\mathrm{SVM}}$'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+      # Parte A: Filtro espectral (early stopping vs. ridge)
+      rng = np.random.default_rng(15)
+      U, _ = np.linalg.qr(rng.normal(size=(10, 3)))
+      V, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+      sigmas = np.array([3.0, 1.0, 0.2])
+      X = U @ np.diag(sigmas) @ V.T
+      y = rng.normal(size=10)
+
+      eta, steps = 0.05, 20
+      lam_eff = 1.0 / (eta * steps)
+      w_gd = np.zeros(3)
+      for _ in range(steps):
+          w_gd -= eta * (X.T @ (X @ w_gd - y))
+
+      f_es = 1.0 - (1.0 - eta * (sigmas ** 2)) ** steps
+      f_ridge = (sigmas ** 2) / (sigmas ** 2 + lam_eff)
+      w_es_formula = V @ (f_es * (U.T @ y) / sigmas)
+      assert np.allclose(w_gd, w_es_formula, atol=1e-12)
+      print("Filtros ES   :", np.round(f_es, 4))
+      print("Filtros Ridge:", np.round(f_ridge, 4))
+
+      # Parte B: Vies implicito do GD (perda logistica sem L2)
+      X_cls = np.array([
+          [1.0, 0.5], [1.0, -0.5], [2.0, 5.0],
+          [-1.0, 0.5], [-1.0, -0.5], [-2.0, -5.0],
+      ])
+      y_cls = np.array([1.0, 1.0, 1.0, -1.0, -1.0, -1.0])
+      w_svm = np.array([1.0, 0.0])
+
+      w = np.zeros(2)
+      for t in range(1, 10001):
+          z = y_cls * (X_cls @ w)
+          probs = 1.0 / (1.0 + np.exp(np.clip(z, -500.0, 500.0)))
+          w -= 0.5 * (-(X_cls.T @ (probs * y_cls)) / len(y_cls))
+          if t in (1, 10, 100, 1000, 10000):
+              nw = np.linalg.norm(w)
+              print(f"t={t:5d} | ||w_t||={nw:.4f} | cos={np.dot(w, w_svm)/nw:.6f}")
+    annotations:
+      - lines: "13-20"
+        note: 'Valida a igualdade entre $t$ passos de GD e a Equação (15.3) até $10^{-12}$.'
+        shape: 'X: (10, 3), w_gd: (3,)'
+        eq_ref: '#cap15-eq-early-stopping-svd'
+      - lines: "25-30"
+        note: 'Pontos distantes enviesam o passo $1$ ($\cos \approx 0{,}625$), longe de $\mathbf{w}_{\mathrm{SVM}} = [1, 0]^\top$.'
+        shape: 'X_cls: (6, 2), y_cls: (6,)'
+      - lines: "33-39"
+        note: 'Sem $L_2$, $\|\mathbf{w}_t\|_2$ cresce $\approx \ln 10 \approx 2{,}30$ por década enquanto $\cos \to 0{,}9999$.'
+        eq_ref: '#cap15-eq-vies-implicito-svm'
+
+  - type: heading
+    id: cap15-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap15-ex-01
+    number: 1
+    level: warmup
+    title: 'Momentos do *inverted dropout* e *logits* no *label smoothing*'
+    prompt:
+      - type: paragraph
+        text: '(1) Para $h = 2{,}4$ com *inverted dropout* $p = 0{,}25$, calcule $\tilde{h}$ quando $m = 1$, $\mathbb{E}[\tilde{h}]$ e $\operatorname{Var}(\tilde{h})$. (2) Para $K = 4$, $\epsilon = 0{,}1$ e $\mathbf{y} = [1, 0, 0, 0]^\top$, calcule $\tilde{\mathbf{y}}$ e $\Delta z^*$.'
+    hint:
+      - type: paragraph
+        text: 'Use diretamente as Equações (15.4), (15.5) e (15.6).'
+    solution:
+      strategy: 'Substituímos os valores nas fórmulas fechadas de *inverted dropout* e *label smoothing*.'
+      steps:
+        - type: formula
+          latex: |
+            \tilde{h}\big|_{m=1} = \frac{2{,}4}{0{,}75} = 3{,}2,
+            \qquad
+            \mathbb{E}[\tilde{h}] = 2{,}4,
+            \qquad
+            \operatorname{Var}(\tilde{h}) = \frac{0{,}25}{0{,}75}(2{,}4)^2 = 1{,}92.
+        - type: formula
+          latex: |
+            \tilde{\mathbf{y}} = [0{,}925,\; 0{,}025,\; 0{,}025,\; 0{,}025]^\top,
+            \qquad
+            \Delta z^* = \ln\!\left(\frac{0{,}925}{0{,}025}\right) = \ln 37 \approx 3{,}6109.
+      verified_by: 'verification/cap15_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap15-ex-02
+    number: 2
+    level: fading
+    title: 'Redução da variância do ruído por *ridge* e *early stopping*'
+    prompt:
+      - type: paragraph
+        text: 'Em $\mathbf{y} = \mathbf{X}\mathbf{w}^* + \boldsymbol{\varepsilon}$ com $\sigma_\varepsilon^2 = 0{,}04$, a variância de um modo filtrado é $\sigma_\varepsilon^2(f_i/\sigma_i)^2$. Para $\sigma_1 = 4{,}0$, $\sigma_2 = 0{,}25$, $\lambda = 1{,}0$, $\eta = 0{,}02$ e $t = 50$ ($\eta t = 1{,}0$):'
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Dado — $\sigma_1 = 4{,}0$)* Sem regularização, $\operatorname{Var}_1 = 0{,}00250$; com *ridge* ($f_1 = 16/17$), $0{,}00221$; com *early stopping* ($f_1 \approx 1$), $0{,}00250$.'
+          - text: '*(Complete — $\sigma_2 = 0{,}25$)* Calcule $\operatorname{Var}_2$ sem regularização, com *ridge* e com *early stopping*, e o fator de redução em cada caso.'
+    hint:
+      - type: paragraph
+        text: 'Use $\sigma_2^2 = 0{,}0625$, $f_{2,\text{ridge}} = \frac{1}{17}$ e $f_{2,\text{ES}} = 1 - 0{,}99875^{50}$.'
+    solution:
+      strategy: 'Calculamos $\sigma_\varepsilon^2(f_2/\sigma_2)^2$ no modo mal condicionado e comparamos com o estimador de mínimos quadrados ordinários (MQO) sem filtro.'
+      steps:
+        - type: formula
+          latex: |
+            \operatorname{Var}_{2,\text{MQO}} = \frac{0{,}04}{0{,}0625} = 0{,}6400,
+            \qquad
+            f_{2,\text{ridge}} = \frac{1}{17} \approx 0{,}05882,
+            \qquad
+            f_{2,\text{ES}} \approx 0{,}06062.
+        - type: formula
+          latex: |
+            \operatorname{Var}_{2,\text{ridge}} = \frac{0{,}64}{289} \approx 0{,}002215,
+            \qquad
+            \operatorname{Var}_{2,\text{ES}} = 0{,}64\,(0{,}06062)^2 \approx 0{,}002352.
+        - type: paragraph
+          text: 'A variância no modo ruidoso cai $289\times$ com *ridge* e $272\times$ com *early stopping*.'
+      sanity_check: 'Sem filtro, $\operatorname{Var}_2/\operatorname{Var}_1 = (\sigma_1/\sigma_2)^2 = 256$; após filtrar, ambos os modos igualam-se em $\approx 0{,}0023$.'
+      insight: 'Filtros espectrais suprimem a variância exatamente onde $\sigma_i$ é pequeno, pagando viés mínimo onde o sinal domina.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap15-ex-03
+    number: 3
+    level: application
+    title: 'Entropia, KL e calibração no *label smoothing*'
+    prompt:
+      - type: paragraph
+        text: 'Para $K = 10$ classes e *label smoothing* $\epsilon = 0{,}1$: (1) calcule $H(\tilde{\mathbf{y}})$ e $D_{\mathrm{KL}}(\tilde{\mathbf{y}}\,\|\,\mathbf{u})$ até a uniforme $\mathbf{u} = \frac{1}{10}\mathbf{1}_{10}$, comparando com o rótulo *one-hot*; (2) explique por que *label smoothing* interrompe a divergência $\|\mathbf{w}_t\|_2 \to \infty$ do Teorema 15.1.'
+    hint:
+      - type: paragraph
+        text: 'As entradas de $\tilde{\mathbf{y}}$ são $0{,}91$ e nove vezes $0{,}01$; use $D_{\mathrm{KL}}(\tilde{\mathbf{y}}\|\mathbf{u}) = \ln 10 - H(\tilde{\mathbf{y}})$.'
+    solution:
+      strategy: 'Calculamos $H(\tilde{\mathbf{y}})$ em *nats*, obtemos a divergência KL e ligamos o ótimo finito $\Delta z^*$ à estabilidade da norma.'
+      steps:
+        - type: formula
+          latex: |
+            H(\tilde{\mathbf{y}}) = -0{,}91\ln(0{,}91) - 0{,}09\ln(0{,}01) \approx 0{,}5003\text{ nats},
+            \qquad
+            D_{\mathrm{KL}}(\tilde{\mathbf{y}}\|\mathbf{u}) = \ln 10 - H(\tilde{\mathbf{y}}) \approx 1{,}8023\text{ nats}.
+        - type: paragraph
+          text: 'Em contraste com $D_{\mathrm{KL}}(\mathbf{y}\|\mathbf{u}) = \ln 10 \approx 2{,}3026$, o alvo suavizado atinge perda mínima em diferença finita de *logits* $\Delta z^* = \ln 91 \approx 4{,}5109$, anulando o gradiente em norma finita.'
+      sanity_check: 'Sua resposta é satisfatória se encontrou $H(\tilde{\mathbf{y}}) \approx 0{,}5003$, $D_{\mathrm{KL}} \approx 1{,}8023 < \ln 10$ e justificou a finitude de $\|\mathbf{w}_t\|_2$ pela existência de $\Delta z^*$ finito.'
+      insight: '*Label smoothing* troca margem infinita por *logits* limitados e probabilidades melhor calibradas.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap15-ex-04
+    number: 4
+    level: proof
+    title: '*Inverted dropout* em regressão linear equivale a $L_2$ ponderada'
+    prompt:
+      - type: paragraph
+        text: 'Aplique *inverted dropout* independente às entradas de $\mathbf{X} \in \mathbb{R}^{n \times d}$: $\tilde{X}_{ij} = \frac{M_{ij}}{1-p}X_{ij}$ com $M_{ij} \stackrel{\text{i.i.d.}}{\sim} \operatorname{Bernoulli}(1-p)$. Prove que:'
+      - type: formula
+        latex: |
+          \mathcal{L}_{\text{drop}}(\mathbf{w})
+          = \frac{1}{2}\mathbb{E}_{\mathbf{M}}\!\bigl[\|\tilde{\mathbf{X}}\mathbf{w} - \mathbf{y}\|_2^2\bigr]
+          = \frac{1}{2}\|\mathbf{X}\mathbf{w} - \mathbf{y}\|_2^2
+          + \frac{p}{2(1 - p)}\,\mathbf{w}^\top \operatorname{diag}(\mathbf{X}^\top\mathbf{X})\,\mathbf{w}.
+    hint:
+      - type: paragraph
+        text: 'Escreva $\tilde{\mathbf{X}} = \mathbf{X} + \mathbf{E}$ com $\mathbb{E}[\mathbf{E}] = \mathbf{0}$ e entradas independentes de variância $\frac{p}{1-p}X_{ij}^2$.'
+    solution:
+      strategy: 'Decompomos $\tilde{\mathbf{X}} = \mathbf{X} + \mathbf{E}$ e expandimos o quadrado da norma usando independência entre entradas.'
+      steps:
+        - type: paragraph
+          text: 'Defina $E_{ij} = \bigl(\frac{M_{ij}}{1-p} - 1\bigr)X_{ij}$. Por (15.5), $\mathbb{E}[E_{ij}] = 0$ e $\operatorname{Var}(E_{ij}) = \frac{p}{1-p}X_{ij}^2$, com $\mathbb{E}[E_{ij}E_{ik}] = 0$ para $j \neq k$. Expandindo $\|\mathbf{X}\mathbf{w} - \mathbf{y} + \mathbf{E}\mathbf{w}\|_2^2$:'
+        - type: formula
+          latex: |
+            \mathbb{E}\bigl[\|\tilde{\mathbf{X}}\mathbf{w} - \mathbf{y}\|_2^2\bigr]
+            = \|\mathbf{X}\mathbf{w} - \mathbf{y}\|_2^2
+            + 2(\mathbf{X}\mathbf{w} - \mathbf{y})^\top\mathbb{E}[\mathbf{E}]\mathbf{w}
+            + \sum_{i=1}^{n}\sum_{j,k=1}^{d} \mathbb{E}[E_{ij}E_{ik}]w_j w_k.
+        - type: paragraph
+          text: 'O termo cruzado zera pois $\mathbb{E}[\mathbf{E}] = \mathbf{0}$, e na soma dupla sobrevivem apenas $j = k$, dando $\frac{p}{1-p}\sum_{j=1}^d (\sum_{i=1}^n X_{ij}^2) w_j^2 = \frac{p}{1-p}\mathbf{w}^\top\operatorname{diag}(\mathbf{X}^\top\mathbf{X})\mathbf{w}$. Multiplicar por $\frac{1}{2}$ fecha a prova.'
+      sanity_check: 'Para $p = 0$ recuperamos mínimos quadrados sem penalidade; quando todas as colunas têm energia unitária ($\|\mathbf{X}_{:,j}\|_2^2 = 1$), $\operatorname{diag}(\mathbf{X}^\top\mathbf{X}) = \mathbf{I}_d$ e obtemos regularização $L_2$ isotrópica com $\lambda = \frac{p}{1-p}$; para $p \to 1^-$, o peso da penalidade diverge, forçando $\mathbf{w} \to \mathbf{0}$.'
+      insight: 'O *dropout* adapta automaticamente a força da penalização à energia $\sum_i X_{ij}^2$ de cada atributo, preservando invariância sob reescala de colunas.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap15-ex-05
+    number: 5
+    level: interleaved
+    title: 'SVD, filtros espectrais e AdamW sob alto condicionamento'
+    prompt:
+      - type: paragraph
+        text: 'Conectando SVD ([Capítulo 01](cap01#cap01-thm-svd)), AdamW ([Capítulo 14](cap14#cap14-prop-l2-vs-weight-decay)) e este capítulo: para $\mathbf{X}$ com $\sigma_1 = 4{,}0$, $\sigma_2 = 0{,}2$, $\eta = 0{,}05$, $t = 50$ e $\lambda = 0{,}4$ ($\lambda = 1/(\eta t)$), (1) calcule $\kappa(\mathbf{X})$, $\kappa(\mathbf{X}^\top\mathbf{X})$ e os filtros $f_{\text{ridge}}$ e $f_{\text{ES}}$; (2) explique como Adam + $L_2$ distorce o filtro frente a AdamW e calcule o fator multiplicativo de decaimento por passo no AdamW.'
+    hint:
+      - type: paragraph
+        text: 'Avalie (15.2) e (15.3) com $\sigma_1^2 = 16$ e $\sigma_2^2 = 0{,}04$; depois use $1 - \eta\lambda$ da Proposição 14.2.'
+    solution:
+      strategy: 'Unimos a razão singular da SVD aos filtros (15.2)–(15.3) e ao desacoplamento do AdamW.'
+      steps:
+        - type: formula
+          latex: |
+            \kappa(\mathbf{X}) = 20, \quad \kappa(\mathbf{X}^\top\mathbf{X}) = 400;
+            \qquad
+            f_{\text{ridge}} = (0{,}9756,\; 0{,}0909),
+            \qquad
+            f_{\text{ES}} \approx (1{,}0000,\; 0{,}0953).
+        - type: paragraph
+          text: 'No Adam + $L_2$, somar $\lambda\mathbf{w}$ antes da divisão por $\sqrt{\hat{\mathbf{v}}_t} + \varepsilon$ distorce a penalização conforme a razão $400\times$ de curvaturas. No **AdamW**, o decaimento desacoplado encolhe cada peso matricial pelo mesmo fator uniforme $1 - \eta\lambda = 1 - 0{,}05 \cdot 0{,}4 = 0{,}98$ por passo.'
+      sanity_check: 'Ambos os filtros preservam $> 97{,}5\%$ de $\sigma_1$ e bloqueiam $> 90\%$ de $\sigma_2$; $0{,}98$ não depende de $\kappa(\mathbf{X})$.'
+      insight: 'A geometria da regularização depende tanto da penalidade quanto do pré-condicionador do otimizador.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Vimos que, mesmo sem penalidades explícitas, o GD carrega um viés implícito forte em direção à margem máxima. Mas o que acontece no extremo moderno de redes com muito mais parâmetros do que amostras — capazes de memorizar até rótulos aleatórios? No [Capítulo 16](cap16), investigaremos o paradoxo da memorização, o *double descent* e o *Neural Tangent Kernel* (NTK).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: srivastava2014dropout
+        context: 'Artigo original do *dropout* e sua análise estocástica em redes multicamadas.'
+      - cite: soudry2018implicit
+        context: 'Prova completa da convergência direcional do GD para a solução SVM de margem máxima.'
+      - cite: goodfellow2016dl
+        context: 'Capítulo 7 deriva a equivalência espectral entre *early stopping* e regularização $L_2$.'
+      - cite: prince2023udl
+        context: 'Capítulo 9 apresenta regularização explícita, *dropout* e *label smoothing*.'
+      - cite: bishop2024dl
+        context: 'Capítulo 9 conecta regularização $L_2$, *dropout* e controle de variância.'

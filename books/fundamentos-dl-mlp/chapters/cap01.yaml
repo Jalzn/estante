@@ -1,0 +1,594 @@
+id: cap01
+kind: chapter
+number: "01"
+title: 'Álgebra linear para redes neurais: normas, espectro e SVD'
+summary: 'Normas vetoriais e matriciais, produto interno de Frobenius, Teorema Espectral, Decomposição em Valores Singulares (SVD), condicionamento e Teorema de Eckart–Young–Mirsky.'
+status: revisado
+reading_time_min: 16
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 00](cap00) vimos que um Perceptron Multicamadas (MLP) compõe camadas afins $\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)}$. Medimos agora como matrizes distorcem vetores, amplificam sinais e condicionam a otimização.'
+    prerequisites:
+      - 'Produto matricial, transposta, inversa e determinante.'
+      - 'Independência linear, posto (*rank*) e base ortonormal em $\mathbb{R}^d$.'
+    objectives:
+      - 'Comparar $\ell_1$, $\ell_2$, $\ell_\infty$, norma espectral ($\|\mathbf{A}\|_2$) e norma de Frobenius ($\|\mathbf{A}\|_F$).'
+      - 'Demonstrar o Teorema Espectral e a Decomposição em Valores Singulares (SVD).'
+      - 'Interpretar $\kappa(\mathbf{A})$ e separar autovalores de valores singulares em matrizes não simétricas.'
+      - 'Demonstrar o Teorema de Eckart–Young–Mirsky e verificá-lo em NumPy.'
+    key_terms:
+      - term: 'Produto interno ($\mathbf{u}^\top \mathbf{v}$)'
+        role: 'Define alinhamento, comprimento e ortogonalidade em $\mathbb{R}^d$.'
+      - term: 'Normas $\|\mathbf{A}\|_2$ e $\|\mathbf{A}\|_F$'
+        role: 'Medem ganho direcional máximo e energia total da matriz.'
+      - term: 'Decomposição espectral ($\mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top$)'
+        role: 'Diagonalização ortogonal de matrizes reais simétricas.'
+      - term: 'SVD ($\mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$)'
+        role: 'Fatoração universal de matrizes retangulares.'
+      - term: 'Condicionamento ($\kappa(\mathbf{A})$)'
+        role: 'Razão $\sigma_{\max}/\sigma_{\min}$, regendo sensibilidade e curvatura.'
+
+  - type: paragraph
+    lead: true
+    text: 'Considere uma rede linear de $L = 30$ camadas, $\mathbf{y} = \mathbf{W}^{(30)} \cdots \mathbf{W}^{(1)}\mathbf{x}$. Se cada camada amplificar uma direção por $1{,}2$ e comprimir outra por $0{,}5$, após $30$ camadas a razão de distorção atinge $(1{,}2 / 0{,}5)^{30} = 2{,}4^{30} \approx 2{,}55 \times 10^{11}$. Antes de introduzir não linearidades, precisamos quantificar exatamente como matrizes esticam, comprimem e giram vetores [@deisenroth2020mml; @goodfellow2016dl].'
+
+  - type: heading
+    id: cap01-espacos-normas
+    level: 2
+    text: 'Produto interno, normas vetoriais e normas matriciais'
+
+  - type: paragraph
+    text: 'Em $\mathbb{R}^d$, o **produto interno euclidiano** é $\langle \mathbf{u}, \mathbf{v} \rangle = \mathbf{u}^\top\mathbf{v} = \sum_{i=1}^d u_i v_i$. Uma matriz quadrada $\mathbf{Q} \in \mathbb{R}^{d \times d}$ é **ortogonal** quando $\mathbf{Q}^\top\mathbf{Q} = \mathbf{Q}\mathbf{Q}^\top = \mathbf{I}_d$, preservando comprimentos e ângulos: $(\mathbf{Q}\mathbf{u})^\top(\mathbf{Q}\mathbf{v}) = \mathbf{u}^\top\mathbf{v}$. Como diferentes problemas exigem diferentes geometrias (esparsidade, energia euclidiana ou pior erro pontual), definimos normas gerais.'
+
+  - type: callout
+    variant: definition
+    id: cap01-def-normas-vetoriais
+    title: 'Norma vetorial e família $\ell_p$'
+    blocks:
+      - type: paragraph
+        text: 'Uma função $\|\cdot\|: \mathbb{R}^d \to \mathbb{R}$ é uma **norma** se, para todos $\mathbf{x}, \mathbf{y} \in \mathbb{R}^d$ e $\alpha \in \mathbb{R}$, satisfaz: (i) $\|\mathbf{x}\| \ge 0$ com $\|\mathbf{x}\| = 0 \iff \mathbf{x} = \mathbf{0}$; (ii) $\|\alpha\mathbf{x}\| = |\alpha|\,\|\mathbf{x}\|$; e (iii) $\|\mathbf{x} + \mathbf{y}\| \le \|\mathbf{x}\| + \|\mathbf{y}\|$.'
+      - type: formula
+        id: cap01-eq-normas-lp
+        latex: |
+          \|\mathbf{x}\|_1 = \sum_{i=1}^d |x_i|, \qquad
+          \|\mathbf{x}\|_2 = \sqrt{\mathbf{x}^\top\mathbf{x}}, \qquad
+          \|\mathbf{x}\|_\infty = \max_{1 \le i \le d} |x_i|
+        annotations:
+          - symbol: '\|\mathbf{x}\|_1'
+            meaning: 'Norma de Manhattan; favorece soluções esparsas.'
+          - symbol: '\|\mathbf{x}\|_2'
+            meaning: 'Norma euclidiana; invariante sob matrizes ortogonais.'
+          - symbol: '\|\mathbf{x}\|_\infty'
+            meaning: 'Norma do máximo; controla o maior desvio coordenado.'
+
+  - type: paragraph
+    text: 'A norma euclidiana satisfaz **Cauchy–Schwarz**, $|\mathbf{u}^\top\mathbf{v}| \le \|\mathbf{u}\|_2\|\mathbf{v}\|_2$ (igualdade se e somente se $\mathbf{u}, \mathbf{v}$ são colineares), e as equivalências $\|\mathbf{x}\|_\infty \le \|\mathbf{x}\|_2 \le \sqrt{d}\,\|\mathbf{x}\|_\infty$ e $\|\mathbf{x}\|_2 \le \|\mathbf{x}\|_1 \le \sqrt{d}\,\|\mathbf{x}\|_2$. Para matrizes $\mathbf{A} \in \mathbb{R}^{m \times d}$, medimos tanto energia total quanto ganho máximo:'
+
+  - type: callout
+    variant: definition
+    id: cap01-def-normas-matriciais
+    title: 'Produto interno de Frobenius, norma de Frobenius e norma espectral'
+    blocks:
+      - type: paragraph
+        text: 'Para matrizes $\mathbf{A}, \mathbf{B} \in \mathbb{R}^{m \times d}$, o **produto interno de Frobenius** é $\langle \mathbf{A}, \mathbf{B} \rangle_F = \sum_{i=1}^m \sum_{j=1}^d A_{ij} B_{ij} = \operatorname{tr}(\mathbf{A}^\top\mathbf{B})$. Ele induz a **norma de Frobenius** $\|\mathbf{A}\|_F = \sqrt{\langle \mathbf{A}, \mathbf{A} \rangle_F}$, enquanto a **norma espectral** $\|\mathbf{A}\|_2$ mede o ganho direcional máximo:'
+      - type: formula
+        id: cap01-eq-normas-matriciais
+        latex: |
+          \|\mathbf{A}\|_F = \sqrt{\operatorname{tr}(\mathbf{A}^\top\mathbf{A})} = \left(\sum_{i=1}^m \sum_{j=1}^d A_{ij}^2\right)^{1/2},
+          \qquad
+          \|\mathbf{A}\|_2 = \sup_{\|\mathbf{x}\|_2 = 1} \|\mathbf{A}\mathbf{x}\|_2
+        annotations:
+          - symbol: '\langle \mathbf{A}, \mathbf{B} \rangle_F'
+            meaning: 'Produto interno $\operatorname{tr}(\mathbf{A}^\top\mathbf{B})$, base para diferenciação matricial no [Capítulo 02](cap02).'
+          - symbol: '\|\mathbf{A}\|_2'
+            meaning: 'Ganho máximo sobre a esfera unitária; implica $\|\mathbf{A}\mathbf{x}\|_2 \le \|\mathbf{A}\|_2\|\mathbf{x}\|_2$.'
+
+  - type: paragraph
+    text: 'Duas propriedades operacionais serão usadas repetidamente. Primeiro, a norma espectral é **submultiplicativa**: $\|\mathbf{A}\mathbf{B}\mathbf{x}\|_2 \le \|\mathbf{A}\|_2\|\mathbf{B}\|_2\|\mathbf{x}\|_2 \implies \|\mathbf{A}\mathbf{B}\|_2 \le \|\mathbf{A}\|_2\|\mathbf{B}\|_2$. Segundo, o traço satisfaz a **propriedade cíclica**: para quaisquer $\mathbf{X} \in \mathbb{R}^{m \times d}$ e $\mathbf{Y} \in \mathbb{R}^{d \times m}$, $\operatorname{tr}(\mathbf{X}\mathbf{Y}) = \sum_{i=1}^m \sum_{j=1}^d X_{ij}Y_{ji} = \operatorname{tr}(\mathbf{Y}\mathbf{X})$.'
+
+  - type: table
+    id: cap01-tab-normas
+    caption: 'Normas centrais do livro e seus papéis em *Deep Learning*.'
+    columns:
+      - 'Norma'
+      - 'Definição'
+      - 'Papel recorrente em MLPs'
+    align:
+      - center
+      - center
+      - left
+    rows:
+      - - '$\|\mathbf{x}\|_1$'
+        - '$\sum_i |x_i|$'
+        - 'Regularização esparsa e sensibilidade por coordenada.'
+      - - '$\|\mathbf{x}\|_2$'
+        - '$\sqrt{\mathbf{x}^\top\mathbf{x}}$'
+        - 'Perda quadrática, penalização $L_2$ e margem geométrica.'
+      - - '$\|\mathbf{x}\|_\infty$'
+        - '$\max_i |x_i|$'
+        - 'Erro uniforme na aproximação universal (Parte III).'
+      - - '$\|\mathbf{A}\|_F$'
+        - '$\sqrt{\operatorname{tr}(\mathbf{A}^\top\mathbf{A})}$'
+        - 'Penalização $L_2$ de pesos e erro médio de compressão.'
+      - - '$\|\mathbf{A}\|_2$'
+        - '$\sup_{\|\mathbf{x}\|_2=1}\|\mathbf{A}\mathbf{x}\|_2$'
+        - 'Constante de Lipschitz, estabilidade de gradientes e condicionamento.'
+
+  - type: heading
+    id: cap01-teorema-espectral
+    level: 2
+    text: 'Autovalores, matrizes simétricas e o Teorema Espectral'
+
+  - type: paragraph
+    text: 'Um vetor não nulo $\mathbf{v}$ é **autovetor** de $\mathbf{A} \in \mathbb{R}^{d \times d}$ com **autovalor** $\lambda$ se $\mathbf{A}\mathbf{v} = \lambda\mathbf{v}$. Matrizes reais arbitrárias podem ter autovalores complexos ou não ser diagonalizáveis, mas **matrizes reais simétricas** ($\mathbf{S} = \mathbf{S}^\top$) — como covariâncias, $\mathbf{A}^\top\mathbf{A}$ e Hessianas — sempre diagonalizam-se em uma base ortonormal real.'
+
+  - type: callout
+    variant: theorem
+    id: cap01-thm-espectral
+    title: 'Teorema Espectral para matrizes reais simétricas'
+    blocks:
+      - type: paragraph
+        text: 'Toda matriz real simétrica $\mathbf{S} \in \mathbb{R}^{d \times d}$ possui autovalores reais $\lambda_1 \ge \dots \ge \lambda_d$ e uma base ortonormal de autovetores reais $\mathbf{Q} = [\mathbf{q}_1, \dots, \mathbf{q}_d]$ tais que, com $\boldsymbol{\Lambda} = \operatorname{diag}(\lambda_1, \dots, \lambda_d)$:'
+      - type: formula
+        id: cap01-eq-espectral
+        latex: |
+          \mathbf{S} = \mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top
+          = \sum_{i=1}^d \lambda_i \mathbf{q}_i \mathbf{q}_i^\top
+        annotations:
+          - symbol: '\mathbf{Q} \in \mathbb{R}^{d \times d}'
+            meaning: 'Matriz ortogonal ($\mathbf{Q}^\top\mathbf{Q} = \mathbf{I}_d$) formada pelos autovetores unitários.'
+          - symbol: '\lambda_i \in \mathbb{R}'
+            meaning: 'Escalonamento real ao longo do eixo principal $\mathbf{q}_i$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 (Autovalores reais).** Seja $\lambda \in \mathbb{C}$ raiz de $\det(\mathbf{S} - \lambda\mathbf{I}) = 0$ com autovetor não nulo $\mathbf{v} \in \mathbb{C}^d$. Usando $\mathbf{v}^* = \bar{\mathbf{v}}^\top$ e $\mathbf{S}^* = \mathbf{S}^\top = \mathbf{S}$:'
+        - type: formula
+          latex: |
+            \lambda (\mathbf{v}^*\mathbf{v}) = \mathbf{v}^*\mathbf{S}\mathbf{v}
+            = (\mathbf{S}^*\mathbf{v})^*\mathbf{v} = (\mathbf{S}\mathbf{v})^*\mathbf{v}
+            = \bar{\lambda}(\mathbf{v}^*\mathbf{v}).
+        - type: paragraph
+          text: 'Como $\mathbf{v}^*\mathbf{v} > 0$, segue $\lambda = \bar{\lambda} \in \mathbb{R}$. Logo $(\mathbf{S} - \lambda\mathbf{I})\mathbf{q} = \mathbf{0}$ possui solução real unitária $\mathbf{q}_1 \in \mathbb{R}^d$.'
+        - type: paragraph
+          text: '**Passo 2 (Indução em $d$).** O caso $d=1$ é trivial. Assumindo o resultado para ordem $d-1$, complete $\mathbf{q}_1$ a uma base ortonormal $\mathbf{Q}_1 = [\mathbf{q}_1, \mathbf{U}]$ com $\mathbf{U}^\top\mathbf{U} = \mathbf{I}_{d-1}$ e $\mathbf{q}_1^\top\mathbf{U} = \mathbf{0}^\top$. Como $\mathbf{U}^\top\mathbf{S}\mathbf{q}_1 = \lambda_1\mathbf{U}^\top\mathbf{q}_1 = \mathbf{0}$ e $\mathbf{S} = \mathbf{S}^\top$, obtemos forma bloco-diagonal:'
+        - type: formula
+          latex: |
+            \mathbf{Q}_1^\top \mathbf{S} \mathbf{Q}_1 =
+            \begin{bmatrix} \lambda_1 & \mathbf{0}^\top \\ \mathbf{0} & \mathbf{S}' \end{bmatrix},
+            \qquad \mathbf{S}' = \mathbf{U}^\top \mathbf{S} \mathbf{U} = (\mathbf{S}')^\top.
+        - type: paragraph
+          text: 'Pela hipótese de indução, existe $\mathbf{Q}''$ ortogonal tal que $(\mathbf{Q}'')^\top\mathbf{S}''\mathbf{Q}'' = \operatorname{diag}(\lambda_2, \dots, \lambda_d)$. Tomando $\mathbf{Q} = \mathbf{Q}_1\operatorname{diag}(1, \mathbf{Q}'')$ e reordenando colunas em ordem decrescente dos $\lambda_i$, resulta $\mathbf{S} = \mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top$.'
+
+  - type: paragraph
+    text: 'Escrevendo $\mathbf{c} = \mathbf{Q}^\top\mathbf{x}$, temos $\mathbf{x}^\top\mathbf{S}\mathbf{x} = \sum_{i=1}^d \lambda_i c_i^2$ [@boyd2004convex], resultando no **quociente de Rayleigh**, $\lambda_{\min}(\mathbf{S}) \le \frac{\mathbf{x}^\top\mathbf{S}\mathbf{x}}{\|\mathbf{x}\|_2^2} \le \lambda_{\max}(\mathbf{S})$ ($\mathbf{x} \ne \mathbf{0}$), e na caracterização de positividade: $\mathbf{S} \succeq 0$ se e somente se $\lambda_i \ge 0$, e $\mathbf{S} \succ 0$ se e somente se $\lambda_i > 0$ para todo $i$.'
+
+  - type: checkpoint
+    id: cap01-chk-rayleigh-ata
+    title: 'Previsão espectral sobre $\mathbf{A}^\top\mathbf{A}$'
+    prompt: 'Para $\mathbf{A} \in \mathbb{R}^{m \times d}$ retangular arbitrária: (1) por que $\mathbf{A}^\top\mathbf{A}$ tem autovalores reais e não negativos? (2) Qual relação liga $\lambda_{\max}(\mathbf{A}^\top\mathbf{A})$ a $\|\mathbf{A}\|_2$?'
+    answer:
+      - type: paragraph
+        text: '(1) $\mathbf{A}^\top\mathbf{A}$ é simétrica (autovalores reais pelo Teorema Espectral) e $\mathbf{x}^\top(\mathbf{A}^\top\mathbf{A})\mathbf{x} = \|\mathbf{A}\mathbf{x}\|_2^2 \ge 0$, logo $\mathbf{A}^\top\mathbf{A} \succeq 0$ ($\lambda_i \ge 0$). (2) Pelo quociente de Rayleigh, $\|\mathbf{A}\|_2^2 = \sup_{\|\mathbf{x}\|_2=1} \mathbf{x}^\top\mathbf{A}^\top\mathbf{A}\mathbf{x} = \lambda_{\max}(\mathbf{A}^\top\mathbf{A})$, portanto $\|\mathbf{A}\|_2 = \sqrt{\lambda_{\max}(\mathbf{A}^\top\mathbf{A})}$. *Critério de autoavaliação:* usou simetria + não negatividade de $\|\mathbf{A}\mathbf{x}\|_2^2$ e não esqueceu a raiz quadrada em $\|\mathbf{A}\|_2$.'
+
+  - type: heading
+    id: cap01-svd-condicionamento
+    level: 2
+    text: 'Decomposição em Valores Singulares (SVD) e condicionamento'
+
+  - type: paragraph
+    text: 'Camadas de MLPs são em geral matrizes retangulares $\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}$ sem autovalores próprios. O *checkpoint* anterior mostra como generalizar o Teorema Espectral para qualquer matriz retangular: a imagem da esfera unitária sob $\mathbf{A}$ é sempre um hiperelipsoide em $\mathbb{R}^m$ com semieixos ortogonais $\sigma_1 \ge \dots \ge \sigma_r > 0$.'
+
+  - type: callout
+    variant: theorem
+    id: cap01-thm-svd
+    title: 'Existência da Decomposição em Valores Singulares (SVD)'
+    blocks:
+      - type: paragraph
+        text: 'Toda matriz $\mathbf{A} \in \mathbb{R}^{m \times d}$ de posto $r \le \min(m, d)$ admite a fatoração:'
+      - type: formula
+        id: cap01-eq-svd
+        latex: |
+          \mathbf{A} = \mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top
+          = \sum_{i=1}^r \sigma_i \mathbf{u}_i \mathbf{v}_i^\top
+        annotations:
+          - symbol: '\mathbf{U} \in \mathbb{R}^{m \times m}, \;\mathbf{V} \in \mathbb{R}^{d \times d}'
+            meaning: 'Matrizes ortogonais de vetores singulares à esquerda ($\mathbf{u}_i$) e à direita ($\mathbf{v}_i$).'
+          - symbol: '\boldsymbol{\Sigma} \in \mathbb{R}^{m \times d}'
+            meaning: 'Diagonal retangular com $\sigma_1 \ge \dots \ge \sigma_r > 0$ e zeros no restante.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Como $\mathbf{A}^\top\mathbf{A} \in \mathbb{R}^{d \times d}$ é simétrica e $\succeq 0$, pelo [Teorema Espectral](#cap01-thm-espectral) existe $\mathbf{V} = [\mathbf{v}_1, \dots, \mathbf{v}_d]$ ortogonal com $\mathbf{A}^\top\mathbf{A}\mathbf{v}_i = \lambda_i\mathbf{v}_i$ e $\lambda_1 \ge \dots \ge \lambda_r > 0 = \lambda_{r+1} = \dots = \lambda_d$ (o posto coincide com o número de $\lambda_i > 0$ pois $\mathbf{A}^\top\mathbf{A}\mathbf{x}=\mathbf{0} \iff \|\mathbf{A}\mathbf{x}\|_2^2 = 0 \iff \mathbf{A}\mathbf{x}=\mathbf{0}$).'
+        - type: paragraph
+          text: 'Para $1 \le i \le r$, defina $\sigma_i = \sqrt{\lambda_i} > 0$ e $\mathbf{u}_i = \frac{1}{\sigma_i}\mathbf{A}\mathbf{v}_i \in \mathbb{R}^m$. O conjunto $\{\mathbf{u}_1, \dots, \mathbf{u}_r\}$ é ortonormal:'
+        - type: formula
+          latex: |
+            \mathbf{u}_i^\top \mathbf{u}_j
+            = \frac{1}{\sigma_i \sigma_j} \mathbf{v}_i^\top \mathbf{A}^\top \mathbf{A} \mathbf{v}_j
+            = \frac{\sigma_j^2}{\sigma_i \sigma_j} \mathbf{v}_i^\top \mathbf{v}_j = \delta_{ij}.
+        - type: paragraph
+          text: 'Complete $\{\mathbf{u}_1, \dots, \mathbf{u}_r\}$ a uma base ortonormal $\mathbf{U} \in \mathbb{R}^{m \times m}$. Temos $\mathbf{A}\mathbf{v}_i = \sigma_i\mathbf{u}_i$ para $i \le r$ e $\mathbf{A}\mathbf{v}_j = \mathbf{0}$ para $j > r$, logo $\mathbf{A}\mathbf{V} = \mathbf{U}\boldsymbol{\Sigma}$. Multiplicando à direita por $\mathbf{V}^\top$, obtemos $\mathbf{A} = \mathbf{U}\boldsymbol{\Sigma}\mathbf{V}^\top$.'
+
+  - type: paragraph
+    text: 'Geometricamente, $\mathbf{A}\mathbf{x}$ executa rotação/reflexão no domínio ($\mathbf{V}^\top$), escalonamento ortogonal pelos $\sigma_i$ ($\boldsymbol{\Sigma}$) e rotação/reflexão no contradomínio ($\mathbf{U}$). A *thin* SVD retém apenas as $p = \min(m, d)$ primeiras colunas de $\mathbf{U}$ e $\mathbf{V}$. Pela invariância ortogonal das normas (demonstrada no Exercício 5), ambas leem-se diretamente do espectro singular:'
+
+  - type: formula
+    id: cap01-eq-normas-svd
+    latex: |
+      \|\mathbf{A}\|_2 = \sigma_1, \qquad
+      \|\mathbf{A}\|_F = \sqrt{\sum_{i=1}^r \sigma_i^2}, \qquad
+      \kappa(\mathbf{A}) = \frac{\sigma_{\max}(\mathbf{A})}{\sigma_{\min}(\mathbf{A})} = \frac{\sigma_1}{\sigma_p}
+    annotations:
+      - symbol: '\sigma_1'
+        meaning: 'Ganho máximo da transformação em qualquer direção unitária.'
+      - symbol: '\kappa(\mathbf{A})'
+        meaning: 'Condicionamento em $\ell_2$ para posto completo $p = \min(m, d)$ ($\infty$ se $\sigma_p = 0$).'
+
+  - type: callout
+    variant: intuition
+    id: cap01-int-condicionamento
+    title: 'Condicionamento $\kappa(\mathbf{A})$ como excentricidade de um vale'
+    blocks:
+      - type: paragraph
+        text: 'Se $\kappa(\mathbf{A}) = 1$, a esfera unitária mapeia-se em esfera; se $\kappa(\mathbf{A}) \gg 1$, achata-se em elipsoide estreito — em quadráticas $\frac{1}{2}\mathbf{x}^\top\mathbf{H}\mathbf{x}$ ($\mathbf{H} \succ 0$), gera vales alongados onde o gradiente quase não aponta ao mínimo. **Limite da analogia:** em redes não convexas, a curvatura varia por ponto e inclui autovalores negativos (pontos de sela); $\kappa$ descreve apenas a geometria local convexa ou uma camada linear.'
+
+  - type: worked_example
+    id: cap01-we-svd-manual
+    title: 'Exemplo 1.1: SVD completa, normas e condicionamento de matriz $2 \times 3$'
+    setup: 'Considere $\mathbf{A} = \begin{bmatrix} 3 & 2 & 2 \\ 2 & 3 & -2 \end{bmatrix} \in \mathbb{R}^{2 \times 3}$. Vamos obter sua SVD completa, suas normas e $\kappa(\mathbf{A})$.'
+    verified_by: 'verification/cap01_verify.py::verify_worked_example_1_1'
+    steps:
+      - label: '1. Diagonalizar a matriz simétrica menor $\mathbf{A}\mathbf{A}^\top$'
+        text: 'Como $m = 2 < d = 3$, formamos $\mathbf{A}\mathbf{A}^\top \in \mathbb{R}^{2 \times 2}$ (mesmos autovalores não nulos de $\mathbf{A}^\top\mathbf{A}$):'
+        formula: |
+          \mathbf{A}\mathbf{A}^\top = \begin{bmatrix} 17 & 8 \\ 8 & 17 \end{bmatrix}
+          \implies \lambda_1 = 25,\; \lambda_2 = 9
+          \implies \sigma_1 = 5,\; \sigma_2 = 3.
+      - label: '2. Obter $\mathbf{u}_1, \mathbf{u}_2$ e o primeiro vetor $\mathbf{v}_1$'
+        text: 'Os autovetores unitários de $\mathbf{A}\mathbf{A}^\top$ dão $\mathbf{U}$, e $\mathbf{v}_1 = \frac{1}{\sigma_1}\mathbf{A}^\top\mathbf{u}_1$:'
+        formula: |
+          \mathbf{u}_1 = \frac{1}{\sqrt{2}}\begin{bmatrix} 1 \\ 1 \end{bmatrix}, \quad
+          \mathbf{u}_2 = \frac{1}{\sqrt{2}}\begin{bmatrix} 1 \\ -1 \end{bmatrix}, \quad
+          \mathbf{v}_1 = \frac{1}{5\sqrt{2}}\begin{bmatrix} 5 \\ 5 \\ 0 \end{bmatrix}
+          = \frac{1}{\sqrt{2}}\begin{bmatrix} 1 \\ 1 \\ 0 \end{bmatrix}.
+      - label: '3. Completar $\mathbf{v}_2$, $\mathbf{v}_3 \in \ker(\mathbf{A})$, normas e $\kappa(\mathbf{A})$'
+        faded: true
+        prompt: 'Calcule $\mathbf{v}_2 = \frac{1}{\sigma_2}\mathbf{A}^\top\mathbf{u}_2$, encontre $\mathbf{v}_3$ unitário ortogonal a $\mathbf{v}_1, \mathbf{v}_2$ (verificando $\mathbf{A}\mathbf{v}_3 = \mathbf{0}$) e obtenha $\|\mathbf{A}\|_2$, $\|\mathbf{A}\|_F$ e $\kappa(\mathbf{A})$.'
+        text: 'Calculando $\mathbf{v}_2 = \frac{1}{3}\mathbf{A}^\top\mathbf{u}_2$ e completando a base ortonormal de $\mathbb{R}^3$ com $\mathbf{v}_3 \in \ker(\mathbf{A})$:'
+        formula: |
+          \mathbf{v}_2 = \frac{1}{3\sqrt{2}}\begin{bmatrix} 1 \\ -1 \\ 4 \end{bmatrix}, \quad
+          \mathbf{v}_3 = \frac{1}{3}\begin{bmatrix} 2 \\ -2 \\ -1 \end{bmatrix}, \quad
+          \|\mathbf{A}\|_2 = 5, \quad
+          \|\mathbf{A}\|_F = \sqrt{34} \approx 5{,}831, \quad
+          \kappa(\mathbf{A}) = \frac{5}{3} \approx 1{,}667.
+    takeaway: 'A SVD identifica exatamente o ganho máximo ($5$), o mínimo no espaço linha ($3$) e a direção aniquilada pela camada ($\mathbf{A}\mathbf{v}_3 = \mathbf{0}$).'
+
+  - type: interactive_lab
+    id: cap01-lab-svd-geometria
+    title: 'Geometria interativa da SVD em $\mathbb{R}^{2 \times 2}$'
+    widget: 'svd-geometry-lab'
+    props:
+      a11: 1.8
+      a12: 0.7
+      a21: 0.4
+      a22: 0.9
+    predict_prompt: 'Na matriz inicial ($\kappa(\mathbf{A}) \approx 3{,}19$), antes de mover os *sliders* para tornar as colunas quase colineares ($a_{12}\approx 0{,}9, a_{22}\approx 0{,}2$), preveja o que ocorre com a área da elipse, $\sigma_2$ e $\kappa(\mathbf{A})$.'
+    instructions: 'Varie $a_{ij}$ ou use os *presets* observando $\mathbf{v}_1, \mathbf{v}_2$ mapeados nos semieixos $\sigma_1\mathbf{u}_1, \sigma_2\mathbf{u}_2$.'
+    fallback_summary: 'Laboratório 2D que aplica uma matriz A (2x2) ajustável ao círculo unitário, exibindo a elipse resultante de semieixos sigma_1 e sigma_2, os vetores singulares v_1, v_2 e u_1, u_2 e kappa(A) = sigma_1 / sigma_2. Quando as colunas aproximam-se da colinearidade, a elipse achata-se, sigma_2 tende a zero e kappa(A) diverge.'
+
+  - type: callout
+    variant: pitfall
+    id: cap01-pitfall-autovalores-vs-singulares
+    title: 'Armadilha comum: autovalores vs. valores singulares em matrizes não simétricas'
+    blocks:
+      - type: paragraph
+        text: 'A igualdade $\sigma_i = |\lambda_i|$ vale para matrizes simétricas, mas **falha drasticamente** em matrizes não simétricas. Na matriz de cisalhamento abaixo, todos os autovalores são $1$, mas $\mathbf{C}^\top\mathbf{C} = \begin{bmatrix} 1 & 10 \\ 10 & 101 \end{bmatrix}$ fornece $\sigma_1 = \sqrt{51 + \sqrt{2600}} \approx 10{,}099$, $\sigma_2 \approx 0{,}099$ e $\kappa(\mathbf{C}) \approx 101{,}99$:'
+      - type: formula
+        latex: |
+          \mathbf{C} = \begin{bmatrix} 1 & 10 \\ 0 & 1 \end{bmatrix}, \qquad
+          \lambda_1(\mathbf{C}) = \lambda_2(\mathbf{C}) = 1, \qquad
+          \|\mathbf{C}\|_2 = \sigma_1 \approx 10{,}099.
+
+  - type: heading
+    id: cap01-eckart-young
+    level: 2
+    text: 'Aproximação ótima de posto baixo: Teorema de Eckart–Young–Mirsky'
+
+  - type: paragraph
+    text: 'A soma $\mathbf{A} = \sum_{i=1}^r \sigma_i\mathbf{u}_i\mathbf{v}_i^\top$ ordena a matriz em componentes de posto $1$ por importância decrescente. Truncar nos primeiros $k$ termos produz a melhor aproximação de posto no máximo $k$ simultaneamente nas normas espectral e de Frobenius [@deisenroth2020mml].'
+
+  - type: callout
+    variant: theorem
+    id: cap01-thm-eckart-young
+    title: 'Teorema de Eckart–Young–Mirsky (aproximação ótima de posto $k$)'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{A} = \sum_{i=1}^r \sigma_i\mathbf{u}_i\mathbf{v}_i^\top \in \mathbb{R}^{m \times d}$ com $\sigma_1 \ge \dots \ge \sigma_r > 0$. Para $1 \le k < r$, a SVD truncada $\mathbf{A}_k = \sum_{i=1}^k \sigma_i\mathbf{u}_i\mathbf{v}_i^\top$ satisfaz:'
+      - type: formula
+        id: cap01-eq-eckart-young
+        latex: |
+          \min_{\operatorname{posto}(\mathbf{B}) \le k} \|\mathbf{A} - \mathbf{B}\|_2
+          = \|\mathbf{A} - \mathbf{A}_k\|_2 = \sigma_{k+1},
+          \qquad
+          \min_{\operatorname{posto}(\mathbf{B}) \le k} \|\mathbf{A} - \mathbf{B}\|_F
+          = \|\mathbf{A} - \mathbf{A}_k\|_F = \sqrt{\sum_{i=k+1}^r \sigma_i^2}.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Norma espectral).** O resíduo $\mathbf{A} - \mathbf{A}_k = \sum_{i=k+1}^r \sigma_i\mathbf{u}_i\mathbf{v}_i^\top$ tem norma espectral $\sigma_{k+1}$. Para qualquer $\mathbf{B}$ com $\operatorname{posto}(\mathbf{B}) \le k$, vale $\dim(\ker(\mathbf{B})) \ge d - k$. Sendo $\mathcal{V}_{k+1} = \operatorname{span}\{\mathbf{v}_1, \dots, \mathbf{v}_{k+1}\}$ de dimensão $k + 1$, temos $\dim(\ker(\mathbf{B})) + \dim(\mathcal{V}_{k+1}) \ge d + 1 > d$, logo existe unitário $\mathbf{z} = \sum_{i=1}^{k+1} c_i\mathbf{v}_i \in \ker(\mathbf{B}) \cap \mathcal{V}_{k+1}$ ($\sum c_i^2 = 1$):'
+        - type: formula
+          latex: |
+            \|(\mathbf{A} - \mathbf{B})\mathbf{z}\|_2^2
+            = \|\mathbf{A}\mathbf{z}\|_2^2
+            = \sum_{i=1}^{k+1} c_i^2 \sigma_i^2
+            \ge \sigma_{k+1}^2 \sum_{i=1}^{k+1} c_i^2 = \sigma_{k+1}^2
+            \implies \|\mathbf{A} - \mathbf{B}\|_2 \ge \sigma_{k+1}.
+        - type: paragraph
+          text: '**Parte 2 (Norma de Frobenius).** Claramente $\|\mathbf{A} - \mathbf{A}_k\|_F^2 = \sum_{i=k+1}^r \sigma_i^2$. Para qualquer $\mathbf{B}$ com $p = \operatorname{posto}(\mathbf{B}) \le k$, seja $\mathbf{Q}_p \in \mathbb{R}^{m \times p}$ base ortonormal de $\operatorname{Im}(\mathbf{B})$ e $\mathbf{P} = \mathbf{Q}_p\mathbf{Q}_p^\top$ o projetor ortogonal ($\mathbf{P}^\top = \mathbf{P} = \mathbf{P}^2$, $\mathbf{P}\mathbf{B} = \mathbf{B}$). Por Pitágoras coluna a coluna e pela identidade $(\mathbf{I}_m - \mathbf{P})^2 = \mathbf{I}_m - \mathbf{P}$:'
+        - type: formula
+          latex: |
+            \|\mathbf{A} - \mathbf{B}\|_F^2
+            = \|\mathbf{P}\mathbf{A} - \mathbf{B}\|_F^2 + \|(\mathbf{I}_m - \mathbf{P})\mathbf{A}\|_F^2
+            \ge \|(\mathbf{I}_m - \mathbf{P})\mathbf{A}\|_F^2
+            = \|\mathbf{A}\|_F^2 - \|\mathbf{P}\mathbf{A}\|_F^2.
+        - type: paragraph
+          text: 'Usando a propriedade cíclica do traço ($\operatorname{tr}(\mathbf{X}\mathbf{Y}) = \operatorname{tr}(\mathbf{Y}\mathbf{X})$) e $\mathbf{A}\mathbf{A}^\top = \mathbf{U}\boldsymbol{\Sigma}\boldsymbol{\Sigma}^\top\mathbf{U}^\top$, obtemos $\|\mathbf{P}\mathbf{A}\|_F^2 = \operatorname{tr}(\mathbf{A}^\top\mathbf{Q}_p\mathbf{Q}_p^\top\mathbf{A}) = \operatorname{tr}(\mathbf{Q}_p^\top\mathbf{A}\mathbf{A}^\top\mathbf{Q}_p) = \operatorname{tr}(\mathbf{W}^\top\boldsymbol{\Sigma}\boldsymbol{\Sigma}^\top\mathbf{W})$, onde $\mathbf{W} = \mathbf{U}^\top\mathbf{Q}_p \in \mathbb{R}^{m \times p}$ satisfaz $\mathbf{W}^\top\mathbf{W} = \mathbf{I}_p$. Definindo $w_i = \sum_{j=1}^p W_{ij}^2$ (com $\sigma_i = 0$ para $i > r$), completar $\mathbf{W}$ a uma matriz ortogonal $m \times m$ mostra que $0 \le w_i \le 1$ e $\sum_{i=1}^m w_i = \|\mathbf{W}\|_F^2 = p \le k$. Logo:'
+        - type: formula
+          latex: |
+            \sum_{i=1}^k \sigma_i^2 - \|\mathbf{P}\mathbf{A}\|_F^2
+            = \sum_{i=1}^k \sigma_i^2(1 - w_i) - \sum_{i=k+1}^m \sigma_i^2 w_i
+            \ge \sigma_k^2\!\left(\sum_{i=1}^k (1 - w_i) - \sum_{i=k+1}^m w_i\right)
+            = \sigma_k^2(k - p) \ge 0.
+        - type: paragraph
+          text: 'Portanto $\|\mathbf{P}\mathbf{A}\|_F^2 \le \sum_{i=1}^k \sigma_i^2$, implicando $\|\mathbf{A} - \mathbf{B}\|_F^2 \ge \|\mathbf{A}\|_F^2 - \sum_{i=1}^k \sigma_i^2 = \sum_{i=k+1}^r \sigma_i^2 = \|\mathbf{A} - \mathbf{A}_k\|_F^2$.'
+
+  - type: worked_example
+    id: cap01-we-eckart-young
+    title: 'Exemplo 1.2: Compressão de posto $1$ da matriz do Exemplo 1.1'
+    setup: 'Para $\mathbf{A} = \begin{bmatrix} 3 & 2 & 2 \\ 2 & 3 & -2 \end{bmatrix}$ ($\sigma_1 = 5$, $\sigma_2 = 3$), construa $\mathbf{A}_1$ e confira o erro de reconstrução.'
+    verified_by: 'verification/cap01_verify.py::verify_worked_example_1_2'
+    steps:
+      - label: '1. Formar $\mathbf{A}_1$ e o resíduo $\mathbf{A} - \mathbf{A}_1$'
+        text: 'Truncando na primeira parcela $\sigma_1\mathbf{u}_1\mathbf{v}_1^\top$:'
+        formula: |
+          \mathbf{A}_1 = 5 \cdot \frac{1}{2}\begin{bmatrix} 1 \\ 1 \end{bmatrix}\begin{bmatrix} 1 & 1 & 0 \end{bmatrix}
+          = \begin{bmatrix} 2{,}5 & 2{,}5 & 0 \\ 2{,}5 & 2{,}5 & 0 \end{bmatrix},
+          \qquad
+          \mathbf{A} - \mathbf{A}_1 = \begin{bmatrix} 0{,}5 & -0{,}5 & 2 \\ -0{,}5 & 0{,}5 & -2 \end{bmatrix}.
+      - label: '2. Conferir o erro e a energia preservada'
+        faded: true
+        prompt: 'Calcule diretamente $\|\mathbf{A} - \mathbf{A}_1\|_F$ pelas entradas do resíduo, compare com $\sigma_2 = 3$ e obtenha a fração de energia $\|\mathbf{A}_1\|_F^2 / \|\mathbf{A}\|_F^2$.'
+        text: 'A soma dos quadrados do resíduo é $4(0{,}5)^2 + 2(2^2) = 9$, confirmando $\|\mathbf{A} - \mathbf{A}_1\|_F = \|\mathbf{A} - \mathbf{A}_1\|_2 = 3 = \sigma_2$, com fração de energia:'
+        formula: |
+          \frac{\|\mathbf{A}_1\|_F^2}{\|\mathbf{A}\|_F^2}
+          = \frac{\sigma_1^2}{\sigma_1^2 + \sigma_2^2}
+          = \frac{25}{34} \approx 0{,}7353 \;(73{,}53\%).
+    takeaway: 'Um único modo singular retém $73{,}53\%$ da energia total e o erro entrada a entrada bate exatamente com $\sigma_2 = 3$.'
+
+  - type: checkpoint
+    id: cap01-chk-compressao-mlp
+    title: 'Quando fatorar uma camada linear economiza parâmetros?'
+    prompt: 'Substituindo $\mathbf{W} \in \mathbb{R}^{512 \times 512}$ por $(\mathbf{U}_k\boldsymbol{\Sigma}_k)\mathbf{V}_k^\top$ (dimensões $512 \times k$ e $k \times 512$): (1) para qual faixa de $k$ há redução de parâmetros? (2) O que ocorre se $\sigma_1 \approx \dots \approx \sigma_{512}$?'
+    answer:
+      - type: paragraph
+        text: '(1) A fatoração usa $1\,024k$ parâmetros contra $512^2 = 262\,144$, reduzindo parâmetros se e somente se $k < 256$. (2) Com espectro plano, o erro relativo é $\sqrt{(512-k)/512}$; em $k=256$ ainda vale $\sqrt{0{,}5} \approx 70{,}7\%$. *Critério de autoavaliação:* obteve $k < 256$ e justificou por que espectros planos resistem à compressão.'
+
+  - type: heading
+    id: cap01-pratica-numpy
+    level: 2
+    text: 'Ponte computacional: SVD, condicionamento e posto baixo em NumPy'
+
+  - type: paragraph
+    text: 'Em ponto flutuante, nunca formamos $\mathbf{A}^\top\mathbf{A}$ para calcular a SVD, pois $\kappa(\mathbf{A}^\top\mathbf{A}) = \kappa(\mathbf{A})^2$ destrói precisão. Algoritmos estáveis como `np.linalg.svd` operam diretamente sobre $\mathbf{A}$:'
+
+  - type: codewalk
+    id: cap01-code-svd-numpy
+    title: 'SVD compacta, normas, Eckart–Young e contraexemplo não simétrico em NumPy'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+      # Matriz retangular A (2x3) do Exemplo 1.1
+      A = np.array([[3.0, 2.0, 2.0], [2.0, 3.0, -2.0]])
+      U, s, Vt = np.linalg.svd(A, full_matrices=False)
+
+      # Normas e numero de condicionamento a partir do espectro singular
+      norm_spectral = s[0]
+      norm_frobenius = np.linalg.norm(s)
+      kappa = s[0] / s[-1]
+      assert np.allclose(norm_spectral, np.linalg.norm(A, ord=2))
+      assert np.allclose(norm_frobenius, np.linalg.norm(A, ord="fro"))
+
+      # Aproximacao otima de posto k = 1 (Teorema de Eckart-Young)
+      k = 1
+      A_k = (U[:, :k] * s[:k]) @ Vt[:k, :]
+      err_2 = np.linalg.norm(A - A_k, ord=2)
+      err_fro = np.linalg.norm(A - A_k, ord="fro")
+      assert np.allclose(err_2, s[k])
+      assert np.allclose(err_fro, np.linalg.norm(s[k:]))
+
+      # Contraexemplo nao simetrico: autovalores = 1, mas sigma_1 > 10
+      C = np.array([[1.0, 10.0], [0.0, 1.0]])
+      eigvals_C = np.linalg.eigvals(C)
+      s_C = np.linalg.svd(C, compute_uv=False)
+      assert np.allclose(eigvals_C, [1.0, 1.0])
+      assert s_C[0] > 10.0 and (s_C[0] / s_C[-1]) > 100.0
+      print(f"s={s}, kappa={kappa:.4f}, err_F={err_fro:.4f}, s_max(C)={s_C[0]:.4f}")
+    annotations:
+      - lines: "4-5"
+        note: '*Thin* SVD sem formar $\mathbf{A}^\top\mathbf{A}$; `Vt` retorna $\mathbf{V}^\top$.'
+        shape: "(2, 3) -> U:(2, 2), s:(2,), Vt:(2, 3)"
+        eq_ref: "#cap01-eq-svd"
+      - lines: "8-12"
+        note: 'Confirma $\|\mathbf{A}\|_2 = \sigma_1$ e $\|\mathbf{A}\|_F = \|\boldsymbol{\sigma}\|_2$.'
+        eq_ref: "#cap01-eq-normas-svd"
+      - lines: "15-20"
+        note: '*Broadcasting* `U[:, :k] * s[:k]` evita alocar $\boldsymbol{\Sigma}_k$ e valida Eckart–Young.'
+        shape: "A_k: (2, 3)"
+        eq_ref: "#cap01-eq-eckart-young"
+      - lines: "23-27"
+        note: 'Confirma o contraexemplo de cisalhamento ($\lambda = 1$, $\sigma_1 \approx 10{,}099$).'
+        eq_ref: "#cap01-pitfall-autovalores-vs-singulares"
+
+  - type: heading
+    id: cap01-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap01-ex-01
+    number: 1
+    level: warmup
+    title: 'Normas vetoriais, valores singulares e autovalores em casos pequenos'
+    prompt:
+      - type: paragraph
+        text: 'Dados $\mathbf{x} = [3, -4, 0, 12]^\top \in \mathbb{R}^4$ e $\mathbf{M} = \begin{bmatrix} 0 & 4 \\ 3 & 0 \end{bmatrix}$: (1) calcule $\|\mathbf{x}\|_1$, $\|\mathbf{x}\|_2$ e $\|\mathbf{x}\|_\infty$; (2) obtenha $\sigma_1, \sigma_2$, $\|\mathbf{M}\|_2$, $\|\mathbf{M}\|_F$ e $\kappa(\mathbf{M})$; (3) compare $\sigma_i$ com $|\lambda_i(\mathbf{M})|$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule a matriz diagonal $\mathbf{M}^\top\mathbf{M}$ para os valores singulares e resolva $\det(\mathbf{M} - \lambda\mathbf{I}) = 0$ para os autovalores.'
+    solution:
+      strategy: 'Aplicar as definições de normas $\ell_p$, extrair $\sigma_i$ de $\mathbf{M}^\top\mathbf{M}$ e resolver o polinômio característico de $\mathbf{M}$.'
+      steps:
+        - type: paragraph
+          text: '(1) $\|\mathbf{x}\|_1 = 19$, $\|\mathbf{x}\|_2 = \sqrt{9 + 16 + 144} = 13$ e $\|\mathbf{x}\|_\infty = 12$.'
+        - type: formula
+          latex: |
+            \mathbf{M}^\top\mathbf{M} = \begin{bmatrix} 9 & 0 \\ 0 & 16 \end{bmatrix}
+            \implies \sigma_1 = 4,\; \sigma_2 = 3,\; \|\mathbf{M}\|_2 = 4,\; \|\mathbf{M}\|_F = 5,\; \kappa(\mathbf{M}) = \frac{4}{3} \approx 1{,}333.
+        - type: paragraph
+          text: '(3) De $\lambda^2 - 12 = 0$, temos $\lambda = \pm 2\sqrt{3}$ ($|\lambda| \approx 3{,}464$). Embora $|\lambda_1\lambda_2| = 12 = \sigma_1\sigma_2$, $\sigma_i \ne |\lambda_i|$ porque $\mathbf{M}$ não é simétrica.'
+      sanity_check: 'Vale $12 \le 13 \le 19 \le 2 \cdot 13$ para $\mathbf{x}$, e $|\det(\mathbf{M})| = 12 = 4 \cdot 3$.'
+      insight: 'Mesmo em matrizes $2 \times 2$ antidiagonais, a assimetria já separa $|\lambda_i|$ do ganho direcional real $\sigma_1$.'
+      verified_by: 'verification/cap01_verify.py::verify_exercise_1'
+
+  - type: exercise
+    id: cap01-ex-02
+    number: 2
+    level: fading
+    title: 'Completamento guiado da SVD e aproximação de posto $1$'
+    prompt:
+      - type: paragraph
+        text: 'Para $\mathbf{B} = \begin{bmatrix} 4 & 0 \\ 3 & -5 \end{bmatrix}$, sabe-se que $\mathbf{B}^\top\mathbf{B} = \begin{bmatrix} 25 & -15 \\ -15 & 25 \end{bmatrix}$ tem autovalores $\lambda_1 = 40$, $\lambda_2 = 10$ e primeiro autovetor $\mathbf{v}_1 = \frac{1}{\sqrt{2}}[1, -1]^\top$. Complete: (1) $\sigma_1, \sigma_2, \kappa(\mathbf{B})$ e $\mathbf{v}_2$; (2) $\mathbf{u}_1, \mathbf{u}_2$; (3) $\mathbf{B}_1$ e $\|\mathbf{B} - \mathbf{B}_1\|_F$.'
+    hint:
+      - type: paragraph
+        text: 'Escolha $\mathbf{v}_2 = \frac{1}{\sqrt{2}}[1, 1]^\top$ ortogonal a $\mathbf{v}_1$ e aplique $\mathbf{u}_i = \frac{1}{\sigma_i}\mathbf{B}\mathbf{v}_i$.'
+    solution:
+      strategy: 'Extrair raízes dos autovalores, completar $\mathbf{V}$, mapear para $\mathbf{U}$ e truncar no primeiro modo.'
+      steps:
+        - type: paragraph
+          text: '(1) $\sigma_1 = 2\sqrt{10} \approx 6{,}325$, $\sigma_2 = \sqrt{10} \approx 3{,}162$, $\kappa(\mathbf{B}) = 2$ e $\mathbf{v}_2 = \frac{1}{\sqrt{2}}[1, 1]^\top$.'
+        - type: formula
+          latex: |
+            \mathbf{u}_1 = \frac{1}{2\sqrt{10}}\mathbf{B}\mathbf{v}_1 = \frac{1}{\sqrt{5}}\begin{bmatrix} 1 \\ 2 \end{bmatrix}, \quad
+            \mathbf{u}_2 = \frac{1}{\sqrt{10}}\mathbf{B}\mathbf{v}_2 = \frac{1}{\sqrt{5}}\begin{bmatrix} 2 \\ -1 \end{bmatrix}, \quad
+            \mathbf{B}_1 = \sigma_1\mathbf{u}_1\mathbf{v}_1^\top = \begin{bmatrix} 2 & -2 \\ 4 & -4 \end{bmatrix}.
+        - type: paragraph
+          text: '(3) O resíduo $\mathbf{B} - \mathbf{B}_1 = \begin{bmatrix} 2 & 2 \\ -1 & -1 \end{bmatrix}$ tem norma de Frobenius $\sqrt{4 + 4 + 1 + 1} = \sqrt{10} = \sigma_2$.'
+      sanity_check: '$\mathbf{u}_1^\top\mathbf{u}_2 = 0$, $\|\mathbf{u}_i\|_2 = 1$ e $\mathbf{B}_1 + \sigma_2\mathbf{u}_2\mathbf{v}_2^\top = \mathbf{B}$.'
+      insight: 'Fatorar $\mathbf{B}^\top\mathbf{B}$ expõe o condicionamento ($\kappa = 2$) e gera a aproximação ótima de posto $1$ em forma fechada.'
+      verified_by: 'verification/cap01_verify.py::verify_exercise_2'
+
+  - type: exercise
+    id: cap01-ex-03
+    number: 3
+    level: application
+    title: 'Orçamento de parâmetros e erro de posto baixo em uma camada de MLP'
+    prompt:
+      - type: paragraph
+        text: 'Em um exemplo sintético, $\mathbf{W} \in \mathbb{R}^{256 \times 128}$ possui $8$ valores singulares iguais a $4$, $8$ iguais a $1$ e $112$ iguais a $0{,}1$. (1) Calcule $\|\mathbf{W}\|_2$, $\|\mathbf{W}\|_F$ e $\kappa(\mathbf{W})$. (2) Para $k = 8$ e $k = 16$, calcule $\|\mathbf{W} - \mathbf{W}_k\|_F$, o erro relativo e a fração de parâmetros de $\mathbf{W}_k = (\mathbf{U}_k\boldsymbol{\Sigma}_k)\mathbf{V}_k^\top$. (3) Compare o *trade-off* entre $k=8$ e $k=16$.'
+    hint:
+      - type: paragraph
+        text: 'Agrupe $\|\mathbf{W}\|_F^2 = 8(4^2) + 8(1^2) + 112(0{,}1^2)$ e compare $k(m+d)$ parâmetros com $md$.'
+    solution:
+      strategy: 'Somar quadrados por platô espectral e confrontar erro de Eckart–Young com o custo paramétrico $k(m+d)/(md)$.'
+      steps:
+        - type: formula
+          latex: |
+            \|\mathbf{W}\|_F^2 = 128 + 8 + 1{,}12 = 137{,}12
+            \implies \|\mathbf{W}\|_F \approx 11{,}710, \quad \|\mathbf{W}\|_2 = 4, \quad \kappa(\mathbf{W}) = 40.
+        - type: paragraph
+          text: '(2) A matriz densa tem $256 \times 128 = 32\,768$ parâmetros; a fatoração usa $384k$. Para $k = 8$: $\|\mathbf{W} - \mathbf{W}_8\|_F = \sqrt{9{,}12} \approx 3{,}020$ (erro relativo $25{,}79\%$) com $3\,072$ parâmetros ($9{,}375\%$). Para $k = 16$: $\|\mathbf{W} - \mathbf{W}_{16}\|_F = \sqrt{1{,}12} \approx 1{,}058$ (erro relativo $9{,}04\%$) com $6\,144$ parâmetros ($18{,}75\%$).'
+        - type: paragraph
+          text: '(3) Passar de $k = 8$ para $k = 16$ ainda corta mais de $81\%$ dos parâmetros, derruba o erro relativo quase $3\times$ e reduz o erro espectral em $10\times$ (de $1$ para $0{,}1$): $k = 16$ situa-se no cotovelo ótimo do espectro.'
+      sanity_check: 'Energia conservada: $136 + 1{,}12 = 137{,}12 = \|\mathbf{W}\|_F^2$, e $k = 16 \ll 32\,768/384 \approx 85{,}3$.'
+      insight: 'Cortar logo após a queda abrupta do espectro preserva $99{,}18\%$ da energia ($136/137{,}12$) com menos de um quinto dos parâmetros.'
+      verified_by: 'verification/cap01_verify.py::verify_exercise_3'
+
+  - type: exercise
+    id: cap01-ex-04
+    number: 4
+    level: diagnosis
+    title: 'Diagnóstico: amplificação transiente apesar de autovalores menores que $1$'
+    prompt:
+      - type: paragraph
+        text: 'Para $\mathbf{h}_t = \mathbf{W}\mathbf{h}_{t-1}$ com $\mathbf{W} = \begin{bmatrix} 0{,}9 & 5 \\ 0 & 0{,}9 \end{bmatrix}$, um engenheiro afirma: “Como $\lambda_1 = \lambda_2 = 0{,}9 < 1$, $\mathbf{W}$ contrai todo vetor e o sinal nunca pode amplificar.” (1) Diagnostique a hipótese oculta falsa. (2) Calcule $\sigma_1, \sigma_2, \kappa(\mathbf{W})$ e exiba um vetor unitário com $\|\mathbf{W}\mathbf{x}\|_2 > 5$. (3) Usando $\mathbf{W}^t$, contraste $\|\mathbf{W}^t\|_2$ em $t = 1, 2, 5, 10$ versus $t \to \infty$.'
+    hint:
+      - type: paragraph
+        text: 'Teste $\mathbf{e}_2 = [0, 1]^\top$, use $\sigma_1^2+\sigma_2^2 = \|\mathbf{W}\|_F^2$ com $\sigma_1\sigma_2 = |\det(\mathbf{W})|$, e note que $(\mathbf{W}^t)_{12} = 5t(0{,}9)^{t-1}$.'
+    solution:
+      strategy: 'Separar raio espectral de norma espectral em matrizes não normais e analisar o crescimento transiente $5t(0{,}9)^{t-1}$ em $\mathbf{W}^t$.'
+      steps:
+        - type: paragraph
+          text: '(1) O argumento assume $\|\mathbf{W}\|_2 = \max_i |\lambda_i|$, válido apenas para matrizes normais ($\mathbf{W}^\top\mathbf{W} = \mathbf{W}\mathbf{W}^\top$). Como $\mathbf{W}$ não é normal, o ganho em um passo é $\sigma_1(\mathbf{W})$, não $0{,}9$.'
+        - type: formula
+          latex: |
+            \sigma_1^2 + \sigma_2^2 = 26{,}62,\; \sigma_1\sigma_2 = 0{,}81
+            \implies \sigma_1 = \frac{\sqrt{28{,}24} + 5}{2} \approx 5{,}157,\; \sigma_2 \approx 0{,}157,\; \kappa(\mathbf{W}) \approx 32{,}83.
+        - type: paragraph
+          text: 'Para $\mathbf{e}_2 = [0, 1]^\top$, $\|\mathbf{W}\mathbf{e}_2\|_2 = \sqrt{25{,}81} \approx 5{,}080 > 5$. (3) Por indução, $\mathbf{W}^t = \begin{bmatrix} 0{,}9^t & 5t\cdot 0{,}9^{t-1} \\ 0 & 0{,}9^t \end{bmatrix}$: em horizontes curtos há forte **amplificação transiente** ($\|\mathbf{W}\|_2 \approx 5{,}157$, $\|\mathbf{W}^2\|_2 \approx 9{,}072$, $\|\mathbf{W}^5\|_2 \approx 16{,}424$, $\|\mathbf{W}^{10}\|_2 \approx 19{,}377$); só em $t \gg 10$ o fator $0{,}9^{t-1}$ vence ($\|\mathbf{W}^{100}\|_2 \approx 0{,}0148 \to 0$).'
+      sanity_check: '$\sigma_1\sigma_2 \approx 0{,}810 = \det(\mathbf{W})$ e $\|\mathbf{W}\mathbf{e}_2\|_2 = 5{,}080 \le \sigma_1 = 5{,}157$.'
+      insight: 'Em redes profundas de profundidade finita ($L = 10$ ou $20$), autovalores $< 1$ não impedem explosão transiente severa de sinais e gradientes em camadas não normais.'
+      verified_by: 'verification/cap01_verify.py::verify_exercise_4'
+
+  - type: exercise
+    id: cap01-ex-05
+    number: 5
+    level: proof
+    title: 'Invariância ortogonal e equivalência entre norma espectral e de Frobenius'
+    prompt:
+      - type: paragraph
+        text: 'Sejam $\mathbf{A} \in \mathbb{R}^{m \times d}$ de posto $r \ge 1$ e matrizes ortogonais $\mathbf{U} \in \mathbb{R}^{m \times m}$, $\mathbf{V} \in \mathbb{R}^{d \times d}$. Prove: (1) $\|\mathbf{U}\mathbf{A}\mathbf{V}^\top\|_2 = \|\mathbf{A}\|_2$ e $\|\mathbf{U}\mathbf{A}\mathbf{V}^\top\|_F = \|\mathbf{A}\|_F$; (2) $\|\mathbf{A}\|_2 \le \|\mathbf{A}\|_F \le \sqrt{r}\,\|\mathbf{A}\|_2$; (3) caracterize quando ocorre cada igualdade.'
+    hint:
+      - type: paragraph
+        text: 'Use $\mathbf{y} = \mathbf{V}^\top\mathbf{x}$ para $\|\cdot\|_2$, a propriedade cíclica do traço para $\|\cdot\|_F$ e substitua a SVD no item (2).'
+    solution:
+      strategy: 'Explorar preservação da esfera unitária por matrizes ortogonais, ciclicidade do traço e a representação singular de $\mathbf{A}$.'
+      steps:
+        - type: paragraph
+          text: '(1) Como $\mathbf{U}$ preserva $\|\cdot\|_2$ e $\mathbf{y} = \mathbf{V}^\top\mathbf{x}$ bijeta a esfera unitária em si mesma, $\|\mathbf{U}\mathbf{A}\mathbf{V}^\top\|_2 = \sup_{\|\mathbf{x}\|_2=1}\|\mathbf{A}\mathbf{V}^\top\mathbf{x}\|_2 = \sup_{\|\mathbf{y}\|_2=1}\|\mathbf{A}\mathbf{y}\|_2 = \|\mathbf{A}\|_2$. Para Frobenius, usando $\mathbf{U}^\top\mathbf{U}=\mathbf{I}_m$, ciclicidade do traço e $\mathbf{V}^\top\mathbf{V}=\mathbf{I}_d$:'
+        - type: formula
+          latex: |
+            \|\mathbf{U}\mathbf{A}\mathbf{V}^\top\|_F^2
+            = \operatorname{tr}(\mathbf{V}\mathbf{A}^\top\mathbf{U}^\top\mathbf{U}\mathbf{A}\mathbf{V}^\top)
+            = \operatorname{tr}(\mathbf{V}^\top\mathbf{V}\mathbf{A}^\top\mathbf{A})
+            = \operatorname{tr}(\mathbf{A}^\top\mathbf{A}) = \|\mathbf{A}\|_F^2.
+        - type: paragraph
+          text: '(2) Pela SVD $\mathbf{A} = \mathbf{U}_A\boldsymbol{\Sigma}\mathbf{V}_A^\top$ e pelo item (1), $\|\mathbf{A}\|_2 = \sigma_1$ e $\|\mathbf{A}\|_F^2 = \sum_{i=1}^r \sigma_i^2$. Como $0 < \sigma_i \le \sigma_1$, vale $\sigma_1^2 \le \sum_{i=1}^r \sigma_i^2 \le r\sigma_1^2 \implies \|\mathbf{A}\|_2 \le \|\mathbf{A}\|_F \le \sqrt{r}\,\|\mathbf{A}\|_2$.'
+        - type: paragraph
+          text: '(3) Igualdade à esquerda ocorre se e somente se $\sum_{i=2}^r \sigma_i^2 = 0 \iff r = 1$ (posto $1$). À direita, se e somente se $\sigma_1 = \dots = \sigma_r > 0$ ($\kappa = 1$ no subespaço de posto $r$, ex.: múltiplos de matrizes ortogonais).'
+      sanity_check: 'Validado em `cap01_verify.py` com matriz aleatória $6 \times 4$, matriz de posto $1$ ($\|\mathbf{A}\|_2 = \|\mathbf{A}\|_F$) e $3\mathbf{V}$ ($\|\mathbf{A}\|_F = 2\|\mathbf{A}\|_2$).'
+      insight: 'A invariância ortogonal garante que trocar de base ortonormal preserva ganho máximo, condicionamento e penalização $L_2$ ($\|\mathbf{W}\|_F^2$).'
+      verified_by: 'verification/cap01_verify.py::verify_exercise_5'
+
+  - type: divider
+    label: 'Ponte para o Capítulo 02'
+
+  - type: paragraph
+    text: 'Dominamos a geometria espectral de matrizes estáticas: normas $\|\mathbf{A}\|_2$ e $\|\mathbf{A}\|_F$, Teorema Espectral, SVD, $\kappa(\mathbf{A})$ e aproximação ótima de posto baixo. Treinar um MLP, porém, exige atualizar esses pesos para reduzir uma perda. No [Capítulo 02](cap02), construímos o cálculo matricial, a expansão de Taylor, a $L$-suavidade e a condição de Polyak–Łojasiewicz que governam a descida do gradiente.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: deisenroth2020mml
+        context: 'Normas, decomposição espectral, SVD e aproximação de posto baixo (Caps. 2–4).'
+      - cite: goodfellow2016dl
+        context: 'Revisão de álgebra linear voltada a redes neurais (Cap. 2).'
+      - cite: boyd2004convex
+        context: 'Matrizes semidefinidas positivas, Rayleigh e normas matriciais (Apêndice A).'
+      - cite: prince2023udl
+        context: 'Transformações matriciais e condicionamento na dinâmica de redes profundas.'

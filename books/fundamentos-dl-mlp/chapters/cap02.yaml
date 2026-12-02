@@ -1,0 +1,694 @@
+id: cap02
+kind: chapter
+number: "02"
+title: 'Cálculo matricial, expansão de Taylor e otimização local'
+summary: 'Derivada direcional, gradiente, matriz Jacobiana no *layout* numerador, regra da cadeia matricial, Hessiana, Taylor de 2.ª ordem, convexidade, $L$-suavidade e condição de Polyak–Łojasiewicz (PL).'
+status: revisado
+reading_time_min: 16
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 01](cap01) revisamos normas, espectro e $\kappa(\mathbf{A})$. Agora medimos como uma perda varia sob perturbações em vetores e matrizes para escolher direções e passos de descida.'
+    prerequisites:
+      - 'Cálculo diferencial univariado (regra da cadeia e Taylor).'
+      - 'Normas, Teorema Espectral e $\kappa(\mathbf{A})$ ([Capítulo 01](cap01)).'
+      - 'Operações básicas em NumPy.'
+    objectives:
+      - 'Provar que $\nabla_{\mathbf{x}} f$ dá a direção de maior crescimento em norma $\ell_2$.'
+      - 'Aplicar a regra da cadeia no *layout* numerador e derivar gradientes em $\mathbf{W}$.'
+      - 'Classificar pontos críticos por Taylor de 2.ª ordem e espectro da Hessiana.'
+      - 'Provar o Lema da Descida ($L$-suavidade) e a convergência linear sob condição PL.'
+    key_terms:
+      - term: 'Gradiente ($\nabla_{\mathbf{x}} f \in \mathbb{R}^d$)'
+        role: 'Vetor coluna das derivadas parciais (aproximação linear local).'
+      - term: 'Jacobiana ($\mathbf{J}_f \in \mathbb{R}^{m \times d}$)'
+        role: 'Operador linear de 1.ª ordem no *layout* numerador.'
+      - term: 'Hessiana ($\mathbf{H}_f \in \mathbb{R}^{d \times d}$)'
+        role: 'Matriz simétrica das derivadas segundas (curvatura local).'
+      - term: '$L$-suavidade'
+        role: 'Gradiente $L$-Lipschitz, garantindo passo seguro de descida.'
+      - term: 'Condição PL'
+        role: 'Garante convergência linear do GD mesmo sem convexidade.'
+
+  - type: paragraph
+    lead: true
+    text: 'Minimizar $\mathcal{L}(\boldsymbol{\theta})$ com milhões de parâmetros exige decidir localmente em qual direção a perda cai mais rápido e qual passo evita ultrapassar o vale. Construímos aqui o cálculo matricial e as garantias de convergência que fundamentam o livro [@deisenroth2020mml, cap. 5; @boyd2004convex, cap. 3].'
+
+  - type: heading
+    id: cap02-derivada-direcional-gradiente
+    level: 2
+    text: 'Derivada direcional e por que o gradiente aponta a subida mais íngreme'
+
+  - type: paragraph
+    text: 'Sobre uma superfície $f(\mathbf{x})$, um passo infinitesimal $t\mathbf{u}$ ($\|\mathbf{u}\|_2 = 1$) produz taxa instantânea de variação igual à derivada direcional. **Limite da analogia topográfica:** em alta dimensão ($P \gg 1$), planos tangentes horizontais raramente são “fundos de vale” — em geral são pontos de sela com curvatura mista.'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-derivada-direcional-gradiente
+    title: 'Derivada direcional e gradiente'
+    blocks:
+      - type: paragraph
+        text: 'Para $f: \mathbb{R}^d \to \mathbb{R}$ e direção unitária $\mathbf{u} \in \mathbb{R}^d$ ($\|\mathbf{u}\|_2 = 1$), definimos a **derivada direcional** e o **gradiente** (vetor coluna em $\mathbb{R}^d$):'
+      - type: formula
+        latex: |
+          D_{\mathbf{u}} f(\mathbf{x}) = \lim_{t \to 0} \frac{f(\mathbf{x} + t\mathbf{u}) - f(\mathbf{x})}{t},
+          \qquad
+          \nabla_{\mathbf{x}} f(\mathbf{x}) = \begin{bmatrix} \dfrac{\partial f}{\partial x_1}(\mathbf{x}) & \cdots & \dfrac{\partial f}{\partial x_d}(\mathbf{x}) \end{bmatrix}^\top.
+      - type: paragraph
+        text: 'Se $f$ é diferenciável em $\mathbf{x}$, então $f(\mathbf{x} + \boldsymbol{\delta}) = f(\mathbf{x}) + \nabla_{\mathbf{x}} f(\mathbf{x})^\top\boldsymbol{\delta} + o(\|\boldsymbol{\delta}\|_2)$, implicando $D_{\mathbf{u}} f(\mathbf{x}) = \nabla_{\mathbf{x}} f(\mathbf{x})^\top \mathbf{u}$.'
+
+  - type: callout
+    variant: proposition
+    id: cap02-prop-direcao-maior-crescimento
+    title: 'Direção de máximo crescimento e máxima descida em norma $\ell_2$'
+    blocks:
+      - type: paragraph
+        text: 'Se $f$ é diferenciável em $\mathbf{x}$ com $\nabla f(\mathbf{x}) \neq \mathbf{0}$, então, sobre $\|\mathbf{u}\|_2 = 1$, $D_{\mathbf{u}} f(\mathbf{x})$ atinge máximo $+\|\nabla f(\mathbf{x})\|_2$ em $\mathbf{u}^\star = \nabla f(\mathbf{x}) / \|\nabla f(\mathbf{x})\|_2$ e mínimo $-\|\nabla f(\mathbf{x})\|_2$ em $-\mathbf{u}^\star$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Por Cauchy–Schwarz ([Capítulo 01](cap01)) e $\|\mathbf{u}\|_2 = 1$, temos $-\|\nabla f(\mathbf{x})\|_2 \le \nabla f(\mathbf{x})^\top\mathbf{u} \le \|\nabla f(\mathbf{x})\|_2$. Igualdade à direita ocorre se e somente se $\mathbf{u}$ é múltiplo positivo de $\nabla f(\mathbf{x})$, fixando $\mathbf{u}^\star = \nabla f(\mathbf{x})/\|\nabla f(\mathbf{x})\|_2$ (e analogamente $-\mathbf{u}^\star$ à esquerda).'
+
+  - type: paragraph
+    text: 'A otimalidade de $-\nabla f(\mathbf{x})$ depende da norma $\ell_2$: sob $\|\mathbf{u}\|_\infty = 1$, a direção ótima seria $-\operatorname{sign}(\nabla f(\mathbf{x}))$, princípio que reaparece em otimizadores adaptativos na Parte V.'
+
+  - type: heading
+    id: cap02-jacobiana-regra-cadeia
+    level: 2
+    text: 'Matriz Jacobiana, *layout* numerador e regra da cadeia multivariada'
+
+  - type: paragraph
+    text: 'Um Perceptron Multicamadas (MLP) compõe funções vetoriais $\mathbb{R}^d \to \mathbb{R}^m \to \dots \to \mathbb{R}^k$ antes da perda escalar. A matriz Jacobiana lineariza cada etapa vetorial.'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-jacobiana
+    title: 'Matriz Jacobiana no *layout* numerador'
+    blocks:
+      - type: paragraph
+        text: 'Para $f: \mathbb{R}^d \to \mathbb{R}^m$ diferenciável, a **matriz Jacobiana** $\mathbf{J}_f(\mathbf{x}) \in \mathbb{R}^{m \times d}$ no *layout* numerador tem entradas $(\mathbf{J}_f(\mathbf{x}))_{ij} = \frac{\partial f_i}{\partial x_j}(\mathbf{x})$:'
+      - type: formula
+        latex: |
+          \mathbf{J}_f(\mathbf{x}) = \frac{\partial f(\mathbf{x})}{\partial \mathbf{x}^\top}
+          = \begin{bmatrix} \nabla_{\mathbf{x}} f_1(\mathbf{x})^\top \\ \vdots \\ \nabla_{\mathbf{x}} f_m(\mathbf{x})^\top \end{bmatrix} \in \mathbb{R}^{m \times d}.
+      - type: paragraph
+        text: 'Assim $f(\mathbf{x} + \boldsymbol{\delta}) = f(\mathbf{x}) + \mathbf{J}_f(\mathbf{x})\boldsymbol{\delta} + o(\|\boldsymbol{\delta}\|_2)$. Para $m = 1$, $\mathbf{J}_f(\mathbf{x}) = \nabla_{\mathbf{x}} f(\mathbf{x})^\top \in \mathbb{R}^{1 \times d}$ é linha, enquanto $\nabla_{\mathbf{x}} f(\mathbf{x})$ permanece coluna.'
+
+  - type: paragraph
+    text: 'No *layout* numerador, compor linearizações $\Delta\mathbf{u} \approx \mathbf{J}_f(\mathbf{x})\boldsymbol{\delta}$ e $\Delta\mathbf{y} \approx \mathbf{J}_g(\mathbf{u})\Delta\mathbf{u}$ preserva diretamente a ordem da composição $g \circ f$:'
+
+  - type: formula
+    id: cap02-eq-regra-cadeia
+    label: "(2.1)"
+    latex: |
+      \mathbf{J}_{g \circ f}(\mathbf{x}) = \mathbf{J}_g\!\bigl(f(\mathbf{x})\bigr)\,\mathbf{J}_f(\mathbf{x})
+    annotations:
+      - symbol: '\mathbf{J}_f(\mathbf{x}) \in \mathbb{R}^{m \times d}'
+        meaning: 'Jacobiana de $f: \mathbb{R}^d \to \mathbb{R}^m$ em $\mathbf{x}$.'
+      - symbol: '\mathbf{J}_g(f(\mathbf{x})) \in \mathbb{R}^{k \times m}'
+        meaning: 'Jacobiana de $g: \mathbb{R}^m \to \mathbb{R}^k$ em $\mathbf{u} = f(\mathbf{x})$.'
+
+  - type: diagram
+    id: cap02-diag-cadeia-jacobianos
+    title: 'Regra da cadeia multivariada e encaixe dimensional dos Jacobianos'
+    engine: mermaid
+    source: |
+      flowchart LR
+        X["Entrada x em R^d"] -->|"f: R^d -> R^m | J_f(x) (m x d)"| U["Intermediário u = f(x) em R^m"]
+        U -->|"g: R^m -> R^k | J_g(u) (k x m)"| Y["Saída y = g(u) em R^k"]
+        X -.->|"Composição g o f | J_g(u) J_f(x) = (k x m)(m x d) = (k x d)"| Y
+    caption: 'No *layout* numerador, a composição $g \circ f$ corresponde ao produto $\mathbf{J}_g(\mathbf{u})\,\mathbf{J}_f(\mathbf{x})$ com cancelamento natural da dimensão interna $m$.'
+    alt: 'Fluxograma da esquerda para a direita conectando a entrada x em R^d ao vetor intermediário u igual a f(x) em R^m com rótulo do Jacobiano J_f(x) de dimensão m por d, e deste à saída y igual a g(u) em R^k com rótulo do Jacobiano J_g(u) de dimensão k por m. Uma seta tracejada inferior liga x diretamente a y indicando a composição g composta com f e o produto matricial J_g(u) vezes J_f(x) de dimensão k por d.'
+
+  - type: callout
+    variant: pitfall
+    id: cap02-pitfall-layout-transposicao
+    title: '*Layout* numerador vs. denominador e erros silenciosos de transposição'
+    blocks:
+      - type: paragraph
+        text: 'No *layout* numerador (usado aqui e em [@deisenroth2020mml, § 5.2]), $\partial\mathbf{y}/\partial\mathbf{x}^\top$ tem formato $(m \times d)$; no *layout* denominador, é transposta $(d \times m)$ e inverte a regra da cadeia. Misturar convenções gera *bugs* silenciosos em matrizes quadradas ($m=d$): valide sempre dimensões internas e confira gradientes por diferenças finitas.'
+
+  - type: heading
+    id: cap02-derivadas-matriciais
+    level: 2
+    text: 'Derivadas matriciais essenciais para redes neurais'
+
+  - type: paragraph
+    text: 'Para uma função escalar $\mathcal{L}(\mathbf{W})$ de $\mathbf{W} \in \mathbb{R}^{m \times d}$, o gradiente $\nabla_{\mathbf{W}}\mathcal{L} \in \mathbb{R}^{m \times d}$ tem entradas $\frac{\partial\mathcal{L}}{\partial W_{ij}}$ e satisfaz $\mathrm{d}\mathcal{L} = \langle \nabla_{\mathbf{W}}\mathcal{L}, \mathrm{d}\mathbf{W} \rangle_F = \operatorname{tr}((\nabla_{\mathbf{W}}\mathcal{L})^\top \mathrm{d}\mathbf{W})$ pelo produto interno de Frobenius ([Capítulo 01](cap01#cap01-def-normas-matriciais)). Para a forma linear $\mathbf{a}^\top\mathbf{x}$, temos $\nabla_{\mathbf{x}}(\mathbf{a}^\top\mathbf{x}) = \mathbf{a}$; para a forma quadrática $q(\mathbf{x}) = \mathbf{x}^\top\mathbf{A}\mathbf{x} = \sum_{r,s} A_{rs}x_rx_s$, derivar em $x_j$ dá:'
+
+  - type: formula
+    id: cap02-eq-grad-quadratica
+    label: "(2.2)"
+    latex: |
+      \frac{\partial (\mathbf{x}^\top \mathbf{A}\mathbf{x})}{\partial x_j}
+      = \sum_{s=1}^d A_{js} x_s + \sum_{r=1}^d A_{rj} x_r
+      \quad \Longrightarrow \quad
+      \nabla_{\mathbf{x}}(\mathbf{x}^\top \mathbf{A}\mathbf{x}) = (\mathbf{A} + \mathbf{A}^\top)\mathbf{x}.
+    annotations:
+      - symbol: '\mathbf{A} = \mathbf{A}^\top'
+        meaning: 'Para $\mathbf{A}$ simétrica, $\nabla_{\mathbf{x}}(\frac{1}{2}\mathbf{x}^\top\mathbf{A}\mathbf{x}) = \mathbf{A}\mathbf{x}$.'
+
+  - type: paragraph
+    text: 'Em uma camada afim $\mathbf{z} = \mathbf{W}\mathbf{x} + \mathbf{b}$ ($\mathbf{W} \in \mathbb{R}^{m \times d}$) alimentando $\mathcal{L}(\mathbf{z})$, apenas $z_i = \sum_k W_{ik}x_k + b_i$ depende de $W_{ij}$ ($\frac{\partial z_i}{\partial W_{ij}} = x_j$). Logo $\frac{\partial\mathcal{L}}{\partial W_{ij}} = \frac{\partial\mathcal{L}}{\partial z_i}x_j$, e com $\mathbf{J}_{\mathbf{z}}(\mathbf{x}) = \mathbf{W}$ obtemos:'
+
+  - type: formula
+    id: cap02-eq-grad-pesos
+    label: "(2.3)"
+    latex: |
+      \nabla_{\mathbf{W}} \mathcal{L} = (\nabla_{\mathbf{z}} \mathcal{L})\,\mathbf{x}^\top \in \mathbb{R}^{m \times d},
+      \qquad
+      \nabla_{\mathbf{x}} \mathcal{L} = \mathbf{W}^\top (\nabla_{\mathbf{z}} \mathcal{L}) \in \mathbb{R}^d,
+      \qquad
+      \nabla_{\mathbf{b}} \mathcal{L} = \nabla_{\mathbf{z}} \mathcal{L} \in \mathbb{R}^m.
+    annotations:
+      - symbol: '(\nabla_{\mathbf{z}} \mathcal{L})\,\mathbf{x}^\top'
+        meaning: 'Produto externo $(m \times 1)(1 \times d) = (m \times d)$, preservando o formato de $\mathbf{W}$.'
+      - symbol: '\mathbf{W}^\top (\nabla_{\mathbf{z}} \mathcal{L})'
+        meaning: 'Propaga o gradiente a jusante de $\mathbb{R}^m$ para $\mathbb{R}^d$.'
+
+  - type: table
+    id: cap02-tab-identidades-matriciais
+    caption: 'Identidades essenciais de cálculo matricial (vetores coluna, *layout* numerador).'
+    columns:
+      - 'Expressão'
+      - 'Gradiente'
+      - 'Formato'
+    align:
+      - left
+      - left
+      - center
+    rows:
+      - - '$f(\mathbf{x}) = \mathbf{a}^\top \mathbf{x}$'
+        - '$\nabla_{\mathbf{x}} f = \mathbf{a}$'
+        - '$d \times 1$'
+      - - '$f(\mathbf{x}) = \mathbf{x}^\top \mathbf{A}\mathbf{x}$'
+        - '$\nabla_{\mathbf{x}} f = (\mathbf{A} + \mathbf{A}^\top)\mathbf{x}$'
+        - '$d \times 1$'
+      - - '$f(\mathbf{x}) = \frac{1}{2}\|\mathbf{A}\mathbf{x} - \mathbf{y}\|_2^2$'
+        - '$\nabla_{\mathbf{x}} f = \mathbf{A}^\top(\mathbf{A}\mathbf{x} - \mathbf{y})$'
+        - '$d \times 1$'
+      - - '$\mathbf{z} = \mathbf{W}\mathbf{x} + \mathbf{b},\ \mathcal{L}(\mathbf{z})$'
+        - '$\nabla_{\mathbf{W}}\mathcal{L} = (\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top$, $\nabla_{\mathbf{x}}\mathcal{L} = \mathbf{W}^\top(\nabla_{\mathbf{z}}\mathcal{L})$'
+        - '$m \times d$, $d \times 1$'
+
+  - type: worked_example
+    id: cap02-ex-trab-camada-afim
+    title: 'Exemplo 2.1: Gradientes exatos de uma camada afim com perda quadrática'
+    setup: 'Seja $\mathbf{z} = \mathbf{W}\mathbf{x} + \mathbf{b}$ e $\mathcal{L}(\mathbf{z}) = \frac{1}{2}\|\mathbf{z} - \mathbf{y}\|_2^2$ com $\mathbf{W} = \begin{bmatrix} 1 & -2 \\ 0{,}5 & 1 \end{bmatrix}$, $\mathbf{x} = \begin{bmatrix} 2 \\ -1 \end{bmatrix}$, $\mathbf{b} = \begin{bmatrix} -1 \\ 0{,}5 \end{bmatrix}$ e $\mathbf{y} = \begin{bmatrix} 1 \\ 1{,}5 \end{bmatrix}$.'
+    steps:
+      - label: 'Passo 1 — Avaliação direta (*forward*)'
+        text: 'Calculamos $\mathbf{z}$, o resíduo $\mathbf{z} - \mathbf{y}$ e a perda:'
+        formula: |
+          \mathbf{z} = \begin{bmatrix} 3 \\ 0{,}5 \end{bmatrix},
+          \qquad
+          \mathbf{z} - \mathbf{y} = \begin{bmatrix} 2 \\ -1 \end{bmatrix},
+          \qquad
+          \mathcal{L} = \frac{1}{2}\bigl(2^2 + (-1)^2\bigr) = 2{,}5.
+      - label: 'Passo 2 — Gradientes em $\mathbf{z}$, $\mathbf{W}$ e $\mathbf{b}$'
+        text: 'Com $\nabla_{\mathbf{z}}\mathcal{L} = \mathbf{z} - \mathbf{y}$ e a Equação [(2.3)](#cap02-eq-grad-pesos):'
+        formula: |
+          \nabla_{\mathbf{W}} \mathcal{L}
+          = \begin{bmatrix} 2 \\ -1 \end{bmatrix}\begin{bmatrix} 2 & -1 \end{bmatrix}
+          = \begin{bmatrix} 4 & -2 \\ -2 & 1 \end{bmatrix},
+          \qquad
+          \nabla_{\mathbf{b}} \mathcal{L} = \nabla_{\mathbf{z}} \mathcal{L} = \begin{bmatrix} 2 \\ -1 \end{bmatrix}.
+      - label: 'Passo 3 — Gradiente em $\mathbf{x}$ e previsão linear'
+        faded: true
+        prompt: 'Calcule $\nabla_{\mathbf{x}}\mathcal{L} = \mathbf{W}^\top (\nabla_{\mathbf{z}}\mathcal{L})$ e estime $\mathrm{d}\mathcal{L} = (\nabla_{\mathbf{x}}\mathcal{L})^\top\Delta\mathbf{x}$ para $\Delta\mathbf{x} = [0{,}01,\ 0]^\top$.'
+        text: 'Multiplicando $\mathbf{W}^\top$ por $\nabla_{\mathbf{z}}\mathcal{L}$:'
+        formula: |
+          \nabla_{\mathbf{x}} \mathcal{L}
+          = \begin{bmatrix} 1 & 0{,}5 \\ -2 & 1 \end{bmatrix}\begin{bmatrix} 2 \\ -1 \end{bmatrix}
+          = \begin{bmatrix} 1{,}5 \\ -5 \end{bmatrix},
+          \qquad
+          \mathrm{d}\mathcal{L} = 1{,}5 \times 0{,}01 = 0{,}015.
+    takeaway: 'A variação exata $\mathcal{L}(\mathbf{x}+\Delta\mathbf{x}) - \mathcal{L}(\mathbf{x}) = 0{,}0150625$ difere da previsão linear em $6{,}25 \times 10^{-5} = O(\|\Delta\mathbf{x}\|_2^2)$, validando [(2.3)](#cap02-eq-grad-pesos).'
+    verified_by: 'verification/cap02_verify.py::verify_worked_example_1'
+
+  - type: codewalk
+    id: cap02-code-gradcheck
+    title: 'Verificação numérica de gradientes e Jacobianos por diferenças finitas centradas'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+      def grad_check_matrix(fn, A, eps=1e-6):
+          """Estima o gradiente de fn(A) por diferencas finitas centradas O(eps^2)."""
+          num_grad = np.zeros_like(A, dtype=float)
+          it = np.nditer(A, flags=["multi_index"], op_flags=["readwrite"])
+          while not it.finished:
+              idx = it.multi_index
+              orig = A[idx]
+              A[idx] = orig + eps
+              f_plus = fn(A)
+              A[idx] = orig - eps
+              f_minus = fn(A)
+              A[idx] = orig
+              num_grad[idx] = (f_plus - f_minus) / (2.0 * eps)
+              it.iternext()
+          return num_grad
+
+      def jacobian_num(fn, x, eps=1e-6):
+          """Estima a matriz Jacobiana (m x d) no layout numerador."""
+          y0 = fn(x)
+          J = np.zeros((y0.size, x.size), dtype=float)
+          for j in range(x.size):
+              e_j = np.zeros_like(x, dtype=float)
+              e_j[j] = eps
+              J[:, j] = (fn(x + e_j) - fn(x - e_j)) / (2.0 * eps)
+          return J
+
+      W = np.array([[1.0, -2.0], [0.5, 1.0]])
+      x = np.array([2.0, -1.0])
+      b = np.array([-1.0, 0.5])
+      y = np.array([1.0, 1.5])
+
+      # 1) Gradientes da camada afim com perda quadratica
+      z = W @ x + b
+      grad_z = z - y
+      grad_W_ana = np.outer(grad_z, x)
+      grad_x_ana = W.T @ grad_z
+
+      grad_W_num = grad_check_matrix(lambda M: 0.5 * np.sum((M @ x + b - y) ** 2), W.copy())
+      grad_x_num = grad_check_matrix(lambda v: 0.5 * np.sum((W @ v + b - y) ** 2), x.copy())
+      assert np.max(np.abs(grad_W_ana - grad_W_num)) < 1e-8
+      assert np.max(np.abs(grad_x_ana - grad_x_num)) < 1e-8
+
+      # 2) Regra da cadeia multivariada para g(f(x)) = tanh(W x + b)
+      u = W @ x + b
+      J_f = W
+      J_g = np.diag(1.0 - np.tanh(u) ** 2)
+      J_comp_ana = J_g @ J_f
+      J_comp_num = jacobian_num(lambda v: np.tanh(W @ v + b), x)
+      assert np.max(np.abs(J_comp_ana - J_comp_num)) < 1e-8
+      print("Gradcheck OK | max err W:", np.max(np.abs(grad_W_ana - grad_W_num)))
+      print("Jacobian OK  | max err J:", np.max(np.abs(J_comp_ana - J_comp_num)))
+    annotations:
+      - lines: "3-17"
+        note: 'Diferença finita centrada com erro de truncamento $O(\varepsilon^2)$.'
+      - lines: "19-27"
+        note: 'Jacobiana coluna a coluna no *layout* numerador.'
+        shape: "(m, d)"
+      - lines: "34-38"
+        note: 'Gradientes analíticos em $\mathbf{W}$ (produto externo) e em $\mathbf{x}$ ($\mathbf{W}^\top\nabla_{\mathbf{z}}\mathcal{L}$).'
+        shape: "grad_W: (2, 2); grad_x: (2,)"
+        eq_ref: "#cap02-eq-grad-pesos"
+      - lines: "45-50"
+        note: 'Regra da cadeia $\mathbf{J}_g(\mathbf{u})\mathbf{J}_f(\mathbf{x})$ com $\mathbf{J}_g = \operatorname{diag}(1 - \tanh^2\mathbf{u})$.'
+        shape: "(2, 2) @ (2, 2) -> (2, 2)"
+        eq_ref: "#cap02-eq-regra-cadeia"
+
+  - type: checkpoint
+    id: cap02-chk-posto-gradiente-w
+    title: 'Posto do gradiente matricial: exemplo único vs. minilote'
+    prompt: 'Para $\mathbf{x} \neq \mathbf{0}$ e $\nabla_{\mathbf{z}}\mathcal{L} \neq \mathbf{0}$, qual é o posto de $\nabla_{\mathbf{W}}\mathcal{L} = (\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top \in \mathbb{R}^{m \times d}$? O que muda na média sobre um minilote de $B$ exemplos?'
+    answer:
+      - type: paragraph
+        text: 'Para um exemplo único, o produto externo tem **posto $1$** (colunas múltiplas de $\nabla_{\mathbf{z}}\mathcal{L}$). Em um minilote de $B$ exemplos, o gradiente médio soma $B$ matrizes de posto $1$, atingindo posto até $\min(B, m, d)$. *Critério de autoavaliação:* identificou posto $1$ no exemplo único e limitante $\min(B, m, d)$ no minilote.'
+
+  - type: heading
+    id: cap02-hessiana-taylor-criticos
+    level: 2
+    text: 'Matriz Hessiana, expansão de Taylor de 2.ª ordem e pontos críticos'
+
+  - type: paragraph
+    text: 'Em um ponto crítico ($\nabla f(\mathbf{x}^\star) = \mathbf{0}$), a aproximação linear é plana e não distingue mínimo, máximo ou sela. Precisamos das derivadas segundas para medir a curvatura em cada direção.'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-hessiana
+    title: 'Matriz Hessiana e simetria'
+    blocks:
+      - type: paragraph
+        text: 'Para $f: \mathbb{R}^d \to \mathbb{R}$ duas vezes diferenciável, a **matriz Hessiana** $\mathbf{H}_f(\mathbf{x}) = \nabla^2 f(\mathbf{x}) \in \mathbb{R}^{d \times d}$ é a Jacobiana de $\nabla f$, com entradas $(\mathbf{H}_f(\mathbf{x}))_{ij} = \frac{\partial^2 f}{\partial x_i \partial x_j}(\mathbf{x})$. Quando $f \in C^2$, pelo Teorema de Schwarz $\mathbf{H}_f(\mathbf{x})$ é **simétrica**, admitindo decomposição espectral $\mathbf{H}_f(\mathbf{x}) = \mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top$ ([Capítulo 01](cap01#cap01-thm-espectral)).'
+
+  - type: paragraph
+    text: >-
+      Aplicando Taylor de 2.ª ordem univariado a $g(t) = f(\mathbf{x} + t\boldsymbol{\delta})$ em $t \in [0, 1]$ ($g'(0) = \nabla f(\mathbf{x})^\top\boldsymbol{\delta}$, $g''(0) = \boldsymbol{\delta}^\top\mathbf{H}_f(\mathbf{x})\boldsymbol{\delta}$), obtemos:
+
+  - type: formula
+    id: cap02-eq-taylor-2
+    label: "(2.4)"
+    latex: |
+      f(\mathbf{x} + \boldsymbol{\delta})
+      = f(\mathbf{x}) + \nabla f(\mathbf{x})^\top \boldsymbol{\delta}
+      + \frac{1}{2}\boldsymbol{\delta}^\top \mathbf{H}_f(\mathbf{x})\,\boldsymbol{\delta}
+      + o\!\bigl(\|\boldsymbol{\delta}\|_2^2\bigr).
+    annotations:
+      - symbol: '\frac{1}{2}\boldsymbol{\delta}^\top \mathbf{H}_f(\mathbf{x})\,\boldsymbol{\delta}'
+        meaning: 'Curvatura local, igual a $\frac{1}{2}\sum_{i=1}^d \lambda_i (\mathbf{q}_i^\top\boldsymbol{\delta})^2$ nos autovetores de $\mathbf{H}_f$.'
+
+  - type: paragraph
+    text: 'Em um ponto crítico $\mathbf{x}^\star$, o sinal de cada autovalor $\lambda_i$ define se $f$ sobe ou cai ao longo de $\mathbf{q}_i$ [@goodfellow2016dl, § 4.3]. Se sinais de $d$ autovalores fossem equiprováveis e independentes, a chance de todos serem positivos seria $2^{-d}$ — antecipando por que pontos de sela dominam a paisagem em alta dimensão (Parte V).'
+
+  - type: table
+    id: cap02-tab-classificacao-criticos
+    caption: 'Classificação de um ponto crítico $\mathbf{x}^\star$ ($\nabla f(\mathbf{x}^\star) = \mathbf{0}$, $f \in C^2$) pelo espectro de $\mathbf{H}_f(\mathbf{x}^\star)$.'
+    columns:
+      - 'Espectro de $\mathbf{H}_f(\mathbf{x}^\star)$'
+      - 'Classificação'
+      - 'Comportamento local'
+    align:
+      - left
+      - left
+      - left
+    rows:
+      - - '$\lambda_i > 0\;\forall i$ ($\mathbf{H}_f \succ \mathbf{0}$)'
+        - 'Mínimo local estrito'
+        - 'Cresce em todas as direções.'
+      - - '$\lambda_i < 0\;\forall i$ ($\mathbf{H}_f \prec \mathbf{0}$)'
+        - 'Máximo local estrito'
+        - 'Decresce em todas as direções.'
+      - - '$\exists\,i,j: \lambda_i > 0, \lambda_j < 0$ (indefinida)'
+        - 'Ponto de sela estrito'
+        - 'Sobe em $\mathbf{q}_i$ e cai em $\mathbf{q}_j$.'
+      - - 'Semidefinida singular ($\lambda = 0$)'
+        - 'Degenerado'
+        - 'Teste inconclusivo; exige ordem $\ge 3$ ($x^3$ vs. $x^4$).'
+
+  - type: heading
+    id: cap02-convexidade-suavidade-pl
+    level: 2
+    text: 'Convexidade, $L$-suavidade e condição de Polyak–Łojasiewicz'
+
+  - type: paragraph
+    text: 'Para garantir que um passo finito de Gradiente Descendente (GD), $\mathbf{x}_{t+1} = \mathbf{x}_t - \eta\nabla f(\mathbf{x}_t)$, reduza a perda sem divergir, precisamos limitar globalmente a curvatura por baixo (convexidade) e por cima ($L$-suavidade) [@boyd2004convex, caps. 3 e 9].'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-convexidade
+    title: 'Convexidade e $\mu$-convexidade forte'
+    blocks:
+      - type: paragraph
+        text: 'Uma função diferenciável $f: \mathbb{R}^d \to \mathbb{R}$ é **convexa** se $f(\mathbf{y}) \ge f(\mathbf{x}) + \nabla f(\mathbf{x})^\top(\mathbf{y} - \mathbf{x})$ para todos $\mathbf{x}, \mathbf{y} \in \mathbb{R}^d$, e **$\mu$-fortemente convexa** ($\mu > 0$) se:'
+      - type: formula
+        latex: |
+          f(\mathbf{y}) \ge f(\mathbf{x}) + \nabla f(\mathbf{x})^\top (\mathbf{y} - \mathbf{x}) + \frac{\mu}{2}\|\mathbf{y} - \mathbf{x}\|_2^2.
+      - type: paragraph
+        text: 'Para $f \in C^2$, essas condições equivalem a $\mathbf{H}_f(\mathbf{x}) \succeq \mathbf{0}$ e $\mathbf{H}_f(\mathbf{x}) \succeq \mu\mathbf{I}$ para todo $\mathbf{x} \in \mathbb{R}^d$.'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-l-suavidade
+    title: '$L$-suavidade (gradiente $L$-Lipschitz)'
+    blocks:
+      - type: paragraph
+        text: 'Uma função diferenciável $f: \mathbb{R}^d \to \mathbb{R}$ é **$L$-suave** ($L > 0$) se, para todos $\mathbf{x}, \mathbf{y} \in \mathbb{R}^d$:'
+      - type: formula
+        latex: |
+          \|\nabla f(\mathbf{y}) - \nabla f(\mathbf{x})\|_2 \le L \|\mathbf{y} - \mathbf{x}\|_2.
+      - type: paragraph
+        text: 'Quando $f \in C^2$, isso equivale a $\|\mathbf{H}_f(\mathbf{x})\|_2 \le L$ (autovalores em $[-L, L]$). Note que funções $L$-suaves podem ser não convexas.'
+
+  - type: callout
+    variant: theorem
+    id: cap02-thm-lema-descida
+    title: 'Lema da Descida e garantia de decréscimo do GD'
+    blocks:
+      - type: paragraph
+        text: 'Se $f: \mathbb{R}^d \to \mathbb{R}$ é diferenciável e $L$-suave, então para quaisquer $\mathbf{x}, \mathbf{y} \in \mathbb{R}^d$:'
+      - type: formula
+        id: cap02-eq-lema-descida
+        label: "(2.5)"
+        latex: |
+          f(\mathbf{y}) \le f(\mathbf{x}) + \nabla f(\mathbf{x})^\top (\mathbf{y} - \mathbf{x}) + \frac{L}{2}\|\mathbf{y} - \mathbf{x}\|_2^2.
+      - type: paragraph
+        text: 'Logo, o passo $\mathbf{x}_{t+1} = \mathbf{x}_t - \eta\nabla f(\mathbf{x}_t)$ ($\eta > 0$) satisfaz:'
+      - type: formula
+        id: cap02-eq-gd-decrescimo
+        label: "(2.6)"
+        latex: |
+          f(\mathbf{x}_{t+1}) \le f(\mathbf{x}_t) - \eta\!\left(1 - \frac{L\eta}{2}\right)\|\nabla f(\mathbf{x}_t)\|_2^2,
+      - type: paragraph
+        text: 'garantindo decréscimo estrito para $0 < \eta < 2/L$ (quando $\nabla f(\mathbf{x}_t) \neq \mathbf{0}$), otimizado em $\eta = 1/L$ com ganho $\ge \frac{1}{2L}\|\nabla f(\mathbf{x}_t)\|_2^2$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            Para $g(t) = f(\mathbf{x} + t(\mathbf{y} - \mathbf{x}))$ em $[0, 1]$, temos $g'(t) = \nabla f(\mathbf{x} + t(\mathbf{y} - \mathbf{x}))^\top(\mathbf{y} - \mathbf{x})$. Pelo Teorema Fundamental do Cálculo, Cauchy–Schwarz e $L$-suavidade:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            f(\mathbf{y}) - f(\mathbf{x}) - \nabla f(\mathbf{x})^\top(\mathbf{y} - \mathbf{x})
+            &= \int_0^1 \Bigl(\nabla f\bigl(\mathbf{x} + t(\mathbf{y} - \mathbf{x})\bigr) - \nabla f(\mathbf{x})\Bigr)^\top(\mathbf{y} - \mathbf{x})\,\mathrm{d}t \\
+            &\le \int_0^1 L\,t\,\|\mathbf{y} - \mathbf{x}\|_2^2\,\mathrm{d}t
+            = \frac{L}{2}\|\mathbf{y} - \mathbf{x}\|_2^2.
+            \end{aligned}
+        - type: paragraph
+          text: >-
+            Substituindo $\mathbf{y} - \mathbf{x} = -\eta\nabla f(\mathbf{x}_t)$ em [(2.5)](#cap02-eq-lema-descida) obtém-se [(2.6)](#cap02-eq-gd-decrescimo). O fator $\phi(\eta) = \eta(1 - L\eta/2)$ é positivo em $(0, 2/L)$ e maximizado em $\eta = 1/L$ ($\phi'(1/L) = 0$, $\phi(1/L) = \frac{1}{2L}$).
+
+  - type: paragraph
+    text: 'O Lema da Descida garante progresso por passo, mas não sua velocidade até $f^\star = \inf_{\mathbf{x}} f(\mathbf{x})$. A condição abaixo assegura convergência linear **sem exigir convexidade nem unicidade do mínimo**.'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-pl
+    title: 'Condição de Polyak–Łojasiewicz (PL)'
+    blocks:
+      - type: paragraph
+        text: 'Uma função diferenciável $f: \mathbb{R}^d \to \mathbb{R}$ com mínimo finito $f^\star = \inf_{\mathbf{x}} f(\mathbf{x})$ satisfaz a **condição PL** com constante $\mu > 0$ se:'
+      - type: formula
+        id: cap02-eq-pl
+        label: "(2.7)"
+        latex: |
+          \frac{1}{2}\|\nabla f(\mathbf{x})\|_2^2 \ge \mu \bigl(f(\mathbf{x}) - f^\star\bigr)
+          \qquad \forall\,\mathbf{x} \in \mathbb{R}^d.
+      - type: paragraph
+        text: 'Logo todo ponto estacionário ($\nabla f = \mathbf{0}$) é mínimo global, mesmo em funções não convexas com infinitos mínimos.'
+
+  - type: callout
+    variant: proposition
+    id: cap02-prop-convergencia-pl
+    title: 'Convergência linear do GD sob $L$-suavidade e condição PL'
+    blocks:
+      - type: paragraph
+        text: 'Seja $f: \mathbb{R}^d \to \mathbb{R}$ $L$-suave e satisfazendo PL [(2.7)](#cap02-eq-pl) com $\mu > 0$. Para $f$ não constante, vale $\mu \le L$, e o GD com passo $\eta = 1/L$ converge linearmente:'
+      - type: formula
+        id: cap02-eq-taxa-pl
+        label: "(2.8)"
+        latex: |
+          f(\mathbf{x}_t) - f^\star \le \left(1 - \frac{\mu}{L}\right)^t \bigl(f(\mathbf{x}_0) - f^\star\bigr)
+          \qquad \forall\,t \ge 0.
+      - type: paragraph
+        text: '*(No caso degenerado em que $f$ é constante, $f(\mathbf{x}_t) - f^\star = 0$ identicamente para todo $t \ge 0$, sem restrição sobre $\mu$.)*'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Para $f$ não constante, existe $\mathbf{x}$ com $f(\mathbf{x}) > f^\star$. Pelo Lema da Descida com $\eta = 1/L$, $f^\star \le f(\mathbf{x} - \frac{1}{L}\nabla f(\mathbf{x})) \le f(\mathbf{x}) - \frac{1}{2L}\|\nabla f(\mathbf{x})\|_2^2$, logo $\mu(f(\mathbf{x}) - f^\star) \le \frac{1}{2}\|\nabla f(\mathbf{x})\|_2^2 \le L(f(\mathbf{x}) - f^\star)$. Dividindo por $f(\mathbf{x}) - f^\star > 0$, resulta $\mu \le L$ e $0 \le 1 - \mu/L < 1$.'
+        - type: paragraph
+          text: 'Combinando [(2.6)](#cap02-eq-gd-decrescimo) com $\eta = 1/L$ e a condição PL [(2.7)](#cap02-eq-pl):'
+        - type: formula
+          latex: |
+            f(\mathbf{x}_{t+1}) - f^\star
+            \le \bigl(f(\mathbf{x}_t) - f^\star\bigr) - \frac{1}{2L}\|\nabla f(\mathbf{x}_t)\|_2^2
+            \le \left(1 - \frac{\mu}{L}\right)\bigl(f(\mathbf{x}_t) - f^\star\bigr).
+        - type: paragraph
+          text: 'Aplicando a recursão de $0$ até $t$, segue [(2.8)](#cap02-eq-taxa-pl).'
+
+  - type: paragraph
+    text: 'A razão $\kappa = L/\mu \ge 1$ é o **condicionamento efetivo**: em quadráticas estritamente convexas coincide com $\kappa(\mathbf{H})$ ([Capítulo 01](cap01)), ligando geometria espectral diretamente à velocidade do GD.'
+
+  - type: worked_example
+    id: cap02-ex-trab-nao-convexa-pl
+    title: 'Exemplo 2.2: Função não convexa $L$-suave que satisfaz PL'
+    setup: 'Para $f(x) = x^2 + 2\sin^2(x)$ ($f^\star = f(0) = 0$), mostre que $f$ é não convexa, ache $L$, verifique PL e execute um passo de GD a partir de $x_0 = \pi/2$.'
+    steps:
+      - label: 'Passo 1 — Derivadas, não convexidade e $L$'
+        text: >-
+          Usando $2\sin(x)\cos(x) = \sin(2x)$, temos $f'(x) = 2x + 2\sin(2x)$ e $f''(x) = 2 + 4\cos(2x)$. Em $x_0 = \pi/2$, $f''(\pi/2) = -2 < 0$ (não convexa), enquanto $|f''(x)| \le 6$ para todo $x$ (atingido em $x = 0$), dando $L = 6$.
+      - label: 'Passo 2 — Verificação de PL'
+        text: >-
+          Em $0 < |x| \le \pi/2$, $|f'(x)| \ge 2|x|$ e $f(x) \le 3x^2 \implies \frac{(f'(x))^2}{2f(x)} \ge \frac{2}{3}$. Para $|x| > \pi/2$, a verificação em malha fina dá mínimo global $\mu_\star \approx 0{,}5052$ em $|x| \approx 2{,}1647$, confirmando PL com $\mu = 0{,}5$.
+      - label: 'Passo 3 — Um passo de GD em $x_0 = \pi/2$ ($\eta = 1/6$)'
+        faded: true
+        prompt: >-
+          Calcule $f(x_0)$, $f'(x_0)$, $x_1 = x_0 - \frac{1}{6}f'(x_0)$ e compare $f(x_1)$ com os limitantes do Lema da Descida e da taxa PL ($\mu = 0{,}5$).
+        text: 'Em $x_0 = \pi/2$ e $x_1 = \pi/3$:'
+        formula: |
+          f(x_0) = \frac{\pi^2}{4} + 2 \approx 4{,}4674, \quad f'(x_0) = \pi, \quad
+          x_1 = \frac{\pi}{3} \approx 1{,}0472, \quad f(x_1) = \frac{\pi^2}{9} + \frac{3}{2} \approx 2{,}5966.
+    takeaway: >-
+      Mesmo com $f''(x_0) = -2 < 0$, $f(x_1) \approx 2{,}5966$ respeita tanto o Lema da Descida ($3{,}6449$) quanto a contração PL ($\frac{11}{12}f(x_0) \approx 4{,}0951$).
+    verified_by: 'verification/cap02_verify.py::verify_worked_example_2'
+
+  - type: checkpoint
+    id: cap02-chk-pl-vs-convexidade
+    title: 'Convexidade, convexidade forte e condição PL'
+    prompt: 'Classifique como verdadeira ou falsa e justifique: (a) toda função diferenciável $\mu$-fortemente convexa satisfaz PL; (b) toda função diferenciável convexa com mínimo finito satisfaz PL para algum $\mu > 0$.'
+    answer:
+      - type: paragraph
+        text: >-
+          **(a) Verdadeira** (provada no Exercício 4). **(b) Falsa:** $f(x) = x^4$ é estritamente convexa com $f^\star = 0$, mas $\frac{(f'(x))^2}{2f(x)} = 8x^2 \to 0$ quando $x \to 0$, impedindo qualquer $\mu > 0$. *Critério de autoavaliação:* acertou (a)/(b) e exibiu uma função convexa achatada perto do mínimo (como $x^4$) com razão tendendo a zero.
+
+  - type: heading
+    id: cap02-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap02-ex-01
+    number: 1
+    level: warmup
+    title: 'Gradiente, Hessiana e ponto crítico de uma forma quadrática'
+    prompt:
+      - type: paragraph
+        text: 'Para $f(\mathbf{x}) = \frac{1}{2}\mathbf{x}^\top\mathbf{A}\mathbf{x} - \mathbf{b}^\top\mathbf{x} + 3$ com $\mathbf{A} = \begin{bmatrix} 4 & 1 \\ 1 & 2 \end{bmatrix}$ e $\mathbf{b} = \begin{bmatrix} 5 \\ 3 \end{bmatrix}$, calcule $\nabla f(\mathbf{x})$, $\mathbf{H}_f(\mathbf{x})$, o ponto crítico $\mathbf{x}^\star$, $f(\mathbf{x}^\star)$ e classifique $\mathbf{x}^\star$.'
+    hint:
+      - type: paragraph
+        text: 'Use [(2.2)](#cap02-eq-grad-quadratica) para $\mathbf{A}$ simétrica, resolva $\mathbf{A}\mathbf{x}^\star = \mathbf{b}$ e verifique os sinais dos autovalores via traço e determinante.'
+    solution:
+      strategy: 'Derivar a quadrática simétrica, resolver o sistema linear e classificar via espectro da Hessiana.'
+      steps:
+        - type: formula
+          latex: |
+            \nabla f(\mathbf{x}) = \mathbf{A}\mathbf{x} - \mathbf{b}, \qquad
+            \mathbf{H}_f(\mathbf{x}) = \mathbf{A}, \qquad
+            \mathbf{x}^\star = \mathbf{A}^{-1}\mathbf{b} = \begin{bmatrix} 1 \\ 1 \end{bmatrix}, \qquad
+            f(\mathbf{x}^\star) = -1.
+        - type: paragraph
+          text: 'Os autovalores de $\mathbf{A}$ resolvem $\lambda^2 - 6\lambda + 7 = 0$: $\lambda_1 = 3 + \sqrt{2} \approx 4{,}4142 > 0$ e $\lambda_2 = 3 - \sqrt{2} \approx 1{,}5858 > 0$. Como $\mathbf{H}_f \succ \mathbf{0}$, $\mathbf{x}^\star = [1,\ 1]^\top$ é **mínimo global estrito**.'
+      sanity_check: '$\mathbf{A}[1, 1]^\top = [5, 3]^\top = \mathbf{b}$, $\lambda_1 + \lambda_2 = 6 = \operatorname{tr}(\mathbf{A})$ e $\lambda_1\lambda_2 = 7 = \det(\mathbf{A})$.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap02-ex-02
+    number: 2
+    level: fading
+    title: 'Regra da cadeia e gradiente de pesos em composição não linear'
+    prompt:
+      - type: paragraph
+        text: 'Para $h(\mathbf{x}) = \mathbf{v}^\top\phi(\mathbf{W}\mathbf{x})$ com $\phi(\mathbf{u}) = [u_1^2, u_2^2]^\top$, $\mathbf{W} = \begin{bmatrix} 1 & 2 \\ -1 & 1 \end{bmatrix}$, $\mathbf{x} = [1, 1]^\top$ e $\mathbf{v} = [2, -1]^\top$, dados $\mathbf{u} = \mathbf{W}\mathbf{x} = [3, 0]^\top$ e $\mathbf{J}_\phi(\mathbf{u}) = \operatorname{diag}(6, 0)$: (a) obtenha $\mathbf{J}_h(\mathbf{x}) = \mathbf{v}^\top\mathbf{J}_\phi(\mathbf{u})\mathbf{W}$ e $\nabla_{\mathbf{x}} h$; (b) encontre $\nabla_{\mathbf{u}} h$ e $\nabla_{\mathbf{W}} h$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule primeiro $\mathbf{v}^\top\mathbf{J}_\phi(\mathbf{u}) = (\nabla_{\mathbf{u}} h)^\top$; depois multiplique à direita por $\mathbf{W}$ para $\mathbf{J}_h(\mathbf{x})$ e forme $(\nabla_{\mathbf{u}} h)\mathbf{x}^\top$ para $\nabla_{\mathbf{W}} h$.'
+    solution:
+      strategy: 'Encadear Jacobianos da saída para trás no *layout* numerador, reaproveitando $\nabla_{\mathbf{u}} h$.'
+      steps:
+        - type: formula
+          latex: |
+            \mathbf{J}_h(\mathbf{u}) = \begin{bmatrix} 2 & -1 \end{bmatrix}\begin{bmatrix} 6 & 0 \\ 0 & 0 \end{bmatrix} = \begin{bmatrix} 12 & 0 \end{bmatrix}
+            \implies \nabla_{\mathbf{u}} h = \begin{bmatrix} 12 \\ 0 \end{bmatrix},
+            \qquad
+            \mathbf{J}_h(\mathbf{x}) = \begin{bmatrix} 12 & 0 \end{bmatrix}\mathbf{W} = \begin{bmatrix} 12 & 24 \end{bmatrix}.
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{x}} h(\mathbf{x}) = \begin{bmatrix} 12 \\ 24 \end{bmatrix},
+            \qquad
+            \nabla_{\mathbf{W}} h = (\nabla_{\mathbf{u}} h)\mathbf{x}^\top = \begin{bmatrix} 12 & 12 \\ 0 & 0 \end{bmatrix}.
+      sanity_check: 'Expandindo $h(\mathbf{x}) = 2(x_1+2x_2)^2 - (-x_1+x_2)^2$, as parciais em $(1, 1)$ dão exatamente $[12, 24]^\top$.'
+      insight: 'Como $u_2 = 0$, $\phi''(u_2) = 0$ zera toda a segunda linha de $\nabla_{\mathbf{W}} h$ — mecanismo central da retropropagação na Parte IV.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap02-ex-03
+    number: 3
+    level: engineering
+    title: 'Verificação numérica da Hessiana e limiar $2/L$ na perda logística regularizada'
+    prompt:
+      - type: paragraph
+        text: 'Para $f(\mathbf{w}) = \ln(1 + e^{-y\,\mathbf{a}^\top\mathbf{w}}) + \frac{\lambda}{2}\|\mathbf{w}\|_2^2$ ($y \in \{-1, +1\}$, $\lambda > 0$): (1) derive $\nabla f(\mathbf{w})$, $\mathbf{H}_f(\mathbf{w})$ e prove $L$-suavidade com $L = \frac{1}{4}\|\mathbf{a}\|_2^2 + \lambda$ usando $\sigma(s)(1-\sigma(s)) \le \frac{1}{4}$; (2) implemente em NumPy a Hessiana numérica por diferenças finitas centradas sobre $\nabla f$ e verifique erro de Frobenius $< 10^{-7}$ em $\mathbf{w} = [0{,}5, -0{,}5]^\top$ para $\mathbf{a} = [2, -1]^\top$, $y = 1$, $\lambda = 0{,}75$; (3) partindo de $\mathbf{w}_0 = \mathbf{0}$, compare $15$ passos de GD com $\eta \in \{1/L, 1{,}9/L, 3/L\}$.'
+    hint:
+      - type: paragraph
+        text: 'A derivada de $\ln(1+e^{-s})$ é $-\sigma(-s)$ e a segunda é $\sigma(s)(1-\sigma(s))$; $\mathbf{a}\mathbf{a}^\top$ tem único autovalor não nulo $\|\mathbf{a}\|_2^2$. Para a Hessiana numérica, reutilize `jacobian_num(grad, w)` do `codewalk` acima.'
+    solution:
+      strategy: 'Derivar gradiente e Hessiana via margem $s = y\,\mathbf{a}^\top\mathbf{w}$, obter $L = 2{,}0$ e validar numericamente Hessiana e trajetórias de GD.'
+      steps:
+        - type: formula
+          latex: |
+            \nabla f(\mathbf{w}) = -y\,\sigma(-y\,\mathbf{a}^\top\mathbf{w})\,\mathbf{a} + \lambda\mathbf{w},
+            \qquad
+            \mathbf{H}_f(\mathbf{w}) = \sigma(s)(1 - \sigma(s))\mathbf{a}\mathbf{a}^\top + \lambda\mathbf{I}.
+        - type: paragraph
+          text: '(1) Como $\|\mathbf{a}\mathbf{a}^\top\|_2 = \|\mathbf{a}\|_2^2$ e $\sigma(s)(1-\sigma(s)) \le \frac{1}{4}$, temos $\|\mathbf{H}_f(\mathbf{w})\|_2 \le \frac{1}{4}\|\mathbf{a}\|_2^2 + \lambda$. Para $\mathbf{a} = [2, -1]^\top$ e $\lambda = 0{,}75$, resulta $L = \frac{5}{4} + \frac{3}{4} = 2{,}0$.'
+        - type: paragraph
+          text: '(2) Usando `jacobian_num(grad, w_test, eps=1e-6)` coluna a coluna ($\mathbf{H}_{:,j} \approx (\nabla f(\mathbf{w}+\varepsilon\mathbf{e}_j) - \nabla f(\mathbf{w}-\varepsilon\mathbf{e}_j))/(2\varepsilon)$) em $\mathbf{w} = [0{,}5, -0{,}5]^\top$, o erro de Frobenius é $\approx 1{,}93 \times 10^{-11} \ll 10^{-7}$ (`cap02_verify.py::verify_ex_03`).'
+        - type: paragraph
+          text: '(3) De $\mathbf{w}_0 = \mathbf{0}$ ($f = \ln 2 \approx 0{,}6931$): $\eta = 1/L = 0{,}5$ vai a $0{,}3691 \to 0{,}3672$; $\eta = 1{,}9/L = 0{,}95$ vai a $0{,}5120 \to 0{,}3672$; já $\eta = 3/L = 1{,}5 > 2/L$ sobe logo no 1.º passo ($1{,}0779$) e oscila ($f(\mathbf{w}_{15}) \approx 1{,}7397$).'
+      sanity_check: 'Em $\mathbf{w}_0 = \mathbf{0}$, os autovalores de $\mathbf{H}_f(\mathbf{0})$ são $0{,}75$ e $2{,}0 = L$, provando que a cota é apertada.'
+      insight: 'Estimar $\mathbf{H}_f$ por diferenças finitas de $\nabla f$ custa $O(d)$ gradientes — proibitivo em redes grandes, motivando métodos adaptativos e produtos Hessiana–vetor.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap02-ex-04
+    number: 4
+    level: proof
+    title: 'Convexidade forte implica condição PL, mas a recíproca é falsa'
+    prompt:
+      - type: paragraph
+        text: '(a) Prove que toda função diferenciável $\mu$-fortemente convexa com mínimo finito $f^\star$ satisfaz PL [(2.7)](#cap02-eq-pl) com a mesma constante $\mu$. (b) Mostre que $g(x_1, x_2) = \frac{1}{2}(x_1 + \sin x_2)^2$ satisfaz PL com $\mu = 1$ em $\mathbb{R}^2$, mas não é convexa.'
+    hint:
+      - type: paragraph
+        text: 'Em (a), minimize o lado direito da $\mu$-convexidade forte em relação a $\mathbf{y}$. Em (b), escreva $r = x_1 + \sin x_2$, compare $\frac{1}{2}\|\nabla g\|_2^2$ com $g$ e avalie $g$ em $(0, 0)$, $(0, \pi)$ e no ponto médio $(0, \pi/2)$.'
+    solution:
+      strategy: 'Minimizar exatamente a cota quadrática inferior em $\mathbf{y}$ para (a) e exibir curvatura negativa no contraexemplo de (b).'
+      steps:
+        - type: paragraph
+          text: '(a) Fixando $\mathbf{x}$ na [Definição de convexidade forte](#cap02-def-convexidade), o lado direito é quadrático em $\mathbf{y}$ com minimizador único $\mathbf{y}^\star = \mathbf{x} - \frac{1}{\mu}\nabla f(\mathbf{x})$. Substituindo $\mathbf{y}^\star$:'
+        - type: formula
+          latex: |
+            f^\star = \inf_{\mathbf{y}} f(\mathbf{y})
+            \ge \inf_{\mathbf{y}} \left[f(\mathbf{x}) + \nabla f(\mathbf{x})^\top(\mathbf{y} - \mathbf{x}) + \frac{\mu}{2}\|\mathbf{y} - \mathbf{x}\|_2^2\right]
+            = f(\mathbf{x}) - \frac{1}{2\mu}\|\nabla f(\mathbf{x})\|_2^2,
+        - type: paragraph
+          text: 'de onde segue imediatamente $\frac{1}{2}\|\nabla f(\mathbf{x})\|_2^2 \ge \mu(f(\mathbf{x}) - f^\star)$.'
+        - type: paragraph
+          text: '(b) Com $r(\mathbf{x}) = x_1 + \sin x_2$, temos $g = \frac{1}{2}r^2 \ge 0$ ($g^\star = 0$ na curva $x_1 = -\sin x_2$) e:'
+        - type: formula
+          latex: |
+            \nabla g(\mathbf{x}) = r(\mathbf{x})\begin{bmatrix} 1 \\ \cos x_2 \end{bmatrix}
+            \implies \frac{1}{2}\|\nabla g(\mathbf{x})\|_2^2 = \frac{1}{2}r^2(1 + \cos^2 x_2) \ge \frac{1}{2}r^2 = g(\mathbf{x}) - g^\star,
+        - type: paragraph
+          text: 'provando PL com $\mu = 1$. Contudo $g(0, 0) = g(0, \pi) = 0$ enquanto $g(0, \pi/2) = \frac{1}{2} > 0$ (e $\mathbf{H}_g(0, \pi/2) = \operatorname{diag}(1, -1)$ tem autovalor $-1$), logo $g$ não é convexa.'
+      sanity_check: 'Dimensionalmente, se $f$ tem unidade $U$ e $\mathbf{x}$ unidade $X$, então $\|\nabla f\|_2^2$ e $\mu(f - f^\star)$ têm ambos unidade $U^2/X^2$.'
+      insight: 'A variedade curva $x_1 = -\sin x_2$ de mínimos globais retrata em miniatura o contínuo de soluções globais de redes superparametrizadas não convexas.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap02-ex-05
+    number: 5
+    level: interleaved
+    title: 'Espectro da Hessiana, condicionamento $\kappa(\mathbf{H})$ e velocidade do GD'
+    prompt:
+      - type: paragraph
+        text: 'Conectando o [Capítulo 01](cap01) a este capítulo, seja $f(\mathbf{x}) = \frac{1}{2}\mathbf{x}^\top\mathbf{H}\mathbf{x}$ com $\mathbf{H} = \begin{bmatrix} 11 & 9 \\ 9 & 11 \end{bmatrix}$. (1) Calcule $\lambda_1, \lambda_2$, $\mathbf{q}_1, \mathbf{q}_2$ e $\kappa(\mathbf{H})$. (2) Determine $L$, $\mu$ e o menor inteiro $T$ garantido pela [Proposição de convergência PL](#cap02-prop-convergencia-pl) ($\eta = 1/L$) para $f(\mathbf{x}_T) \le 10^{-6}f(\mathbf{x}_0)$, repetindo para $\kappa = 1\,000$. (3) Para $\mathbf{x}_0 = [1, -1]^\top$ e $\eta = 1/L$, calcule $\mathbf{x}_1$ e explique por que $f(\mathbf{x}_1)/f(\mathbf{x}_0) < 1 - 1/\kappa(\mathbf{H})$.'
+    hint:
+      - type: paragraph
+        text: 'Para $\begin{bmatrix} a & c \\ c & a \end{bmatrix}$, os autovalores são $a \pm c$ com direções $[1, \pm 1]^\top$. Resolva $(1 - 1/\kappa)^T \le 10^{-6}$ usando $\ln$.'
+    solution:
+      strategy: 'Diagonalizar $\mathbf{H}$ para extrair $L = \lambda_{\max}$ e $\mu = \lambda_{\min}$, aplicar a taxa PL e avaliar um passo exato no autovetor de menor curvatura.'
+      steps:
+        - type: paragraph
+          text: '(1) $\lambda_1 = 20$ ($\mathbf{q}_1 = \frac{1}{\sqrt{2}}[1, 1]^\top$), $\lambda_2 = 2$ ($\mathbf{q}_2 = \frac{1}{\sqrt{2}}[1, -1]^\top$) e $\kappa(\mathbf{H}) = 20/2 = 10$.'
+        - type: formula
+          latex: |
+            L = 20,\quad \mu = 2,\quad
+            T \ge \frac{\ln(10^6)}{-\ln(1 - 1/\kappa)}
+            \implies T_{\kappa=10} = \lceil 131{,}13 \rceil = 132, \quad
+            T_{\kappa=1000} = \lceil 13\,808{,}6 \rceil = 13\,809.
+        - type: paragraph
+          text: '(3) Como $\mathbf{x}_0 \parallel \mathbf{q}_2$, temos $\nabla f(\mathbf{x}_0) = 2\mathbf{x}_0$, $f(\mathbf{x}_0) = 2$, $\mathbf{x}_1 = 0{,}9\mathbf{x}_0 = [0{,}9, -0{,}9]^\top$ e $f(\mathbf{x}_1) = 1{,}62$. A razão real é $(1 - 1/\kappa)^2 = 0{,}81 < 0{,}9$: a cota genérica [(2.8)](#cap02-eq-taxa-pl) vale para qualquer função não quadrática, enquanto na quadrática pura a contração linear de $\mathbf{x}$ eleva-se ao quadrado na perda.'
+      sanity_check: 'Para $\kappa = 1\,000$, a aproximação $\kappa\ln(10^6) \approx 13\,815{,}5$ difere do valor exato $13\,808{,}6$ em menos de $0{,}05\%$.'
+      insight: 'O custo de iterações do GD cresce linearmente com $\kappa(\mathbf{H})$ porque $\lambda_{\max}$ limita $\eta$, freando o avanço ao longo de $\lambda_{\min}$ — motivando momento e métodos adaptativos na Parte V.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_05'
+
+  - type: divider
+    label: 'Ponte para o Capítulo 03'
+
+  - type: paragraph
+    text: 'Dominamos o cálculo matricial, Taylor de 2.ª ordem e convergência do gradiente descendente. Em *Deep Learning*, porém, funções de perda nascem de dados aleatórios e discrepâncias entre distribuições. No [Capítulo 03](cap03), revisamos probabilidade multivariada, MLE, MAP e teoria da informação (entropia e divergência KL) para fechar a Parte I.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: deisenroth2020mml
+        context: 'Cálculo vetorial, *layout* numerador e derivação matricial (Cap. 5).'
+      - cite: boyd2004convex
+        context: 'Convexidade, $L$-suavidade e gradiente descendente (Caps. 3 e 9).'
+      - cite: goodfellow2016dl
+        context: 'Condicionamento, Taylor e pontos críticos em alta dimensão (Cap. 4).'
+      - cite: prince2023udl
+        context: 'Visão geométrica ligando derivadas matriciais à otimização de redes.'

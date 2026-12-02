@@ -1,0 +1,643 @@
+id: cap10
+kind: chapter
+number: "10"
+title: 'Dinâmica de gradientes e teoria da inicialização (Glorot e He)'
+summary: 'Explosão e desvanecimento em produtos de Jacobianos profundos, propagação de variâncias no *forward* e *backward*, derivação das inicializações de Glorot e He e noção de isometria dinâmica.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: >-
+      No [Capítulo 09](cap09) derivamos a retropropagação exata em custo proporcional ao passo
+      *forward*. Agora analisamos por que a escala inicial dos pesos decide se ativações e
+      gradientes sobrevivem em redes profundas ou colapsam exponencialmente.
+    prerequisites:
+      - 'Valores singulares, norma espectral e matrizes ortogonais ([Capítulo 01](cap01#cap01-def-normas-matriciais)).'
+      - 'Variância de somas independentes e covariância afim ([Capítulo 03](cap03#cap03-prop-covariancia-afim)).'
+      - 'Retropropagação matricial em minilote ([Capítulo 09](cap09#cap09-thm-backprop-minilote)).'
+    objectives:
+      - 'Explicar desvanecimento e explosão exponenciais a partir do produto de $L$ matrizes Jacobianas.'
+      - 'Derivar a propagação de variâncias no *forward* e *backward* e obter Glorot e He.'
+      - 'Diagnosticar a simetria inquebrável da inicialização constante e o decaimento $2^{-L}$ de Glorot em ReLU.'
+      - 'Relacionar preservação da variância média, espectro singular e isometria dinâmica.'
+    key_terms:
+      - term: 'Desvanecimento / explosão de gradientes'
+        role: 'Atenuação ou amplificação exponencial ($\propto c^L$) de sinais e gradientes com a profundidade $L$.'
+      - term: '*Fan-in* ($m_{\ell-1}$) e *fan-out* ($m_\ell$)'
+        role: 'Larguras de entrada e saída que escalam a variância no *forward* e no *backward*.'
+      - term: 'Quebra de simetria'
+        role: 'Inicialização aleatória necessária para impedir que neurônios evoluam identicamente.'
+      - term: 'Isometria dinâmica'
+        role: 'Regime em que todos os valores singulares do Jacobiano permanecem próximos de $1$.'
+
+  - type: paragraph
+    lead: true
+    text: >-
+      Em um MLP ReLU de $L = 20$ camadas e largura $m = 48$, sortear pesos de
+      $\mathcal{N}(0, 0{,}25^2)$ multiplica a energia das ativações por $1{,}5$ a cada camada,
+      explodindo para $1{,}5^{20} \approx 3{,}33 \times 10^3$. Já com $\sigma^2 = 1/48$ (Glorot),
+      a variância cai por $2^{-20} \approx 9{,}54 \times 10^{-7}$.
+
+  - type: heading
+    id: cap10-produtos-jacobianos
+    level: 2
+    text: 'Produtos de Jacobianos: por que sinais escalam como $c^L$'
+
+  - type: paragraph
+    text: >-
+      Em um MLP de profundidade $L$, a Jacobiana local da camada $k$ é
+      $\mathbf{J}_k = \frac{\partial \mathbf{h}^{(k)}}{\partial \mathbf{h}^{(k-1)}} = \mathbf{D}^{(k)}\mathbf{W}^{(k)}$,
+      com $\mathbf{D}^{(k)} = \operatorname{diag}\!\big(\phi'(\mathbf{z}^{(k)})\big)$. Encadeando
+      o [Teorema 9.1](cap09#cap09-thm-backprop-minilote) do topo $L$ até a camada $\ell$:
+
+  - type: formula
+    id: cap10-eq-produto-jacobianos
+    latex: |
+      \mathbf{g}_{\mathbf{h}}^{(\ell)}
+      = \left(\mathbf{J}_L \mathbf{J}_{L-1} \cdots \mathbf{J}_{\ell+1}\right)^\top \mathbf{g}_{\mathbf{h}}^{(L)}
+      = \left(\mathbf{W}^{(\ell+1)}\right)^\top \mathbf{D}^{(\ell+1)} \cdots \left(\mathbf{W}^{(L)}\right)^\top \mathbf{D}^{(L)} \mathbf{g}_{\mathbf{h}}^{(L)}
+    annotations:
+      - symbol: '\mathbf{J}_k = \mathbf{D}^{(k)}\mathbf{W}^{(k)}'
+        meaning: 'Jacobiana local da camada $k$ ($m_k \times m_{k-1}$).'
+      - symbol: '\mathbf{g}_{\mathbf{h}}^{(\ell)}'
+        meaning: 'Sensibilidade que gera $\nabla_{\mathbf{W}^{(\ell)}}\mathcal{L} = (\mathbf{D}^{(\ell)}\mathbf{g}_{\mathbf{h}}^{(\ell)})(\mathbf{h}^{(\ell-1)})^\top$.'
+
+  - type: paragraph
+    text: >-
+      Pela submultiplicatividade da norma espectral ([Capítulo 01](cap01#cap01-def-normas-matriciais)),
+      se $\|\mathbf{J}_k\|_2 \le \gamma < 1$, então $\|\mathbf{g}_{\mathbf{h}}^{(\ell)}\|_2 \le \gamma^{L-\ell}\|\mathbf{g}_{\mathbf{h}}^{(L)}\|_2 \to 0$
+      (**desvanecimento**): na sigmoide, $\max_z \sigma'(z) = 1/4$ atenua o gradiente em no mínimo
+      $4^{-20} \approx 9{,}09 \times 10^{-13}$ em $20$ camadas, mesmo com $\|\mathbf{W}^{(k)}\|_2 = 1$.
+      Inversamente, ganho médio $c > 1$ causa **explosão** como $c^L$ e *overflow* numérico.
+
+  - type: callout
+    variant: pitfall
+    id: cap10-pitfall-init-zero
+    title: 'Armadilha: pesos zerados ou constantes criam simetria inquebrável'
+    blocks:
+      - type: paragraph
+        text: >-
+          Se $\mathbf{W}^{(\ell)} = \mathbf{0}$ (ou qualquer constante idêntica $c$) e
+          $\mathbf{b}^{(\ell)} = \mathbf{0}$, todos os neurônios da camada produzem a mesma saída
+          no *forward* e recebem gradientes idênticos no *backward*. Por indução, todas as linhas de
+          $\mathbf{W}^{(\ell)}$ permanecem iguais em toda iteração $t \ge 0$, colapsando uma camada
+          de largura $m_\ell$ em **um único neurônio**. Quebrar a simetria exige inicialização
+          **aleatória** (enquanto vieses podem iniciar em $\mathbf{0}$).
+
+  - type: heading
+    id: cap10-propagacao-variancias
+    level: 2
+    text: 'Propagação de variâncias: teoria de Glorot e He'
+
+  - type: paragraph
+    text: >-
+      Glorot e Bengio [@glorot2010init] e He et al. [@he2015delving] determinaram qual variância
+      $\sigma_\ell^2$ mantém constante a escala estatística das pré-ativações no *forward* e dos
+      gradientes no *backward*.
+
+  - type: callout
+    variant: theorem
+    id: cap10-thm-propagacao-variancia
+    title: 'Propagação de variâncias no *forward* e no *backward*'
+    blocks:
+      - type: paragraph
+        text: >-
+          Com $\mathbf{b}^{(\ell)} = \mathbf{0}$, suponha pesos $W_{ij}^{(\ell)}$ i.i.d. de média
+          $0$ e variância $\sigma_\ell^2$, independentes de $h_j^{(\ell-1)}$ (segundo momento comum
+          $\mathbb{E}[(h_j^{(\ell-1)})^2]$), e gradientes $g_{z,i}^{(\ell)}$ de média $0$
+          aproximadamente independentes de $\mathbf{W}^{(\ell)}$ e $\phi'(z_j^{(\ell-1)})$
+          [@glorot2010init; @he2015delving]. Então:
+      - type: formula
+        id: cap10-eq-prop-variancias
+        latex: |
+          \operatorname{Var}\!\left(z_i^{(\ell)}\right)
+            = m_{\ell-1}\,\sigma_\ell^2\,\mathbb{E}\!\left[\left(h_j^{(\ell-1)}\right)^2\right],
+          \qquad
+          \operatorname{Var}\!\left(g_{z,j}^{(\ell-1)}\right)
+            = m_\ell\,\sigma_\ell^2\,\mathbb{E}\!\left[\phi'\!\left(z_j^{(\ell-1)}\right)^2\right]\operatorname{Var}\!\left(g_{z,i}^{(\ell)}\right).
+        annotations:
+          - symbol: 'm_{\ell-1}, m_\ell'
+            meaning: '*Fan-in* e *fan-out* da camada $\ell$.'
+          - symbol: '\mathbb{E}[(h_j^{(\ell-1)})^2]'
+            meaning: 'Segundo momento (difere de $\operatorname{Var}(h_j)$ quando $\mathbb{E}[h_j] \ne 0$, caso da ReLU).'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            ***Forward*:** em $z_i^{(\ell)} = \sum_{j=1}^{m_{\ell-1}} W_{ij}^{(\ell)} h_j^{(\ell-1)}$,
+            a independência e $\mathbb{E}[W_{ij}^{(\ell)}] = 0$ dão $\mathbb{E}[z_i^{(\ell)}] = 0$ e
+            anulam termos cruzados $j \ne k$:
+        - type: formula
+          latex: |
+            \operatorname{Var}\!\left(z_i^{(\ell)}\right)
+            = \sum_{j=1}^{m_{\ell-1}} \mathbb{E}\!\left[\left(W_{ij}^{(\ell)}\right)^2\right]\mathbb{E}\!\left[\left(h_j^{(\ell-1)}\right)^2\right]
+            = m_{\ell-1}\,\sigma_\ell^2\,\mathbb{E}\!\left[\left(h_j^{(\ell-1)}\right)^2\right].
+        - type: paragraph
+          text: >-
+            ***Backward*:** analogamente, em $g_{h,j}^{(\ell-1)} = \sum_{i=1}^{m_\ell} W_{ij}^{(\ell)} g_{z,i}^{(\ell)}$,
+            obtemos $\operatorname{Var}(g_{h,j}^{(\ell-1)}) = m_\ell\sigma_\ell^2\operatorname{Var}(g_{z,i}^{(\ell)})$.
+            Multiplicando por $\phi'(z_j^{(\ell-1)})$ sob a aproximação de independência de campo
+            médio (exata no limite de largura grande em $t = 0$) resulta
+            $\operatorname{Var}(g_{z,j}^{(\ell-1)}) = m_\ell\sigma_\ell^2\,\mathbb{E}[\phi'(z_j^{(\ell-1)})^2]\operatorname{Var}(g_{z,i}^{(\ell)})$.
+
+  - type: paragraph
+    text: >-
+      **Inicialização de Glorot / Xavier** [@glorot2010init]. Para ativações suaves no regime linear
+      perto de zero ($\phi(z) \approx z$, $\phi'(0) = 1$, como linear ou $\tanh$), impomos
+      $m_{\ell-1}\sigma_\ell^2 = 1$ (*forward*) e $m_\ell\sigma_\ell^2 = 1$ (*backward*). Quando
+      $m_{\ell-1} \ne m_\ell$, Glorot e Bengio adotam a média harmônica (e a variante uniforme
+      $\mathcal{U}[-a_\ell, a_\ell]$, já que $\operatorname{Var}(\mathcal{U}[-a,a]) = a^2/3$):
+
+  - type: formula
+    id: cap10-eq-glorot
+    latex: |
+      \sigma_{\ell,\text{Glorot}}^2 = \frac{2}{m_{\ell-1} + m_\ell},
+      \qquad
+      W_{ij}^{(\ell)} \sim \mathcal{U}\!\left[-a_\ell,\, a_\ell\right],\;\;
+      a_\ell = \sqrt{\frac{6}{m_{\ell-1} + m_\ell}}.
+
+  - type: paragraph
+    text: >-
+      Na ReLU, porém, a metade negativa é zerada, cortando metade da energia a cada camada. He et al.
+      [@he2015delving] provaram que corrigir esse corte exige dobrar a variância dos pesos.
+
+  - type: callout
+    variant: proposition
+    id: cap10-prop-he-relu
+    title: 'Fator $1/2$ da ReLU e inicialização de Kaiming / He'
+    blocks:
+      - type: paragraph
+        text: >-
+          Se $z$ tem distribuição contínua simétrica em torno de $0$ com variância $v$ e
+          $h = \operatorname{ReLU}(z)$, então $\mathbb{E}[h^2] = \frac{1}{2}v$ e
+          $\mathbb{E}[\operatorname{ReLU}'(z)^2] = \frac{1}{2}$. Pelo
+          [Teorema 10.1](#cap10-thm-propagacao-variancia), preservar a variância exige
+          [@he2015delving]:
+      - type: formula
+        id: cap10-eq-he
+        latex: |
+          \sigma_{\ell,\text{He}}^2 = \frac{2}{m_{\ell-1}} \; (\text{\textit{fan-in}})
+          \qquad \text{ou} \qquad
+          \sigma_{\ell,\text{He}}^2 = \frac{2}{m_\ell} \; (\text{\textit{fan-out}}),
+      - type: paragraph
+        text: 'com variante uniforme $a_\ell = \sqrt{6/m_{\ell-1}}$ ou $\sqrt{6/m_\ell}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            Escreva $z^2 = \max(0, z)^2 + \max(0, -z)^2$. Pela simetria $z \stackrel{d}{=} -z$,
+            ambos os termos têm mesma esperança:
+        - type: formula
+          latex: |
+            v = \mathbb{E}[z^2] = 2\,\mathbb{E}\!\left[\operatorname{ReLU}(z)^2\right]
+            \implies \mathbb{E}[h^2] = \frac{1}{2}v.
+        - type: paragraph
+          text: >-
+            Como $z$ é contínua e simétrica, $\mathbb{P}(z > 0) = 1/2$, logo
+            $\mathbb{E}[\operatorname{ReLU}'(z)^2] = \frac{1}{2}$. Substituindo no
+            [Teorema 10.1](#cap10-thm-propagacao-variancia), impor ganho $1$ dá
+            $\frac{1}{2}m_{\ell-1}\sigma_\ell^2 = 1 \implies \sigma_\ell^2 = 2/m_{\ell-1}$ (e
+            $\sigma_\ell^2 = 2/m_\ell$ no *backward*). Note que a prova vale para qualquer
+            distribuição simétrica.
+
+  - type: table
+    id: cap10-tab-init-esquemas
+    caption: 'Esquemas de inicialização para $\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}$'
+    columns:
+      - 'Esquema'
+      - '$\sigma_\ell^2$ (Normal)'
+      - 'Ativação alvo'
+      - 'Ganho em ReLU ($m_\ell=m$)'
+      - 'Observação'
+    align:
+      - left
+      - left
+      - left
+      - center
+      - left
+    rows:
+      - - 'Fixa ($\sigma$)'
+        - '$\sigma^2$'
+        - 'Nenhuma'
+        - '$\frac{1}{2}m\sigma^2$'
+        - 'Quebra ao mudar $m$ ou $L$'
+      - - 'Glorot [@glorot2010init]'
+        - '$\frac{2}{m_{\ell-1}+m_\ell}$'
+        - 'Linear, $\tanh$'
+        - '$1/2$'
+        - 'Variância cai como $2^{-L}$ em ReLU'
+      - - 'He [@he2015delving]'
+        - '$\frac{2}{m_{\ell-1}}$ ou $\frac{2}{m_\ell}$'
+        - 'ReLU'
+        - '$1$'
+        - 'Compensa o corte de $50\%$ da ReLU'
+      - - 'Ortogonal ($g\mathbf{Q}$)'
+        - '$\sigma_i = g$ exatos'
+        - 'Linear ($g=1$), ReLU ($g=\sqrt{2}$)'
+        - '$1$ ($g=\sqrt{2}$)'
+        - 'Evita dispersão singular'
+
+  - type: worked_example
+    id: cap10-we-glorot-vs-he-20
+    title: 'Exemplo 10.1: Glorot vs. He vs. escala fixa em $L = 20$ camadas ReLU'
+    setup: >-
+      MLP ReLU de $L = 20$ camadas e largura $m = 48$ com $\mathbb{E}[x_j^2] = 1$. Usando
+      $\mathbb{E}[(h^{(\ell)})^2] = (\frac{1}{2}m\sigma^2)^\ell$, compare Glorot ($\sigma^2 = 1/48$),
+      He ($\sigma^2 = 2/48$) e fixa ($\sigma = 0{,}25$).
+    verified_by: 'verification/cap10_verify.py::verify_worked_example_10_1'
+    steps:
+      - label: 'Passo 1 — Glorot e He em $L = 20$'
+        text: 'O ganho por camada é $1/2$ sob Glorot e $1$ sob He:'
+        formula: |
+          \text{Glorot:}\; 2^{-20} \approx 9{,}54 \times 10^{-7}\;(\log_{10}\approx -6{,}02),
+          \qquad
+          \text{He:}\; 1^{20} = 1\;(\log_{10} = 0).
+      - label: 'Passo 2 — Sua vez: fixa $\sigma = 0{,}25$ em $m = 48$ e $m = 256$'
+        faded: true
+        prompt: 'Calcule $c = \frac{1}{2}m\sigma^2$ e $c^{20}$ para $\sigma = 0{,}25$ em $m = 48$ e $m = 256$.'
+        text: 'Com $\sigma^2 = 0{,}0625$, temos $c_{48} = 1{,}5$ e $c_{256} = 8$:'
+        formula: |
+          m = 48:\; 1{,}5^{20} \approx 3\,325{,}26\;(\log_{10}\approx 3{,}52),
+          \qquad
+          m = 256:\; 8^{20} \approx 1{,}15 \times 10^{18}\;(\log_{10}\approx 18{,}06).
+    takeaway: 'Pequenos desvios do ganho unitário amplificam-se exponencialmente com $L$, e qualquer $\sigma$ fixo falha ao alterar $m$.'
+
+  - type: heading
+    id: cap10-lab-e-isometria
+    level: 2
+    text: 'Experimento interativo e isometria dinâmica'
+
+  - type: interactive_lab
+    id: cap10-lab-variancia-init
+    title: 'Propagação de variâncias de ativações e gradientes em profundidade'
+    widget: 'init-variance-lab'
+    props:
+      initScheme: 'glorot'
+      activation: 'relu'
+      depth: 20
+      sigmaScale: 1.0
+      residual: false
+    predict_prompt: >-
+      Antes de mexer nos controles (`Glorot`, `ReLU`, $L = 20$, $m = 48$): (1) quantas ordens de
+      grandeza ($\log_{10}$) caem ativações e gradientes? (2) O que muda ao selecionar `He`?
+      (3) Em `tanh` com `sigmaScale = 2,0`, qual curva satura perto de $10^0$ e qual despenca?
+    instructions: >-
+      Compare os *presets* `Glorot + ReLU`, `He + ReLU` e `Fixa σ = 0,25`; teste `tanh` com
+      `sigmaScale = 2,0` e antecipe o efeito de `Residual` (tema do Capítulo 11).
+    fallback_summary: >-
+      Gráfico em escala log10 da variância de ativações e gradientes em um MLP de largura 48 e
+      profundidade de 2 a 30 camadas. Sob Glorot+ReLU em 20 camadas ambas caem cerca de 6 ordens
+      de grandeza; sob He+ReLU ambas permanecem perto de 10^0; sob Fixa 0,25 ambas explodem acima
+      de 10^3; sob tanh com sigmaScale 2,0 ativações saturam perto de 1 enquanto gradientes
+      desvanecem; ativar conexões residuais estabiliza ambas as curvas.
+
+  - type: checkpoint
+    id: cap10-chk-tanh-vs-relu-explosao
+    title: 'Por que $\tanh$ com pesos grandes limita ativações mas mata gradientes?'
+    prompt: >-
+      Em `tanh` com `sigmaScale = 2,0` e $L = 20$, as ativações ficam perto de $10^0$ enquanto os
+      gradientes despencam. Explique esse contraste usando $\tanh'(z) = 1 - \tanh^2(z)$.
+    answer:
+      - type: paragraph
+        text: >-
+          Como $|\tanh(z)| < 1$, pesos grandes saturam as ativações perto de $\pm 1$
+          ($\mathbb{E}[h^2] \to 1$), mas derrubam $\tanh'(z) = 1 - \tanh^2(z) \approx 0$, tornando
+          $\mathbb{E}[\phi'(z)^2] \ll 1$ no [Teorema 10.1](#cap10-thm-propagacao-variancia) e
+          causando desvanecimento exponencial. *Critério:* correta se ligou a imagem limitada de
+          $\tanh$ à limitação das ativações e $\tanh'(z) \to 0$ ao colapso dos gradientes.
+
+  - type: heading
+    id: cap10-isometria-dinamica
+    level: 3
+    text: 'Além da variância média: dispersão espectral e isometria dinâmica'
+
+  - type: paragraph
+    text: >-
+      Preservar $\mathbb{E}[\|\mathbf{h}^{(\ell)}\|_2^2]$ controla apenas a **média** dos valores
+      singulares ao quadrado [@goodfellow2016dl; @prince2023udl]. Em matrizes gaussianas $m\times m$
+      com $\sigma^2 = 1/m$, os valores singulares espalham-se em $[0, 2]$; o produto de $L$ fatores
+      alarga esse espectro exponencialmente, elevando $\kappa(\mathbf{J}) = \sigma_{\max}/\sigma_{\min}$
+      ([Capítulo 01](cap01#cap01-def-normas-matriciais)).
+
+  - type: paragraph
+    text: >-
+      Na **inicialização ortogonal**, fatoramos uma matriz gaussiana $\mathbf{G} = \mathbf{Q}\mathbf{R}$
+      (ou via SVD) e tomamos $\mathbf{W}^{(\ell)} = g\,\mathbf{Q}$ com $\mathbf{Q}^\top\mathbf{Q} = \mathbf{I}$
+      ($g = 1$ linear; $g = \sqrt{2}$ em ReLU). Em redes lineares, o produto $\mathbf{Q}_L \cdots \mathbf{Q}_1$
+      mantém todos os valores singulares exatamente em $1$ ($\kappa = 1$ — **isometria dinâmica**).
+      Em redes ReLU, a máscara $\mathbf{D}^{(\ell)}$ quebra a isometria perfeita, mas pesos
+      ortogonais reduzem a dispersão finita de amplitudes entre camadas.
+
+  - type: checkpoint
+    id: cap10-chk-ortogonal-vs-gaussiana
+    title: 'Mesma variância esperada, destinos espectrais opostos'
+    prompt: >-
+      Tanto $\mathbf{W} \sim \mathcal{N}(0, 1/m)$ quanto uma ortogonal $\mathbf{Q}$ preservam
+      $\mathbb{E}[\|\mathbf{h}\|_2^2]$ em uma camada linear. Em $L = 50$ camadas lineares, por que
+      $\kappa(\mathbf{J})$ diverge entre as duas?
+    answer:
+      - type: paragraph
+        text: >-
+          O produto de $50$ matrizes ortogonais segue ortogonal ($\sigma_i = 1$, $\kappa = 1$),
+          enquanto o produto de $50$ gaussianas amplifica os maiores valores singulares e esmaga os
+          menores, fazendo $\kappa(\mathbf{J})$ explodir. *Critério:* correta se distinguiu
+          preservação da variância média de preservação de todos os valores singulares e citou
+          $\kappa = 1$ invariante em $L$ para ortogonais.
+
+  - type: codewalk
+    id: cap10-cw-sim-init-20
+    title: 'Simulação em NumPy: MLP ReLU de 20 camadas sob Fixa, Glorot, He e Ortogonal'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import List, Tuple
+      import numpy as np
+
+
+      def sample_weights(
+          scheme: str, L: int, m: int, rng: np.random.Generator
+      ) -> List[np.ndarray]:
+          weights: List[np.ndarray] = []
+          for _ in range(L):
+              if scheme == "fixed":
+                  W = rng.normal(0.0, 0.25, size=(m, m))
+              elif scheme == "glorot":
+                  W = rng.normal(0.0, math.sqrt(1.0 / m), size=(m, m))
+              elif scheme == "he":
+                  W = rng.normal(0.0, math.sqrt(2.0 / m), size=(m, m))
+              elif scheme == "orthogonal_he":
+                  G = rng.normal(0.0, 1.0, size=(m, m))
+                  Q, R = np.linalg.qr(G)
+                  Q *= np.sign(np.diag(R))
+                  W = math.sqrt(2.0) * Q
+              else:
+                  raise ValueError(f"Esquema desconhecido: {scheme}")
+              weights.append(W)
+          return weights
+
+
+      def propagate_relu_mlp(
+          weights: List[np.ndarray], X: np.ndarray, G_top: np.ndarray
+      ) -> Tuple[List[float], List[float]]:
+          H = X.copy()
+          masks: List[np.ndarray] = []
+          act_m2 = [float(np.mean(H ** 2))]
+          for W in weights:
+              Z = np.einsum("bi,oi->bo", H, W)                  # (B, m)
+              masks.append((Z > 0.0).astype(float))
+              H = np.maximum(0.0, Z)
+              act_m2.append(float(np.mean(H ** 2)))
+
+          G_h = G_top.copy()
+          grad_m2 = [float(np.mean(G_h ** 2))]
+          for W, mask in zip(reversed(weights), reversed(masks)):
+              G_z = G_h * mask                                  # (B, m)
+              G_h = np.einsum("bo,oi->bi", G_z, W)              # (B, m)
+              grad_m2.append(float(np.mean(G_h ** 2)))
+          grad_m2.reverse()
+          return act_m2, grad_m2
+
+
+      L, m, B = 20, 128, 64
+      base_rng = np.random.default_rng(10)
+      X = base_rng.normal(0.0, 1.0, size=(B, m))
+      G_top = base_rng.normal(0.0, 1.0, size=(B, m))
+
+      results = {}
+      for scheme in ("fixed", "glorot", "he", "orthogonal_he"):
+          ws = sample_weights(scheme, L, m, np.random.default_rng(10))
+          act_m2, grad_m2 = propagate_relu_mlp(ws, X, G_top)
+          results[scheme] = (act_m2[-1], grad_m2[0])
+          print(
+              f"{scheme:14s} | E[h^(20)^2] = {act_m2[-1]:9.2e} | E[g^(0)^2] = {grad_m2[0]:9.2e}"
+          )
+
+      assert results["fixed"][0] > 1e9 and results["fixed"][1] > 1e9
+      assert 1e-8 < results["glorot"][0] < 1e-4 and 1e-8 < results["glorot"][1] < 1e-4
+      assert 0.1 < results["he"][0] < 10.0 and 0.1 < results["he"][1] < 10.0
+      assert 0.1 < results["orthogonal_he"][0] < 10.0 and 0.1 < results["orthogonal_he"][1] < 10.0
+    annotations:
+      - lines: '11-21'
+        note: 'Inicialização fixa, Glorot ($\sqrt{1/m}$), He ($\sqrt{2/m}$) e ortogonal $\sqrt{2}\mathbf{Q}$.'
+        shape: 'L matrizes (m, m)'
+        eq_ref: '#cap10-eq-he'
+      - lines: '20'
+        note: 'Corrige a ambiguidade de sinais da decomposição QR (impondo diagonal positiva em $\mathbf{R}$), garantindo distribuição uniforme sobre o grupo ortogonal (medida de Haar).'
+      - lines: '34-38'
+        note: '*Forward* ReLU registrando máscaras e $\mathbb{E}[(h^{(\ell)})^2]$.'
+        shape: '(B, m) -> (B, m)'
+        eq_ref: '#cap10-eq-prop-variancias'
+      - lines: '40-46'
+        note: '*Backward* pelo VJP matricial medindo $\mathbb{E}[(g^{(\ell)})^2]$ por camada.'
+        eq_ref: 'cap09#cap09-eq-backprop-minilote'
+      - lines: '64-67'
+        note: 'Confirma explosão da fixa ($>10^9$), colapso de Glorot ($\sim 10^{-6}$) e estabilidade $O(1)$ de He/Ortogonal.'
+
+  - type: heading
+    id: cap10-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap10-ex-01
+    number: 1
+    level: warmup
+    title: 'Escalas de Glorot e He em uma camada $(512 \to 128)$'
+    prompt:
+      - type: paragraph
+        text: >-
+          Para $\mathbf{W} \in \mathbb{R}^{128 \times 512}$, calcule $\sigma$ (Normal) e $a$
+          (Uniforme $[-a, a]$) para Glorot, He *fan-in* e He *fan-out*. Em ReLU sob Glorot, quais
+          são os ganhos de variância no *forward* e no *backward*?
+    hint:
+      - type: paragraph
+        text: 'Use $a = \sqrt{3}\,\sigma$ e o fator $1/2$ da ReLU no [Teorema 10.1](#cap10-thm-propagacao-variancia).'
+    solution:
+      strategy: 'Substituir $m_{\ell-1} = 512$ e $m_\ell = 128$ nas equações de Glorot e He.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_01'
+      steps:
+        - type: list
+          style: bullet
+          items:
+            - text: '**Glorot:** $\sigma^2 = 1/320$, $\sigma \approx 0{,}0559$, $a = \sqrt{6/640} \approx 0{,}0968$.'
+            - text: '**He *fan-in*:** $\sigma^2 = 1/256$, $\sigma = 0{,}0625$, $a = \sqrt{6/512} \approx 0{,}1083$.'
+            - text: '**He *fan-out*:** $\sigma^2 = 1/64$, $\sigma = 0{,}1250$, $a = \sqrt{6/128} \approx 0{,}2165$.'
+        - type: paragraph
+          text: 'Sob Glorot em ReLU: ganho *forward* $= \frac{1}{2}\cdot 512/320 = 0{,}80$; *backward* $= \frac{1}{2}\cdot 128/320 = 0{,}20$.'
+      sanity_check: 'A média dos dois ganhos sob Glorot em ReLU é $(0{,}80 + 0{,}20)/2 = 0{,}50$, confirmando o fator $1/2$ omitido.'
+
+  - type: exercise
+    id: cap10-ex-02
+    number: 2
+    level: fading
+    title: 'Produto telescópico em rede gargalo $(1024 \to 64 \to 1024)$'
+    prompt:
+      - type: paragraph
+        text: >-
+          Duas camadas ocultas ReLU $(m_0, m_1, m_2) = (1024, 64, 1024)$ usam He *fan-in*
+          ($\sigma_1^2 = 2/m_0$, $\sigma_2^2 = 2/m_1$), com $\operatorname{Var}(g_{h,i}^{(2)}) = 1$.
+      - type: list
+        style: numbered
+        items:
+          - text: >-
+              *(Dado)* No *backward*, $\operatorname{Var}(g_{z,i}^{(2)}) = 1/2$ e
+              $\operatorname{Var}(g_{h,j}^{(1)}) = m_2\sigma_2^2 \cdot \frac{1}{2} = m_2/m_1 = 16$.
+          - text: >-
+              Calcule $\operatorname{Var}(g_{z,j}^{(1)})$ e $\operatorname{Var}(g_{h,k}^{(0)})$ e
+              mostre o cancelamento telescópico $m_2 / m_0 = 1$.
+    hint:
+      - type: paragraph
+        text: 'Multiplique $16$ por $1/2$ ($\operatorname{ReLU}^{(1)}$) e depois por $m_1\sigma_1^2 = 2m_1/m_0$.'
+    solution:
+      strategy: 'Encadear o fator *backward* nas duas camadas sob He *fan-in*.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_02'
+      steps:
+        - type: formula
+          latex: |
+            \operatorname{Var}\!\left(g_{z,j}^{(1)}\right) = \frac{1}{2}\cdot 16 = 8,
+            \qquad
+            \operatorname{Var}\!\left(g_{h,k}^{(0)}\right) = \left(m_1\frac{2}{m_0}\right)\cdot 8
+            = \frac{m_2}{m_0} = 1.
+      sanity_check: 'No caso limite $m_1 = m_0 = m_2$, os ganhos intermediários igualam $1$ em todas as camadas; na rede gargalo, o salto de $16\times$ ($m_2/m_1 = 1024/64$) cancela-se exatamente pelo fator $m_1/m_0 = 64/1024 = 1/16$ na camada anterior.'
+      insight: 'Em $L$ camadas sob He *fan-in*, o ganho *backward* reduz-se telescopicamente a $m_L/m_0$ — sem fator exponencial em $L$ [@he2015delving].'
+
+  - type: exercise
+    id: cap10-ex-03
+    number: 3
+    level: diagnosis
+    title: 'Diagnóstico de duas falhas de inicialização em $L = 16$ camadas ReLU'
+    prompt:
+      - type: paragraph
+        text: 'Diagnostique a causa matemática e prescreva a correção em dois MLPs ReLU ($L = 16$, $m = 64$):'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Caso A:'
+            text: 'Pesos $W_{ij}^{(\ell)} = 0{,}1$ e $b_i^{(\ell)} = 0$; após $500$ épocas todas as colunas de $\mathbf{H}^{(\ell)}$ são idênticas.'
+          - title: 'Caso B:'
+            text: 'Glorot uniforme; no passo $t = 0$, $\mathbb{E}[(h^{(16)})^2] \approx 1{,}5 \times 10^{-5}$ e gradientes iniciais quase nulos.'
+    hint:
+      - type: paragraph
+        text: 'No Caso A, inspecione as linhas de $\nabla_{\mathbf{W}^{(\ell)}}\mathcal{L}$; no Caso B, avalie $2^{-16}$.'
+    solution:
+      strategy: 'Separar quebra de simetria ausente (A) de decaimento exponencial $2^{-L}$ (B).'
+      verified_by: 'verification/cap10_verify.py::verify_ex_03'
+      steps:
+        - type: paragraph
+          text: >-
+            **(A) Simetria inquebrável:** com todas as linhas de $\mathbf{W}^{(\ell)}$ iguais a
+            $0{,}1$, todo neurônio produz a mesma pré-ativação e recebe o mesmo gradiente, reduzindo
+            cada camada de largura $64$ a posto $1$. **Correção:** inicialização aleatória centrada
+            em zero.
+        - type: paragraph
+          text: >-
+            **(B) Glorot em ReLU:** omitir o fator $2$ atenua a energia por
+            $2^{-16} = 1/65\,536 \approx 1{,}53 \times 10^{-5}$. **Correção:** usar He
+            ($\sigma^2 = 2/64 = 1/32$, $\sigma \approx 0{,}1768$, ou $a = \sqrt{6/64} \approx 0{,}3062$).
+      sanity_check: 'No Caso A, linhas idênticas em $\mathbf{W}^{(\ell)}$ geram linhas idênticas em $\nabla_{\mathbf{W}^{(\ell)}}\mathcal{L}$, mantendo $\operatorname{posto}(\mathbf{H}^{(\ell)}) \le 1$; no Caso B, $2^{10} = 1024 \approx 10^3$ implica $2^{-16} = 2^{-6}\cdot 2^{-10} \approx \frac{1}{64}\times 10^{-3} \approx 1{,}5\times 10^{-5}$, conferindo a ordem de grandeza observada.'
+      insight: 'Medir posto das ativações e variância por camada em $t = 0$ detecta falhas de inicialização antes do treino.'
+
+  - type: exercise
+    id: cap10-ex-04
+    number: 4
+    level: proof
+    title: 'Inicialização de He generalizada para *Leaky ReLU*'
+    prompt:
+      - type: paragraph
+        text: >-
+          Para ***Leaky ReLU*** $\phi_\alpha(z) = \max(z, \alpha z)$ ($\alpha \in [0, 1]$) e $z$
+          contínua simétrica em torno de $0$ com variância $v$: (1) prove
+          $\mathbb{E}[\phi_\alpha(z)^2] = \frac{1+\alpha^2}{2}v$ e
+          $\mathbb{E}[\phi_\alpha'(z)^2] = \frac{1+\alpha^2}{2}$; (2) deduza
+          $\sigma_\ell^2 = \frac{2}{(1+\alpha^2)m_{\ell-1}}$, cheque $\alpha = 0$ e $\alpha = 1$, e
+          avalie $\sigma_\ell$ em $\alpha = 0{,}2$, $m_{\ell-1} = 256$.
+    hint:
+      - type: paragraph
+        text: 'Escreva $\phi_\alpha(z)^2 = \max(0, z)^2 + \alpha^2\max(0, -z)^2$ e use $z \stackrel{d}{=} -z$.'
+    solution:
+      strategy: 'Estender a decomposição simétrica da Proposição 10.1 para incluir o ganho $\alpha^2$ em $z < 0$.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_04'
+      steps:
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\phi_\alpha(z)^2\right]
+            = \mathbb{E}\!\left[\max(0,z)^2\right] + \alpha^2\,\mathbb{E}\!\left[\max(0,-z)^2\right]
+            = \frac{1 + \alpha^2}{2}\,v,
+            \qquad
+            \mathbb{E}\!\left[\phi_\alpha'(z)^2\right] = \frac{1}{2}\cdot 1^2 + \frac{1}{2}\cdot \alpha^2 = \frac{1 + \alpha^2}{2}.
+        - type: paragraph
+          text: >-
+            Pelo [Teorema 10.1](#cap10-thm-propagacao-variancia), $m_{\ell-1}\sigma_\ell^2\frac{1+\alpha^2}{2} = 1$
+            dá $\sigma_\ell^2 = \frac{2}{(1+\alpha^2)m_{\ell-1}}$. Em $\alpha = 0$ recuperamos
+            $2/m_{\ell-1}$ (ReLU); em $\alpha = 1$, $1/m_{\ell-1}$ (linear/Glorot). Para
+            $\alpha = 0{,}2$ e $m_{\ell-1} = 256$: $\sigma_\ell = \sqrt{2/(1{,}04\cdot 256)} \approx 0{,}0867$.
+      sanity_check: 'Como $0 < \alpha = 0{,}2 < 1$, a escala ótima fica estritamente entre os extremos $\alpha = 1$ (Glorot, $\sigma = \sqrt{1/256} = 0{,}0625$) e $\alpha = 0$ (He/ReLU, $\sigma = \sqrt{2/256} \approx 0{,}0884$): de fato, $0{,}0625 < 0{,}0867 < 0{,}0884$.'
+      insight: 'Esta fórmula fundamenta a inicialização `kaiming_normal_` parametrizada por inclinação negativa em bibliotecas modernas [@he2015delving].'
+
+  - type: exercise
+    id: cap10-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado: covariância afim, Frobenius e isometria dinâmica'
+    prompt:
+      - type: paragraph
+        text: >-
+          Integrando [Capítulo 01](cap01#cap01-def-normas-matriciais) e
+          [Capítulo 03](cap03#cap03-prop-covariancia-afim), seja $\mathbf{z} = \mathbf{W}\mathbf{x}$
+          com $\mathbf{W} \in \mathbb{R}^{m\times m}$, $\mathbb{E}[\mathbf{x}] = \mathbf{0}$ e
+          $\operatorname{Cov}(\mathbf{x}) = \mathbf{I}_m$:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Prove que $\operatorname{Cov}(\mathbf{z}) = \mathbf{W}\mathbf{W}^\top$ e $\mathbb{E}[\|\mathbf{z}\|_2^2] = \|\mathbf{W}\|_F^2 = \sum_{i=1}^m \sigma_i(\mathbf{W})^2$.'
+          - text: >-
+              Para $\mathbf{W} = \operatorname{diag}(1{,}4;\; 0{,}2)$, verifique
+              $\mathbb{E}[\|\mathbf{z}\|_2^2] = 2$, calcule $\kappa(\mathbf{W})$ e $\kappa(\mathbf{W}^{10})$,
+              e mostre que $\sigma_1 = \dots = \sigma_m = 1 \iff \mathbf{W}^\top\mathbf{W} = \mathbf{I}_m$.
+    hint:
+      - type: paragraph
+        text: 'Use $\mathbb{E}[\|\mathbf{z}\|_2^2] = \operatorname{tr}(\operatorname{Cov}(\mathbf{z}))$ e a SVD $\mathbf{W} = \mathbf{U}\mathbf{\Sigma}\mathbf{V}^\top$.'
+    solution:
+      strategy: 'Unir covariância afim, traço em termos dos valores singulares e definição de matriz ortogonal.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_05'
+      steps:
+        - type: formula
+          latex: |
+            \operatorname{Cov}(\mathbf{z}) = \mathbf{W}\mathbf{I}_m\mathbf{W}^\top = \mathbf{W}\mathbf{W}^\top,
+            \qquad
+            \mathbb{E}\!\left[\|\mathbf{z}\|_2^2\right]
+            = \operatorname{tr}(\mathbf{W}\mathbf{W}^\top)
+            = \|\mathbf{W}\|_F^2
+            = \sum_{i=1}^m \sigma_i(\mathbf{W})^2.
+        - type: paragraph
+          text: >-
+            Para $\mathbf{W} = \operatorname{diag}(1{,}4;\; 0{,}2)$, $\|\mathbf{W}\|_F^2 = 1{,}96 + 0{,}04 = 2 = m$,
+            mas $\kappa(\mathbf{W}) = 7$ e $\kappa(\mathbf{W}^{10}) = 7^{10} = 282\,475\,249 \approx 2{,}82 \times 10^8$.
+            Já exigir $\sigma_i = 1$ para todo $i$ implica $\mathbf{\Sigma} = \mathbf{I}_m$, logo
+            $\mathbf{W}^\top\mathbf{W} = \mathbf{V}\mathbf{I}_m\mathbf{V}^\top = \mathbf{I}_m$
+            (ortogonalidade), com $\kappa(\mathbf{W}^L) = 1$.
+      sanity_check: 'Dimensionalmente, $\operatorname{Cov}(\mathbf{z}) = \mathbf{W}\mathbf{W}^\top \in \mathbb{R}^{m\times m}$ é simétrica semidefinida positiva; para $\mathbf{W} = \operatorname{diag}(1{,}4;\; 0{,}2)$, $\operatorname{Cov}(\mathbf{z}) = \operatorname{diag}(1{,}96;\; 0{,}04)$ tem traço $2{,}00$, enquanto $\sigma_{\max}(\mathbf{W}^{10}) = 1{,}4^{10} \approx 28{,}93$ e $\sigma_{\min}(\mathbf{W}^{10}) = 0{,}2^{10} = 1{,}024\times 10^{-7}$ confirmam $\kappa(\mathbf{W}^{10}) = 7^{10} \approx 2{,}82\times 10^8$.'
+      insight: 'Preservar variância média controla a *soma* dos $\sigma_i^2$; isometria dinâmica controla a *razão* $\sigma_{\max}/\sigma_{\min}$.'
+
+  - type: paragraph
+    text: >-
+      Com Glorot, He e inicialização ortogonal, estabilizamos ativações e gradientes **no passo
+      $t = 0$**. Porém, assim que a otimização atualiza os pesos, as distribuições se deslocam
+      camada a camada e a independência inicial se perde. Como preservar escalas saudáveis e fluxo
+      direto de gradientes *ao longo de todo o treinamento*? Esse é o papel da normalização e das
+      conexões residuais no [Capítulo 11](cap11).
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: glorot2010init
+        context: 'Derivação original da propagação de variâncias e da inicialização Glorot/Xavier.'
+      - cite: he2015delving
+        context: 'Fator $1/2$ da ReLU, inicialização de Kaiming/He e análise telescópica de larguras.'
+      - cite: goodfellow2016dl
+        context: 'Quebra de simetria, inicialização aleatória e estabilidade de gradientes (Capítulo 8, § 8.4).'
+      - cite: prince2023udl
+        context: 'Dinâmica de variâncias em MLPs profundos e ponte para conexões residuais (Capítulo 7).'

@@ -1,0 +1,601 @@
+id: cap04
+kind: chapter
+number: "04"
+title: 'Risco estatístico, funções de perda e decomposição viés–variância'
+summary: 'Risco populacional e ERM, derivação unificada de MSE e entropia cruzada via MLE/KL com *log-sum-exp*, e prova da decomposição viés–variância–ruído.'
+status: revisado
+reading_time_min: 11
+blocks:
+  - type: chapter_contract
+    context: 'A Parte I consolidou álgebra linear ([Capítulo 01](cap01)), cálculo matricial ([Capítulo 02](cap02)) e inferência informacional ([Capítulo 03](cap03)). Abrimos a Parte II formalizando objetivos estatísticos de aprendizado e funções de perda.'
+    prerequisites:
+      - 'Esperança, variância, MLE, MAP e divergência KL ([Capítulo 03](cap03)).'
+      - 'Gradientes, Hessiana e convexidade ([Capítulo 02](cap02)).'
+    objectives:
+      - 'Formular risco populacional, risco empírico e Minimização do Risco Empírico (*Empirical Risk Minimization*, ERM), derivando o preditor de Bayes sob perda quadrática.'
+      - 'Derivar Erro Quadrático Médio (*Mean Squared Error*, MSE) e entropia cruzada (sigmoide/*softmax*) via MLE/KL com *log-sum-exp*.'
+      - 'Demonstrar o Teorema da Decomposição Viés–Variância–Ruído e analisar os limites da curva em U clássica.'
+      - 'Implementar entropia cruzada estável e simular viés–variância em $y = \sin(2\pi x) + \varepsilon$.'
+    key_terms:
+      - term: 'Risco ($\mathcal{R}$ e $\hat{\mathcal{R}}_n$)'
+        role: 'Erro esperado na distribuição $\mathcal{D}$ versus média na amostra finita.'
+      - term: 'Preditor de Bayes ($f^\star$)'
+        role: 'Função ótima que minimiza $\mathcal{R}(f)$ ponto a ponto.'
+      - term: '*Softmax* e *log-sum-exp*'
+        role: 'Mapa de *logits* para probabilidades e normalização estável.'
+      - term: 'Viés–variância–ruído'
+        role: 'Partição do erro quadrático em erro sistemático, sensibilidade amostral e ruído.'
+
+  - type: paragraph
+    lead: true
+    text: 'Treinar um modelo exige definir *o que significa errar pouco* em dados futuros e *por que escolher cada perda*. Zerar o erro na amostra de treino pode apenas memorizar ruído e falhar fora dela.'
+
+  - type: heading
+    id: cap04-risco-estatistico-erm
+    level: 2
+    text: 'Risco populacional, risco empírico e o preditor ótimo de Bayes'
+
+  - type: paragraph
+    text: 'Considere treinar para uma prova sorteada de um banco desconhecido $\mathcal{D}$ dispondo apenas de um simulado finito $\mathcal{S} = \{(\mathbf{x}_i, y_i)\}_{i=1}^n$ amostrado de forma i.i.d. Queremos minimizar o erro médio sobre $\mathcal{D}$, não decorar $\mathcal{S}$. Limite dessa analogia: em aprendizado estatístico, o mesmo $\mathbf{x}$ pode gerar rótulos $y$ estocásticos por ruído observacional.'
+
+  - type: callout
+    variant: definition
+    id: cap04-def-risco-erm
+    title: 'Risco populacional, risco empírico e ERM'
+    blocks:
+      - type: paragraph
+        text: 'Dada uma perda $\ell: \hat{\mathcal{Y}} \times \mathcal{Y} \to \mathbb{R}_{\ge 0}$, o **risco populacional** e o **risco empírico** de um preditor $f \in \mathcal{F}$ são [@goodfellow2016dl, cap. 8; @bishop2024dl, cap. 1]:'
+      - type: formula
+        id: cap04-eq-risco-erm
+        label: "(4.1)"
+        latex: |
+          \mathcal{R}(f) = \mathbb{E}_{(\mathbf{x}, y) \sim \mathcal{D}}\!\left[\ell(f(\mathbf{x}), y)\right],
+          \qquad
+          \hat{\mathcal{R}}_n(f) = \frac{1}{n} \sum_{i=1}^n \ell(f(\mathbf{x}_i), y_i).
+        annotations:
+          - symbol: '\mathcal{R}(f)'
+            meaning: 'Risco esperado sob $\mathcal{D}$ (desconhecida).'
+          - symbol: '\hat{\mathcal{R}}_n(f)'
+            meaning: 'Média empírica na amostra i.i.d. $\mathcal{S}$.'
+      - type: paragraph
+        text: 'A **Minimização do Risco Empírico** (*Empirical Risk Minimization*, ERM) escolhe $\hat{f}_{\mathrm{ERM}} \in \arg\min_{f \in \mathcal{F}} \hat{\mathcal{R}}_n(f)$.'
+
+  - type: paragraph
+    text: 'Se pudéssemos escolher qualquer função mensurável conhecendo $\mathcal{D}$, qual preditor atingiria o piso absoluto de risco sob perda quadrática?'
+
+  - type: callout
+    variant: proposition
+    id: cap04-prop-bayes-quadratico
+    title: 'Preditor ótimo de Bayes sob perda quadrática'
+    blocks:
+      - type: paragraph
+        text: 'Para $\ell(\hat{y}, y) = (\hat{y} - y)^2$ com $\mathbb{E}[y^2] < \infty$, o minimizador global de $\mathcal{R}(f)$ é $f^\star(\mathbf{x}) = \mathbb{E}[y \mid \mathbf{x}]$, satisfazendo:'
+      - type: formula
+        latex: |
+          \mathcal{R}(f) = \mathbb{E}_{\mathbf{x}}\!\left[(f(\mathbf{x}) - f^\star(\mathbf{x}))^2\right] + \mathbb{E}_{\mathbf{x}}\!\left[\operatorname{Var}(y \mid \mathbf{x})\right].
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Pela lei da esperança total, condicionamos em $\mathbf{x}$ e somamos e subtraímos $f^\star(\mathbf{x}) = \mathbb{E}[y \mid \mathbf{x}]$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}\!\left[(f(\mathbf{x}) - y)^2 \mid \mathbf{x}\right]
+            &= \mathbb{E}\!\left[\big((f(\mathbf{x}) - f^\star(\mathbf{x})) + (f^\star(\mathbf{x}) - y)\big)^2 \mid \mathbf{x}\right] \\
+            &= (f(\mathbf{x}) - f^\star(\mathbf{x}))^2
+            + 2(f(\mathbf{x}) - f^\star(\mathbf{x}))\mathbb{E}[f^\star(\mathbf{x}) - y \mid \mathbf{x}]
+            + \operatorname{Var}(y \mid \mathbf{x}).
+            \end{aligned}
+        - type: paragraph
+          text: 'Como $\mathbb{E}[f^\star(\mathbf{x}) - y \mid \mathbf{x}] = 0$, o termo cruzado anula-se. Tomando esperança em $\mathbf{x}$, $\mathcal{R}(f) \ge \mathbb{E}_{\mathbf{x}}[\operatorname{Var}(y \mid \mathbf{x})]$, com igualdade quase certa se e somente se $f(\mathbf{x}) = f^\star(\mathbf{x})$.'
+
+  - type: checkpoint
+    id: cap04-chk-bayes-l1
+    title: 'O preditor de Bayes muda com a perda?'
+    prompt: 'Seja $y \mid \mathbf{x} \in \{0, 1, 10\}$ com probabilidades $(0{,}4,\; 0{,}4,\; 0{,}2)$. Sob perda absoluta $|\hat{y} - y|$, qual previsão gera menor risco esperado: a média ($2{,}4$) ou a mediana ($1$)? Calcule ambos os riscos.'
+    answer:
+      - type: paragraph
+        text: 'Média ($\hat{y} = 2{,}4$): $0{,}4(2{,}4) + 0{,}4(1{,}4) + 0{,}2(7{,}6) = 3{,}04$. Mediana ($\hat{y} = 1$): $0{,}4(1) + 0{,}4(0) + 0{,}2(9) = 2{,}20$.'
+      - type: paragraph
+        text: '**Critério:** correta se obteve $2{,}20 < 3{,}04$, identificou a mediana como ótima em $L_1$ e notou que a perda $L_2$ penaliza fortemente o extremo $y = 10$ ($14{,}64$ vs. $16{,}60$).'
+
+  - type: heading
+    id: cap04-derivacao-perdas-mle-kl
+    level: 2
+    text: 'Derivação unificada de perdas via MLE e divergência KL'
+
+  - type: paragraph
+    text: 'As perdas clássicas emergem da máxima verossimilhança ([Definição 3.2](cap03#cap03-def-mle)) e da divergência KL ([Capítulo 03](cap03#cap03-eq-kl-decomp)) [@goodfellow2016dl, § 5.5; @prince2023udl, cap. 5]. Minimizar a NLL condicional média equivale a minimizar a entropia cruzada (e, portanto, $D_{\mathrm{KL}}$) entre a distribuição verdadeira condicional e $p_{\boldsymbol{\theta}}(y \mid \mathbf{x})$:'
+
+  - type: formula
+    id: cap04-eq-nll-condicional
+    label: "(4.2)"
+    latex: |
+      \hat{\boldsymbol{\theta}}_{\mathrm{MLE}}
+      = \arg\min_{\boldsymbol{\theta}} \left( -\frac{1}{n} \sum_{i=1}^n \ln p_{\boldsymbol{\theta}}(y_i \mid \mathbf{x}_i) \right).
+    annotations:
+      - symbol: 'p_{\boldsymbol{\theta}}(y \mid \mathbf{x})'
+        meaning: 'Distribuição condicional parametrizada pela rede $f_{\boldsymbol{\theta}}(\mathbf{x})$.'
+      - symbol: '-\ln p_{\boldsymbol{\theta}}(y_i \mid \mathbf{x}_i)'
+        meaning: 'Perda por exemplo; no limite populacional minimiza $\mathbb{E}_{\mathbf{x}}[D_{\mathrm{KL}}(p_{\mathcal{D}} \| p_{\boldsymbol{\theta}})]$.'
+
+  - type: heading
+    id: cap04-tres-familias-perda
+    level: 3
+    text: 'Gaussiana (MSE), Bernoulli (entropia cruzada binária) e Categórica (*softmax*)'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Regressão gaussiana homocedástica $\implies$ MSE'
+        text: 'Se $y \mid \mathbf{x} \sim \mathcal{N}(f_{\boldsymbol{\theta}}(\mathbf{x}), \sigma^2)$ com $\sigma^2 > 0$ fixa, então $-\ln p_{\boldsymbol{\theta}}(y \mid \mathbf{x}) = \frac{1}{2}\ln(2\pi\sigma^2) + \frac{1}{2\sigma^2}(f_{\boldsymbol{\theta}}(\mathbf{x}) - y)^2$. Descartando constantes, obtemos o **Erro Quadrático Médio** (*Mean Squared Error*, MSE).'
+      - title: 'Classificação binária Bernoulli $\implies$ entropia cruzada binária (*Binary Cross-Entropy*, BCE)'
+        text: 'Para $y \in \{0, 1\}$, $p_{\boldsymbol{\theta}}(y=1\mid\mathbf{x}) = \hat{p} = \sigma(z) = (1 + e^{-z})^{-1}$, com *logit* $z = f_{\boldsymbol{\theta}}(\mathbf{x})$. Tomar $-\ln[\hat{p}^y(1-\hat{p})^{1-y}]$ fornece a **entropia cruzada binária** (*Binary Cross-Entropy*, BCE).'
+      - title: 'Classificação multiclasse categórica $\implies$ entropia cruzada com *softmax*'
+        text: 'Para $y \in \{1, \dots, K\}$ e *logits* $\mathbf{z} \in \mathbb{R}^K$, a *softmax* define $p_c = e^{z_c} / \sum_{j=1}^K e^{z_j}$, resultando em $-\ln p_y = -z_y + \ln\sum_{j=1}^K e^{z_j}$.'
+
+  - type: formula
+    id: cap04-eq-tres-perdas
+    label: "(4.3)"
+    latex: |
+      \begin{aligned}
+      \ell_{\mathrm{MSE}}(\hat{y}, y) &= (\hat{y} - y)^2, \\
+      \ell_{\mathrm{BCE}}(\hat{p}, y) &= -\!\left[y \ln \hat{p} + (1 - y)\ln(1 - \hat{p})\right], \\
+      \ell_{\mathrm{CE}}(\mathbf{z}, y) &= -\ln \operatorname{softmax}(\mathbf{z})_y = -z_y + \ln \sum_{j=1}^K e^{z_j}.
+      \end{aligned}
+    annotations:
+      - symbol: '\hat{p} = \sigma(z)'
+        meaning: 'Probabilidade binária garantida em $(0, 1)$.'
+      - symbol: '\operatorname{LSE}(\mathbf{z}) = \ln\sum_{j=1}^K e^{z_j}'
+        meaning: 'Normalizador *Log-Sum-Exp* (LSE) da distribuição categórica.'
+
+  - type: paragraph
+    text: 'Avaliar $\sum_j e^{z_j}$ diretamente estoura `float64` acima de $z_j \approx 709{,}8$, gerando `NaN`. Como a *softmax* é invariante a somar constantes em $\mathbf{z}$, aplicamos o truque *Log-Sum-Exp* (LSE), subtraindo $m = \max_j z_j$ para manter todos os expoentes em $(-\infty, 0]$ e a soma $\ge 1$:'
+
+  - type: formula
+    id: cap04-eq-lse
+    label: "(4.4)"
+    latex: |
+      \operatorname{LSE}(\mathbf{z}) = m + \ln \sum_{j=1}^K e^{z_j - m},
+      \qquad
+      m = \max_{1 \le j \le K} z_j.
+    annotations:
+      - symbol: 'z_j - m \le 0'
+        meaning: 'Impede *overflow* ($e^{z_j - m} \le 1$) e garante soma $\ge 1$, evitando $\ln(0)$.'
+
+  - type: table
+    id: cap04-tab-perdas
+    caption: 'Funções de perda derivadas via MLE e divergência KL.'
+    columns:
+      - 'Tarefa'
+      - 'Modelo $p_{\boldsymbol{\theta}}(y \mid \mathbf{x})$'
+      - 'Saída'
+      - 'Perda $\ell$'
+      - 'Ótimo de Bayes'
+    align:
+      - left
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - 'Regressão'
+        - '$\mathcal{N}(\hat{y}, \sigma^2)$'
+        - '$\hat{y} \in \mathbb{R}$'
+        - '$(\hat{y} - y)^2$'
+        - '$\mathbb{E}[y \mid \mathbf{x}]$'
+      - - 'Binária'
+        - '$\operatorname{Bern}(\sigma(z))$'
+        - '$z \in \mathbb{R}$'
+        - '$-y\ln\hat{p} - (1-y)\ln(1-\hat{p})$'
+        - '$P(y=1 \mid \mathbf{x})$'
+      - - '$K$-classe'
+        - '$\operatorname{Cat}(\operatorname{softmax}(\mathbf{z}))$'
+        - '$\mathbf{z} \in \mathbb{R}^K$'
+        - '$-z_y + \operatorname{LSE}(\mathbf{z})$'
+        - '$[P(y=c\mid\mathbf{x})]_{c=1}^K$'
+
+  - type: worked_example
+    id: cap04-ex-trab-lse
+    title: 'Exemplo 4.1: Entropia cruzada estável com *log-sum-exp*'
+    setup: 'Para $K = 3$ classes (caso sintético), sejam $\mathbf{z} = [1000,\; 1002,\; 999]^\top$ e classe verdadeira $y = 2$. Calcule $\operatorname{LSE}(\mathbf{z})$, $\mathbf{p} = \operatorname{softmax}(\mathbf{z})$ e $\ell_{\mathrm{CE}}(\mathbf{z}, 2)$.'
+    verified_by: 'verification/cap04_verify.py::verify_worked_example_1'
+    steps:
+      - label: 'Passo 1 — Por que a fórmula ingênua falha'
+        text: 'Em `float64`, $e^{1000}$, $e^{1002}$ e $e^{999}$ estouram para $+\infty$, tornando $e^{z_c}/\sum_j e^{z_j} = \texttt{NaN}$.'
+      - label: 'Passo 2 — Deslocamento pelo máximo $m = 1002$'
+        text: 'Subtraindo $m = 1002$, obtemos $\tilde{\mathbf{z}} = [-2,\; 0,\; -3]^\top$:'
+        formula: |
+          \sum_{j=1}^3 e^{\tilde{z}_j} = e^{-2} + 1 + e^{-3} \approx 1{,}185122,
+          \qquad
+          \operatorname{LSE}(\mathbf{z}) \approx 1002 + \ln(1{,}185122) \approx 1002{,}169846.
+      - label: 'Passo 3 — Probabilidades e perda final'
+        faded: true
+        prompt: 'Calcule $p_c = e^{\tilde{z}_c} / 1{,}185122$ para $c = 1, 2, 3$ e avalie $\ell_{\mathrm{CE}}(\mathbf{z}, 2) = -z_2 + \operatorname{LSE}(\mathbf{z})$.'
+        text: 'Normalizando as exponenciais deslocadas e subtraindo $z_2 = 1002$:'
+        formula: |
+          \mathbf{p} \approx \begin{bmatrix} 0{,}1142 \\ 0{,}8438 \\ 0{,}0420 \end{bmatrix},
+          \qquad
+          \ell_{\mathrm{CE}}(\mathbf{z}, 2) = \ln(1{,}185122) \approx 0{,}1698\text{ nats}.
+    takeaway: 'A perda depende apenas das diferenças $z_j - z_y$; o *log-sum-exp* elimina *overflow* e preserva precisão em escala logarítmica.'
+
+  - type: heading
+    id: cap04-decomposicao-vies-variancia
+    level: 2
+    text: 'Decomposição viés–variância–ruído e limites do regime clássico'
+
+  - type: paragraph
+    text: 'Como $\hat{f}_{\mathcal{S}}$ depende da amostra sorteada $\mathcal{S}$, reamostrar o treino gera funções ajustadas distintas. O erro esperado fora da amostra separa-se em três parcelas ortogonais: **viés** (rigidez da classe $\mathcal{F}$), **variância** (sensibilidade à amostra) e **ruído irreduzível**.'
+
+  - type: callout
+    variant: theorem
+    id: cap04-thm-vies-variancia
+    title: 'Decomposição viés–variância–ruído'
+    blocks:
+      - type: paragraph
+        text: 'Seja $y = f^\star(\mathbf{x}) + \varepsilon$ com $\mathbb{E}[\varepsilon \mid \mathbf{x}] = 0$, $\operatorname{Var}(\varepsilon \mid \mathbf{x}) = \sigma_\varepsilon^2$ e $\varepsilon$ independente de $\mathcal{S}$. Denotando $\bar{f}(\mathbf{x}) = \mathbb{E}_{\mathcal{S}}[\hat{f}_{\mathcal{S}}(\mathbf{x})]$, em qualquer $\mathbf{x}$ fixo [@bishop2024dl, cap. 4]:'
+      - type: formula
+        id: cap04-eq-vies-variancia
+        label: "(4.5)"
+        latex: |
+          \mathbb{E}_{\mathcal{S}, \varepsilon}\!\left[\left(y - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
+          = \left(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x})\right)^2
+          + \mathbb{E}_{\mathcal{S}}\!\left[\left(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x})\right)^2\right]
+          + \sigma_\varepsilon^2.
+        annotations:
+          - symbol: '(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x}))^2'
+            meaning: '$\text{Viés}^2$: erro sistemático do preditor médio.'
+          - symbol: '\mathbb{E}_{\mathcal{S}}[(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x}))^2]'
+            meaning: '$\operatorname{Var}$: dispersão das previsões entre amostras $\mathcal{S}$.'
+          - symbol: '\sigma_\varepsilon^2'
+            meaning: 'Ruído irreduzível do processo gerador.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Substituindo $y = f^\star(\mathbf{x}) + \varepsilon$ e usando independência de $\varepsilon$ e $\mathcal{S}$ com $\mathbb{E}[\varepsilon\mid\mathbf{x}] = 0$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}_{\mathcal{S}, \varepsilon}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x}) + \varepsilon\right)^2\right]
+            &= \mathbb{E}_{\mathcal{S}}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
+            + 2\,\mathbb{E}_{\mathcal{S}}\!\left[f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right]\underbrace{\mathbb{E}[\varepsilon\mid\mathbf{x}]}_{=\,0}
+            + \sigma_\varepsilon^2.
+            \end{aligned}
+        - type: paragraph
+          text: 'Agora somamos e subtraímos $\bar{f}(\mathbf{x}) = \mathbb{E}_{\mathcal{S}}[\hat{f}_{\mathcal{S}}(\mathbf{x})]$ no primeiro termo:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}_{\mathcal{S}}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
+            &= \left(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x})\right)^2
+            + 2\left(f^\star(\mathbf{x}) - \bar{f}(\mathbf{x})\right)\underbrace{\mathbb{E}_{\mathcal{S}}\!\left[\bar{f}(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right]}_{=\,0}
+            + \mathbb{E}_{\mathcal{S}}\!\left[\left(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x})\right)^2\right].
+            \end{aligned}
+        - type: paragraph
+          text: 'O termo cruzado anula-se porque $f^\star(\mathbf{x}) - \bar{f}(\mathbf{x})$ é determinístico em $\mathcal{S}$ e $\mathbb{E}_{\mathcal{S}}[\bar{f} - \hat{f}_{\mathcal{S}}] = 0$. Somando $\sigma_\varepsilon^2$, conclui-se a demonstração.'
+
+  - type: diagram
+    id: cap04-diag-vies-variancia
+    title: 'Decomposição clássica viés–variância versus capacidade efetiva'
+    engine: svg_asset
+    src: 'assets/diagrams/vies-variancia.svg'
+    caption: 'No regime clássico, ampliar a capacidade reduz $\text{Viés}^2$ mas eleva $\operatorname{Var}$, formando uma curva em U acima de $\sigma_\varepsilon^2$.'
+    alt: 'Gráfico da decomposição clássica viés–variância com erro esperado no eixo vertical e capacidade efetiva no eixo horizontal, exibindo ruído irreduzível constante, viés ao quadrado decrescente, variância crescente e erro total em forma de U entre subajuste e sobreajuste, com nota apontando para double descent no Capítulo 16.'
+
+  - type: worked_example
+    id: cap04-ex-trab-vies-variancia-ridge
+    title: 'Exemplo 4.2: Aceitar um pequeno viés para reduzir a variância'
+    setup: 'Para estimar $\mu = 2$ a partir de $n = 4$ amostras i.i.d. $y_i = \mu + \varepsilon_i$ com $\sigma_\varepsilon^2 = 4$ (caso sintético), avalie o estimador encolhido $\hat{\mu}_\alpha = \alpha \bar{y}$ ($\alpha \in [0, 1]$).'
+    verified_by: 'verification/cap04_verify.py::verify_worked_example_2'
+    steps:
+      - label: 'Passo 1 — Viés e variância analíticos'
+        text: 'Como $\mathbb{E}[\bar{y}] = \mu$ e $\operatorname{Var}(\bar{y}) = \sigma_\varepsilon^2 / n = 1$, o [Teorema 4.1](#cap04-thm-vies-variancia) dá:'
+        formula: |
+          E(\alpha) = (1 - \alpha)^2 \mu^2 + \alpha^2 \frac{\sigma_\varepsilon^2}{n} + \sigma_\varepsilon^2
+          = 4(1 - \alpha)^2 + \alpha^2 + 4.
+      - label: 'Passo 2 — Comparação com o MLE sem viés ($\alpha = 1$)'
+        text: 'Em $\alpha = 1$, $\text{Viés}^2 = 0$, $\operatorname{Var} = 1{,}00$ e $E(1) = 5{,}00$ (erro excedente $1{,}00$).'
+      - label: 'Passo 3 — Encolhimento ótimo $\alpha^\star$'
+        faded: true
+        prompt: 'Resolva $E^\prime(\alpha^\star) = 0$ e calcule $\text{Viés}^2$, $\operatorname{Var}$ e $E(\alpha^\star)$.'
+        text: 'De $E^\prime(\alpha) = 10\alpha - 8 = 0$, obtemos $\alpha^\star = 0{,}8$:'
+        formula: |
+          \text{Viés}^2(0{,}8) = 0{,}16,
+          \qquad
+          \operatorname{Var}(0{,}8) = 0{,}64,
+          \qquad
+          E(0{,}8) = 4{,}80.
+    takeaway: 'Aceitar $\text{Viés}^2 = 0{,}16$ cortou a variância de $1{,}00$ para $0{,}64$, reduzindo em $20\%$ o erro excedente — princípio central da regularização $L_2$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap04-pitfall-double-descent
+    title: 'A curva em U não é uma lei universal absoluta'
+    blocks:
+      - type: paragraph
+        text: 'A identidade algébrica $\text{MSE} = \text{Viés}^2 + \operatorname{Var} + \sigma_\varepsilon^2$ vale sempre, mas a suposição de que mais parâmetros elevam a variância monotonicamente falha em redes superparametrizadas ($P \gg n$). Além do limiar de interpolação ($P \approx n$), surge o fenômeno de *double descent* [@belkin2019double], em que o erro de teste volta a cair — mecanismo que estudaremos no [Capítulo 16](cap16).'
+
+  - type: checkpoint
+    id: cap04-chk-vies-variancia-ruido
+    title: 'Efeito de quadruplicar a amostra sob subajuste'
+    prompt: 'Ajustando uma reta (grau $1$) a $y = \sin(2\pi x) + \varepsilon$ ($\sigma_\varepsilon = 0{,}2$), se quadruplicarmos $n \to 4n$, preveja o que ocorre com $\text{Viés}^2$, $\operatorname{Var}$ e $\sigma_\varepsilon^2$.'
+    answer:
+      - type: paragraph
+        text: '$\text{Viés}^2$ permanece praticamente constante (nenhuma reta captura a curvatura de $\sin$); $\operatorname{Var}$ cai cerca de $4\times$ ($\mathcal{O}(1/n)$); e $\sigma_\varepsilon^2 = 0{,}04$ é invariante.'
+      - type: paragraph
+        text: '**Critério:** correta se manteve viés e ruído fixos, reduziu apenas a variância em $\sim 1/4$ e concluiu que mais dados não resolvem subajuste estrutural.'
+
+  - type: heading
+    id: cap04-codigo-lse-vies-variancia
+    level: 2
+    text: 'Verificação em NumPy: *log-sum-exp* e simulação em $y = \sin(2\pi x) + \varepsilon$'
+
+  - type: paragraph
+    text: 'Validamos a entropia cruzada numericamente estável e a decomposição viés–variância–ruído em regressão polinomial (graus $1$, $3$ e $9$) sobre o nosso problema sintético canônico $y = \sin(2\pi x) + \varepsilon$.'
+
+  - type: codewalk
+    id: cap04-cw-lse-bv
+    title: 'Entropia cruzada estável e simulação Monte Carlo de viés–variância'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+
+      def log_sum_exp(logits: np.ndarray, axis: int = -1) -> np.ndarray:
+          m = np.max(logits, axis=axis, keepdims=True)
+          lse = m + np.log(np.sum(np.exp(logits - m), axis=axis, keepdims=True))
+          return np.squeeze(lse, axis=axis)
+
+
+      def cross_entropy_from_logits(logits: np.ndarray, targets: np.ndarray) -> float:
+          lse = log_sum_exp(logits, axis=-1)
+          chosen = logits[np.arange(logits.shape[0]), targets]
+          return float(np.mean(lse - chosen))
+
+
+      # 1) Teste de estabilidade com logits grandes (Exemplo 4.1)
+      logits_extremos = np.array([[1000.0, 1002.0, 999.0]])
+      ce = cross_entropy_from_logits(logits_extremos, np.array([1]))
+      assert np.isclose(ce, 0.169846, atol=1e-5)
+
+      # 2) Simulacao vies-variancia em y = sin(2*pi*x) + eps (desenho fixo)
+      rng = np.random.default_rng(42)
+      sigma_eps = 0.2
+      x_tr = np.linspace(0.0, 1.0, 15)
+      x_ev = np.linspace(0.05, 0.95, 50)
+      f_tr, f_ev = np.sin(2.0 * np.pi * x_tr), np.sin(2.0 * np.pi * x_ev)
+
+      n_trials = 400
+      resumo = {}
+      for deg in (1, 3, 9):
+          phi_tr = np.vander(x_tr, N=deg + 1, increasing=True)
+          phi_ev = np.vander(x_ev, N=deg + 1, increasing=True)
+          preds = np.empty((n_trials, x_ev.size))
+          y_tests = np.empty((n_trials, x_ev.size))
+          for t in range(n_trials):
+              y_tr = f_tr + rng.normal(0.0, sigma_eps, size=x_tr.size)
+              w, _, _, _ = np.linalg.lstsq(phi_tr, y_tr, rcond=None)
+              preds[t] = phi_ev @ w
+              y_tests[t] = f_ev + rng.normal(0.0, sigma_eps, size=x_ev.size)
+
+          bias2 = float(np.mean((preds.mean(axis=0) - f_ev) ** 2))
+          var = float(np.mean(preds.var(axis=0)))
+          emp_mse = float(np.mean((y_tests - preds) ** 2))
+          soma = bias2 + var + sigma_eps ** 2
+          assert abs(emp_mse - soma) / emp_mse < 0.03
+          resumo[deg] = (bias2, var, emp_mse)
+
+      assert resumo[1][0] > resumo[3][0] > resumo[9][0]
+      assert resumo[9][1] > resumo[3][1] > resumo[1][1]
+      assert resumo[3][2] < resumo[1][2] and resumo[3][2] < resumo[9][2]
+    annotations:
+      - lines: '4-7'
+        note: 'Truque *log-sum-exp* vetorizado subtraindo o máximo por linha.'
+        shape: '(B, K) -> (B,)'
+        eq_ref: '#cap04-eq-lse'
+      - lines: '10-13'
+        note: 'Entropia cruzada diretamente em *logits*, evitando `log(0)`.'
+        shape: '(B, K), (B,) -> float'
+        eq_ref: '#cap04-eq-tres-perdas'
+      - lines: '30-39'
+        note: '$400$ ajustes polinomiais (graus $1, 3, 9$) em $y = \sin(2\pi x) + \varepsilon$.'
+        shape: 'phi_tr: (15, deg+1), preds: (400, 50)'
+      - lines: '41-46'
+        note: 'Confirma $\text{MSE} \approx \text{Viés}^2 + \operatorname{Var} + 0{,}04$: grau $1$ ($0{,}1939 + 0{,}0044$), grau $3$ ($0{,}0056 + 0{,}0082$) e grau $9$ ($0{,}0001 + 0{,}0242$).'
+        eq_ref: '#cap04-eq-vies-variancia'
+
+  - type: heading
+    id: cap04-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap04-ex-01
+    number: 1
+    level: warmup
+    title: 'Risco empírico em MSE e entropia cruzada binária'
+    prompt:
+      - type: paragraph
+        text: 'Calcule o risco empírico médio para estes dois casos sintéticos ($n = 3$):'
+      - type: list
+        style: numbered
+        items:
+          - text: '**MSE:** $\mathbf{y} = [1,\; 2,\; 4]^\top$, $\hat{\mathbf{y}} = [1{,}5,\; 1{,}5,\; 3{,}0]^\top$.'
+          - text: '**BCE (*nats*):** $\mathbf{y} = [1,\; 0,\; 1]^\top$, $\hat{\mathbf{p}} = [0{,}8,\; 0{,}2,\; 0{,}5]^\top$.'
+    hint:
+      - type: paragraph
+        text: 'Use a [Equação (4.3)](#cap04-eq-tres-perdas); em (2), o 1.º e o 2.º exemplos contribuem ambos com $-\ln(0{,}8)$.'
+    solution:
+      strategy: 'Avaliar diretamente a média das perdas individuais.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_01'
+      steps:
+        - type: formula
+          latex: |
+            \hat{\mathcal{R}}_{\mathrm{MSE}} = \frac{0{,}5^2 + (-0{,}5)^2 + (-1)^2}{3} = 0{,}5,
+            \qquad
+            \hat{\mathcal{R}}_{\mathrm{BCE}} = \frac{-2\ln(0{,}8) - \ln(0{,}5)}{3} \approx 0{,}3798\text{ nats}.
+      sanity_check: 'Parcelas não negativas; o exemplo com $\hat{p}_3 = 0{,}5$ contribui com $\ln 2 \approx 0{,}6931\text{ nats}$.'
+
+  - type: exercise
+    id: cap04-ex-02
+    number: 2
+    level: fading
+    title: 'Gradiente da entropia cruzada com *softmax*'
+    prompt:
+      - type: paragraph
+        text: 'Dada $\ell_{\mathrm{CE}}(\mathbf{z}, y) = -z_y + \ln \sum_{j=1}^K e^{z_j}$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Passo inicial dado)* $\frac{\partial}{\partial z_k}\ln\sum_{j=1}^K e^{z_j} = p_k$. Conclua $\nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, y)$ usando o vetor indicador $\mathbf{e}_y$.'
+          - text: 'Avalie $\mathbf{p}$ e $\nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, 1)$ para $\mathbf{z} = [1,\; 2,\; 0]^\top$ e $y = 1$.'
+    hint:
+      - type: paragraph
+        text: 'Combine $\frac{\partial(-z_y)}{\partial z_k} = -\mathbb{I}[k = y]$ com $p_k$.'
+    solution:
+      strategy: 'Somar as derivadas do termo linear e do *log-sum-exp* e substituir os valores numéricos.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_02'
+      steps:
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, y) = \mathbf{p} - \mathbf{e}_y.
+        - type: paragraph
+          text: 'Com $e^1 + e^2 + e^0 \approx 11{,}1073$:'
+        - type: formula
+          latex: |
+            \mathbf{p} \approx \begin{bmatrix} 0{,}2447 \\ 0{,}6652 \\ 0{,}0900 \end{bmatrix},
+            \qquad
+            \nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, 1) \approx \begin{bmatrix} -0{,}7553 \\ 0{,}6652 \\ 0{,}0900 \end{bmatrix}.
+      sanity_check: 'A soma das entradas do gradiente é $\sum_k p_k - 1 = 0$, refletindo invariância a translações.'
+      insight: 'O gradiente $\mathbf{p} - \mathbf{e}_y$ é linear no erro probabilístico e evita a saturação observada ao usar MSE sobre *softmax*.'
+
+  - type: exercise
+    id: cap04-ex-03
+    number: 3
+    level: application
+    title: 'Estimador constante versus média local'
+    prompt:
+      - type: paragraph
+        text: 'Seja $x \in \{0, 1\}$ equiprovável com $y = 2x + \varepsilon$ ($\operatorname{Var}(\varepsilon) = \sigma_\varepsilon^2$). Coletamos $n$ dados em $x = 0$ e $n$ em $x = 1$. Compare o **modelo constante** $\hat{f}_{\mathrm{const}}(x) = \bar{y}_{\mathrm{global}}$ ($2n$ dados) e o **modelo local** $\hat{f}_{\mathrm{loc}}(x)$ (média dos $n$ dados em $x$). Obtenha $\text{Viés}^2$, $\operatorname{Var}$ e o risco esperado de cada um, determine quando $R_{\mathrm{const}} < R_{\mathrm{loc}}$ e avalie $(n=1, \sigma_\varepsilon^2=1)$ e $(n=1, \sigma_\varepsilon^2=4)$.'
+    hint:
+      - type: paragraph
+        text: 'Note $\mathbb{E}[\bar{y}_{\mathrm{global}}] = 1$, $f^\star(0) = 0$ e $f^\star(1) = 2$; compare $1 + \sigma_\varepsilon^2/(2n)$ com $\sigma_\varepsilon^2/n$.'
+    solution:
+      strategy: 'Aplicar o Teorema 4.1 em cada $x \in \{0, 1\}$, tirar a média sobre $x$ e resolver a desigualdade.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_03'
+      steps:
+        - type: paragraph
+          text: 'No modelo constante, $\text{Viés}^2 = \frac{1}{2}[(1-0)^2 + (1-2)^2] = 1$ e $\operatorname{Var} = \frac{\sigma_\varepsilon^2}{2n}$. No modelo local, $\text{Viés}^2 = 0$ e $\operatorname{Var} = \frac{\sigma_\varepsilon^2}{n}$.'
+        - type: formula
+          latex: |
+            R_{\mathrm{const}} = 1 + \frac{\sigma_\varepsilon^2}{2n} + \sigma_\varepsilon^2,
+            \qquad
+            R_{\mathrm{loc}} = \frac{\sigma_\varepsilon^2}{n} + \sigma_\varepsilon^2.
+        - type: paragraph
+          text: 'Logo $R_{\mathrm{const}} < R_{\mathrm{loc}} \iff n < \sigma_\varepsilon^2 / 2$. Em $(1, 1)$, o local vence ($2{,}0 < 2{,}5$); em $(1, 4)$, o constante vence ($7{,}0 < 8{,}0$).'
+      sanity_check: 'Para $n \to \infty$, $R_{\mathrm{loc}} \to \sigma_\varepsilon^2$, enquanto $R_{\mathrm{const}} \to 1 + \sigma_\varepsilon^2$.'
+      insight: 'Com poucos dados e muito ruído, um modelo viesado pode superar um estimador sem viés por reduzir a variância pela metade.'
+
+  - type: exercise
+    id: cap04-ex-04
+    number: 4
+    level: proof
+    title: 'Invariância da *softmax* e convexidade da entropia cruzada'
+    prompt:
+      - type: paragraph
+        text: 'Para $\mathbf{z} \in \mathbb{R}^K$, prove que:'
+      - type: list
+        style: numbered
+        items:
+          - text: '$\operatorname{softmax}(\mathbf{z} + c\mathbf{1}) = \operatorname{softmax}(\mathbf{z})$ e $\operatorname{LSE}(\mathbf{z} + c\mathbf{1}) = \operatorname{LSE}(\mathbf{z}) + c$, $\forall c \in \mathbb{R}$.'
+          - text: 'A Hessiana de $\ell_{\mathrm{CE}}(\mathbf{z}, y)$ é $\mathbf{H} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top$.'
+          - text: 'Pelo critério de segunda ordem ([Capítulo 02](cap02#cap02-def-convexidade)), prove que $\ell_{\mathrm{CE}}$ é convexa em $\mathbf{z}$ mostrando $\mathbf{v}^\top \mathbf{H}\mathbf{v} \ge 0$, $\forall \mathbf{v} \in \mathbb{R}^K$.'
+    hint:
+      - type: paragraph
+        text: 'Em (3), interprete $\mathbf{v}^\top \mathbf{H}\mathbf{v}$ como a variância de uma variável discreta $V$ sob a distribuição $\mathbf{p}$.'
+    solution:
+      strategy: 'Fatorar $e^c$, diferenciar $\mathbf{p} - \mathbf{e}_y$ e identificar $\mathbf{v}^\top\mathbf{H}\mathbf{v}$ com $\operatorname{Var}_{\mathbf{p}}(V)$.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_04'
+      steps:
+        - type: formula
+          latex: |
+            \operatorname{softmax}(\mathbf{z} + c\mathbf{1})_k = \frac{e^c e^{z_k}}{e^c \sum_j e^{z_j}} = p_k,
+            \qquad
+            \operatorname{LSE}(\mathbf{z} + c\mathbf{1}) = \ln\!\left(e^c\sum_j e^{z_j}\right) = c + \operatorname{LSE}(\mathbf{z}).
+        - type: paragraph
+          text: '(2) Diferenciando $p_i = e^{z_i}/S$ em relação a $z_k$ pela regra do quociente:'
+        - type: formula
+          latex: |
+            H_{ik} = \frac{\partial p_i}{\partial z_k} = p_i\mathbb{I}[i=k] - p_i p_k
+            \quad \Longrightarrow \quad
+            \mathbf{H} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top.
+        - type: paragraph
+          text: '(3) Seja $V$ assumindo $v_k$ com probabilidade $p_k$. Então:'
+        - type: formula
+          latex: |
+            \mathbf{v}^\top \mathbf{H}\mathbf{v} = \sum_{k=1}^K p_k v_k^2 - \left(\sum_{k=1}^K p_k v_k\right)^2 = \operatorname{Var}_{\mathbf{p}}(V) \ge 0.
+        - type: paragraph
+          text: 'Logo $\mathbf{H} \succeq \mathbf{0}$ em todo $\mathbb{R}^K$, provando convexidade.'
+      sanity_check: 'Para $\mathbf{v} = \mathbf{1}$, $\mathbf{1}^\top \mathbf{H}\mathbf{1} = \operatorname{Var}_{\mathbf{p}}(1) = 0$ ($\mathbf{H}\mathbf{1} = \mathbf{0}$), coerente com (1).'
+      insight: 'A perda é convexa nos *logits*; a não convexidade de MLPs nasce da composição das camadas ocultas.'
+
+  - type: exercise
+    id: cap04-ex-05
+    number: 5
+    level: interleaved
+    title: 'Ponte com o Capítulo 03: MAP ($L_2$) na decomposição viés–variância'
+    prompt:
+      - type: paragraph
+        text: 'Conecte o estimador MAP ([Capítulo 03](cap03#cap03-eq-map-l2)) a este capítulo:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Na classificação binária com *prior* $\mathbf{w} \sim \mathcal{N}(\mathbf{0}, \tau^2 \mathbf{I}_d)$, mostre que o MAP minimiza $\hat{\mathcal{R}}_{\mathrm{BCE}}(\mathbf{w}) + \frac{\lambda}{2}\|\mathbf{w}\|_2^2$ com $\lambda = 1/(n\tau^2)$.'
+          - text: 'Em $y = w^\star x + \varepsilon$ ($x = 1$, $w^\star = 3$, $\sigma_\varepsilon^2 = 4$, $n = 4$), o estimador MAP é $\hat{w}_\lambda = \frac{n}{n+\lambda}\bar{y}$. Calcule $\text{Viés}^2$, $\operatorname{Var}$ e $E(\lambda)$ para $\lambda \in \{0,\; 0{,}5,\; 1\}$, e ache o ótimo $\lambda^\star$.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), divida $-\ln p(\mathbf{w}\mid\mathcal{S})$ por $n$. Em (2), use $\alpha = \frac{4}{4+\lambda}$ como no Exemplo 4.2.'
+    solution:
+      strategy: 'Escalar a log-posteriori por $1/n$ e reparametrizar o encolhimento ótimo em termos de $\lambda$.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_05'
+      steps:
+        - type: formula
+          latex: |
+            -\frac{1}{n}\ln p(\mathbf{w}\mid\mathcal{S})
+            = \frac{1}{n}\sum_{i=1}^n \ell_{\mathrm{BCE}}(\hat{p}_i, y_i) + \frac{1}{2n\tau^2}\|\mathbf{w}\|_2^2 + \text{const.}
+            \implies \lambda = \frac{1}{n\tau^2}.
+        - type: paragraph
+          text: '(2) Com $\alpha(\lambda) = \frac{4}{4+\lambda}$, temos $E(\lambda) = 9(1-\alpha)^2 + \alpha^2 + 4$:'
+        - type: list
+          style: bullet
+          items:
+            - text: '$\lambda = 0$ ($\alpha = 1$): $\text{Viés}^2 = 0$, $\operatorname{Var} = 1{,}00$, $E = 5{,}00$.'
+            - text: '$\lambda = 0{,}5$ ($\alpha = 8/9$): $\text{Viés}^2 = 1/9 \approx 0{,}1111$, $\operatorname{Var} = 64/81 \approx 0{,}7901$, $E \approx 4{,}9012$.'
+            - text: '$\lambda = 1$ ($\alpha = 4/5$): $\text{Viés}^2 = 0{,}36$, $\operatorname{Var} = 0{,}64$, $E = 5{,}00$.'
+        - type: paragraph
+          text: 'O ótimo $\alpha^\star = \frac{9}{9+1} = 0{,}9$ implica $\lambda^\star = \frac{4}{9} \approx 0{,}4444$, onde $\text{Viés}^2 = 0{,}09$, $\operatorname{Var} = 0{,}81$ e $E(\lambda^\star) = 4{,}90$.'
+      sanity_check: 'Em $\lambda = 0$ recuperamos o MLE; para $\lambda \to \infty$, $\operatorname{Var} \to 0$ e $\text{Viés}^2 \to 9$. Note que $\lambda = 1$ já encolhe em excesso.'
+      insight: 'O *prior* gaussiano regula continuamente o equilíbrio viés–variância: $\lambda$ muito baixo deixa variância alta; $\lambda$ alto demais gera subajuste.'
+
+  - type: divider
+    label: 'Ponte para o Capítulo 05'
+
+  - type: paragraph
+    text: 'Definimos o risco estatístico, derivamos MSE e entropia cruzada via MLE/KL e provamos a decomposição viés–variância–ruído. Falta agora escolher a classe de hipóteses $\mathcal{F}$: no [Capítulo 05](cap05), demonstraremos o limite geométrico dos modelos lineares no problema XOR e construiremos a anatomia formal dos MLPs.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: bishop2024dl
+        context: 'Derivação probabilística de perdas e decomposição viés–variância (Capítulos 1, 4 e 5).'
+      - cite: goodfellow2016dl
+        context: 'ERM, MLE/KL e estabilidade numérica de *softmax*/*log-sum-exp* (Capítulos 4, 5 e 8).'
+      - cite: prince2023udl
+        context: 'Unificação de funções de perda a partir de modelos probabilísticos (Capítulo 5).'
+      - cite: cover2006info
+        context: 'Base formal de entropia cruzada e divergência KL em *nats* (Capítulo 2).'
+      - cite: belkin2019double
+        context: 'Reconciliação entre curva clássica viés–variância e *double descent* moderno.'

@@ -1,0 +1,703 @@
+id: cap08
+kind: chapter
+number: "08"
+title: 'Profundidade vs. largura: separação exponencial e composicionalidade'
+summary: 'Construção dente-de-serra por composição, demonstração do Teorema de Separação de Telgarsky, multiplicação de regiões lineares, composicionalidade e fronteira entre expressividade e aprendibilidade.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: >-
+      No [Capítulo 07](cap07), vimos que uma camada oculta é aproximadora universal, mas pode exigir
+      largura exponencial. Fechamos a Parte III provando a vantagem exponencial da profundidade e
+      seus limites na otimização.
+    prerequisites:
+      - 'MLPs ReLU e regiões lineares ([Capítulo 06](cap06)); aproximação universal ([Capítulo 07](cap07)).'
+      - 'Norma espectral e SVD ([Capítulo 01](cap01)); cálculo integral elementar.'
+    objectives:
+      - 'Construir $g^{(k)}$ como MLP ReLU de $k$ camadas e largura $2$, contando picos, regiões e parâmetros.'
+      - 'Demonstrar o Teorema de Separação Profundidade vs. Largura em norma $L_1$ (Telgarsky).'
+      - 'Conectar multiplicação de regiões em $\mathbb{R}^d$, composicionalidade e limites de aprendibilidade.'
+    key_terms:
+      - term: 'Função dente-de-serra ($g^{(k)}$)'
+        role: 'Composição $k$ vezes da função tenda em $[0, 1]$, gerando $2^k$ regiões com $O(k)$ parâmetros.'
+      - term: 'Separação profundidade vs. largura'
+        role: 'Funções de custo polinomial em redes profundas que exigem largura exponencial em redes rasas.'
+      - term: 'Cota de segmentos lineares'
+        role: 'Limitante $(m + 1)^{L''}$ para as peças afins de um MLP ReLU 1D de profundidade $L''$ e largura $m$.'
+      - term: 'Composicionalidade hierárquica'
+        role: 'Estrutura de funções construídas por subfunções empilhadas e reutilizadas em múltiplas regiões.'
+
+  - type: paragraph
+    lead: true
+    text: >-
+      Se uma única camada oculta já aproxima qualquer função contínua em um compacto
+      ([Capítulo 07](cap07)), por que o *Deep Learning* empilha dezenas de camadas? A resposta está
+      no custo paramétrico. Provaremos que existe uma família elementar unidimensional (1D) que um
+      MLP ReLU profundo expressa exatamente com $2k$ neurônios ocultos, enquanto qualquer rede rasa
+      de $1$ camada oculta exige largura $\Omega(2^k)$ mesmo tolerando erro $L_1$ constante
+      [@telgarsky2016depth; @prince2023udl].
+
+  - type: heading
+    id: cap08-construcao-dente-de-serra
+    level: 2
+    text: "Dobradura iterada: a construção dente-de-serra"
+
+  - type: paragraph
+    text: >-
+      Imagine dobrar uma tira $[0, 1]$ ao meio, sobrepondo $[1/2, 1]$ a $[0, 1/2]$, e esticá-la de
+      volta ao comprimento $1$. Qualquer padrão aplicado depois dessa dobra atua simultaneamente
+      sobre as duas metades; repetindo a operação $k$ vezes, uma única marca se replica em $2^k$
+      segmentos simétricos.
+
+  - type: callout
+    variant: intuition
+    id: cap08-int-origami-afim
+    title: "Dobradura afim — e o limite da analogia do *origami*"
+    blocks:
+      - type: paragraph
+        text: >-
+          A função tenda $g$ materializa em 1D o dobramento ReLU do [Capítulo 06](cap06): ela mapeia
+          $x$ e $1 - x$ no mesmo ponto de $[0, 1]$. **Limite da analogia:** diferente de um
+          *origami* isométrico em papel, que conserva distâncias, cada camada estica as metades por
+          um fator $2$; após $k$ dobras, a inclinação salta para $\pm 2^k$.
+
+  - type: callout
+    variant: definition
+    id: cap08-def-sawtooth
+    title: 'Função tenda e composição dente-de-serra $g^{(k)}$'
+    blocks:
+      - type: paragraph
+        text: >-
+          A **função tenda** $g: \mathbb{R} \to [0, 1]$ é dada em toda a reta por três unidades
+          ReLU:
+      - type: formula
+        id: cap08-eq-sawtooth
+        latex: |
+          g(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}\!\left(x - \frac{1}{2}\right) + 2\operatorname{ReLU}(x - 1)
+          = \begin{cases}
+            2x, & 0 \le x \le \tfrac{1}{2}, \\
+            2 - 2x, & \tfrac{1}{2} < x \le 1, \\
+            0, & \text{fora de } [0, 1].
+          \end{cases}
+        annotations:
+          - symbol: 'g^{(k)}'
+            meaning: 'Composição iterada $k$ vezes: $g^{(1)} = g$ e $g^{(k)} = g \circ g^{(k-1)}$ para $k \ge 2$.'
+      - type: paragraph
+        text: >-
+          Para $x \in [0, 1]$, o terceiro termo anula-se ($\operatorname{ReLU}(x - 1) = 0$) e bastam
+          dois neurônios: $g(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}(x - 1/2)$. Como
+          $g([0, 1]) = [0, 1]$, essa forma compacta preserva-se sob composição arbitrária.
+
+  - type: diagram
+    id: cap08-diag-sawtooth-depth
+    title: 'Multiplicação exponencial de oscilações em $g$, $g \circ g$ e $g \circ g \circ g$'
+    engine: svg_asset
+    src: "assets/diagrams/sawtooth-depth.svg"
+    caption: >-
+      Cada camada ReLU aplica $g$ sobre a anterior, dobrando picos e regiões lineares: $L = 1$ gera
+      $2$ regiões, $L = 2$ gera $4$ e $L = 3$ gera $8$, mantendo largura constante $O(1)$.
+    alt: >-
+      Diagrama em três painéis da função dente-de-serra em [0, 1]: g(x) com L=1 camada tem 1 pico
+      e 2 regiões lineares; (g composta com g)(x) com L=2 tem 2 picos e 4 regiões; a terceira
+      composição com L=3 tem 4 picos e 8 regiões. A faixa inferior indica que L camadas geram 2^L
+      regiões com largura constante O(1).
+
+  - type: callout
+    variant: note
+    id: cap08-nota-convencao-profundidade
+    title: "Lembrete de convenção de profundidade"
+    blocks:
+      - type: paragraph
+        text: >-
+          Assim como no [Capítulo 06](cap06#cap06-nota-convencao-profundidade), adotamos neste
+          capítulo a convenção local em que a profundidade ($k$, $L$ ou $L'$) conta apenas as
+          **camadas ocultas** ReLU, acrescidas de uma camada de saída linear — diferentemente da
+          contagem geral de camadas parametrizadas totais do [Capítulo 05](cap05#cap05-def-mlp).
+
+  - type: callout
+    variant: proposition
+    id: cap08-prop-mlp-sawtooth
+    title: 'Representação exata de $g^{(k)}$ por um MLP ReLU de largura $2$'
+    blocks:
+      - type: paragraph
+        text: >-
+          Para todo inteiro $k \ge 1$, existe um MLP ReLU com $L = k$ camadas ocultas de largura $2$
+          e saída linear que computa $g^{(k)}(x)$ exatamente em $[0, 1]$, usando $2k$ neurônios
+          ocultos e $6k + 1$ parâmetros (com viés na saída). Em $[0, 1]$, $g^{(k)}$ possui
+          $2^{k-1}$ picos de altura $1$ em $(2j - 1)/2^k$ ($j = 1, \dots, 2^{k-1}$), $2^k$ regiões
+          lineares $I_r = [(r - 1)/2^k,\, r/2^k]$ de inclinação alternada $\pm 2^k$ e $2^k$
+          cruzamentos de $y = 1/2$.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            Definimos $\mathbf{W}^{(1)} \in \mathbb{R}^{2 \times 1}$,
+            $\mathbf{W}^{(\ell)} \in \mathbb{R}^{2 \times 2}$ ($\ell = 2, \dots, k$),
+            $\mathbf{b}^{(\ell)} \in \mathbb{R}^2$ e saída linear $\mathbf{c}^\top \in \mathbb{R}^{1 \times 2}$
+            (viés $b^{(k+1)} = 0$):
+        - type: formula
+          id: cap08-eq-mlp-recorrente
+          latex: |
+            \mathbf{W}^{(1)} = \begin{bmatrix} 1 \\ 1 \end{bmatrix}, \quad
+            \mathbf{W}^{(\ell)} = \begin{bmatrix} 2 & -4 \\ 2 & -4 \end{bmatrix}, \quad
+            \mathbf{b}^{(\ell)} = \begin{bmatrix} 0 \\ -1/2 \end{bmatrix}, \quad
+            \mathbf{c}^\top = \begin{bmatrix} 2 & -4 \end{bmatrix}
+          annotations:
+            - symbol: '\mathbf{c}^\top \mathbf{h}^{(\ell)}'
+              meaning: 'Recupera exatamente $g^{(\ell)}(x) \in [0, 1]$ a partir de $\mathbf{h}^{(\ell)} = \operatorname{ReLU}(\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)})$.'
+        - type: paragraph
+          text: >-
+            Por indução em $\ell$: para $\ell = 1$, $\mathbf{h}^{(1)}(x) = [\operatorname{ReLU}(x),\,
+            \operatorname{ReLU}(x - 1/2)]^\top$, logo $\mathbf{c}^\top \mathbf{h}^{(1)}(x) = g(x) \in [0, 1]$.
+            Para $\ell \ge 2$, como $\mathbf{W}^{(\ell)} = [1, 1]^\top \mathbf{c}^\top$, temos
+            $\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)}(x) = [g^{(\ell-1)}(x),\, g^{(\ell-1)}(x)]^\top$;
+            somando $\mathbf{b}^{(\ell)}$ e aplicando ReLU e $\mathbf{c}^\top$, segue
+            $\mathbf{c}^\top \mathbf{h}^{(\ell)}(x) = g(g^{(\ell-1)}(x)) = g^{(\ell)}(x)$.
+        - type: paragraph
+          text: >-
+            Os parâmetros somam $4 + 6(k - 1) + 3 = 6k + 1$, com $2k$ neurônios ocultos. Indução em
+            $k$: se $g^{(k-1)}$ tem $2^{k-1}$ peças de largura $2^{-(k-1)}$ e inclinação $\pm 2^{k-1}$
+            cobrindo $[0, 1]$, compor $g$ divide cada peça ao meio (onde $g^{(k-1)} = 1/2$) em duas
+            peças de largura $2^{-k}$ e inclinação $\pm 2^k$, alternando $0$ nos vértices pares, $1$
+            nos ímpares e cruzando $y = 1/2$ uma vez por peça.
+
+  - type: worked_example
+    id: cap08-we-composicao-g3
+    title: 'Exemplo 8.1: Rastreando $g^{(3)}(x)$ pelas camadas'
+    setup: >-
+      No MLP de $k = 3$ camadas e largura $2$ da Proposição 8.1, propagamos $x = 3/16 = 0{,}1875$ e,
+      no passo final, você rastreia $x = 5/8 = 0{,}625$.
+    steps:
+      - label: "Passo 1 — Camadas 1 e 2 em x = 3/16"
+        text: 'Como $3/16 < 1/2$ e $3/8 < 1/2$, apenas o primeiro neurônio ativa nas duas primeiras camadas:'
+        formula: |
+          \mathbf{h}^{(1)} = \begin{bmatrix} 3/16 \\ 0 \end{bmatrix} \implies g^{(1)} = \frac{3}{8}, \qquad
+          \mathbf{h}^{(2)} = \begin{bmatrix} 3/8 \\ 0 \end{bmatrix} \implies g^{(2)} = \frac{3}{4}
+      - label: "Passo 2 — Camada 3 e saída em x = 3/16"
+        text: 'Como $3/4 > 1/2$, ambos os neurônios ativam e aplicam a dobra descendente:'
+        formula: |
+          \mathbf{h}^{(3)} = \begin{bmatrix} 3/4 \\ 1/4 \end{bmatrix} \implies
+          g^{(3)}\!\left(\frac{3}{16}\right) = 2\cdot\frac{3}{4} - 4\cdot\frac{1}{4} = \frac{1}{2}
+      - label: "Passo 3 — Sua vez: rastreie x = 5/8 e conte o custo"
+        faded: true
+        prompt: >-
+          Calcule $\mathbf{h}^{(1)}, \mathbf{h}^{(2)}, \mathbf{h}^{(3)}$ e $g^{(3)}(5/8)$, indique
+          as derivadas laterais em $x = 5/8$ e conte neurônios e parâmetros para $k = 3$.
+        text: >-
+          Temos $\mathbf{h}^{(1)} = [5/8,\, 1/8]^\top \Rightarrow g^{(1)} = 3/4$;
+          $\mathbf{h}^{(2)} = [3/4,\, 1/4]^\top \Rightarrow g^{(2)} = 1/2$; e
+          $\mathbf{h}^{(3)} = [1/2,\, 0]^\top \Rightarrow g^{(3)}(5/8) = 1$ (um dos $4$ picos). Em
+          $x = 5/8$, as derivadas laterais são $+8$ à esquerda e $-8$ à direita. A rede usa $6$
+          neurônios ocultos e $6(3) + 1 = 19$ parâmetros para gerar $8$ regiões lineares.
+        formula: |
+          \frac{5}{8} \xrightarrow{\;g\;} \frac{3}{4} \xrightarrow{\;g\;} \frac{1}{2} \xrightarrow{\;g\;} 1
+    takeaway: >-
+      $x = 3/16$ cai exatamente em um cruzamento de $y = 1/2$, enquanto $x = 5/8$ cai em um pico —
+      tudo com apenas $6$ neurônios ocultos.
+    verified_by: "verification/cap08_verify.py::verify_worked_example_8_1"
+
+  - type: checkpoint
+    id: cap08-chk-ativacao-linear
+    title: "Previsão: sem a segunda dobra, quantas regiões restam?"
+    prompt: >-
+      Se removêssemos $-4\operatorname{ReLU}(x - 1/2)$ e compuséssemos $\tilde{g}(x) = 2\operatorname{ReLU}(x)$
+      $k$ vezes em $[0, 1]$, quantas regiões lineares teria $\tilde{g}^{(k)}$? Que propriedade de $g$
+      é indispensável para o crescimento $2^k$?
+    answer:
+      - type: paragraph
+        text: >-
+          Apenas **$1$ região linear** ($\tilde{g}^{(k)}(x) = 2^k x$ em $[0, 1]$). *Critério de
+          autoavaliação:* sua resposta está correta se previu exatamente $1$ região e explicou que
+          a multiplicação $2^k$ exige uma **não linearidade que dobre o contradomínio sobre si mesmo**
+          (colapsando múltiplos subintervalos de volta à mesma região de quebra da camada seguinte).
+
+  - type: heading
+    id: cap08-teorema-telgarsky
+    level: 2
+    text: "Teorema de Separação Profundidade vs. Largura (Telgarsky)"
+
+  - type: paragraph
+    text: >-
+      Por que uma rede rasa fracassa ao tentar aproximar $g^{(k)}$? Se uma função aproximadora $f$
+      possui muito menos pontos de quebra do que os $2^{k-1}$ dentes triangulares de $g^{(k)}$,
+      sobram muitos triângulos nos quais $f$ é forçada a ser uma única reta afim — incapaz de
+      acompanhar o pico triangular. Para quantificar isso, limitamos primeiro o número $t$ de
+      segmentos lineares de um MLP ReLU 1D com $L'$ camadas ocultas de larguras $m_1, \dots, m_{L'}$
+      (máximo $m$): na camada $1$, $m_1$ neurônios geram no máximo $m_1 + 1$ intervalos onde
+      $\mathbf{h}^{(1)}$ é afim; na camada $\ell$, dentro de cada intervalo onde $\mathbf{h}^{(\ell-1)}$
+      é afim, cada pré-ativação $z_j^{(\ell)}(x)$ é afim em $x$ e muda de sinal no máximo $1$ vez,
+      dividindo o intervalo em no máximo $m_\ell + 1$ subintervalos. Por indução:
+
+  - type: formula
+    id: cap08-eq-cota-segmentos
+    latex: |
+      t \;\le\; \prod_{\ell=1}^{L'} (m_\ell + 1) \;\le\; (m + 1)^{L'}
+    annotations:
+      - symbol: 't'
+        meaning: 'Número máximo de segmentos lineares em $[0, 1]$ (logo no máximo $t - 1$ quebras internas em $(0, 1)$).'
+
+  - type: callout
+    variant: theorem
+    id: cap08-thm-telgarsky-1d
+    title: "Separação exponencial profundidade vs. largura em 1D (Telgarsky)"
+    blocks:
+      - type: paragraph
+        text: >-
+          Para $k \ge 2$ e **toda** função contínua linear por partes $f: [0, 1] \to \mathbb{R}$ com
+          no máximo $t$ segmentos lineares ($t - 1$ quebras internas em $(0, 1)$):
+      - type: formula
+        id: cap08-eq-telgarsky-l1
+        latex: |
+          \|g^{(k)} - f\|_{L_1([0,1])}
+          = \int_0^1 \big|g^{(k)}(x) - f(x)\big|\,dx
+          \;\ge\; \frac{1}{4}\left(1 - \frac{t - 1}{2^{k-1}}\right)
+        annotations:
+          - symbol: '\|g^{(k)} - f\|_{L_1([0,1])}'
+            meaning: 'Erro médio absoluto integrado em $[0, 1]$.'
+      - type: paragraph
+        text: >-
+          **Consequências [@telgarsky2016depth]:** (i) Em $L' = 1$ camada oculta com $m \le 2^{k-2}$
+          neurônios ($t - 1 \le m$), vale $\|g^{(k)} - f\|_{L_1} \ge 1/8$; logo, obter erro
+          $< 1/8$ exige largura **exponencial** $m > 2^{k-2} = \Omega(2^k)$. (ii) Em $L'$ camadas
+          de largura máxima $m$, erro $< 1/8$ exige $(m + 1)^{L'} - 1 > 2^{k-2}$, isto é,
+          $m = \Omega\!\left(2^{k / L'}\right)$.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            **Etapa 1 — Erro $L_1$ mínimo em um dente unitário.** Para $\ell(u) = \alpha u + \beta$
+            em $[0, 1]$, como $g(1 - u) = g(u)$, a troca $u \mapsto 1 - u$ preserva a integral;
+            tomando a média das duas formas e usando $|A| + |B| \ge |A + B|$:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \int_0^1 |g(u) - (\alpha u + \beta)|\,du
+            &= \frac{1}{2}\int_0^1 \Big(|g(u) - \alpha u - \beta| + |g(u) - \alpha(1 - u) - \beta|\Big)\,du \\
+            &\ge \int_0^1 |g(u) - c|\,du, \qquad c = \frac{\alpha}{2} + \beta
+            \end{aligned}
+        - type: paragraph
+          text: >-
+            Por simetria em $1/2$ e substituição $v = 2u$, $E(c) = \int_0^1 |v - c|\,dv$. Para
+            $c \le 0$ ou $c \ge 1$, $E(c) \ge 1/2$; para $0 \le c \le 1$:
+        - type: formula
+          latex: |
+            E(c) = \int_0^c (c - v)\,dv + \int_c^1 (v - c)\,dv
+            = \left(c - \frac{1}{2}\right)^2 + \frac{1}{4} \ge \frac{1}{4}
+        - type: paragraph
+          text: >-
+            com igualdade apenas em $c = 1/2$.
+        - type: paragraph
+          text: >-
+            **Etapa 2 — Escala nos $2^{k-1}$ triângulos.** Dividimos $[0, 1]$ nos triângulos
+            $T_j = [(j - 1)h,\, jh]$ de largura $h = 2^{-(k-1)}$. Em cada $T_j$ **intacto** (sem
+            quebra interna de $f$), $f$ é afim e $x = (j - 1)h + h u$ leva $g^{(k)}(x) = g(u)$:
+        - type: formula
+          latex: |
+            \int_{T_j} \big|g^{(k)}(x) - f(x)\big|\,dx
+            = h \int_0^1 |g(u) - \tilde{\ell}_j(u)|\,du
+            \ge \frac{h}{4} = \frac{1}{4 \cdot 2^{k-1}}
+        - type: paragraph
+          text: >-
+            **Etapa 3 — Casa dos pombos.** Com interiores disjuntos e no máximo $t - 1$ quebras
+            internas, restam ao menos $\max(0,\, 2^{k-1} - (t - 1))$ triângulos intactos. Somando
+            sobre eles:
+        - type: formula
+          latex: |
+            \int_0^1 \big|g^{(k)}(x) - f(x)\big|\,dx
+            \ge \big(2^{k-1} - (t - 1)\big)\frac{1}{4 \cdot 2^{k-1}}
+            = \frac{1}{4}\left(1 - \frac{t - 1}{2^{k-1}}\right)
+        - type: paragraph
+          text: >-
+            Substituir $t - 1 \le m$ ($L' = 1$) e $t \le (m + 1)^{L'}$ conclui (i) e (ii).
+
+  - type: paragraph
+    text: >-
+      Repare no significado dessa constante: a função constante cega $f \equiv 1/2$ já tem erro
+      $L_1 = 1/4$. Mesmo com $2^{k-2}$ neurônios e escolha *ótima global* de pesos, uma rede rasa
+      não consegue reduzir o erro nem abaixo de metade desse valor trivial ($1/8$).
+
+  - type: worked_example
+    id: cap08-we-separacao-k10
+    title: 'Exemplo 8.2: Quantificando a separação em $k = 10$'
+    setup: >-
+      Compare o MLP profundo exato para $g^{(10)}$ ($1\,024$ regiões, $512$ picos) com redes de
+      $L' = 1$ e $L' = 2$ camadas ocultas buscando erro $L_1 < 1/8 = 0{,}125$.
+    steps:
+      - label: "Passo 1 — Rede profunda (L = 10) vs. rasa (L' = 1)"
+        text: 'A rede profunda usa $2k = 20$ neurônios ocultos e $6k + 1 = 61$ parâmetros com erro zero. Pelo Teorema 8.1, $L'' = 1$ exige $m > 2^{8} = 256$, logo $m \ge 257$ neurônios e $3m + 1 \ge 772$ parâmetros ($\approx 12{,}66\times$ mais parâmetros para erro próximo de $0{,}125$):'
+        formula: |
+          P_{\text{prof}} = 61 \quad\text{vs.}\quad P_{\text{rasa}} \ge 3(257) + 1 = 772
+      - label: "Passo 2 — Sua vez: e com L' = 2 camadas ocultas?"
+        faded: true
+        prompt: >-
+          Usando $t \le (m + 1)^2$, ache o menor inteiro $m$ com $(m + 1)^2 - 1 > 256$ e calcule o
+          total de neurônios $2m$ e parâmetros ($m^2 + 4m + 1$).
+        text: >-
+          Exigimos $(m + 1)^2 \ge 258$. Como $16^2 = 256$ e $17^2 = 289$, temos $m + 1 \ge 17$, logo
+          $m \ge 16$ por camada ($2m = 32$ neurônios ocultos e $16^2 + 4(16) + 1 = 321$ parâmetros).
+          Uma segunda camada já reduz a largura de $257$ para $16$, mas $L = 10$ segue mais de
+          $5\times$ menor em parâmetros com erro nulo.
+        formula: |
+          (m + 1)^2 \ge 258 \implies m \ge 16, \qquad N_{L'=2} = 32, \qquad P_{L'=2} = 321
+    takeaway: >-
+      Em $k = 30$, a rede profunda exige apenas $60$ neurônios ($181$ parâmetros), enquanto uma rede
+      rasa precisaria de mais de $2^{28} \approx 2{,}68 \times 10^8$ neurônios para cruzar $L_1 < 1/8$.
+    verified_by: "verification/cap08_verify.py::verify_worked_example_8_2"
+
+  - type: checkpoint
+    id: cap08-chk-largura-exata-erro
+    title: 'Diagnóstico: $m = 2^{k-1}$ basta para representar $g^{(k)}$ exatamente?'
+    prompt: >-
+      Um colega afirma: “Como $g^{(k)}$ tem $2^{k-1}$ picos e $m = 2^{k-1}$ neurônios rasos geram
+      $2^{k-1} + 1$ segmentos, essa largura representa $g^{(k)}$ exatamente”. Verdadeiro ou falso?
+    answer:
+      - type: paragraph
+        text: >-
+          **Falso.** Além dos $2^{k-1}$ picos, $g^{(k)}$ muda de inclinação nos $2^{k-1} - 1$ vales
+          internos $2j / 2^k$, exigindo $2^k - 1$ quebras internas e $2^k$ segmentos. *Critério de
+          autoavaliação:* resposta correta se marcou falso, somou picos e vales internos obtendo
+          $2^k - 1$ quebras e notou que $2^{k-1} + 1 < 2^k$ para todo $k \ge 2$.
+
+  - type: codewalk
+    id: cap08-cw-sawtooth-mlp
+    title: 'MLP dente-de-serra em NumPy, cruzamentos e erro $L_1$ raso'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+
+      def relu(z):
+          return np.maximum(0.0, z)
+
+
+      def construir_mlp_dente_de_serra(k):
+          camadas = [(np.array([[1.0], [1.0]]), np.array([0.0, -0.5]))]
+          W_oculta = np.array([[2.0, -4.0], [2.0, -4.0]])
+          b_oculta = np.array([0.0, -0.5])
+          for _ in range(2, k + 1):
+              camadas.append((W_oculta.copy(), b_oculta.copy()))
+          return camadas, np.array([2.0, -4.0])
+
+
+      def avaliar_mlp(x, camadas, c_saida):
+          H = x.reshape(-1, 1)                                # (B, 1)
+          for W, b in camadas:
+              H = relu(np.einsum("bi,oi->bo", H, W) + b)      # (B, 2)
+          return np.einsum("bi,i->b", H, c_saida)             # (B,)
+
+
+      grade = np.linspace(0.0, 1.0, 20001)
+      for k in range(1, 6):
+          camadas, c_saida = construir_mlp_dente_de_serra(k)
+          y = avaliar_mlp(grade, camadas, c_saida)
+          cruzamentos = int(np.sum(np.diff((y > 0.5).astype(np.int64)) != 0))
+          assert cruzamentos == 2 ** k
+          print(f"k={k}: neuronios={2*k:2d}, cruzamentos={cruzamentos}")
+
+      k, m = 5, 6
+      camadas, c_saida = construir_mlp_dente_de_serra(k)
+      y_prof = avaliar_mlp(grade, camadas, c_saida)
+
+      nos = np.linspace(1.0 / (m + 1), m / (m + 1), m)
+      Phi = np.column_stack([np.ones_like(grade), grade] + [relu(grade - t) for t in nos])
+      pesos, _, _, _ = np.linalg.lstsq(Phi, y_prof, rcond=None)
+      y_raso = np.einsum("bi,i->b", Phi, pesos)
+
+      erro_l1 = float(np.trapezoid(np.abs(y_prof - y_raso), grade))
+      cota = 0.25 * (1.0 - m / (2 ** (k - 1)))
+      assert erro_l1 >= cota - 1e-4
+      print(f"k={k}, m={m}: erro L1 raso={erro_l1:.5f} >= cota={cota:.5f}")
+    annotations:
+      - lines: "8-14"
+        note: 'Constrói as matrizes $\mathbf{W}^{(\ell)}$, vieses $\mathbf{b}^{(\ell)}$ e saída $\mathbf{c}^\top$.'
+        shape: "(2, 1), (2, 2), (2,)"
+        eq_ref: "#cap08-eq-mlp-recorrente"
+      - lines: "17-21"
+        note: 'Propaga o lote `(B, m_l)` calculando $\mathbf{H}^{(\ell-1)}(\mathbf{W}^{(\ell)})^\top$ via `einsum`.'
+        shape: "(B, 1) -> (B, 2) -> (B,)"
+      - lines: "24-29"
+        note: 'Confirma exatamente $2^k$ cruzamentos em $y = 1/2$ para $k = 1, \dots, 5$.'
+      - lines: "35-43"
+        note: 'Ajusta um aproximador raso ($m = 6$ em $k = 5$) e confirma erro $L_1 \approx 0{,}250 \ge 0{,}15625$.'
+        shape: "Phi: (20001, m + 2)"
+        eq_ref: "#cap08-eq-telgarsky-l1"
+
+  - type: heading
+    id: cap08-regioes-composicionalidade
+    level: 2
+    text: "Multiplicação de regiões em alta dimensão e composicionalidade"
+
+  - type: paragraph
+    text: >-
+      Aplicando dobraduras coordenadas em paralelo ao longo dos $d$ eixos de $\mathbb{R}^d$,
+      Montúfar et al. [@montufar2014regions] generalizaram o mecanismo 1D para MLPs ReLU de $L$
+      camadas ocultas e largura uniforme $m \ge d$, obtendo um limitante inferior de regiões
+      lineares $R(L, m, d)$ exponencial na profundidade ([Capítulo 06](cap06)):
+
+  - type: formula
+    id: cap08-eq-montufar
+    latex: |
+      R(L, m, d) \;\ge\;
+      \left\lfloor \frac{m}{d} \right\rfloor^{(L - 1)d}
+      \sum_{j=0}^{d} \binom{m}{j}
+    annotations:
+      - symbol: '\sum_{j=0}^{d} \binom{m}{j}'
+        meaning: 'Máximo de regiões de $1$ camada oculta em $\mathbb{R}^d$, apenas polinomial $O(m^d)$.'
+      - symbol: '\lfloor m/d \rfloor^{(L-1)d}'
+        meaning: 'Fator multiplicativo exponencial na profundidade $L$ gerado pelas $L - 1$ camadas de dobramento.'
+
+  - type: paragraph
+    text: >-
+      Funções reais raramente lembram uma serra periódica, mas compartilham sua essência estrutural:
+      **composicionalidade hierárquica** [@goodfellow2016dl; @prince2023udl]. Em visão, fala e
+      linguagem, padrões complexos compõem-se de partes reutilizáveis (bordas $\to$ texturas $\to$
+      objetos). Enquanto uma rede rasa tende a memorizar cada região com neurônios dedicados, uma
+      rede profunda dobra variações equivalentes nas camadas iniciais para reutilizar subfunções
+      inteiras nas camadas superiores.
+
+  - type: table
+    id: cap08-tab-raso-vs-profundo
+    caption: 'Comparação estrutural entre MLPs rasos ($L = 1$) e profundos ($L \gg 1$)'
+    columns:
+      - "Aspecto"
+      - 'MLP raso ($L = 1$, largura $m$)'
+      - 'MLP profundo ($L$ camadas, largura $m_\ell$)'
+    align:
+      - left
+      - left
+      - left
+    rows:
+      - - "Regiões em 1D"
+        - 'No máximo $m + 1$'
+        - 'Até $\prod_{\ell=1}^L (m_\ell + 1)$ ($2^L$ com $m_\ell = 2$)'
+      - - 'Regiões em $\mathbb{R}^d$ [@montufar2014regions]'
+        - '$O(m^d)$ (polinomial em $m$)'
+        - '$\Omega\!\big(\lfloor m_\ell/d \rfloor^{(L-1)d} m_\ell^d\big)$ (exponencial em $L$)'
+      - - 'Custo para $g^{(k)}$ ($L_1 < 1/8$)'
+        - '$m > 2^{k-2}$ ($\Omega(2^k)$ neurônios)'
+        - '$2k$ neurônios ($6k + 1$ parâmetros), erro $0$'
+      - - "Reutilização de padrões"
+        - "Baixa: cortes independentes na entrada"
+        - "Alta: composição hierárquica de dobras"
+      - - "Dinâmica de gradientes"
+        - "Curta e estável"
+        - 'Produto de $L$ Jacobianos (risco de explosão/desvanecimento)'
+
+  - type: heading
+    id: cap08-expressividade-vs-aprendibilidade
+    level: 2
+    text: "A fronteira entre expressividade e aprendibilidade"
+
+  - type: callout
+    variant: pitfall
+    id: cap08-pitfall-expressividade-otimizacao
+    title: "Expressividade exponencial não garante otimização fácil"
+    blocks:
+      - type: paragraph
+        text: >-
+          A existência de pesos ótimos (aproximação) não garante que o SGD os encontre (otimização)
+          nem que o modelo generalize fora da amostra. Na própria rede $g^{(20)}$ ($40$ neurônios),
+          a derivada local é $\pm 2^{20} = \pm 1\,048\,576$: perturbações minúsculas nos pesos
+          iniciais amplificam-se exponencialmente (**explosão de gradientes**). Se reescalássemos
+          cada camada por $1/2$, sinais e gradientes encolheriam como $2^{-20} \approx 9{,}54 \times
+          10^{-7}$ (**desvanecimento de gradientes**).
+
+  - type: heading
+    id: cap08-exercicios
+    level: 2
+    text: "Exercícios"
+
+  - type: exercise
+    id: cap08-ex-01
+    number: 1
+    level: warmup
+    title: 'Anatomia de $g^{(4)}$ e contagem de parâmetros'
+    prompt:
+      - type: paragraph
+        text: >-
+          Para $g^{(4)}$ em $[0, 1]$ no MLP de largura $2$ (com viés na saída), determine: (1)
+          número de picos, regiões lineares e módulo da inclinação; (2) coordenadas $x$ dos picos;
+          (3) total de neurônios ocultos e parâmetros.
+    hint:
+      - type: paragraph
+        text: 'Aplique a Proposição 8.1 com $k = 4$: $2^{k-1}$ picos, $2^k$ regiões, $2k$ neurônios e $6k + 1$ parâmetros.'
+    solution:
+      strategy: "Aplicar diretamente a Proposição 8.1 para $k = 4$."
+      steps:
+        - type: paragraph
+          text: >-
+            **(1)** $8$ picos, $16$ regiões e inclinação $\pm 16$. **(2)**
+            $x \in \{1/16,\, 3/16,\, 5/16,\, 7/16,\, 9/16,\, 11/16,\, 13/16,\, 15/16\}$.
+            **(3)** $8$ neurônios ocultos e $4 + 18 + 3 = 25$ parâmetros.
+      sanity_check: 'Cada pico sustenta $2$ rampas de largura $1/16$ e altura $1$, confirmando $16$ regiões e inclinação $\pm 16$.'
+      insight: 'Com $8$ neurônios ($25$ parâmetros), a rede profunda já supera os $15$ neurônios ($46$ parâmetros) de uma rede rasa equivalente.'
+      verified_by: "verification/cap08_verify.py::verify_exercise_1"
+
+  - type: exercise
+    id: cap08-ex-02
+    number: 2
+    level: fading
+    title: 'Limitante $L_1$ para $k = 5$ e $m = 12$'
+    prompt:
+      - type: paragraph
+        text: >-
+          Para $g^{(5)}$ aproximada por $1$ camada oculta com $m = 12$ neurônios, já temos: (1)
+          $16$ triângulos de largura $h = 1/16$; (2) erro mínimo $h/4 = 1/64$ por triângulo intacto;
+          (3) no máximo $12$ quebras internas. **Complete:** (a) quantos triângulos ficam intactos?
+          (b) qual a cota inferior em $L_1$? (c) qual o menor inteiro $m$ para o qual o Teorema 8.1
+          deixa de impedir erro $L_1 < 0{,}05$?
+    hint:
+      - type: paragraph
+        text: 'Subtraia $12$ de $16$, multiplique por $1/64$ e resolva $\frac{1}{4}(1 - m/16) < 0{,}05$.'
+    solution:
+      strategy: "Aplicar casa dos pombos nos $16$ triângulos e inverter o Teorema 8.1."
+      steps:
+        - type: paragraph
+          text: >-
+            **(a)** Ao menos $16 - 12 = 4$ triângulos intactos. **(b)** $\|g^{(5)} - f\|_{L_1} \ge
+            4/64 = 1/16 = 0{,}0625$. **(c)** $\frac{1}{4}(1 - m/16) < 0{,}05 \iff m > 12{,}8$, logo
+            $m = 13$.
+      sanity_check: 'Em $m = 12$, cota $= 0{,}0625 > 0{,}05$; em $m = 13$, cota $= 3/64 = 0{,}046875 < 0{,}05$.'
+      insight: 'Mesmo com $m = 75\%$ do número de picos, a rede rasa ainda sofre um quarto do erro da constante trivial $1/2$.'
+      verified_by: "verification/cap08_verify.py::verify_exercise_2"
+
+  - type: exercise
+    id: cap08-ex-03
+    number: 3
+    level: application
+    title: "Extensão em toda a reta e eficiência da serra ternária"
+    prompt:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Verifique por casos que $g_{\mathbb{R}}(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}(x - 1/2) + 2\operatorname{ReLU}(x - 1)$ anula-se fora de $[0, 1]$, e conte os parâmetros do MLP de largura $3$ e $k$ camadas ocultas (com viés na saída).'
+          - text: 'Construa em $[0, 1]$ a “serra ternária” $h: [0, 1] \to [0, 1]$ ligando $(0, 0) \to (1/3, 1) \to (2/3, 0) \to (1, 1)$ com $3$ ReLUs. Conte as regiões de $h^{(k)}$ e compare as bases exponenciais **por neurônio** e **por parâmetro** contra $g^{(k)}$.'
+    hint:
+      - type: paragraph
+        text: 'Em $h$, a inclinação inicia em $+3$ e sofre saltos $-6$ em $1/3$ e $+6$ em $2/3$. Reescreva $2^k$ e $3^k$ em termos de $N$ e $P$.'
+    solution:
+      strategy: 'Avaliar $g_{\mathbb{R}}$ nos quatro intervalos de $\mathbb{R}$, montar $h$ pelos saltos de inclinação e comparar $2^k$ vs. $3^k$ por recurso.'
+      steps:
+        - type: paragraph
+          text: >-
+            **(1)** $g_{\mathbb{R}}$ vale $0$ em $x \le 0$, $2x$ em $[0, 1/2]$, $2 - 2x$ em
+            $[1/2, 1]$ e $2x - 4(x - 1/2) + 2(x - 1) = 0$ em $x \ge 1$. Em largura $3$:
+            $6 + 12(k - 1) + 4 = 12k - 2$ parâmetros.
+        - type: paragraph
+          text: >-
+            **(2)** $h(x) = 3\operatorname{ReLU}(x) - 6\operatorname{ReLU}(x - 1/3) +
+            6\operatorname{ReLU}(x - 2/3)$ gera $3^k$ regiões em $h^{(k)}$ com $N = 3k$ neurônios e
+            $P = 12k - 2$ parâmetros:
+        - type: formula
+          latex: |
+            R_{\text{bin}} = 2^{N/2} \approx 1{,}4142^N < 3^{N/3} \approx 1{,}4422^N = R_{\text{ter}}, \qquad
+            2^{P/6} \approx 1{,}1225^P > 3^{P/12} \approx 1{,}0959^P
+      sanity_check: 'Nos vértices: $h(0) = 0$, $h(1/3) = 1$, $h(2/3) = 0$ e $h(1) = 3 - 4 + 2 = 1$.'
+      insight: 'Por neurônio, largura $3$ vence porque $q^{1/q}$ tem máximo em $q = e$; por parâmetro, o custo $m^2$ das matrizes ocultas devolve a vantagem à largura $2$.'
+      verified_by: "verification/cap08_verify.py::verify_exercise_3"
+
+  - type: exercise
+    id: cap08-ex-04
+    number: 4
+    level: proof
+    title: 'Separação em norma uniforme $L_\infty$ e profundidade $L'' \le \sqrt{k}$'
+    prompt:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Prove que toda função afim $\ell(u) = \alpha u + \beta$ em $[0, 1]$ cumpre $\max_{u \in [0, 1]} |g(u) - \ell(u)| \ge 1/2$, exibindo um caso de igualdade.'
+          - text: 'Deduza que qualquer MLP ReLU 1D com $(m + 1)^{L''} - 1 < 2^{k-1}$ tem $\|g^{(k)} - f\|_{L_\infty} \ge 1/2$.'
+          - text: 'Prove que, para $L'' \le \sqrt{k}$ ($k \ge 4$), erro uniforme $< 1/2$ exige $m > \frac{1}{\sqrt{2}} 2^{\sqrt{k}} - 1 = \Omega(2^{\sqrt{k}})$.'
+    hint:
+      - type: paragraph
+        text: 'Use $\ell(1/2) = \frac{1}{2}(\ell(0) + \ell(1))$ em $\{0, 1/2, 1\}$. No item (2), basta um único triângulo intacto.'
+    solution:
+      strategy: 'Usar a afinidade de $\ell$ nos vértices de $g$, a casa dos pombos com $(m+1)^{L''}$ e isolar $m$.'
+      steps:
+        - type: paragraph
+          text: >-
+            **(1)** Sendo $\ell(1/2) = (\ell(0) + \ell(1))/2$, $g(0) = g(1) = 0$, $g(1/2) = 1$ e
+            $M = \max_{u \in [0, 1]} |g(u) - \ell(u)|$:
+        - type: formula
+          latex: |
+            1 = \Big(g\!\left(\tfrac{1}{2}\right) - \ell\!\left(\tfrac{1}{2}\right)\Big)
+            - \frac{1}{2}\big(g(0) - \ell(0)\big)
+            - \frac{1}{2}\big(g(1) - \ell(1)\big)
+            \le 2M
+        - type: paragraph
+          text: >-
+            Logo $M \ge 1/2$, com igualdade em $\ell^*(u) \equiv 1/2$. **(2)** Com no máximo
+            $(m + 1)^{L'} - 1 < 2^{k-1}$ quebras internas, ao menos um triângulo $T_j$ permanece
+            intacto, forçando $\|g^{(k)} - f\|_{L_\infty} \ge 1/2$. **(3)** Erro $< 1/2$ exige
+            $m + 1 > 2^{(k-1)/L'}$; para $L' \le \sqrt{k}$ e $k \ge 4$,
+            $(k - 1)/L' \ge \sqrt{k} - 1/2$, donde $m > \frac{1}{\sqrt{2}}\,2^{\sqrt{k}} - 1$.
+      sanity_check: 'Coerente com $\|h\|_{L_1} \le \|h\|_{L_\infty}$ ($1/4 \le 1/2$) e com $m \ge 512$ em $L'' = 1, k = 10$.'
+      insight: 'Em $L_\infty$, basta escapar um único dente triangular para o erro saltar a $1/2$, tornando a separação ainda mais rígida que em $L_1$.'
+      verified_by: "verification/cap08_verify.py::verify_exercise_4"
+
+  - type: exercise
+    id: cap08-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado: espectro de $\mathbf{W}$, ativação ReLU e sensibilidade'
+    prompt:
+      - type: paragraph
+        text: >-
+          Integrando [Capítulo 01](cap01), [Capítulo 06](cap06) e [Capítulo 07](cap07), tome
+          $\mathbf{W} = \begin{bmatrix} 2 & -4 \\ 2 & -4 \end{bmatrix}$ da Proposição 8.1:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule posto, valores singulares $\sigma_1, \sigma_2$, $\|\mathbf{W}\|_2$ e $\|\mathbf{W}\|_F$.'
+          - text: 'Com $\mathbf{W} = \mathbf{v}\mathbf{c}^\top$ ($\mathbf{v} = [1, 1]^\top$, $\mathbf{c}^\top = [2, -4]$) e máscara ReLU $\mathbf{D}^{(\ell)} \in \{\operatorname{diag}(1, 0),\, \operatorname{diag}(1, 1)\}$, mostre que o ganho local por camada é $|\mathbf{c}^\top \mathbf{D}^{(\ell)} \mathbf{v}| = 2 < \|\mathbf{W}\|_2$.'
+          - text: 'Compare a rede profunda ($m_\ell = 2$) e a rede rasa exata ($m = 2^k - 1$) para $g^{(k)}$ sob perturbação $\delta$ em $x$ vs. perturbação $\epsilon$ em um peso da camada $1$.'
+    hint:
+      - type: paragraph
+        text: 'Em posto $1$, $\sigma_1 = \|\mathbf{W}\|_2 = \|\mathbf{W}\|_F$. No item (2), reagrupe o produto de Jacobianos em fatores $\mathbf{c}^\top \mathbf{D}^{(\ell)}\mathbf{v}$.'
+    solution:
+      strategy: "Aplicar SVD em posto $1$, fatorar o produto de Jacobianos ReLU e comparar sensibilidade local vs. multiplicativa."
+      steps:
+        - type: paragraph
+          text: >-
+            **(1)** Linhas idênticas implicam $\operatorname{posto}(\mathbf{W}) = 1$, $\sigma_2 = 0$
+            e $\sigma_1 = \|\mathbf{W}\|_2 = \|\mathbf{W}\|_F = \sqrt{40} = 2\sqrt{10} \approx 6{,}3246$.
+        - type: paragraph
+          text: >-
+            **(2)** Substituindo $\mathbf{W} = \mathbf{v}\mathbf{c}^\top$ no produto de Jacobianos
+            fora dos vértices, temos $(g^{(k)})'(x) = \prod_{\ell=1}^{k}(\mathbf{c}^\top \mathbf{D}^{(\ell)}\mathbf{v})$.
+            Para $\operatorname{diag}(1, 0)$ resulta $+2$; para $\operatorname{diag}(1, 1)$ resulta
+            $2 - 4 = -2$. Logo o ganho efetivo é $\pm 2$ por camada ($\pm 2^k$ no total), abaixo de
+            $\|\mathbf{W}\|_2^k = (2\sqrt{10})^k$. **(3)** Perturbar $x$ em $\delta$ varia ambas em
+            $\pm 2^k\delta$ (mesma função); porém perturbar em $\epsilon$ um peso da camada $1$ age
+            localmente ($O(\epsilon)$) na rede rasa, mas amplifica-se por $\pm 2^{k-1}$ e desloca
+            todas as dobras na rede profunda.
+      sanity_check: 'Os autovalores de $\mathbf{W}\mathbf{W}^\top$ são $40$ e $0$ ($\sigma_1 = \sqrt{40}$); em $k = 5$, $|(g^{(5)})''| = 32$ bate com diferenças finitas.'
+      insight: 'O mesmo acoplamento multiplicativo que gera compressão exponencial na Parte III amplifica a sensibilidade dos pesos iniciais — abrindo a Parte IV.'
+      verified_by: "verification/cap08_verify.py::verify_exercise_5"
+
+  - type: divider
+    label: "Fechamento da Parte III"
+
+  - type: paragraph
+    text: >-
+      Concluímos a Parte III sabendo *o que* MLPs rasos e profundos expressam e por que a
+      profundidade oferece ganho exponencial em composições hierárquicas. Esse poder abre
+      imediatamente o problema central da Parte IV no [Capítulo 09](cap09): como diferenciar
+      composições profundas exatamente em custo comparável ao *forward* e manter sinais e gradientes
+      numericamente estáveis?
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: telgarsky2016depth
+        context: "Artigo original da separação exponencial profundidade vs. largura via função dente-de-serra."
+      - cite: montufar2014regions
+        context: 'Extensão do dobramento para $\mathbb{R}^d$, com crescimento exponencial de regiões lineares.'
+      - cite: prince2023udl
+        context: "Exposição geométrica clara de regiões lineares e eficiência representacional em MLPs ReLU."
+      - cite: goodfellow2016dl
+        context: "Discussão conceitual de representações hierárquicas e composicionalidade."

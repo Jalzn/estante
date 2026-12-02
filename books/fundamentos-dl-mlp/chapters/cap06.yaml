@@ -1,0 +1,513 @@
+id: cap06
+kind: chapter
+number: "06"
+title: 'Geometria dos MLPs ReLU: hiperplanos, dobramento e regiões lineares'
+summary: 'Como camadas ReLU particionam $\mathbb{R}^d$ em politopos convexos, dobram o espaço composicionalmente e geram um número exponencial de regiões lineares com a profundidade.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 05](cap05), formalizamos a arquitetura matricial dos MLPs e mostramos como ativações não lineares superam o XOR. Agora abrimos o interior de um MLP ReLU para visualizar exatamente que classe de funções ele constrói sobre $\mathbb{R}^d$.'
+    prerequisites:
+      - 'Normas vetoriais, produto interno e SVD ([Capítulo 01](cap01)).'
+      - 'Conjuntos convexos, funções convexas e $L$-suavidade ([Capítulo 02](cap02)).'
+      - 'Equações de propagação direta de um MLP e ativação ReLU ([Capítulo 05](cap05)).'
+    objectives:
+      - 'Interpretar cada neurônio ReLU como um hiperplano afim separando $\mathbb{R}^d$ em semiespaços ativo e inativo.'
+      - 'Definir padrão de ativação e região linear, provando o colapso afim local e a convexidade das regiões.'
+      - 'Demonstrar o Teorema de Zaslavsky por recorrência e o limitante inferior exponencial de Montúfar et al.'
+      - 'Contar empiricamente regiões lineares em 2D com NumPy e contrastar com os tetos teóricos.'
+    key_terms:
+      - term: 'Hiperplano de ativação ($H_j$)'
+        role: 'Fronteira $\{\mathbf{x} \in \mathbb{R}^d : \mathbf{w}_j^\top \mathbf{x} + b_j = 0\}$ onde o $j$-ésimo neurônio ReLU muda de estado.'
+      - term: 'Padrão de ativação ($\mathbf{a}(\mathbf{x})$)'
+        role: 'Vetor binário indicando quais neurônios ocultos estão ativos na entrada $\mathbf{x}$.'
+      - term: 'Região linear ($\mathcal{R}_{\mathbf{a}}$)'
+        role: 'Subconjunto do domínio com padrão fixo $\mathbf{a}$ onde o MLP colapsa em uma única função afim.'
+      - term: 'Dobramento composicional (*folding*)'
+        role: 'Sobreposição do domínio por camadas sucessivas, replicando cortes de camadas posteriores.'
+
+  - type: paragraph
+    lead: true
+    text: 'Um MLP com milhares de parâmetros parece uma caixa-preta analiticamente opaca. Contudo, como $\operatorname{ReLU}(z) = \max(0, z)$ [@nair2010relu] cola apenas dois segmentos lineares na origem, toda rede feita de camadas afins e ReLUs gera uma função **contínua e afim por partes** (*continuous piecewise affine*) [@prince2023udl, cap. 3]. Enxergar essa partição revela por que empilhar camadas multiplica radicalmente a expressividade.'
+
+  - type: heading
+    id: cap06-hiperplanos-e-regioes
+    level: 2
+    text: 'Hiperplanos ReLU, padrões de ativação e regiões lineares'
+
+  - type: paragraph
+    text: 'Um único neurônio ReLU $h_j(\mathbf{x}) = \max(0, \mathbf{w}_j^\top \mathbf{x} + b_j)$ ($\mathbf{w}_j \neq \mathbf{0}$) define o **hiperplano afim** $H_j = \{\mathbf{x} \in \mathbb{R}^d : \mathbf{w}_j^\top \mathbf{x} + b_j = 0\}$, ortogonal a $\mathbf{w}_j$ e à distância $|b_j| / \|\mathbf{w}_j\|_2$ da origem ([Capítulo 01](cap01#cap01-def-normas-vetoriais)). No semiespaço aberto $H_j^+ = \{\mathbf{x} : \mathbf{w}_j^\top \mathbf{x} + b_j > 0\}$ o neurônio está ativo; no complementar $H_j^-$, sua saída zera.'
+
+  - type: paragraph
+    text: 'Em um MLP ReLU de $L$ camadas ocultas com larguras $m_1, \dots, m_L$ ($N = \sum_{\ell=1}^{L} m_\ell$ neurônios ocultos) e saída linear $\hat{f}(\mathbf{x}) = \mathbf{W}^{(L+1)}\mathbf{h}^{(L)} + \mathbf{b}^{(L+1)}$, cada entrada $\mathbf{x}$ liga ou desliga cada neurônio, fixando um código binário completo.'
+
+  - type: callout
+    variant: note
+    id: cap06-nota-convencao-profundidade
+    title: 'Convenção local de profundidade ($L$)'
+    blocks:
+      - type: paragraph
+        text: 'Neste capítulo (e no [Capítulo 08](cap08)), seguindo Montúfar et al. [@montufar2014regions], $L$ conta exclusivamente as **camadas ocultas** ReLU — ficando a camada de saída linear indexada por $\mathbf{W}^{(L+1)}, \mathbf{b}^{(L+1)}$. Essa convenção local contrasta com a contagem geral de $L$ camadas parametrizadas totais adotada no [Capítulo 05](cap05#cap05-def-mlp).'
+
+  - type: callout
+    variant: definition
+    id: cap06-def-padrao-regiao-linear
+    title: 'Padrão de ativação e região linear'
+    blocks:
+      - type: paragraph
+        text: 'Dadas as pré-ativações $\mathbf{z}^{(\ell)}(\mathbf{x}) = \mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)}(\mathbf{x}) + \mathbf{b}^{(\ell)}$ ($\mathbf{h}^{(0)} = \mathbf{x}$), o **padrão de ativação** em $\mathbf{x}$ é o vetor binário:'
+      - type: formula
+        latex: |
+          \mathbf{a}(\mathbf{x}) = \bigl(\mathbf{a}^{(1)}(\mathbf{x}), \dots, \mathbf{a}^{(L)}(\mathbf{x})\bigr) \in \{0, 1\}^{N},
+          \qquad
+          a_j^{(\ell)}(\mathbf{x}) = \mathbb{I}\!\left(z_j^{(\ell)}(\mathbf{x}) > 0\right).
+      - type: paragraph
+        text: 'Para um padrão fixo $\mathbf{a} \in \{0, 1\}^N$, a **região de ativação** (ou **região linear**) é $\mathcal{R}_{\mathbf{a}} = \{\mathbf{x} \in \mathbb{R}^d : \mathbf{a}(\mathbf{x}) = \mathbf{a}\}$.'
+
+  - type: paragraph
+    text: 'Definindo as máscaras diagonais $\mathbf{D}_{\mathbf{a}}^{(\ell)} = \operatorname{diag}(\mathbf{a}^{(\ell)}) \in \{0, 1\}^{m_\ell \times m_\ell}$, vale $\mathbf{h}^{(\ell)} = \mathbf{D}_{\mathbf{a}}^{(\ell)}\mathbf{z}^{(\ell)}$ em todo $\mathcal{R}_{\mathbf{a}}$. Desdobrando a composição, o MLP inteiro colapsa em uma única aplicação afim local:'
+
+  - type: formula
+    id: cap06-eq-colapso-afim
+    label: "(6.1)"
+    latex: |
+      \hat{f}(\mathbf{x}) = \mathbf{A}_{\mathbf{a}} \mathbf{x} + \mathbf{c}_{\mathbf{a}},
+      \qquad
+      \mathbf{A}_{\mathbf{a}} = \mathbf{W}^{(L+1)} \prod_{\ell=L}^{1} \mathbf{D}_{\mathbf{a}}^{(\ell)} \mathbf{W}^{(\ell)}
+    annotations:
+      - symbol: '\mathbf{D}_{\mathbf{a}}^{(\ell)}'
+        meaning: 'Máscara diagonal binária preservando neurônios ativos e zerando inativos na camada $\ell$.'
+      - symbol: '\mathbf{A}_{\mathbf{a}}'
+        meaning: 'Jacobiana constante da rede no interior de $\mathcal{R}_{\mathbf{a}}$.'
+      - symbol: '\mathbf{c}_{\mathbf{a}}'
+        meaning: 'Deslocamento afim efetivo obtido propagando $\mathbf{b}^{(1)}, \dots, \mathbf{b}^{(L+1)}$ pelas máscaras.'
+
+  - type: paragraph
+    text: 'Para $L = 1$, temos $\mathbf{A}_{\mathbf{a}} = \mathbf{W}^{(2)}\mathbf{D}_{\mathbf{a}}^{(1)}\mathbf{W}^{(1)}$ e $\mathbf{c}_{\mathbf{a}} = \mathbf{W}^{(2)}\mathbf{D}_{\mathbf{a}}^{(1)}\mathbf{b}^{(1)} + \mathbf{b}^{(2)}$. A geometria de cada célula segue diretamente da definição.'
+
+  - type: callout
+    variant: proposition
+    id: cap06-prop-politopo-convexo
+    title: 'Convexidade das regiões de ativação'
+    blocks:
+      - type: paragraph
+        text: 'Em um MLP ReLU de $1$ camada oculta (largura $m$), toda região de ativação não vazia $\mathcal{R}_{\mathbf{a}}$ é um **politopo convexo** (interseção de $m$ semiespaços afins). Em profundidade geral $L \ge 1$, cada célula $\mathcal{R}_{\mathbf{a}}$ definida pelo padrão completo $(\mathbf{a}^{(1)}, \dots, \mathbf{a}^{(L)})$ continua convexa.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Para $L = 1$, $\mathcal{R}_{\mathbf{a}}$ é a interseção dos semiespaços $\{\mathbf{x} : \mathbf{w}_j^\top \mathbf{x} + b_j > 0\}$ ($a_j = 1$) com $\{\mathbf{x} : \mathbf{w}_j^\top \mathbf{x} + b_j \le 0\}$ ($a_j = 0$). Cada semiespaço afim é convexo ([Capítulo 02](cap02#cap02-def-convexidade)): se $\mathbf{u}, \mathbf{v}$ satisfazem $\mathbf{w}_j^\top \mathbf{u} + b_j > 0$ e $\mathbf{w}_j^\top \mathbf{v} + b_j > 0$, então para $\lambda \in [0, 1]$, $\mathbf{w}_j^\top(\lambda\mathbf{u} + (1 - \lambda)\mathbf{v}) + b_j = \lambda(\mathbf{w}_j^\top\mathbf{u} + b_j) + (1 - \lambda)(\mathbf{w}_j^\top\mathbf{v} + b_j) > 0$ (e analogamente para $\le 0$). Como interseções de conjuntos convexos são convexas, $\mathcal{R}_{\mathbf{a}}$ é convexa.'
+        - type: paragraph
+          text: 'Para $L \ge 2$, procedemos por indução em $\ell$: fixados $(\mathbf{a}^{(1)}, \dots, \mathbf{a}^{(\ell-1)})$, $\mathbf{h}^{(\ell-1)}(\mathbf{x})$ é afim em $\mathbf{x}$, logo cada pré-ativação $z_j^{(\ell)}(\mathbf{x})$ é afim em $\mathbf{x}$. Impor $\mathbf{a}^{(\ell)}$ intersecta o politopo anterior com novos semiespaços afins, preservando a convexidade. (Apenas a união de células distintas com a mesma função afim — como regiões totalmente mortas — pode deixar de ser convexa.)'
+
+  - type: worked_example
+    id: cap06-ex-trab-colapso-2d
+    title: 'Exemplo 6.1: Partição afim local de um MLP ReLU em $\mathbb{R}^2$'
+    setup: 'Caso sintético ($d = 2$, $L = 1$, $m = 3$): $\mathbf{W}^{(1)} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 1 \end{bmatrix}$, $\mathbf{b}^{(1)} = [0,\; 0,\; -1]^\top$, $\mathbf{W}^{(2)} = [2,\; -1,\; 3]$ e $b^{(2)} = 1$. Calcule o mapa afim local em $\mathbf{x} = [0{,}4,\; 0{,}8]^\top$ e $\mathbf{x}'' = [0{,}2,\; 0{,}3]^\top$, e identifique o padrão impossível em $\{0, 1\}^3$.'
+    verified_by: 'verification/cap06_verify.py::verify_worked_example_1'
+    steps:
+      - label: 'Passo 1 — Posição geral'
+        text: 'As retas $H_1: x_1 = 0$, $H_2: x_2 = 0$ e $H_3: x_1 + x_2 = 1$ não têm pares paralelos e $H_1 \cap H_2 = (0, 0) \notin H_3$; logo estão em posição geral.'
+      - label: 'Passo 2 — Colapso afim em $\mathbf{x} = [0{,}4,\; 0{,}8]^\top$'
+        text: 'Como $\mathbf{z}^{(1)}(\mathbf{x}) = [0{,}4,\; 0{,}8,\; 0{,}2]^\top > \mathbf{0}$, temos $\mathbf{a} = (1, 1, 1)$ e $\mathbf{D}_{\mathbf{a}}^{(1)} = \mathbf{I}_3$, donde $\hat{f}(\mathbf{x}) = 5(0{,}4) + 2(0{,}8) - 2 = 1{,}6$:'
+        formula: |
+          \mathbf{A}_{(1,1,1)} = \mathbf{W}^{(2)}\mathbf{W}^{(1)} = \begin{bmatrix} 5 & 2 \end{bmatrix},
+          \qquad
+          c_{(1,1,1)} = \mathbf{W}^{(2)}\mathbf{b}^{(1)} + b^{(2)} = -2.
+      - label: 'Passo 3 — Avaliação em $\mathbf{x}'' = [0{,}2,\; 0{,}3]^\top$ e padrão vazio'
+        faded: true
+        prompt: 'Compute $\mathbf{a}(\mathbf{x}'')$, o mapa afim local $\mathbf{A}_{\mathbf{a}}\mathbf{x}'' + c_{\mathbf{a}}$ e prove que $\mathcal{R}_{(0,0,1)} = \varnothing$.'
+        text: 'Em $\mathbf{x}''$, $\mathbf{z}^{(1)} = [0{,}2,\; 0{,}3,\; -0{,}5]^\top \implies \mathbf{a} = (1, 1, 0)$, logo $\mathbf{A}_{(1,1,0)} = [2,\; -1]$, $c_{(1,1,0)} = 1$ e $\hat{f}(\mathbf{x}'') = 2(0{,}2) - 0{,}3 + 1 = 1{,}1$. Já $(0, 0, 1)$ exige $x_1 \le 0$, $x_2 \le 0$ e $x_1 + x_2 > 1$, contradição; restam $7$ regiões não vazias.'
+        formula: |
+          \hat{f}(\mathbf{x}') = 2x_1 - x_2 + 1 = 1{,}1,
+          \qquad
+          \mathcal{R}_{(0,0,1)} = \varnothing.
+    takeaway: 'Já com $m = 3$ neurônios em $\mathbb{R}^2$, um dos $8$ padrões binários é vazio — indício de que uma camada rasa cresce muito abaixo de $2^m$.'
+
+  - type: checkpoint
+    id: cap06-chk-padrao-vazio
+    title: 'Por que nem todos os $2^m$ padrões existem?'
+    prompt: 'Com $m = 10$ neurônios ReLU em $1$ camada oculta sobre $\mathbb{R}^2$, há $2^{10} = 1\,024$ códigos em $\{0, 1\}^{10}$. Todos correspondem a regiões não vazias? Preveja o máximo real e justifique.'
+    answer:
+      - type: paragraph
+        text: 'Não: o máximo real é apenas $1 + 10 + \binom{10}{2} = 56$ regiões (menos de $5{,}5\%$ de $1\,024$). No plano, a $(k+1)$-ésima reta cruza no máximo $k$ retas anteriores em $k$ pontos, criando no máximo $k + 1$ novas regiões — crescimento quadrático $O(m^2)$, não $2^m$. **Critério:** resposta satisfatória se descartou $1\,024$, estimou crescimento $O(m^2)$ ($56$) e justificou pelas interseções de retas.'
+
+  - type: heading
+    id: cap06-teorema-zaslavsky
+    level: 2
+    text: 'Contagem exata em uma camada oculta: o Teorema de Zaslavsky'
+
+  - type: paragraph
+    text: 'Dizemos que $m$ hiperplanos $H_1, \dots, H_m \subset \mathbb{R}^d$ estão em **posição geral** quando toda subcoleção de $k \le d$ hiperplanos tem interseção de dimensão $d - k$ e toda subcoleção de $k > d$ tem interseção vazia. Generalizando o corte indutivo de retas no plano para $\mathbb{R}^d$, obtemos a fórmula exata de Schläfli–Zaslavsky [@montufar2014regions].'
+
+  - type: callout
+    variant: theorem
+    id: cap06-thm-zaslavsky
+    title: 'Número máximo de regiões de um arranjo de hiperplanos (Zaslavsky)'
+    blocks:
+      - type: paragraph
+        text: 'Um arranjo de $m \ge 0$ hiperplanos em posição geral em $\mathbb{R}^d$ ($d \ge 1$) particiona $\mathbb{R}^d$ em exatamente:'
+      - type: formula
+        id: cap06-eq-zaslavsky
+        label: "(6.2)"
+        latex: |
+          R(m, d) = \sum_{j=0}^{d} \binom{m}{j}
+        annotations:
+          - symbol: 'm'
+            meaning: 'Número de hiperplanos (neurônios ReLU da camada oculta).'
+          - symbol: 'd'
+            meaning: 'Dimensão da entrada ($\binom{m}{j} = 0$ para $j > m$).'
+      - type: paragraph
+        text: 'Logo, todo MLP ReLU de $1$ camada oculta com $m$ neurônios sobre $\mathbb{R}^d$ possui no máximo $R(m, d)$ regiões lineares.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**1. Casos-base:** para $m = 0$, o espaço inteiro forma $R(0, d) = 1 = \binom{0}{0}$ região. Para $d = 1$, $m$ pontos distintos na reta geram $m + 1 = \binom{m}{0} + \binom{m}{1}$ intervalos.'
+        - type: paragraph
+          text: '**2. Recorrência:** para $m \ge 1$ e $d \ge 2$, remova $H_m$; os $m - 1$ hiperplanos restantes criam $R(m - 1, d)$ regiões. Ao reinserir $H_m \cong \mathbb{R}^{d-1}$, sua interseção com os $m - 1$ anteriores forma um arranjo em posição geral em $\mathbb{R}^{d-1}$, particionando $H_m$ em $R(m - 1, d - 1)$ células. Cada célula atravessa o interior de uma região anterior e a divide em duas:'
+        - type: formula
+          latex: |
+            R(m, d) = R(m - 1, d) + R(m - 1, d - 1).
+        - type: paragraph
+          text: '**3. Indução:** usando a hipótese indutiva e a identidade de Pascal $\binom{m-1}{j} + \binom{m-1}{j-1} = \binom{m}{j}$ ($j \ge 1$):'
+        - type: formula
+          latex: |
+            R(m, d)
+            = \sum_{j=0}^{d} \binom{m - 1}{j} + \sum_{j=0}^{d - 1} \binom{m - 1}{j}
+            = \binom{m - 1}{0} + \sum_{j=1}^{d} \left[\binom{m - 1}{j} + \binom{m - 1}{j - 1}\right]
+            = \sum_{j=0}^{d} \binom{m}{j}.
+        - type: paragraph
+          text: 'Fora de posição geral (paralelismos ou interseções degeneradas), $H_m$ cruza menos células, reduzindo a contagem; assim $R(m, d)$ é o máximo exato.'
+
+  - type: paragraph
+    text: 'Para $m \le d$, a equação [6.2](#cap06-eq-zaslavsky) resulta em $2^m$; porém, no regime $m \gg d$, domina $\binom{m}{d} \sim m^d / d!$ — crescimento **meramente polinomial** na largura $m$. Para obter multiplicação exponencial, precisamos empilhar camadas.'
+
+  - type: heading
+    id: cap06-dobramento-profundo
+    level: 2
+    text: 'Dobramento composicional: por que a profundidade multiplica regiões'
+
+  - type: paragraph
+    text: 'Quando distribuímos $N$ neurônios em $L \ge 2$ camadas, a primeira camada **dobra** o domínio ao longo de seus hiperplanos, sobrepondo diferentes regiões de $\mathbb{R}^d$ sobre o mesmo subdomínio de ativações $\mathbf{h}^{(1)}$. Um único hiperplano reto traçado pela segunda camada em $\mathbf{h}^{(1)}$ aparece **quebrado e replicado** em múltiplas regiões da entrada original [@montufar2014regions; @prince2023udl, cap. 4].'
+
+  - type: callout
+    variant: intuition
+    id: cap06-int-origami
+    title: 'A analogia do *origami* afim e seu limite'
+    blocks:
+      - type: paragraph
+        text: 'Dobre uma folha de papel $k$ vezes e faça um único corte reto: ao desdobrar, surgem até $2^k$ cortes espelhados. Em um MLP profundo, cada camada oculta dobra o espaço de entrada de modo que os hiperplanos da camada seguinte fatiem todas as dobras simultaneamente.'
+      - type: paragraph
+        text: '**Limite da analogia:** um *origami* físico é isométrico (preserva distâncias e ângulos). Já uma camada afim + ReLU estica, cisalha e **colapsa** o semiespaço negativo sobre zero, projetando volumes inteiros de forma não injetora.'
+
+  - type: interactive_lab
+    id: cap06-lab-dobramento-relu
+    title: 'Dobramento de hiperplanos ReLU em 2D'
+    widget: "relu-folding-lab"
+    props:
+      hiddenWidth: 4
+      depth: 2
+      seed: 7
+    predict_prompt: 'Com cerca de $8$ neurônios ocultos em $\mathbb{R}^2$, antes de alternar de $1$ camada (largura $8$) para $2$ camadas (largura $4$ cada), preveja se as fronteiras da 2.ª camada permanecem retas no plano de entrada ao cruzar os hiperplanos da 1.ª camada.'
+    instructions: 'Alterne entre `depth = 1` e `depth = 2`, varie a largura e troque a semente. Observe a quebra de ângulo dos cortes da 2.ª camada sobre as retas da 1.ª camada.'
+    fallback_summary: 'O laboratório plota a partição do quadrado [-2, 2]^2 em regiões lineares coloridas para redes ReLU de 1 ou 2 camadas ocultas. Em profundidade 1, todas as fronteiras são retilíneas; em profundidade 2, os hiperplanos da segunda camada dobram-se ao cruzar as fronteiras da primeira, replicando cortes no plano.'
+
+  - type: callout
+    variant: theorem
+    id: cap06-thm-montufar
+    title: 'Limitante inferior exponencial de regiões lineares (Montúfar et al.)'
+    blocks:
+      - type: paragraph
+        text: 'Em um MLP ReLU sobre $\mathbb{R}^d$ com $L$ camadas ocultas de larguras $m_1, \dots, m_L \ge d$, existe escolha de parâmetros cujo número de regiões lineares satisfaz [@montufar2014regions, Teorema 4]:'
+      - type: formula
+        id: cap06-eq-montufar
+        label: "(6.3)"
+        latex: |
+          R_{\max}(d; m_1, \dots, m_L)
+          \ge \left(\prod_{\ell=1}^{L-1} \left\lfloor \frac{m_\ell}{d} \right\rfloor^{d}\right)
+          \sum_{j=0}^{d} \binom{m_L}{j}.
+        annotations:
+          - symbol: '\lfloor m_\ell / d \rfloor^{d}'
+            meaning: 'Número de cópias dobradas sobre $[0, 1]^d$ geradas pela camada $\ell$.'
+          - symbol: '\sum_{j=0}^{d} \binom{m_L}{j}'
+            meaning: 'Regiões de Zaslavsky criadas pela última camada dentro do hipercubo sobreposto.'
+      - type: paragraph
+        text: 'Para largura uniforme $m_\ell = m \ge 2d$, temos $R_{\max} = \Omega\!\left(\lfloor m/d \rfloor^{(L-1)d} m^d\right)$ — exponencial em $L$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Em cada camada $\ell = 1, \dots, L - 1$, divida os $m_\ell$ neurônios em $d$ grupos disjuntos de $p_\ell = \lfloor m_\ell / d \rfloor \ge 1$ unidades, um por coordenada $x_i$. Para cada coordenada $u \in [0, 1]$, os $p_\ell$ neurônios computam $h_k(u) = \operatorname{ReLU}(u - (k - 1)/p_\ell)$ ($k = 1, \dots, p_\ell$), que os pesos da camada $\ell + 1$ combinam na função **dente-de-serra** $g_{p_\ell} : [0, 1] \to [0, 1]$:'
+        - type: formula
+          latex: |
+            g_{p_\ell}(u)
+            = p_\ell \operatorname{ReLU}(u)
+            + \sum_{k=2}^{p_\ell} (-1)^{k-1}\, 2p_\ell \operatorname{ReLU}\!\left(u - \frac{k - 1}{p_\ell}\right).
+        - type: paragraph
+          text: 'Nos $p_\ell$ subintervalos $\left[\frac{k-1}{p_\ell}, \frac{k}{p_\ell}\right]$, a inclinação alterna entre $+p_\ell$ e $-p_\ell$, enviando cada subintervalo bijetivamente sobre $[0, 1]$. Aplicando $g_{p_\ell}$ nas $d$ coordenadas, $[0, 1]^d$ parte-se em $p_\ell^d$ subcubos disjuntos mapeados sobre o mesmo $[0, 1]^d$. Compondo $L - 1$ camadas, formam-se $\prod_{\ell=1}^{L-1} p_\ell^d$ cópias sobrepostas em $[0, 1]^d$.'
+        - type: paragraph
+          text: 'Por fim, posicionamos os $m_L$ hiperplanos da $L$-ésima camada em posição geral com todas as interseções em $(0, 1)^d$. Pelo [Teorema 6.1](#cap06-thm-zaslavsky), surgem $\sum_{j=0}^{d}\binom{m_L}{j}$ regiões no interior do hipercubo; desdobrando as pré-imagens pelas $L - 1$ camadas anteriores, cada região replica-se $\prod_{\ell=1}^{L-1} p_\ell^d$ vezes sem sobreposição.'
+
+  - type: table
+    id: cap06-tab-rasa-vs-profunda
+    caption: 'Orçamento fixo de $N = 24$ neurônios ocultos em $\mathbb{R}^2$ ($d = 2$): teto exato de Zaslavsky ($L = 1$) vs. limitante inferior de Montúfar et al. ($L \ge 2$).'
+    columns:
+      - 'Arquitetura ($L \times m$)'
+      - 'Regiões (garantia)'
+      - 'Fator sobre $L = 1$'
+      - 'Mecanismo'
+    align:
+      - left
+      - right
+      - right
+      - left
+    rows:
+      - - '$L = 1,\; m = 24$'
+        - '$301$ (teto exato)'
+        - '$1{,}0\times$'
+        - 'Quadrático: $1 + 24 + \binom{24}{2}$.'
+      - - '$L = 2,\; m = 12$'
+        - '$\ge 2\,844$'
+        - '$9{,}4\times$'
+        - 'Dobra $6^2 = 36$ sobre $R(12, 2) = 79$.'
+      - - '$L = 3,\; m = 8$'
+        - '$\ge 9\,472$'
+        - '$31{,}5\times$'
+        - 'Dobras $4^4 = 256$ sobre $R(8, 2) = 37$.'
+      - - '$L = 4,\; m = 6$'
+        - '$\ge 16\,038$'
+        - '$53{,}3\times$'
+        - 'Pico para $N = 24$: $3^6 \cdot 22$.'
+      - - '$L = 6,\; m = 4$'
+        - '$\ge 11\,264$'
+        - '$37{,}4\times$'
+        - 'Gargalo estreito reduz $\lfloor m/d \rfloor = 2$.'
+
+  - type: heading
+    id: cap06-teoria-vs-pratica
+    level: 2
+    text: 'Teoria versus prática: contagem empírica e a armadilha do teto exponencial'
+
+  - type: callout
+    variant: pitfall
+    id: cap06-pitfall-teto-nao-atingido
+    title: 'O teto exponencial raramente se realiza sob inicialização aleatória ou SGD'
+    blocks:
+      - type: paragraph
+        text: 'A construção do [Teorema 6.2](#cap06-thm-montufar) exige pesos meticulosamente alinhados. Em redes reais inicializadas aleatoriamente ou treinadas por SGD [@goodfellow2016dl, cap. 6], a maioria dos padrões em $\{0, 1\}^N$ é vazia ou cai fora do suporte dos dados, e neurônios podem morrer (permanecer inativos). Logo, o número empírico de regiões costuma ficar muito abaixo do teto teórico — e mais regiões não implicam melhor generalização.'
+
+  - type: codewalk
+    id: cap06-code-contagem-regioes
+    title: 'Contagem empírica de regiões lineares em grade 2D (NumPy)'
+    language: python
+    executable: true
+    code: |
+      import math
+      import numpy as np
+
+      def zaslavsky(m, d):
+          return sum(math.comb(m, j) for j in range(min(m, d) + 1))
+
+      def count_regions_2d(weights, biases, n_grid=250):
+          xs = np.linspace(-2.0, 2.0, n_grid)
+          gx, gy = np.meshgrid(xs, xs)
+          H = np.stack([gx.ravel(), gy.ravel()], axis=1)  # (N_pts, 2)
+          patterns = []
+          for W, b in zip(weights, biases):
+              Z = np.einsum("ij,kj->ik", H, W) + b         # (N_pts, m_l)
+              patterns.append((Z > 0.0).astype(np.uint8))
+              H = np.maximum(0.0, Z)
+          full_pattern = np.concatenate(patterns, axis=1)  # (N_pts, N_total)
+          return int(np.unique(full_pattern, axis=0).shape[0])
+
+      rng = np.random.default_rng(7)
+      W_shallow = [rng.normal(0.0, 1.0, size=(8, 2))]
+      b_shallow = [rng.uniform(-0.8, 0.8, size=(8,))]
+      reg_shallow = count_regions_2d(W_shallow, b_shallow)
+
+      W_deep = [rng.normal(0.0, 1.0, size=(4, 2)), rng.normal(0.0, 1.0, size=(4, 4))]
+      b_deep = [rng.uniform(-0.8, 0.8, size=(4,)), rng.uniform(-0.4, 0.4, size=(4,))]
+      reg_deep = count_regions_2d(W_deep, b_deep)
+
+      print(f"Rasa (1x8): {reg_shallow} regioes (teto Zaslavsky = {zaslavsky(8, 2)})")
+      print(f"Profunda (2x4): {reg_deep} regioes (LB Montufar = {(4 // 2) ** 2 * zaslavsky(4, 2)})")
+    annotations:
+      - lines: "4-5"
+        note: 'Teto exato de Zaslavsky para uma camada oculta.'
+        eq_ref: '#cap06-eq-zaslavsky'
+      - lines: "7-17"
+        note: 'Propaga uma grade $250 \times 250$ em $[-2, 2]^2$ e conta padrões binários distintos.'
+        shape: '(62500, 2) -> (62500, 8)'
+      - lines: "19-26"
+        note: 'Sob inicialização aleatória (`seed=7`), $1 \times 8$ ativa $20$ regiões (teto $37$) e $2 \times 4$ ativa apenas $16$ (abaixo do limitante construtivo $44$), confirmando a lacuna prática.'
+
+  - type: checkpoint
+    id: cap06-chk-vieses-nulos
+    title: 'O que acontece se todos os vieses forem zero?'
+    prompt: 'Em um MLP ReLU de $1$ camada oculta com $m = 6$ neurônios em $\mathbb{R}^2$ e vieses nulos ($\mathbf{b}^{(1)} = \mathbf{0}$), qual é o número máximo de regiões lineares em comparação com $R(6, 2) = 22$?'
+    answer:
+      - type: paragraph
+        text: 'Todas as $6$ retas passam pela origem, violando a posição geral: $m$ retas distintas pela origem dividem $\mathbb{R}^2$ em exatamente $2m = 12$ cones angulares (nenhuma região limitada). **Critério:** resposta correta se identificou concorrência na origem e chegou a $2m = 12$.'
+
+  - type: heading
+    id: cap06-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap06-ex-01
+    number: 1
+    level: warmup
+    title: 'Contagem direta pelo Teorema de Zaslavsky'
+    prompt:
+      - type: paragraph
+        text: 'Calcule $R(m, d)$ para $(m, d) \in \{(5, 2),\; (5, 3),\; (3, 5)\}$ e explique geometricamente por que $R(3, 5) = 2^3$.'
+    hint:
+      - type: paragraph
+        text: 'Aplique a equação [6.2](#cap06-eq-zaslavsky) lembrando que $\binom{m}{j} = 0$ para $j > m$.'
+    solution:
+      strategy: 'Somar os binomiais até $\min(m, d)$ e usar independência linear para $m \le d$.'
+      steps:
+        - type: formula
+          latex: |
+            R(5, 2) = 1 + 5 + 10 = 16,
+            \qquad
+            R(5, 3) = 1 + 5 + 10 + 10 = 26,
+            \qquad
+            R(3, 5) = 1 + 3 + 3 + 1 = 8.
+        - type: paragraph
+          text: 'Para $m = 3 \le d = 5$, $\mathbf{W}^{(1)} \in \mathbb{R}^{3 \times 5}$ com linhas linearmente independentes é sobrejetora sobre $\mathbb{R}^3$, tornando realizáveis todos os $2^3 = 8$ padrões de sinais.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap06-ex-02
+    number: 2
+    level: fading
+    title: 'Colapso afim em duas camadas ocultas'
+    prompt:
+      - type: paragraph
+        text: 'No MLP escalar ($d = 1$, $L = 2$, $m_1 = m_2 = 2$) com $\mathbf{W}^{(1)} = [1,\; -1]^\top$, $\mathbf{b}^{(1)} = [-0{,}25,\; 0{,}75]^\top$, $\mathbf{W}^{(2)} = \begin{bmatrix} 2 & -1 \\ -1 & 2 \end{bmatrix}$, $\mathbf{b}^{(2)} = [-0{,}5,\; -0{,}2]^\top$, $\mathbf{W}^{(3)} = [1,\; -2]$ e $b^{(3)} = 0{,}5$: em $x = 0{,}2$, obtêm-se $\mathbf{a}^{(1)} = (0, 1)$, $\mathbf{a}^{(2)} = (0, 1)$ e $\hat{f}(x) = 4x - 2{,}1$ ($\hat{f}(0{,}2) = -1{,}3$).'
+      - type: paragraph
+        text: '**Complete:** (a) ache $\mathbf{a}^{(1)}$, $\mathbf{a}^{(2)}$, o mapa afim local e $\hat{f}(0{,}7)$ em $x = 0{,}7$; (b) verifique a continuidade na fronteira $x = 0{,}25$.'
+    hint:
+      - type: paragraph
+        text: 'Propague $x = 0{,}7$ pelas duas camadas para extrair $\mathbf{D}^{(1)}, \mathbf{D}^{(2)}$ e substitua na equação [6.1](#cap06-eq-colapso-afim).'
+    solution:
+      strategy: 'Extrair as máscaras ativas em $x = 0{,}7$, contrair o produto matricial e conferir os limites laterais em $x = 0{,}25$.'
+      steps:
+        - type: paragraph
+          text: '(a) Em $x = 0{,}7$, $\mathbf{z}^{(1)} = [0{,}45,\; 0{,}05]^\top \implies \mathbf{a}^{(1)} = (1, 1)$ e $\mathbf{D}^{(1)} = \mathbf{I}_2$. Na 2.ª camada, $\mathbf{z}^{(2)} = [0{,}35,\; -0{,}55]^\top \implies \mathbf{a}^{(2)} = (1, 0)$ e $\mathbf{D}^{(2)} = \operatorname{diag}(1, 0)$. Logo:'
+        - type: formula
+          latex: |
+            A_{\mathbf{a}} = \mathbf{W}^{(3)}\mathbf{D}^{(2)}\mathbf{W}^{(2)}\mathbf{W}^{(1)} = 3,
+            \qquad
+            c_{\mathbf{a}} = 1 \cdot \bigl(2(-0{,}25) - 0{,}75 - 0{,}5\bigr) + 0{,}5 = -1{,}25,
+        - type: paragraph
+          text: 'resultando em $\hat{f}(x) = 3x - 1{,}25$ e $\hat{f}(0{,}7) = 0{,}85$. (b) Em $x = 0{,}25$, $\mathbf{h}^{(1)} = [0,\; 0{,}5]^\top$, $\mathbf{h}^{(2)} = [0,\; 0{,}8]^\top$ e $\hat{f}(0{,}25) = -1{,}1$, coincidindo com o ramo esquerdo ($4(0{,}25) - 2{,}1 = -1{,}1$). Para derivar o ramo direito em $x = 0{,}25^+$, note que em $x \in (0{,}25,\; 0{,}75)$ temos $\mathbf{a}^{(1)} = (1, 1)$ e $\mathbf{h}^{(1)} = [x - 0{,}25,\; 0{,}75 - x]^\top$, donde $\mathbf{z}^{(2)} = [3x - 1{,}75,\; -3x + 1{,}55]^\top$. Como $3x - 1{,}75 < 0$ para $x < 7/12 \approx 0{,}5833$ e $-3x + 1{,}55 > 0$ para $x < 31/60 \approx 0{,}5167$, no intervalo $x \in (0{,}25,\; 31/60)$ vale $\mathbf{a}^{(2)} = (0, 1)$, resultando em $\hat{f}(x) = -2(-3x + 1{,}55) + 0{,}5 = 6x - 2{,}6$. Avaliando no limite à direita, $6(0{,}25) - 2{,}6 = -1{,}1$, confirmando a continuidade em $x = 0{,}25$.'
+      sanity_check: 'Passagem direta em $x = 0{,}7$: $\mathbf{h}^{(2)} = [0{,}35,\; 0]^\top \implies 1(0{,}35) + 0{,}5 = 0{,}85$, idêntico a $3(0{,}7) - 1{,}25$.'
+      insight: 'Cruzar uma fronteira altera a inclinação local preservando continuidade, podendo desencadear mudanças de padrão nas camadas subsequentes.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap06-ex-03
+    number: 3
+    level: application
+    title: 'Alocação de $N = 32$ neurônios ocultos em $\mathbb{R}^4$'
+    prompt:
+      - type: paragraph
+        text: 'Para $d = 4$ e orçamento fixo de $N = 32$ neurônios ocultos, compare o teto de Zaslavsky em $L = 1$ ($m = 32$) com o limitante inferior de Montúfar em $L = 2$ ($m = 16$), $L = 4$ ($m = 8$) e $L = 8$ ($m = 4$). Qual configuração vence e por que $L = 8$ colapsa?'
+    hint:
+      - type: paragraph
+        text: 'Avalie os [Teorema 6.1](#cap06-thm-zaslavsky) e [Teorema 6.2](#cap06-thm-montufar), observando $\lfloor m/d \rfloor$ quando $m = d$.'
+    solution:
+      strategy: 'Calcular exatamente cada arquitetura com $L \cdot m = 32$ e diagnosticar o gargalo $m = d$.'
+      steps:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            L = 1\;(m = 32): &\quad R(32, 4) = 1 + 32 + 496 + 4\,960 + 35\,960 = 41\,449, \\
+            L = 2\;(m = 16): &\quad 4^4 \cdot R(16, 4) = 256 \cdot 2\,517 = 644\,352, \\
+            L = 4\;(m = 8): &\quad 2^{12} \cdot R(8, 4) = 4\,096 \cdot 163 = 667\,648, \\
+            L = 8\;(m = 4): &\quad 1^{28} \cdot R(4, 4) = 16.
+            \end{aligned}
+        - type: paragraph
+          text: 'O pico ocorre em $L = 4,\; m = 8$ ($> 16\times$ o teto de $L = 1$). Em $L = 8,\; m = 4$, temos $\lfloor 4/4 \rfloor = 1$, logo nenhum grupo coordenado consegue criar dobras dente-de-serra.'
+      sanity_check: 'Para $m = 4, d = 4$, $\sum_{j=0}^4 \binom{4}{j} = 2^4 = 16$; para $m = 8$, $1+8+28+56+70 = 163$.'
+      insight: 'O ganho exponencial da profundidade requer largura mínima acima da dimensão de entrada ($m_\ell \ge 2d$); gargalos muito estreitos destroem o dobramento.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap06-ex-04
+    number: 4
+    level: proof
+    title: 'Contagem exata para hiperplanos sem viés (arranjo central)'
+    prompt:
+      - type: paragraph
+        text: 'Prove por indução que $m \ge 1$ hiperplanos pela origem ($\mathbf{b}^{(1)} = \mathbf{0}$) em posição geral central em $\mathbb{R}^d$ ($d \ge 1$) geram exatamente:'
+      - type: formula
+        latex: |
+          C(m, d) = 2 \sum_{j=0}^{d-1} \binom{m - 1}{j}.
+    hint:
+      - type: paragraph
+        text: 'Use os casos-base $C(1, d) = 2$ e $C(m, 1) = 2$, a recorrência $C(m, d) = C(m - 1, d) + C(m - 1, d - 1)$ via $H_m$ e a identidade de Pascal.'
+    solution:
+      strategy: 'Replicar a indução de Zaslavsky notando que $H_i \cap H_m$ ($i < m$) forma um arranjo central em $H_m \cong \mathbb{R}^{d-1}$.'
+      steps:
+        - type: paragraph
+          text: '**Bases:** $m = 1$ hiperplano divide $\mathbb{R}^d$ em $2 = 2\binom{0}{0}$ semiespaços; em $d = 1$, todos os hiperplanos pela origem são $\{0\}$, gerando $2 = 2\binom{m-1}{0}$ semirretas.'
+        - type: paragraph
+          text: '**Recorrência e indução:** para $m, d \ge 2$, remover $H_m$ deixa $C(m - 1, d)$ cones. A interseção dos $m - 1$ hiperplanos com $H_m \cong \mathbb{R}^{d-1}$ gera $C(m - 1, d - 1)$ cones em $H_m$, cada um dividindo um cone existente em dois: $C(m, d) = C(m - 1, d) + C(m - 1, d - 1)$. Pela hipótese indutiva e Pascal:'
+        - type: formula
+          latex: |
+            C(m, d)
+            = 2\binom{m - 2}{0} + 2\sum_{j=1}^{d-1}\left[\binom{m - 2}{j} + \binom{m - 2}{j - 1}\right]
+            = 2\sum_{j=0}^{d-1}\binom{m - 1}{j}.
+      sanity_check: 'Para $d = 2$, $C(m, 2) = 2m$ ($C(6, 2) = 12$); para $d = 3, m = 3$, $C(3, 3) = 8$ octantes; para $d = 3, m = 4$, $C(4, 3) = 14$.'
+      insight: 'Eliminar vieses reduz o grau polinomial de $\Theta(m^d)$ para $\Theta(m^{d-1})$ e impede a formação de politopos limitados.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap06-ex-05
+    number: 5
+    level: interleaved
+    title: 'Convexidade, constante de Lipschitz e ausência de $L$-suavidade'
+    prompt:
+      - type: paragraph
+        text: 'Para $\hat{f}(\mathbf{x}) = \sum_{j=1}^{m} w_j^{(2)} \operatorname{ReLU}(\mathbf{w}_j^{(1)\top}\mathbf{x} + b_j^{(1)})$, conectando aos [Capítulo 01](cap01#cap01-thm-svd) e [Capítulo 02](cap02#cap02-def-convexidade): (1) prove que $w_j^{(2)} \ge 0$ implica $\hat{f}$ convexa e dê contraexemplo com $w_j^{(2)} < 0$; (2) prove que $\hat{f}$ é Lipschitz com constante $\le \|\mathbf{w}^{(2)}\|_2 \|\mathbf{W}^{(1)}\|_2$; (3) explique por que $\hat{f}$ falha em ser $L$-suave ([Capítulo 02](cap02#cap02-def-l-suavidade)).'
+    hint:
+      - type: paragraph
+        text: 'Use que $\operatorname{ReLU}$ é convexa e $1$-Lipschitz, aplique Cauchy–Schwarz e observe a descontinuidade do gradiente nos hiperplanos ativos.'
+    solution:
+      strategy: 'Combinar convexidade e contração da ReLU com norma espectral ([Capítulo 01](cap01#cap01-thm-svd)) e regularidade do gradiente ([Capítulo 02](cap02#cap02-def-l-suavidade)).'
+      steps:
+        - type: paragraph
+          text: '(1) Cada $\max(0, \mathbf{w}_j^{(1)\top}\mathbf{x} + b_j^{(1)})$ é convexo; soma ponderada com $w_j^{(2)} \ge 0$ preserva convexidade. Contraexemplo: $\hat{f}(x) = -\operatorname{ReLU}(x)$ satisfaz $\hat{f}(0) = 0 > \frac{1}{2}(\hat{f}(-1) + \hat{f}(1)) = -0{,}5$.'
+        - type: paragraph
+          text: '(2) Como $|\operatorname{ReLU}(u) - \operatorname{ReLU}(v)| \le |u - v|$, vale $\|\operatorname{ReLU}(\mathbf{z}(\mathbf{u})) - \operatorname{ReLU}(\mathbf{z}(\mathbf{v}))\|_2 \le \|\mathbf{W}^{(1)}(\mathbf{u} - \mathbf{v})\|_2$. Por Cauchy–Schwarz e norma espectral:'
+        - type: formula
+          latex: |
+            |\hat{f}(\mathbf{u}) - \hat{f}(\mathbf{v})|
+            \le \|\mathbf{w}^{(2)}\|_2 \|\mathbf{W}^{(1)}(\mathbf{u} - \mathbf{v})\|_2
+            \le \|\mathbf{w}^{(2)}\|_2 \|\mathbf{W}^{(1)}\|_2 \|\mathbf{u} - \mathbf{v}\|_2.
+        - type: paragraph
+          text: '(3) Sempre que duas regiões adjacentes têm $\mathbf{A}_{\mathbf{a}} \neq \mathbf{A}_{\mathbf{a}''}$, $\nabla \hat{f}$ salta descontinuamente ao cruzar o hiperplano separador, violando a condição de gradiente $L$-Lipschitz da $L$-suavidade.'
+      sanity_check: 'Em $d = m = 1$ com $w_1^{(1)} = 2, w_1^{(2)} = 3$, o limitante dá $3 \cdot 2 = 6$, exatamente a inclinação máxima de $3\operatorname{ReLU}(2x + b)$.'
+      insight: 'MLPs ReLU gerais são não convexos e não $L$-suaves, mas têm variação global controlada pelo produto das normas espectrais das camadas.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a Parte II com a geometria completa das redes ReLU: hiperplanos esculpem politopos convexos e a profundidade multiplica regiões por dobramento composicional. Abrimos agora a Parte III no [Capítulo 07](cap07) com a pergunta complementar: que funções contínuas um MLP de apenas uma camada oculta consegue aproximar com precisão arbitrária — e que preço de largura essa universalidade exige?'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: montufar2014regions
+        context: 'Artigo original do limitante inferior exponencial de regiões lineares via dobramento.'
+      - cite: prince2023udl
+        context: 'Capítulos 3 e 4 trazem visualizações claras da partição afim por partes de redes ReLU.'
+      - cite: goodfellow2016dl
+        context: 'Capítulo 6 apresenta unidades retificadas e sua interpretação geométrica.'
+      - cite: nair2010relu
+        context: 'Artigo seminal que popularizou a ReLU como ativação padrão em aprendizado profundo.'

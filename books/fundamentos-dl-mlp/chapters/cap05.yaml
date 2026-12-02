@@ -1,0 +1,579 @@
+id: cap05
+kind: chapter
+number: "05"
+title: 'Limites dos modelos lineares e anatomia formal do MLP'
+summary: 'Hiperplanos afins, prova da não separabilidade linear do XOR, solução construtiva por camada oculta ReLU, formulação matricial do MLP em minilote e análise das funções de ativação.'
+status: revisado
+reading_time_min: 12
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 04](cap04) formalizamos risco estatístico, perdas via MLE/KL e decomposição viés–variância. Agora definimos a classe de hipóteses $\mathcal{F}$: provamos o limite dos modelos lineares e construímos a anatomia formal do MLP.'
+    prerequisites:
+      - 'Multiplicação matricial e posto ([Capítulo 01](cap01)).'
+      - 'Derivadas e regra da cadeia ([Capítulo 02](cap02)).'
+      - 'Entropia cruzada, sigmoide e *softmax* ([Capítulo 04](cap04)).'
+    objectives:
+      - 'Interpretar geometricamente perceptron e regressão logística como hiperplanos afins em $\mathbb{R}^d$.'
+      - 'Demonstrar por contradição a impossibilidade linear do XOR e construir solução exata com dois neurônios ReLU.'
+      - 'Formular o *forward pass* de um MLP em exemplo único e minilote, rastreando *shapes* e parâmetros.'
+      - 'Comparar sigmoide, $\tanh$, ReLU, *Gaussian Error Linear Unit* (GELU) e *Sigmoid Linear Unit* (SiLU) e iniciar o motor `micro_mlp` em NumPy.'
+    key_terms:
+      - term: 'Hiperplano afim ($\mathbf{w}^\top \mathbf{x} + b = 0$)'
+        role: 'Fronteira plana que divide $\mathbb{R}^d$ em dois semiespaços.'
+      - term: 'Pré-ativação ($\mathbf{z}^{(\ell)}$) e ativação ($\mathbf{h}^{(\ell)}$)'
+        role: 'Saída da camada $\ell$ antes e depois da não linearidade $\phi$.'
+      - term: 'Função de ativação ($\phi$)'
+        role: 'Não linearidade elemento a elemento que impede o colapso linear.'
+      - term: 'Minilote ($\mathbf{H}^{(\ell)} \in \mathbb{R}^{B \times m_\ell}$)'
+        role: 'Empilhamento de $B$ exemplos nas linhas para avaliação vetorizada.'
+
+  - type: paragraph
+    lead: true
+    text: 'Modelos lineares cortam o espaço de entrada com uma única lâmina plana. Essa geometria torna o treinamento convexo, mas fracassa até em quatro pontos: a tabela-verdade do OU exclusivo (XOR).'
+
+  - type: heading
+    id: cap05-modelos-lineares-xor
+    level: 2
+    text: 'Hiperplanos afins e a impossibilidade linear do XOR'
+
+  - type: paragraph
+    text: 'Tanto o perceptron de Rosenblatt [@rosenblatt1958perceptron] quanto a regressão logística ([Capítulo 04](cap04)) avaliam o escore afim $s(\mathbf{x}) = \mathbf{w}^\top \mathbf{x} + b$. O perceptron decide por $\mathbb{I}[s(\mathbf{x}) > 0]$; a regressão logística emite $\hat{p} = \sigma(s(\mathbf{x}))$, cuja fronteira $\hat{p} = 0{,}5$ coincide com o mesmo hiperplano $\mathcal{H} = \{\mathbf{x} \in \mathbb{R}^d : \mathbf{w}^\top \mathbf{x} + b = 0\}$.'
+
+  - type: paragraph
+    text: 'O vetor $\mathbf{w}$ é ortogonal a $\mathcal{H}$ e aponta para o semiespaço positivo, enquanto $-b/\|\mathbf{w}\|_2$ fixa a distância assinada à origem. Como provaram Minsky e Papert [@minsky1969perceptrons], nenhuma reta única separa o XOR.'
+
+  - type: callout
+    variant: theorem
+    id: cap05-thm-xor
+    title: 'Impossibilidade de separação linear do XOR'
+    blocks:
+      - type: paragraph
+        text: 'No conjunto XOR em $\mathbb{R}^2$ — classe $0$ em $\{(0, 0), (1, 1)\}$ e classe $1$ em $\{(1, 0), (0, 1)\}$ — não existem $\mathbf{w} = [w_1, w_2]^\top$ e $b \in \mathbb{R}$ tais que $s(\mathbf{x}) = w_1 x_1 + w_2 x_2 + b$ separe estritamente as classes [@minsky1969perceptrons].'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Suponha por contradição que $s(0,0) < 0$, $s(1,1) < 0$, $s(1,0) > 0$ e $s(0,1) > 0$. Avaliando $s(x_1, x_2)$ nos quatro vértices:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{(i)}\;\; & b < 0, & \qquad \text{(iii)}\;\; & w_1 + b > 0, \\
+            \text{(ii)}\;\; & w_1 + w_2 + b < 0, & \qquad \text{(iv)}\;\; & w_2 + b > 0.
+            \end{aligned}
+        - type: paragraph
+          text: 'Somando (i) e (ii) temos $w_1 + w_2 + 2b < 0$; somando (iii) e (iv) obtemos $w_1 + w_2 + 2b > 0$ — contradição. Inverter todos os sinais gera a contradição simétrica $0 > w_1 + w_2 + 2b > 0$. Logo o XOR não é linearmente separável.'
+
+  - type: paragraph
+    text: 'Se não podemos curvar o hiperplano, **transformamos o espaço de entrada** via uma camada oculta $\mathbf{h}^{(1)} = \phi(\mathbf{W}^{(1)}\mathbf{x} + \mathbf{b}^{(1)})$. Com ReLU, cada neurônio opera como uma **dobradura de papel (*origami* afim)** ao longo de $\mathbf{w}_i^\top \mathbf{x} + b_i = 0$. Limite da analogia: diferentemente de um *origami* isométrico, a camada ReLU altera distâncias e colapsa um semiespaço inteiro sobre zero.'
+
+  - type: worked_example
+    id: cap05-ex-trab-xor-relu
+    title: 'Exemplo 5.1: Resolução exata do XOR com dois neurônios ReLU'
+    setup: 'Com $\operatorname{ReLU}(z) = \max(0, z)$, defina $\mathbf{W}^{(1)} = \begin{bmatrix} 1 & 1 \\ 1 & 1 \end{bmatrix}$, $\mathbf{b}^{(1)} = \begin{bmatrix} 0 \\ -1 \end{bmatrix}$, $\mathbf{W}^{(2)} = \begin{bmatrix} 1 & -2 \end{bmatrix}$ e $b^{(2)} = 0$ [@goodfellow2016dl, § 6.1]. Verifique que $\hat{y} = \mathbf{W}^{(2)}\operatorname{ReLU}(\mathbf{W}^{(1)}\mathbf{x} + \mathbf{b}^{(1)}) + b^{(2)}$ calcula o XOR exato.'
+    verified_by: 'verification/cap05_verify.py::verify_worked_example_1'
+    steps:
+      - label: 'Passo 1 — Vértices $(0,0)$, $(1,0)$ e $(0,1)$'
+        text: 'Avaliando $\mathbf{z}^{(1)} = [x_1 + x_2,\; x_1 + x_2 - 1]^\top$ e $\mathbf{h}^{(1)} = \operatorname{ReLU}(\mathbf{z}^{(1)})$:'
+        formula: |
+          \begin{aligned}
+          (0, 0) &\mapsto \mathbf{z}^{(1)} = \begin{bmatrix} 0 \\ -1 \end{bmatrix} \mapsto \mathbf{h}^{(1)} = \begin{bmatrix} 0 \\ 0 \end{bmatrix} \mapsto \hat{y} = 0, \\
+          (1, 0),\; (0, 1) &\mapsto \mathbf{z}^{(1)} = \begin{bmatrix} 1 \\ 0 \end{bmatrix} \mapsto \mathbf{h}^{(1)} = \begin{bmatrix} 1 \\ 0 \end{bmatrix} \mapsto \hat{y} = 1.
+          \end{aligned}
+      - label: 'Passo 2 — Quarto vértice $(1, 1)$'
+        faded: true
+        prompt: 'Calcule $\mathbf{z}^{(1)}$, $\mathbf{h}^{(1)}$ e $\hat{y}$ para $\mathbf{x} = (1, 1)$.'
+        text: 'Em $(1, 1)$, ambos os neurônios ativam positivamente e o peso $-2$ cancela a soma:'
+        formula: |
+          \mathbf{z}^{(1)} = \begin{bmatrix} 2 \\ 1 \end{bmatrix},
+          \qquad
+          \mathbf{h}^{(1)} = \begin{bmatrix} 2 \\ 1 \end{bmatrix},
+          \qquad
+          \hat{y} = 1\cdot 2 - 2\cdot 1 = 0.
+      - label: 'Passo 3 — Separação no espaço oculto'
+        text: 'No plano $(h_1, h_2)$, a classe $1$ colapsa em $[1, 0]^\top$, enquanto a classe $0$ cai em $[0, 0]^\top$ e $[2, 1]^\top$ (sobre $h_1 - 2h_2 = 0$), agora linearmente separável.'
+    takeaway: 'A camada oculta dobra o domínio para tornar as classes linearmente separáveis na camada final.'
+
+  - type: checkpoint
+    id: cap05-chk-xor-logistica
+    title: 'A sigmoide na saída resolve o XOR?'
+    prompt: 'A regressão logística aplica a função não linear $\sigma(z)$ na saída: $\hat{p} = \sigma(\mathbf{w}^\top \mathbf{x} + b)$. Essa não linearidade basta para separar o XOR sem camada oculta? Justifique.'
+    answer:
+      - type: paragraph
+        text: '**Não.** Como $\sigma$ é estritamente crescente, $\hat{p} > 0{,}5 \iff \mathbf{w}^\top \mathbf{x} + b > 0$: a fronteira continua um único hiperplano afim ([Teorema 5.1](#cap05-thm-xor)).'
+      - type: paragraph
+        text: '**Critério:** correta se respondeu “não”, invocou monotonicidade estrita de $\sigma$ e notou que a não linearidade precisa estar *entre* camadas afins.'
+
+  - type: heading
+    id: cap05-anatomia-formal-mlp
+    level: 2
+    text: 'Anatomia formal do MLP: recursão, minilotes e parâmetros'
+
+  - type: callout
+    variant: definition
+    id: cap05-def-mlp
+    title: 'Perceptron Multicamadas (MLP) de profundidade $L$'
+    blocks:
+      - type: paragraph
+        text: 'Para larguras $(m_0, m_1, \dots, m_L)$ com $m_0 = d$, $m_L = k$ e ativação elemento a elemento $\phi$, um MLP mapeia $\mathbf{h}^{(0)} = \mathbf{x} \in \mathbb{R}^d$ via [@goodfellow2016dl, cap. 6; @prince2023udl, cap. 4]:'
+      - type: formula
+        id: cap05-eq-mlp-unico
+        label: "(5.1)"
+        latex: |
+          \mathbf{z}^{(\ell)} = \mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)},
+          \qquad
+          \mathbf{h}^{(\ell)} = \phi\!\left(\mathbf{z}^{(\ell)}\right)
+          \quad (\ell = 1, \dots, L-1),
+          \qquad
+          \mathbf{z}^{(L)} = \mathbf{W}^{(L)}\mathbf{h}^{(L-1)} + \mathbf{b}^{(L)},
+        annotations:
+          - symbol: '\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}'
+            meaning: 'Pesos da camada $\ell$ (cada linha define um neurônio).'
+          - symbol: '\mathbf{b}^{(\ell)} \in \mathbb{R}^{m_\ell}'
+            meaning: 'Vieses da camada $\ell$.'
+          - symbol: '\mathbf{z}^{(L)} \in \mathbb{R}^k'
+            meaning: 'Saída linear (regressão) ou *logits* (classificação).'
+      - type: paragraph
+        text: 'O total de parâmetros treináveis $\boldsymbol{\theta} = \{\mathbf{W}^{(\ell)}, \mathbf{b}^{(\ell)}\}_{\ell=1}^L$ é $P = \sum_{\ell=1}^L (m_\ell m_{\ell-1} + m_\ell)$.'
+
+  - type: paragraph
+    text: 'Em código vetorizado, empilhamos $B$ exemplos nas linhas de $\mathbf{H}^{(0)} = \mathbf{X} \in \mathbb{R}^{B \times d}$. Transpondo a relação de exemplo único, obtemos o *forward pass* em minilote:'
+
+  - type: formula
+    id: cap05-eq-mlp-minilote
+    label: "(5.2)"
+    latex: |
+      \mathbf{Z}^{(\ell)} = \mathbf{H}^{(\ell-1)}(\mathbf{W}^{(\ell)})^\top + \mathbf{1}_B (\mathbf{b}^{(\ell)})^\top,
+      \qquad
+      \mathbf{H}^{(\ell)} = \phi\!\left(\mathbf{Z}^{(\ell)}\right).
+    annotations:
+      - symbol: '\mathbf{H}^{(\ell-1)} \in \mathbb{R}^{B \times m_{\ell-1}}'
+        meaning: 'Ativações do lote (*shape* `(B, m_{l-1})`).'
+      - symbol: '(\mathbf{W}^{(\ell)})^\top \in \mathbb{R}^{m_{\ell-1} \times m_\ell}'
+        meaning: 'Transposta dos pesos para produzir *shape* `(B, m_l)`.'
+      - symbol: '\mathbf{1}_B (\mathbf{b}^{(\ell)})^\top'
+        meaning: 'Replicação do viés nas $B$ linhas (*broadcasting* `+ b`).'
+
+  - type: diagram
+    id: cap05-diag-mlp-arquitetura
+    title: 'Anatomia de um MLP ($L = 3$) e fluxo de *shapes* em minilote'
+    engine: svg_asset
+    src: 'assets/diagrams/mlp-arquitetura.svg'
+    caption: 'MLP com duas camadas ocultas ($\mathbf{h}^{(1)}, \mathbf{h}^{(2)}$) e saída $\hat{\mathbf{y}} \in \mathbb{R}^k$, com operadores e *shapes* `(B, d)` até `(B, k)` integrados.'
+    alt: 'Diagrama de um MLP de três camadas parametrizadas mostrando camada de entrada x em R^d, camadas ocultas h^(1) e h^(2), saída y_hat em R^k, cartões com z^(l) = W^(l)h^(l-1) + b^(l) e h^(l) = phi(z^(l)), e faixa inferior detalhando shapes em minilote de (B, d) até (B, k).'
+
+  - type: callout
+    variant: pitfall
+    id: cap05-pitfall-colapso-linear
+    title: 'Sem não linearidade, profundidade colapsa em uma camada afim'
+    blocks:
+      - type: paragraph
+        text: 'Se $\phi(z) = z$ em todas as camadas, a associatividade matricial reduz a rede inteira a $\mathbf{z}^{(L)} = \mathbf{W}_{\mathrm{eq}}\mathbf{x} + \mathbf{b}_{\mathrm{eq}}$ com $\mathbf{W}_{\mathrm{eq}} = \mathbf{W}^{(L)}\cdots\mathbf{W}^{(1)}$. Cem camadas lineares têm a mesma classe funcional de uma única camada (ou menor, se houver gargalo de posto) e continuam incapazes de resolver o XOR.'
+
+  - type: heading
+    id: cap05-funcoes-ativacao
+    level: 2
+    text: 'Análise comparativa das funções de ativação'
+
+  - type: paragraph
+    text: 'A escolha de $\phi$ controla simultaneamente a geometria das representações e o comportamento das derivadas ao propagar gradientes:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Sigmoide $\sigma(z) = (1 + e^{-z})^{-1}$'
+        text: 'Derivada $\sigma^\prime(z) = \sigma(z)(1 - \sigma(z)) \in (0, 0{,}25]$. Satura em $\pm\infty$ e tem saída positiva (não centrada em zero).'
+      - title: 'Tangente hiperbólica $\tanh(z) = 2\sigma(2z) - 1$'
+        text: 'Ímpar, centrada em zero, imagem $(-1, 1)$ e $\tanh^\prime(z) = 1 - \tanh^2(z) \in (0, 1]$, mas ainda satura nos extremos.'
+      - title: 'ReLU $\operatorname{ReLU}(z) = \max(0, z)$ [@nair2010relu]'
+        text: 'Derivada $1$ para $z > 0$ e $0$ para $z < 0$. Não satura em $+\infty$ e gera esparsidade, mas pode sofrer com neurônios inativos (*dying ReLU*).'
+      - title: '*Gaussian Error Linear Unit* (GELU) [@hendrycks2016gelu]'
+        text: '$\operatorname{GELU}(z) = z\,\Phi(z) = \frac{z}{2}\big(1 + \operatorname{erf}(z/\sqrt{2})\big)$, suave ($C^\infty$), não saturante à direita e com mínimo em $z \approx -0{,}7518$.'
+      - title: '*Sigmoid Linear Unit* (SiLU)'
+        text: '$\operatorname{SiLU}(z) = z\,\sigma(z)$, suave ($C^\infty$), mínimo em $z \approx -1{,}2785$, barata e base de blocos SwiGLU em *Transformers* [@shazeer2020glu].'
+
+  - type: formula
+    id: cap05-eq-ativacoes-derivadas
+    label: "(5.3)"
+    latex: |
+      \begin{aligned}
+      \operatorname{GELU}(z) &= z\,\Phi(z), & \qquad \operatorname{GELU}^\prime(z) &= \Phi(z) + z\,\varphi(z), \\
+      \operatorname{SiLU}(z) &= z\,\sigma(z), & \qquad \operatorname{SiLU}^\prime(z) &= \sigma(z)\!\left(1 + z\,(1 - \sigma(z))\right).
+      \end{aligned}
+    annotations:
+      - symbol: '\Phi(z), \; \varphi(z)'
+        meaning: 'Acumulada e densidade $\varphi(z) = (2\pi)^{-1/2}e^{-z^2/2}$ da $\mathcal{N}(0, 1)$.'
+      - symbol: '\sigma(z)'
+        meaning: 'Sigmoide logística; ambas satisfazem $\phi^\prime(0) = 0{,}5$.'
+
+  - type: table
+    id: cap05-tab-ativacoes
+    caption: 'Comparação das cinco funções de ativação centrais.'
+    columns:
+      - 'Ativação'
+      - 'Imagem'
+      - 'Derivada $\phi^\prime(z)$'
+      - '$\phi^\prime(0)$'
+      - 'Propriedades'
+    align:
+      - left
+      - center
+      - left
+      - center
+      - left
+    rows:
+      - - '$\sigma(z)$'
+        - '$(0, 1)$'
+        - '$\sigma(z)(1-\sigma(z))$'
+        - '$0{,}25$'
+        - 'Satura em $\pm\infty$; média $> 0$'
+      - - '$\tanh(z)$'
+        - '$(-1, 1)$'
+        - '$1 - \tanh^2(z)$'
+        - '$1{,}00$'
+        - 'Satura em $\pm\infty$; ímpar'
+      - - '$\operatorname{ReLU}(z)$'
+        - '$[0, \infty)$'
+        - '$\mathbb{I}[z > 0]$'
+        - 'não definida'
+        - 'Não satura em $+\infty$; esparsa'
+      - - '$\operatorname{GELU}(z)$'
+        - '$[-0{,}17, \infty)$'
+        - '$\Phi(z) + z\,\varphi(z)$'
+        - '$0{,}50$'
+        - 'Suave $C^\infty$; vale em $-0{,}75$'
+      - - '$\operatorname{SiLU}(z)$'
+        - '$[-0{,}28, \infty)$'
+        - '$\sigma(z)[1 + z(1-\sigma(z))]$'
+        - '$0{,}50$'
+        - 'Suave $C^\infty$; vale em $-1{,}28$'
+
+  - type: worked_example
+    id: cap05-ex-trab-ativacoes
+    title: 'Exemplo 5.2: Valores e derivadas das ativações em $z = 0$ e $z = -1$'
+    setup: 'Compare $\phi(z)$ e $\phi^\prime(z)$ em $z = 0$ e contraste GELU com SiLU em $z = -1$.'
+    verified_by: 'verification/cap05_verify.py::verify_worked_example_2'
+    steps:
+      - label: 'Passo 1 — Avaliação em $z = 0$'
+        text: 'Como $\sigma(0) = \Phi(0) = 0{,}5$ e $\tanh(0) = 0$:'
+        formula: |
+          \sigma^\prime(0) = 0{,}25,
+          \qquad
+          \tanh^\prime(0) = 1{,}00,
+          \qquad
+          \operatorname{GELU}^\prime(0) = \operatorname{SiLU}^\prime(0) = 0{,}50.
+      - label: 'Passo 2 — Contraste de GELU e SiLU em $z = -1$'
+        faded: true
+        prompt: 'Usando $\Phi(-1) \approx 0{,}1587$, $\varphi(-1) \approx 0{,}2420$ e $\sigma(-1) \approx 0{,}2689$, calcule $\operatorname{GELU}(-1)$, $\operatorname{GELU}^\prime(-1)$, $\operatorname{SiLU}(-1)$ e $\operatorname{SiLU}^\prime(-1)$.'
+        text: 'Aplicando a [Equação (5.3)](#cap05-eq-ativacoes-derivadas):'
+        formula: |
+          \begin{aligned}
+          \operatorname{GELU}(-1) &\approx -0{,}1587, & \qquad \operatorname{GELU}^\prime(-1) &= \Phi(-1) - \varphi(-1) \approx -0{,}0833 < 0, \\
+          \operatorname{SiLU}(-1) &\approx -0{,}2689, & \qquad \operatorname{SiLU}^\prime(-1) &= \sigma(-1)^2 \approx 0{,}0723 > 0.
+          \end{aligned}
+    takeaway: 'Diferentemente da ReLU (derivada nula para $z < 0$), GELU e SiLU preservam gradientes não nulos em $z = -1$, com sinais opostos por terem mínimos em $-0{,}7518$ e $-1{,}2785$.'
+
+  - type: checkpoint
+    id: cap05-chk-ativacao-saturacao
+    title: 'Atenuação multiplicativa da sigmoide em profundidade'
+    prompt: 'Como $0 < \sigma^\prime(z) \le 0{,}25$, estime um limitante superior para $\prod_{\ell=1}^{10} \sigma^\prime(z^{(\ell)})$ em $10$ camadas sigmoides e compare com $10$ camadas ReLU ativas.'
+    answer:
+      - type: paragraph
+        text: 'Mesmo no melhor ponto ($z^{(\ell)} = 0$), $(0{,}25)^{10} = 2^{-20} \approx 9{,}54 \times 10^{-7}$ (atenuação $> 10^6\times$), contra $1^{10} = 1$ na ReLU ativa.'
+      - type: paragraph
+        text: '**Critério:** correta se obteve $\approx 9{,}54 \times 10^{-7}$, comparou com $1$ e reconheceu o risco de desvanecimento exponencial do gradiente (Capítulo 10).'
+
+  - type: heading
+    id: cap05-codigo-micro-mlp-forward
+    level: 2
+    text: 'Primeira peça do `micro_mlp`: *forward pass* em minilote'
+
+  - type: paragraph
+    text: 'Iniciamos o motor `micro_mlp` em NumPy puro (consolidado no Apêndice C) com ativações `relu`, `gelu` (exata via `math.erf`), `silu` e propagação vetorizada `(B, d) -> ... -> (B, k)`.'
+
+  - type: codewalk
+    id: cap05-cw-micro-mlp-forward
+    title: 'Módulo inicial do `micro_mlp`: camadas lineares e ativações'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Callable, List
+      import numpy as np
+
+
+      def relu(z: np.ndarray) -> np.ndarray:
+          return np.maximum(0.0, z)
+
+
+      def silu(z: np.ndarray) -> np.ndarray:
+          return z / (1.0 + np.exp(-z))
+
+
+      def gelu(z: np.ndarray) -> np.ndarray:
+          scale = 1.0 / math.sqrt(2.0)
+          erf_vals = np.array([math.erf(float(v) * scale) for v in z.ravel()], dtype=float)
+          return 0.5 * z * (1.0 + erf_vals.reshape(z.shape))
+
+
+      class LinearLayer:
+          def __init__(self, in_dim: int, out_dim: int, rng: np.random.Generator) -> None:
+              self.W = rng.normal(0.0, 1.0 / math.sqrt(in_dim), size=(out_dim, in_dim))
+              self.b = np.zeros(out_dim, dtype=float)
+
+          def forward(self, h_prev: np.ndarray) -> np.ndarray:
+              return h_prev @ self.W.T + self.b
+
+          def num_params(self) -> int:
+              return int(self.W.size + self.b.size)
+
+
+      class MLPForward:
+          def __init__(
+              self,
+              dims: List[int],
+              activation: Callable[[np.ndarray], np.ndarray],
+              seed: int = 0,
+          ) -> None:
+              rng = np.random.default_rng(seed)
+              self.layers = [
+                  LinearLayer(dims[i], dims[i + 1], rng) for i in range(len(dims) - 1)
+              ]
+              self.activation = activation
+
+          def forward(self, x: np.ndarray) -> np.ndarray:
+              h = x
+              for layer in self.layers[:-1]:
+                  h = self.activation(layer.forward(h))
+              return self.layers[-1].forward(h)
+
+          def count_parameters(self) -> int:
+              return sum(layer.num_params() for layer in self.layers)
+
+
+      # 1) Verificacao do XOR exato (Exemplo 5.1)
+      xor_net = MLPForward([2, 2, 1], activation=relu)
+      xor_net.layers[0].W = np.array([[1.0, 1.0], [1.0, 1.0]])
+      xor_net.layers[0].b = np.array([0.0, -1.0])
+      xor_net.layers[1].W = np.array([[1.0, -2.0]])
+      xor_net.layers[1].b = np.array([0.0])
+
+      x_xor = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+      y_xor = xor_net.forward(x_xor)
+      assert np.allclose(y_xor, np.array([[0.0], [1.0], [1.0], [0.0]]), atol=1e-12)
+
+      # 2) Forward em minilote (B=8, d=3) -> (8, 16) -> (8, 8) -> (8, 2)
+      x_batch = np.random.default_rng(7).normal(size=(8, 3))
+      for act in (relu, gelu, silu):
+          net = MLPForward([3, 16, 8, 2], activation=act, seed=42)
+          out = net.forward(x_batch)
+          assert out.shape == (8, 2) and np.all(np.isfinite(out))
+          assert net.count_parameters() == (16 * 3 + 16) + (8 * 16 + 8) + (2 * 8 + 2)
+    annotations:
+      - lines: '6-17'
+        note: 'Ativações `relu`, `silu` e `gelu` exata em NumPy puro.'
+        eq_ref: '#cap05-eq-ativacoes-derivadas'
+      - lines: '25-26'
+        note: 'Equação vetorizada de minilote com *broadcasting* no viés.'
+        shape: '(B, m_{l-1}) @ (m_{l-1}, m_l) + (m_l,) -> (B, m_l)'
+        eq_ref: '#cap05-eq-mlp-minilote'
+      - lines: '45-49'
+        note: 'Propagação pelas $L-1$ camadas ocultas e saída linear final.'
+        shape: '(B, d) -> ... -> (B, k)'
+        eq_ref: '#cap05-eq-mlp-unico'
+      - lines: '56-64'
+        note: 'Validação numérica exata do XOR em lote `(4, 2) -> (4, 1)`.'
+
+  - type: heading
+    id: cap05-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap05-ex-01
+    number: 1
+    level: warmup
+    title: 'Contagem de parâmetros e *shapes* em minilote'
+    prompt:
+      - type: paragraph
+        text: 'Para um MLP com larguras $(784, 256, 128, 10)$ e lote $B = 32$, liste os *shapes* de $\mathbf{W}^{(\ell)}, \mathbf{b}^{(\ell)}, \mathbf{Z}^{(\ell)}$ ($\ell = 1, 2, 3$) e calcule o total de parâmetros $P$.'
+    hint:
+      - type: paragraph
+        text: 'Use $\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}$ e some $m_\ell(m_{\ell-1} + 1)$ nas três camadas.'
+    solution:
+      strategy: 'Aplicar a Definição 5.1 camada a camada.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_01'
+      steps:
+        - type: list
+          style: bullet
+          items:
+            - text: 'Camada $1$: `(256, 784)`, `(256,)`, `(32, 256)` — $200\,960$ parâmetros.'
+            - text: 'Camada $2$: `(128, 256)`, `(128,)`, `(32, 128)` — $32\,896$ parâmetros.'
+            - text: 'Camada $3$: `(10, 128)`, `(10,)`, `(32, 10)` — $1\,290$ parâmetros.'
+        - type: paragraph
+          text: 'Total: $P = 200\,960 + 32\,896 + 1\,290 = 235\,146$.'
+      sanity_check: '$85{,}5\%$ dos parâmetros concentram-se na primeira camada devido a $d = 784$.'
+
+  - type: exercise
+    id: cap05-ex-02
+    number: 2
+    level: fading
+    title: 'Derivadas de $\tanh(z)$ e $\operatorname{SiLU}(z)$'
+    prompt:
+      - type: paragraph
+        text: 'Usando $\sigma^\prime(z) = \sigma(z)(1 - \sigma(z))$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Passo inicial dado)* Escreva $\tanh(z) = 2\sigma(2z) - 1$. Diferencie e prove $\tanh^\prime(z) = 1 - \tanh^2(z)$.'
+          - text: 'Derive $\operatorname{SiLU}^\prime(z)$ a partir de $z\,\sigma(z)$ e avalie $\tanh^\prime(1)$ e $\operatorname{SiLU}^\prime(1)$.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), substitua $\sigma(2z) = \frac{1 + \tanh(z)}{2}$ após aplicar a regra da cadeia.'
+    solution:
+      strategy: 'Reduzir $\tanh^\prime$ via substituição algébrica e aplicar a regra do produto em SiLU.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_02'
+      steps:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \tanh^\prime(z) &= 4\,\sigma(2z)(1-\sigma(2z)) = 4\left(\frac{1+\tanh z}{2}\right)\left(\frac{1-\tanh z}{2}\right) = 1 - \tanh^2(z), \\
+            \operatorname{SiLU}^\prime(z) &= \sigma(z) + z\,\sigma(z)(1-\sigma(z)) = \sigma(z)\!\left[1 + z(1-\sigma(z))\right].
+            \end{aligned}
+        - type: paragraph
+          text: 'Em $z = 1$ ($\tanh 1 \approx 0{,}7616$, $\sigma(1) \approx 0{,}7311$): $\tanh^\prime(1) \approx 0{,}4200$ e $\operatorname{SiLU}^\prime(1) \approx 0{,}9277$.'
+      sanity_check: 'Quando $z \to +\infty$, $\operatorname{SiLU}^\prime(z) \to 1$ enquanto $\tanh^\prime(z) \to 0$.'
+      insight: 'Em $z = 1$, a inclinação da SiLU já supera o dobro da $\tanh$, ilustrando a vantagem das ativações não saturantes à direita.'
+
+  - type: exercise
+    id: cap05-ex-03
+    number: 3
+    level: engineering
+    title: 'Construção da porta XNOR (*Exclusive NOR*) e de um detector do quadrado $[0, 1]^2$'
+    prompt:
+      - type: paragraph
+        text: 'Construa manualmente os pesos de dois MLPs ReLU de $1$ camada oculta em $\mathbb{R}^2$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**XNOR** (negação do XOR, *Exclusive NOR*: $1$ em $(0,0),(1,1)$; $0$ em $(1,0),(0,1)$) com $m_1 = 2$ neurônios.'
+          - text: '**Detector de $[0, 1]^2$:** com $m_1 = 4$ neurônios, obtenha $\hat{y}(\mathbf{x}) = +0{,}5$ em todo $\mathbf{x} \in [0, 1]^2$ e $\hat{y} < 0$ em $(-1, 0{,}5)$, $(0{,}5, 2)$ e $(2, 2)$.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), use $1 - \operatorname{XOR}(\mathbf{x})$. Em (2), penalize violações das quatro faces com $-x_1$, $x_1 - 1$, $-x_2$ e $x_2 - 1$.'
+    solution:
+      strategy: 'Inverter a saída do Exemplo 5.1 para XNOR e somar quatro penalizações ReLU de fronteira para o quadrado.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_03'
+      steps:
+        - type: paragraph
+          text: '(1) Mantendo $\mathbf{W}^{(1)}, \mathbf{b}^{(1)}$ do Exemplo 5.1, escolha $\mathbf{W}^{(2)} = [-1,\; 2]$ e $b^{(2)} = 1$, resultando em $\hat{y} = 1 - h_1 + 2h_2 \in \{1, 0, 0, 1\}$.'
+        - type: formula
+          latex: |
+            \mathbf{W}^{(1)} = \begin{bmatrix} -1 & 0 \\ 1 & 0 \\ 0 & -1 \\ 0 & 1 \end{bmatrix},
+            \quad
+            \mathbf{b}^{(1)} = \begin{bmatrix} 0 \\ -1 \\ 0 \\ -1 \end{bmatrix},
+            \quad
+            \mathbf{W}^{(2)} = \begin{bmatrix} -1 & -1 & -1 & -1 \end{bmatrix},
+            \quad
+            b^{(2)} = 0{,}5.
+        - type: paragraph
+          text: 'Em $[0,1]^2$, as quatro ReLUs valem $0$ e $\hat{y} = +0{,}5$. Fora: $\hat{y}(-1, 0{,}5) = -0{,}5$, $\hat{y}(0{,}5, 2) = -0{,}5$ e $\hat{y}(2, 2) = -1{,}5$.'
+      sanity_check: 'O platô máximo $+0{,}5$ coincide exatamente com $[0, 1]^2$ e cai linearmente com a distância $L_1$ fora dele.'
+      insight: 'Quatro neurônios ReLU já isolam uma região convexa fechada em $\mathbb{R}^2$, antecipando o Capítulo 06.'
+
+  - type: exercise
+    id: cap05-ex-04
+    number: 4
+    level: proof
+    title: 'Colapso afim e limitação de posto em MLPs lineares'
+    prompt:
+      - type: paragraph
+        text: 'Para um MLP de profundidade $L \ge 1$ com larguras $(m_0, \dots, m_L)$ e $\phi(z) = z$, prove por indução em $L$ que $\mathbf{z}^{(L)}(\mathbf{x}) = \mathbf{W}_{\mathrm{eq}}\mathbf{x} + \mathbf{b}_{\mathrm{eq}}$ com $\mathbf{W}_{\mathrm{eq}} = \mathbf{W}^{(L)}\cdots \mathbf{W}^{(1)}$, e mostre usando o [Capítulo 01](cap01#cap01-thm-svd) que $\operatorname{posto}(\mathbf{W}_{\mathrm{eq}}) \le \min_{0 \le \ell \le L} m_\ell$.'
+    hint:
+      - type: paragraph
+        text: 'Substitua a hipótese indutiva em $\mathbf{z}^{(L)} = \mathbf{W}^{(L)}\mathbf{z}^{(L-1)} + \mathbf{b}^{(L)}$ e use $\operatorname{posto}(\mathbf{A}\mathbf{B}) \le \min(\operatorname{posto}(\mathbf{A}), \operatorname{posto}(\mathbf{B}))$.'
+    solution:
+      strategy: 'Indução finita na profundidade seguida da desigualdade de posto de produtos matriciais.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_04'
+      steps:
+        - type: paragraph
+          text: 'Base ($L = 1$): imediata com $\mathbf{W}_{\mathrm{eq}}^{(1)} = \mathbf{W}^{(1)}$ e $\mathbf{b}_{\mathrm{eq}}^{(1)} = \mathbf{b}^{(1)}$. No passo indutivo:'
+        - type: formula
+          latex: |
+            \mathbf{z}^{(L)}(\mathbf{x})
+            = \mathbf{W}^{(L)}\!\left(\mathbf{W}_{\mathrm{eq}}^{(L-1)}\mathbf{x} + \mathbf{b}_{\mathrm{eq}}^{(L-1)}\right) + \mathbf{b}^{(L)}
+            = \left(\mathbf{W}^{(L)}\mathbf{W}_{\mathrm{eq}}^{(L-1)}\right)\mathbf{x} + \left(\mathbf{W}^{(L)}\mathbf{b}_{\mathrm{eq}}^{(L-1)} + \mathbf{b}^{(L)}\right).
+        - type: formula
+          latex: |
+            \operatorname{posto}(\mathbf{W}_{\mathrm{eq}})
+            \le \min_{1 \le \ell \le L} \operatorname{posto}(\mathbf{W}^{(\ell)})
+            \le \min_{1 \le \ell \le L} \min(m_\ell, m_{\ell-1})
+            = \min_{0 \le \ell \le L} m_\ell.
+      sanity_check: 'Em um MLP linear $(4, 2, 5)$, o gargalo $m_1 = 2$ força $\operatorname{posto}(\mathbf{W}_{\mathrm{eq}}) \le 2$, como na fatoração de posto baixo via SVD.'
+      insight: 'Profundidade sem não linearidade nunca amplia o espaço de funções — apenas reparametriza (ou limita em posto) mapas afins.'
+
+  - type: exercise
+    id: cap05-ex-05
+    number: 5
+    level: interleaved
+    title: 'Ponte com o Capítulo 04: entropia cruzada do MLP versus modelo linear no XOR'
+    prompt:
+      - type: paragraph
+        text: 'Usando $\mathbf{W}^{(1)}, \mathbf{b}^{(1)}$ do Exemplo 5.1 e entropia cruzada binária ([Capítulo 04](cap04#cap04-eq-tres-perdas)), defina o *logit* $z_\alpha(\mathbf{x}) = \alpha[2,\; -4]\mathbf{h}^{(1)} - \alpha$ ($\alpha > 0$) e $\hat{p} = \sigma(z_\alpha)$:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Mostre que o risco empírico nos $4$ vértices do XOR é $\hat{\mathcal{R}}_4(\alpha) = \ln(1 + e^{-\alpha})$, avaliando $\alpha = 1$ e $\alpha = 5$.'
+          - text: 'Analise $\hat{\mathcal{R}}_4(\alpha)$ e $\|\mathbf{W}_\alpha^{(2)}\|_2$ quando $\alpha \to +\infty$.'
+          - text: 'Prove que, para regressão logística linear no XOR, $(\mathbf{w}, b) = (\mathbf{0}, 0)$ minimiza o risco convexo com piso $\ln 2 \approx 0{,}6931\text{ nats}$.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), use $1 - \sigma(-\alpha) = \sigma(\alpha)$. Em (3), avalie $\nabla_{\mathbf{w}}\hat{\mathcal{R}}$ e $\partial\hat{\mathcal{R}}/\partial b$ em $(\mathbf{0}, 0)$.'
+    solution:
+      strategy: 'Explorar simetria dos *logits* $\pm\alpha$ na sigmoide e convexidade da regressão logística linear.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_05'
+      steps:
+        - type: paragraph
+          text: '(1) Os *logits* nos quatro vértices são $[-\alpha, +\alpha, +\alpha, -\alpha]$. Como $-\ln\sigma(\alpha) = -\ln(1-\sigma(-\alpha)) = \ln(1 + e^{-\alpha})$:'
+        - type: formula
+          latex: |
+            \hat{\mathcal{R}}_4(1) = \ln(1 + e^{-1}) \approx 0{,}3133\text{ nats},
+            \qquad
+            \hat{\mathcal{R}}_4(5) = \ln(1 + e^{-5}) \approx 0{,}0067\text{ nats}.
+        - type: paragraph
+          text: '(2) Quando $\alpha \to +\infty$, $\hat{\mathcal{R}}_4(\alpha) \to 0$, mas $\|\mathbf{W}_\alpha^{(2)}\|_2 = \alpha\sqrt{20} \to +\infty$ (sem regularização, a perda em dados separáveis empurra pesos ao infinito — Capítulo 15).'
+        - type: paragraph
+          text: '(3) Na regressão logística linear em $(\mathbf{0}, 0)$, $\hat{p}_i = 0{,}5$ para todos os pontos, logo:'
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{w}}\hat{\mathcal{R}}(\mathbf{0}, 0)
+            = \frac{1}{8}\!\left(\begin{bmatrix}0\\0\end{bmatrix} - \begin{bmatrix}1\\0\end{bmatrix} - \begin{bmatrix}0\\1\end{bmatrix} + \begin{bmatrix}1\\1\end{bmatrix}\right) = \mathbf{0},
+            \qquad
+            \frac{\partial\hat{\mathcal{R}}}{\partial b}(\mathbf{0}, 0) = 0.
+        - type: paragraph
+          text: 'Pela convexidade ([Capítulo 04](cap04#cap04-ex-04)), $(\mathbf{0}, 0)$ é mínimo global com risco $-\ln(0{,}5) = \ln 2 \approx 0{,}6931\text{ nats}$.'
+      sanity_check: 'O MLP com $\alpha = 5$ reduz o risco linear ($0{,}6931$) em mais de $100\times$ ($0{,}0067\text{ nats}$).'
+      insight: 'A mudança de representação do MLP derruba o risco estatístico, mas revela que a entropia cruzada em dados separáveis leva a normas divergentes sem regularização.'
+
+  - type: divider
+    label: 'Ponte para o Capítulo 06'
+
+  - type: paragraph
+    text: 'Provamos a barreira geométrica dos modelos lineares no XOR, definimos formalmente o MLP em minilote e analisamos as ativações centrais. No [Capítulo 06](cap06), generalizaremos o dobramento ReLU para $\mathbb{R}^d$, estudando partições por hiperplanos e os limitantes de contagem de regiões lineares.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: rosenblatt1958perceptron
+        context: 'Proposta original do perceptron linear e de sua regra de atualização.'
+      - cite: minsky1969perceptrons
+        context: 'Análise geométrica rigorosa dos limites de perceptrons de camada única e do XOR.'
+      - cite: nair2010relu
+        context: 'Popularização da ReLU como ativação não saturante em redes neurais.'
+      - cite: hendrycks2016gelu
+        context: 'Proposta formal da ativação suave GELU baseada na acumulada gaussiana.'
+      - cite: shazeer2020glu
+        context: 'Uso de SiLU e variantes com portas multiplicativas (SwiGLU) em *Transformers*.'
+      - cite: goodfellow2016dl
+        context: 'Resolução explícita do XOR com ReLU, definição de MLPs e ativações (Capítulo 6).'
+      - cite: prince2023udl
+        context: 'Anatomia geométrica e matricial de MLPs profundos (Capítulos 3 e 4).'
