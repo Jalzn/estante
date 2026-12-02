@@ -1,0 +1,663 @@
+id: cap04
+kind: chapter
+number: "04"
+title: '*Embeddings* de tokens, cabeça de *unembedding* e geometria semântica'
+summary: 'Equivalência algébrica entre projeção *one-hot* e indexação em $\mathbf{E} \in \mathbb{R}^{V \times d}$, gradientes esparsos e *weight decay*, amarração de pesos (*weight tying*) com a cabeça de *unembedding*, escala $\sqrt{d}$, anisotropia vetorial e inspeção via *logit lens*.'
+status: revisado
+reading_time_min: 12
+blocks:
+  - type: chapter_contract
+    context: 'Nos [Capítulo 02](cap02) e [Capítulo 03](cap03) convertemos texto bruto em sequências de índices discretos $(x_1, \dots, x_T) \in \{1, \dots, V\}^T$. Para fechar a Parte I e preparar o terreno para a atenção da Parte II, transformamos agora esses símbolos discretos em vetores contínuos de $\mathbb{R}^d$ e estudamos a projeção inversa que devolve *logits* sobre o vocabulário.'
+    prerequisites:
+      - 'Tokenização de subpalavras e tamanho de vocabulário $V$ ([Capítulo 02](cap02) e [Capítulo 03](cap03)).'
+      - 'Entropia cruzada, *softmax* e modelagem autorregressiva ([Capítulo 01](cap01)).'
+      - 'Álgebra matricial, produto interno, regra da cadeia e otimizador AdamW com decaimento de pesos (Volume 01).'
+    objectives:
+      - 'Provar que a multiplicação $\mathbf{E}^\top \mathbf{e}_{x_t}$ equivale à indexação de linha em custo $O(d)$, derivar o gradiente esparso em $\mathbf{E}$ e diagnosticar o efeito do *weight decay* sobre tokens raros.'
+      - 'Derivar o gradiente acoplado da amarração de pesos (*weight tying*, $\mathbf{W}_U = \mathbf{E}$) e avaliar os custos paramétricos e computacionais da cabeça de *unembedding* no perfil `modelo-7B`.'
+      - 'Analisar a escala de inicialização ($\sigma$ versus fator $\sqrt{d}$), a geometria anisotrópica dos *embeddings* treinados e o princípio do *logit lens*.'
+      - 'Validar em PyTorch e NumPy a equivalência *one-hot* versus `nn.Embedding`, a esparsidade dos gradientes e o acoplamento de *weight tying*.'
+    key_terms:
+      - term: 'Matriz de *embeddings* ($\mathbf{E} \in \mathbb{R}^{V \times d}$)'
+        role: 'Tabela diferenciável que associa cada índice discreto de token $v \in \{1, \dots, V\}$ a um vetor contínuo $\mathbf{E}_{v, :} \in \mathbb{R}^d$.'
+      - term: 'Gradiente esparso'
+        role: 'Propriedade pela qual apenas as linhas de $\mathbf{E}$ correspondentes aos tokens presentes no minilote recebem sinal de gradiente não nulo.'
+      - term: 'Cabeça de *unembedding* ($\mathbf{W}_U \in \mathbb{R}^{V \times d}$)'
+        role: 'Projeção linear final que converte o estado oculto $\mathbf{h}_t \in \mathbb{R}^d$ no vetor de *logits* $\mathbf{z}_t = \mathbf{W}_U \mathbf{h}_t \in \mathbb{R}^V$.'
+      - term: 'Amarração de pesos (*weight tying*)'
+        role: 'Compartilhamento da mesma matriz de parâmetros na entrada e na saída ($\mathbf{W}_U = \mathbf{E}$), economizando $V \cdot d$ parâmetros.'
+      - term: 'Anisotropia e *logit lens*'
+        role: 'Concentração direcional dos *embeddings* em um cone estreito de $\mathbb{R}^d$ e técnica de projetar representações intermediárias via $\mathbf{W}_U$ para inspecionar previsões camada a camada.'
+
+  - type: paragraph
+    lead: true
+    text: 'Um índice inteiro de token — como `42` para `“gato”` ou `98 312` para `“constitucional”` — é um rótulo puramente nominal: não faz sentido somar `42 + 1` nem esperar que o token `43` seja semanticamente vizinho de `42`. Seguindo a ideia seminal de Bengio et al. [@bengio2003neural], um modelo neural mapeia cada símbolo discreto para um vetor denso em $\mathbb{R}^d$, onde produtos internos e direções codificam regularidades sintáticas e estatísticas. Em Grandes Modelos de Linguagem (LLMs) modernos, essa porta de entrada — e sua matriz espelhada de saída — chega a concentrar mais de um bilhão de parâmetros e domina o orçamento de memória de ativações.'
+
+  - type: heading
+    id: cap04-onehot-e-gradiente-esparso
+    level: 2
+    text: 'De vetores *one-hot* à indexação $O(d)$ e gradientes esparsos'
+
+  - type: paragraph
+    text: 'Formalmente, podemos representar um token discreto $x_t \in \{1, \dots, V\}$ pelo vetor canônico ***one-hot*** $\mathbf{e}_{x_t} \in \{0, 1\}^V$, cuja coordenada $x_t$ vale $1$ e todas as outras $V - 1$ coordenadas valem $0$. A tabela de *embeddings* é uma matriz treinável $\mathbf{E} \in \mathbb{R}^{V \times d}$, cujas linhas $\mathbf{E}_{v, :} \in \mathbb{R}^{1 \times d}$ guardam a representação de cada token do vocabulário. Aplicar uma camada linear sem viés sobre $\mathbf{e}_{x_t}$ reduz-se exatamente à leitura da linha $x_t$ — mas com implicações computacionais e de otimização muito distintas.'
+
+  - type: callout
+    variant: proposition
+    id: cap04-prop-onehot-lookup
+    title: 'Equivalência *one-hot* $\leftrightarrow$ indexação e esparsidade do gradiente'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{E} \in \mathbb{R}^{V \times d}$ a matriz de *embeddings* e seja $(x_1, \dots, x_T) \in \{1, \dots, V\}^T$ uma sequência de tokens com matriz indicadora $\mathbf{X}_{\text{oh}} \in \{0, 1\}^{T \times V}$ (cuja linha $t$ é $\mathbf{e}_{x_t}^\top$). Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para cada posição $t$, o vetor coluna $\mathbf{x}_t^{(0)} = \mathbf{E}^\top \mathbf{e}_{x_t} \in \mathbb{R}^d$ coincide exatamente com $(\mathbf{E}_{x_t, :})^\top$, reduzindo o custo de $2Vd$ operações de ponto flutuante (*Floating-Point Operations*, FLOPs) para $O(d)$ leituras diretas em memória.'
+          - text: 'Se $\mathbf{g}_t = \nabla_{\mathbf{x}_t^{(0)}} \mathcal{L} \in \mathbb{R}^d$ denota o gradiente retropropagado para a posição $t$ (empilhado por linha em $\mathbf{G}_0 \in \mathbb{R}^{T \times d}$), o gradiente exato em relação à linha $v$ de $\mathbf{E}$ é:'
+      - type: formula
+        id: cap04-eq-grad-esparso
+        label: "(4.1)"
+        latex: |
+          \frac{\partial \mathcal{L}}{\partial \mathbf{E}_{v, :}}
+          = \sum_{t=1}^{T} \mathbb{I}[x_t = v]\,\mathbf{g}_t^\top
+          \quad \Longleftrightarrow \quad
+          \nabla_{\mathbf{E}} \mathcal{L} = \mathbf{X}_{\text{oh}}^\top \mathbf{G}_0 \in \mathbb{R}^{V \times d},
+        annotations:
+          - symbol: '\mathbb{I}[x_t = v]'
+            meaning: 'Indicadora que vale $1$ quando o token na posição $t$ é $v$, e $0$ caso contrário.'
+          - symbol: '\mathbf{g}_t \in \mathbb{R}^d'
+            meaning: 'Gradiente da perda em relação ao vetor de entrada $\mathbf{x}_t^{(0)}$.'
+      - type: paragraph
+        text: 'Em particular, para todo token $v \notin \{x_1, \dots, x_T\}$ ausente da sequência (ou do minilote), vale $\nabla_{\mathbf{E}_{v, :}} \mathcal{L} = \mathbf{0}^\top$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte (1):** avaliando a $j$-ésima coordenada ($1 \le j \le d$) do produto matriz–vetor $\mathbf{E}^\top \mathbf{e}_{x_t}$:'
+        - type: formula
+          latex: |
+            \big(\mathbf{E}^\top \mathbf{e}_{x_t}\big)_j
+            = \sum_{v=1}^{V} (\mathbf{E}^\top)_{j, v}\,(\mathbf{e}_{x_t})_v
+            = \sum_{v=1}^{V} E_{v, j}\,\mathbb{I}[v = x_t]
+            = E_{x_t, j}.
+        - type: paragraph
+          text: 'Logo $\mathbf{E}^\top \mathbf{e}_{x_t} = (\mathbf{E}_{x_t, :})^\top$ (ou, em lote empilhado por linha, $\mathbf{X}_0 = \mathbf{X}_{\text{oh}}\mathbf{E} \in \mathbb{R}^{T \times d}$). Enquanto o produto denso exige $V$ multiplicações e $V - 1$ adições por coordenada ($\approx 2Vd$ FLOPs por token), ler a linha $x_t$ exige apenas $d$ acessos contíguos em memória e zero FLOPs.'
+        - type: paragraph
+          text: '**Parte (2):** como $x_{t, j}^{(0)} = E_{x_t, j}$ depende exclusivamente da linha $x_t$ de $\mathbf{E}$, temos $\frac{\partial x_{t, k}^{(0)}}{\partial E_{v, j}} = \mathbb{I}[x_t = v]\,\delta_{k, j}$. Aplicando a regra da cadeia sobre todas as posições $t = 1, \dots, T$:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial E_{v, j}}
+            = \sum_{t=1}^{T} \sum_{k=1}^{d} \frac{\partial \mathcal{L}}{\partial x_{t, k}^{(0)}}\,\frac{\partial x_{t, k}^{(0)}}{\partial E_{v, j}}
+            = \sum_{t=1}^{T} g_{t, j}\,\mathbb{I}[x_t = v]
+            = \big(\mathbf{X}_{\text{oh}}^\top \mathbf{G}_0\big)_{v, j}.
+        - type: paragraph
+          text: 'Agrupando as coordenadas $j = 1, \dots, d$ obtemos a Equação [(4.1)](#cap04-eq-grad-esparso). Se nenhum $t$ satisfizer $x_t = v$, a soma é vazia e o gradiente da linha $v$ é identicamente nulo.'
+
+  - type: paragraph
+    text: 'Note um detalhe sutil da Equação [(4.1)](#cap04-eq-grad-esparso): quando um mesmo token $v$ ocorre múltiplas vezes na sequência (como um artigo ou preposição frequente), seus gradientes $\mathbf{g}_t$ **acumulam-se por soma** na linha $v$ (`scatter_add` em implementações de GPU). Em contrapartida, a vasta maioria das $V$ linhas — em um vocabulário de $V = 128\,256$ tokens, frequentemente mais de $95\%$ das linhas num único minilote — recebe gradiente estritamente zero.'
+
+  - type: callout
+    variant: pitfall
+    id: cap04-pitfall-weight-decay-raros
+    title: 'Armadilha do *weight decay* desacoplado (AdamW) em tokens raros'
+    blocks:
+      - type: paragraph
+        text: 'Em otimizadores com decaimento de pesos desacoplado como o AdamW, cada parâmetro $w$ sofre uma contração multiplicativa $w \leftarrow (1 - \eta \lambda) w$ em **todo passo de atualização**, independentemente de seu gradiente ser nulo ou não. Se aplicarmos *weight decay* $\lambda > 0$ à matriz $\mathbf{E}$ sem amarração de pesos, qualquer token raro (um termo técnico, um idioma minoritário ou um token especial pouco frequente) que fique ausente por $K$ passos consecutivos vê seu vetor encolher exponencialmente por $(1 - \eta \lambda)^K$ sem receber sinal corretivo de dados.'
+      - type: paragraph
+        text: 'Por esse motivo, receitas modernas de pré-treino frequentemente excluem $\mathbf{E}$ do *weight decay* (mantendo $\lambda = 0$ na tabela de *embeddings*, assim como nas escalas de normalização) ou calibram $\lambda$ de modo conservador para impedir o colapso de norma de tokens de cauda longa.'
+
+  - type: heading
+    id: cap04-unembedding-weight-tying
+    level: 2
+    text: 'Cabeça de *unembedding* e amarração de pesos (*weight tying*)'
+
+  - type: paragraph
+    text: 'Após atravessar as $L$ camadas do *Transformer*, cada posição $t$ produz uma representação contextual final $\mathbf{h}_t \in \mathbb{R}^d$. Para definir a distribuição autorregressiva sobre o próximo token $x_{t+1} \in \{1, \dots, V\}$, aplicamos a **cabeça de modelagem de linguagem** (ou camada de ***unembedding***), parametrizada por uma matriz $\mathbf{W}_U \in \mathbb{R}^{V \times d}$ (usualmente sem viés em LLMs contemporâneos):'
+
+  - type: formula
+    id: cap04-eq-unembedding
+    label: "(4.2)"
+    latex: |
+      \mathbf{z}_t = \mathbf{W}_U \mathbf{h}_t \in \mathbb{R}^V,
+      \qquad
+      \mathbf{p}_t = \operatorname{softmax}(\mathbf{z}_t),
+      \qquad
+      p_{t, v} = \frac{\exp(z_{t, v})}{\sum_{u=1}^{V} \exp(z_{t, u})}.
+    annotations:
+      - symbol: '\mathbf{W}_U \in \mathbb{R}^{V \times d}'
+        meaning: 'Matriz de *unembedding*: sua $v$-ésima linha $\mathbf{W}_{U, v, :}$ mede afinidade por produto interno com $\mathbf{h}_t$.'
+      - symbol: '\mathbf{z}_t \in \mathbb{R}^V'
+        meaning: 'Vetor de *logits* não normalizados sobre todo o vocabulário na posição $t$.'
+
+  - type: paragraph
+    text: 'Diferentemente da porta de entrada, a cabeça de *unembedding* **não** pode escapar da multiplicação densa: precisamos dos $V$ escores $z_{t, v} = \mathbf{W}_{U, v, :}\mathbf{h}_t$ para normalizar a *softmax*. Cada token exige $2Vd$ FLOPs no passo direto (*forward*) e cerca de $6Vd$ FLOPs somando passagem direta e retropropagação no treino. Além disso, materializar o tensor de *logits* de *shape* `(B, T, V)` em `FP32` consome gigabytes de memória quando $V$ é grande — exatamente o caso do nosso perfil de referência `modelo-7B` ($V = 128\,256$, $d = 4\,096$), inspirado na família LLaMA 3 [@dubey2024llama3].'
+
+  - type: callout
+    variant: intuition
+    title: 'Por que compartilhar $\mathbf{W}_U = \mathbf{E}$ faz sentido — e onde encontra limites'
+    blocks:
+      - type: paragraph
+        text: 'Tanto $\mathbf{E}$ quanto $\mathbf{W}_U$ possuem exatamente as mesmas dimensões $V \times d$ e armazenam um vetor em $\mathbb{R}^d$ para cada token $v \in \mathcal{V}$. Press e Wolf [@press2017weighttying] propuseram amarrar as duas matrizes (**amarração de pesos**, ou *weight tying*, impondo $\mathbf{W}_U = \mathbf{E}$): o mesmo vetor que injeta o token $v$ na entrada passa a detectar o token $v$ na saída, economizando imediatamente $V \cdot d$ parâmetros.'
+      - type: paragraph
+        text: 'Limite da analogia de simetria: a função de entrada e a função de saída não são perfeitamente simétricas na língua. Em um modelo sem camadas ocultas, impor $\mathbf{W}_U = \mathbf{E}$ tornaria a afinidade $\mathbf{E}_{u,:}\mathbf{E}_{v,:}^\top$ simétrica em $(u, v)$ — embora em português “o gato” seja frequente e “gato o” seja agramatical. Em redes profundas, as camadas intermediárias quebram essa simetria, mas ainda persiste um conflito de escalas entre a norma ideal para alimentar o fluxo residual e a norma ideal para controlar a nitidez dos *logits*.'
+
+  - type: callout
+    variant: theorem
+    id: cap04-thm-weight-tying-grad
+    title: 'Gradiente acoplado sob amarração de pesos ($\mathbf{W}_U = \mathbf{E}$)'
+    blocks:
+      - type: paragraph
+        text: 'Considere a perda de entropia cruzada total $\mathcal{L} = \sum_{t=1}^{T} (-\log p_{t, y_t})$ de uma sequência com entradas $(x_1, \dots, x_T)$, alvos $(y_1, \dots, y_T)$, estados finais $\mathbf{h}_t \in \mathbb{R}^d$ e probabilidades $\mathbf{p}_t = \operatorname{softmax}(\mathbf{W}_U \mathbf{h}_t)$. Então:'
+      - type: paragraph
+        text: '**(1) Gradiente denso de saída:** o gradiente da perda em relação à matriz de *unembedding* $\mathbf{W}_U$ é **denso** sobre todas as $V$ linhas e satisfaz:'
+      - type: formula
+        id: cap04-eq-grad-unembed
+        label: "(4.3)"
+        latex: |
+          \nabla_{\mathbf{W}_U} \mathcal{L}
+          = \sum_{t=1}^{T} (\mathbf{p}_t - \mathbf{e}_{y_t})\,\mathbf{h}_t^\top \in \mathbb{R}^{V \times d}.
+        annotations:
+          - symbol: '\mathbf{p}_t - \mathbf{e}_{y_t}'
+            meaning: 'Gradiente da entropia cruzada + *softmax* em relação aos *logits* $\mathbf{z}_t$.'
+          - symbol: '\mathbf{h}_t^\top'
+            meaning: 'Estado oculto final da posição $t$ transposto (vetor linha $1 \times d$).'
+      - type: paragraph
+        text: '**(2) Gradiente acoplado sob *weight tying* ($\mathbf{W}_U = \mathbf{E}$):** o gradiente total sobre $\mathbf{E}$ soma o caminho esparso de entrada [(4.1)](#cap04-eq-grad-esparso) ao caminho denso de saída [(4.3)](#cap04-eq-grad-unembed), fazendo com que mesmo uma linha $v$ ausente como entrada e como alvo receba atualização negativa não nula $-\eta \sum_t p_{t, v}\mathbf{h}_t^\top$:'
+      - type: formula
+        id: cap04-eq-weight-tying-grad
+        label: "(4.4)"
+        latex: |
+          \nabla_{\mathbf{E}} \mathcal{L}
+          = \underbrace{\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L}}_{\text{esparso}}
+          + \underbrace{\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}}_{\text{denso}}
+          = \sum_{t=1}^{T} \mathbf{e}_{x_t}\,\mathbf{g}_t^\top
+          + \sum_{t=1}^{T} (\mathbf{p}_t - \mathbf{e}_{y_t})\,\mathbf{h}_t^\top.
+        annotations:
+          - symbol: '\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L}'
+            meaning: 'Contribuição retropropagada através das $L$ camadas até a consulta de entrada $\mathbf{x}_t^{(0)} = \mathbf{E}_{x_t,:}^\top$.'
+          - symbol: '\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}'
+            meaning: 'Contribuição direta da cabeça de saída; não nula em todas as $V$ linhas porque $p_{t, v} > 0$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Para um único passo $t$, escrevemos $\mathcal{L}_t = -\log p_{t, y_t} = -z_{t, y_t} + \log \sum_{u=1}^{V} \exp(z_{t, u})$. Diferenciando em relação ao *logit* $z_{t, v}$:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}_t}{\partial z_{t, v}}
+            = -\mathbb{I}[v = y_t] + \frac{\exp(z_{t, v})}{\sum_{u=1}^{V} \exp(z_{t, u})}
+            = p_{t, v} - \mathbb{I}[v = y_t],
+        - type: paragraph
+          text: 'ou, em forma vetorial, $\nabla_{\mathbf{z}_t} \mathcal{L}_t = \mathbf{p}_t - \mathbf{e}_{y_t}$. Como $z_{t, v} = \sum_{j=1}^{d} W_{U, v, j}\,h_{t, j}$, a regra da cadeia fornece $\frac{\partial \mathcal{L}_t}{\partial W_{U, v, j}} = (p_{t, v} - \mathbb{I}[v = y_t])\,h_{t, j}$, que em forma matricial corresponde ao produto externo $(\mathbf{p}_t - \mathbf{e}_{y_t})\,\mathbf{h}_t^\top$. Somando sobre $t = 1, \dots, T$ obtemos a Equação [(4.3)](#cap04-eq-grad-unembed).'
+        - type: paragraph
+          text: 'Quando impomos a restrição $\mathbf{W}_U = \mathbf{E}$, a perda $\mathcal{L}(\mathbf{E}_{\text{in}}, \mathbf{E}_{\text{out}})$ passa a depender do mesmo tensor $\mathbf{E}$ por dois ramos do grafo computacional: $\mathbf{E}_{\text{in}} = \mathbf{E}$ (na entrada) e $\mathbf{E}_{\text{out}} = \mathbf{E}$ (na saída). Pela regra da cadeia multivariada para nós compartilhados:'
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{E}} \mathcal{L}
+            = \left.\frac{\partial \mathcal{L}}{\partial \mathbf{E}_{\text{in}}}\right|_{\mathbf{E}_{\text{in}}=\mathbf{E}}
+            + \left.\frac{\partial \mathcal{L}}{\partial \mathbf{E}_{\text{out}}}\right|_{\mathbf{E}_{\text{out}}=\mathbf{E}}
+            = \sum_{t=1}^{T} \mathbf{e}_{x_t}\,\mathbf{g}_t^\top + \sum_{t=1}^{T} (\mathbf{p}_t - \mathbf{e}_{y_t})\,\mathbf{h}_t^\top,
+        - type: paragraph
+          text: 'estabelecendo a Equação [(4.4)](#cap04-eq-weight-tying-grad). Por fim, como a *softmax* produz $p_{t, v} > 0$ estritamente para todo $v$, qualquer token $v \notin \{x_t, y_t\}$ recebe gradiente $+p_{t, v}\mathbf{h}_t^\top$, logo um passo de gradiente descendente subtrai $\eta p_{t, v}\mathbf{h}_t^\top$ da linha $v$, completando a demonstração.'
+
+  - type: worked_example
+    id: cap04-ex-weight-tying-grad
+    title: 'Exemplo 4.1: Cálculo exato do gradiente acoplado com *weight tying* ($V = 4, d = 2$)'
+    setup: 'Considere um vocabulário miniatura $V = 4$, dimensão $d = 2$ e um único passo $T = 1$ com token de entrada $x_1 = 0$ e token alvo $y_1 = 2$ (indexação iniciando em $0$). A matriz compartilhada $\mathbf{W}_U = \mathbf{E} \in \mathbb{R}^{4 \times 2}$, o estado oculto final $\mathbf{h}_1$ e o gradiente retropropagado até a entrada $\mathbf{g}_1$ são $\mathbf{E} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 1 \\ -1 & 0 \end{bmatrix}$, $\mathbf{h}_1 = \begin{bmatrix} 1 \\ 1 \end{bmatrix}$ e $\mathbf{g}_1 = \begin{bmatrix} 0{,}2 \\ -0{,}4 \end{bmatrix}$. Calcule $\nabla_{\mathbf{E}} \mathcal{L}_1$.'
+    verified_by: "verification/cap04_verify.py::test_ex_weight_tying_grad"
+    steps:
+      - label: "Logits e distribuição softmax"
+        text: 'Multiplicamos $\mathbf{z}_1 = \mathbf{E}\mathbf{h}_1 = [1,\; 1,\; 2,\; -1]^\top$. As exponenciais são $e^1 \approx 2{,}7183$, $e^1 \approx 2{,}7183$, $e^2 \approx 7{,}3891$ e $e^{-1} \approx 0{,}3679$, com denominador $Z_1 \approx 13{,}1935$. Dividindo por $Z_1$:'
+        formula: |
+          \mathbf{p}_1 \approx \begin{bmatrix} 0{,}206032 \\ 0{,}206032 \\ 0{,}560053 \\ 0{,}027883 \end{bmatrix},
+          \qquad
+          \mathcal{L}_1 = -\ln(0{,}560053) \approx 0{,}579724\text{ nats}.
+      - label: "Erro nos logits e gradiente denso de saída"
+        text: 'Subtraindo $\mathbf{e}_2 = [0,\; 0,\; 1,\; 0]^\top$ de $\mathbf{p}_1$ obtemos $\mathbf{p}_1 - \mathbf{e}_2 \approx [0{,}206032,\; 0{,}206032,\; -0{,}439947,\; 0{,}027883]^\top$. Pelo produto externo [(4.3)](#cap04-eq-grad-unembed) com $\mathbf{h}_1^\top = [1,\; 1]$:'
+        formula: |
+          \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_1
+          = (\mathbf{p}_1 - \mathbf{e}_2)\,\mathbf{h}_1^\top
+          \approx
+          \begin{bmatrix}
+            0{,}206032 & 0{,}206032 \\
+            0{,}206032 & 0{,}206032 \\
+           -0{,}439947 & -0{,}439947 \\
+            0{,}027883 & 0{,}027883
+          \end{bmatrix}.
+      - label: "Gradiente esparso de entrada"
+        text: 'Como apenas $x_1 = 0$ ocorreu na entrada, a Equação [(4.1)](#cap04-eq-grad-esparso) coloca $\mathbf{g}_1^\top = [0{,}2,\; -0{,}4]$ na linha $0$ e zeros exatos nas linhas $1, 2$ e $3$.'
+      - label: "Soma acoplada sob weight tying"
+        faded: true
+        prompt: 'Some $\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L}_1$ e $\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_1$ conforme a Equação [(4.4)](#cap04-eq-weight-tying-grad) para obter a matriz final $4 \times 2$ de gradiente $\nabla_{\mathbf{E}} \mathcal{L}_1$, indicando qual linha recebe contribuição simultânea dos dois caminhos.'
+        text: 'Apenas a linha $0$ ($x_1 = 0$) recebe contribuição de ambos os caminhos ($0{,}2 + 0{,}206032 = 0{,}406032$ e $-0{,}4 + 0{,}206032 = -0{,}193968$); as linhas $1, 2$ e $3$ herdam exclusivamente o gradiente denso de saída:'
+        formula: |
+          \nabla_{\mathbf{E}} \mathcal{L}_1
+          = \nabla_{\mathbf{E}}^{\text{in}} \mathcal{L}_1 + \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_1
+          \approx
+          \begin{bmatrix}
+            0{,}406032 & -0{,}193968 \\
+            0{,}206032 &  0{,}206032 \\
+           -0{,}439947 & -0{,}439947 \\
+            0{,}027883 &  0{,}027883
+          \end{bmatrix}.
+    takeaway: 'Enquanto o gradiente de entrada toca apenas a linha $0$, a cabeça de saída atualiza todas as quatro linhas simultaneamente — puxando a linha do alvo ($v = 2$) na direção de $+\mathbf{h}_1$ e afastando as demais na direção de $-\mathbf{h}_1$.'
+
+  - type: checkpoint
+    id: cap04-chk-soma-grad-unembed
+    title: 'Invariante exato da soma das linhas de $\nabla_{\mathbf{W}_U} \mathcal{L}$'
+    prompt: 'Sem precisar conhecer os valores numéricos de $\mathbf{h}_t$, $\mathbf{z}_t$ ou $y_t$, quanto vale a soma de todas as $V$ linhas da matriz de gradiente de saída, $\sum_{v=1}^{V} \nabla_{\mathbf{W}_{U, v, :}} \mathcal{L}_t$? O que esse invariante implica sobre a média global das linhas de $\mathbf{W}_U$ sob gradiente descendente puro (sem *weight decay*)?'
+    answer:
+      - type: paragraph
+        text: 'Vale exatamente o vetor nulo $\mathbf{0}^\top \in \mathbb{R}^{1 \times d}$: somando a Equação [(4.3)](#cap04-eq-grad-unembed) em $v = 1, \dots, V$, temos $\sum_{v=1}^{V} (p_{t, v} - \mathbb{I}[v = y_t])\,\mathbf{h}_t^\top = (1 - 1)\,\mathbf{h}_t^\top = \mathbf{0}^\top$.'
+      - type: paragraph
+        text: 'Consequência: sob gradiente descendente puro sem *weight decay*, a média global das linhas $\bar{\mathbf{w}}_U = \frac{1}{V}\sum_v \mathbf{W}_{U, v, :}$ permanece estritamente constante durante todo o treinamento (porque a *softmax* é invariante a somar um mesmo vetor $\mathbf{c}$ a todas as linhas de $\mathbf{W}_U$, pois adiciona a constante $\mathbf{c}^\top \mathbf{h}_t$ a todos os *logits*).'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta está completa se provou a soma zero usando $\sum_v p_{t, v} = 1$ e conectou o resultado à invariância por translação da *softmax*.'
+
+  - type: paragraph
+    text: 'Na engenharia de LLMs modernos, a decisão entre amarrar ($\mathbf{W}_U = \mathbf{E}$) ou desamarrar ($\mathbf{W}_U \neq \mathbf{E}$) depende fundamentalmente da escala do modelo. Em modelos pequenos (centenas de milhões de parâmetros), $V \cdot d$ representa $20\%$ a $35\%$ do modelo inteiro, de modo que *weight tying* entrega grande economia de parâmetros e efeito regularizador [@press2017weighttying]. Em modelos de bilhões de parâmetros como o `modelo-7B` (inspirado no LLaMA 3 8B [@dubey2024llama3]), desamarrar custa menos de $7\%$ do orçamento total e elimina a interferência entre a geometria de entrada e a de saída.'
+
+  - type: worked_example
+    id: cap04-ex-modelo7b-params
+    title: 'Exemplo 4.2: Orçamento de parâmetros e *logits* no perfil `modelo-7B`'
+    setup: 'Compare o peso das matrizes $\mathbf{E}$ e $\mathbf{W}_U$ em `BF16` ($2\text{ bytes/parâmetro}$) entre um modelo compacto ($V = 32\,000, d = 768$) e o nosso perfil de referência `modelo-7B` ($V = 128\,256, d = 4\,096$). Em seguida, calcule a memória ocupada apenas pelo tensor de *logits* em `FP32` ($4\text{ bytes/elemento}$) no `modelo-7B` para um minilote com $B = 4$ e $T = 2\,048$.'
+    verified_by: "verification/cap04_verify.py::test_ex_modelo7b_params"
+    steps:
+      - label: "Parâmetros de uma matriz V x d"
+        text: 'No modelo compacto, uma única matriz tem $V \cdot d = 32\,000 \times 768 = 24\,576\,000$ parâmetros ($\approx 24{,}58\text{ M}$). No `modelo-7B`:'
+        formula: |
+          V \cdot d = 128\,256 \times 4\,096 = 525\,336\,576 \approx 525{,}34\text{ M de parâmetros}.
+      - label: "Memória em BF16 com e sem weight tying no modelo-7B"
+        text: 'Em `BF16` ($2\text{ bytes/parâmetro}$), uma única matriz ocupa $525\,336\,576 \times 2 = 1\,050\,673\,152\text{ bytes} = 1\,002{,}0\text{ MiB} \approx 0{,}9785\text{ GiB}$. Sem *weight tying* ($\mathbf{E}$ e $\mathbf{W}_U$ distintas), o total dobra para $1\,050\,673\,152$ parâmetros ($\approx 1{,}05\text{ B}$), consumindo $1{,}9570\text{ GiB}$ apenas para entrada e saída.'
+      - label: "Custo em FLOPs por token e memória do tensor de logits"
+        faded: true
+        prompt: 'Calcule (a) os FLOPs do passo direto da cabeça de *unembedding* ($2Vd$) por token no `modelo-7B` e (b) o tamanho em GiB ($1\text{ GiB} = 2^{30}\text{ bytes}$) do tensor de *logits* `(B, T, V)` em `FP32` para $B = 4$ e $T = 2\,048$.'
+        text: '(a) Cada token exige $2 \times 128\,256 \times 4\,096 = 1\,050\,673\,152$ FLOPs ($\approx 1{,}05\text{ GFLOPs}$) apenas na projeção final. (b) O tensor de *logits* tem $4 \times 2\,048 \times 128\,256 = 1\,050\,673\,152$ entradas; em `FP32` ($4\text{ bytes}$), isso exige $4\,202\,692\,608\text{ bytes} \approx 3{,}9141\text{ GiB}$ — só para guardar os *logits* de um único minilote!'
+        formula: |
+          \text{Memória}(\mathbf{Z}_{\text{FP32}})
+          = \frac{4 \times 2048 \times 128\,256 \times 4\text{ bytes}}{2^{30}\text{ bytes/GiB}}
+          = 3{,}9140625\text{ GiB} \approx 3{,}9141\text{ GiB}.
+    takeaway: 'Com vocabulários amplos ($V > 100\text{ k}$), o tensor de *logits* `(B, T, V)` torna-se um dos maiores consumidores de memória de ativação no treino — motivando técnicas de entropia cruzada em blocos (*chunked/fused cross-entropy*) que evitam materializá-lo por inteiro.'
+
+  - type: heading
+    id: cap04-escala-anisotropia-logit-lens
+    level: 2
+    text: 'Escala na inicialização, geometria anisotrópica e *logit lens*'
+
+  - type: heading
+    id: cap04-escala-inicializacao
+    level: 3
+    text: 'Escala $\sigma$ versus multiplicação por $\sqrt{d}$'
+
+  - type: paragraph
+    text: 'Ao inicializar a matriz $\mathbf{E}$, precisamos equilibrar duas escalas simultâneas: a variância das coordenadas que entram no fluxo residual e a variância dos *logits* na saída. No *Transformer* original com *weight tying*, Vaswani et al. [@vaswani2017attention, § 3.4] inicializam as entradas com variância $\operatorname{Var}(E_{vj}) = 1/d$ (adequada para que os *logits* $\mathbf{z}_t = \mathbf{E}\mathbf{h}_t$ mantenham variância $\Theta(1)$ quando $\mathbf{h}_t$ tem coordenadas de ordem $1$). Contudo, sob essa escala, cada linha $\mathbf{E}_{v, :}$ teria norma quadrática esperada $\mathbb{E}[\|\mathbf{E}_{v,:}\|_2^2] = d \cdot (1/d) = 1$, muito menor que a norma esperada $\sqrt{d/2}$ da codificação posicional sinusoidal somada logo na entrada.'
+
+  - type: paragraph
+    text: 'Para impedir que o sinal posicional afogasse o conteúdo do token na entrada, Vaswani et al. [@vaswani2017attention] multiplicam os *embeddings* de entrada pelo fator $\sqrt{d}$:'
+
+  - type: formula
+    id: cap04-eq-escala-raiz-d
+    label: "(4.5)"
+    latex: |
+      \mathbf{x}_t^{(0)} = \sqrt{d}\,\mathbf{E}_{x_t, :}^\top
+      \implies
+      \operatorname{Var}\!\big((x_t^{(0)})_j\big) = d \cdot \frac{1}{d} = 1,
+      \qquad
+      \mathbb{E}\!\left[\|\mathbf{x}_t^{(0)}\|_2^2\right] = d.
+    annotations:
+      - symbol: '\sqrt{d}'
+        meaning: 'Fator de reescalonamento que restaura variância $\Theta(1)$ por coordenada na entrada sob inicialização $\sigma = 1/\sqrt{d}$.'
+      - symbol: '\mathbf{x}_t^{(0)}'
+        meaning: 'Vetor de entrada inicial no fluxo residual antes dos blocos *Transformer*.'
+
+  - type: paragraph
+    text: 'Em LLMs modernos desamarrados que aplicam codificação posicional rotacional (*RoPE*, estudada na Parte II) em vez de somar senoides na entrada, o fator $\sqrt{d}$ é dispensado: inicializa-se $\mathbf{E}_{vj} \sim \mathcal{N}(0, \sigma^2)$ diretamente (com $\sigma$ tipicamente em torno de $0{,}02$, ou calibrado pela parametrização $\mu$P que derivaremos na Parte IV) e controla-se a escala de $\mathbf{W}_U$ de forma independente.'
+
+  - type: heading
+    id: cap04-anisotropia-logit-lens
+    level: 3
+    text: 'Geometria anisotrópica (o cone estreito) e introdução ao *logit lens*'
+
+  - type: paragraph
+    text: 'Uma intuição ingênua sobre espaços de *embeddings* sugere que os vetores treinados se espalhariam uniformemente por toda a hiperesfera $\mathbb{S}^{d-1}$ (**isotropia**), de modo que dois tokens escolhidos ao acaso teriam similaridade de cosseno próxima de zero. Empiricamente, ocorre o oposto: *embeddings* e representações ocultas de *Transformers* treinados com entropia cruzada concentram-se em um **cone estreito** em torno de uma direção média não nula $\boldsymbol{\mu} = \frac{1}{V}\sum_{v=1}^V \mathbf{E}_{v, :} \neq \mathbf{0}$ — fenômeno conhecido como **anisotropia**.'
+
+  - type: paragraph
+    text: 'A Equação [(4.3)](#cap04-eq-grad-unembed) já nos oferece a chave mecânica para entender por que isso acontece. Como a distribuição de frequências das palavras segue uma lei de potência (Lei de Zipf), a imensa maioria dos tokens do vocabulário é rara. Na quase totalidade dos passos de treino, esses tokens raros não são o alvo $y_t$, mas ainda assim recebem atualizações negativas $-\eta p_{t, v}\mathbf{h}_t^\top$ na direção oposta à média dos estados ocultos $\bar{\mathbf{h}}$. Com milhões de atualizações, milhares de tokens raros acumulam um deslocamento comum em direção a $-\bar{\mathbf{h}}$, colapsando em um mesmo semiespaço e inflando artificialmente a similaridade de cosseno bruta entre pares sem qualquer relação semântica.'
+
+  - type: checkpoint
+    id: cap04-chk-anisotropia-cosseno
+    title: 'Quanto um vetor médio comum infla a similaridade de cosseno?'
+    prompt: 'Suponha dois vetores semânticos unitários perfeitamente ortogonais $\mathbf{u}_1, \mathbf{u}_2 \in \mathbb{R}^d$ ($\|\mathbf{u}_1\|_2 = \|\mathbf{u}_2\|_2 = 1$ e $\mathbf{u}_1^\top \mathbf{u}_2 = 0$), deslocados por um vetor médio anisotrópico comum $\boldsymbol{\mu}$ ortogonal a ambos com $\|\boldsymbol{\mu}\|_2 = 2$: definimos $\mathbf{v}_1 = \mathbf{u}_1 + \boldsymbol{\mu}$ e $\mathbf{v}_2 = \mathbf{u}_2 + \boldsymbol{\mu}$. Calcule a similaridade de cosseno bruta $\cos(\mathbf{v}_1, \mathbf{v}_2)$.'
+    answer:
+      - type: paragraph
+        text: 'O produto interno vale $\mathbf{v}_1^\top \mathbf{v}_2 = \mathbf{u}_1^\top \mathbf{u}_2 + \|\boldsymbol{\mu}\|_2^2 = 0 + 4 = 4$, e as normas valem $\|\mathbf{v}_1\|_2 = \|\mathbf{v}_2\|_2 = \sqrt{1 + 4} = \sqrt{5}$. Portanto:'
+      - type: formula
+        latex: |
+          \cos(\mathbf{v}_1, \mathbf{v}_2) = \frac{4}{\sqrt{5}\cdot\sqrt{5}} = \frac{4}{5} = 0{,}80.
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta está correta se obteve exatamente $0{,}80$ e reconheceu que duas representações totalmente ortogonais aparentam ter $80\%$ de alinhamento apenas devido ao deslocamento comum $\boldsymbol{\mu}$ — motivo pelo qual centralizar $\mathbf{v}_i - \boldsymbol{\mu}$ é indispensável antes de usar cosseno bruto para busca semântica.'
+
+  - type: paragraph
+    text: 'Para além da geometria estática de $\mathbf{E}$, a matriz de *unembedding* $\mathbf{W}_U$ inaugura uma janela direta para o interior do modelo. Na arquitetura *Transformer* com conexões residuais — que formalizaremos como um barramento compartilhado de leitura e escrita seguindo Elhage et al. [@elhage2021circuits] —, todos os estados intermediários $\mathbf{h}_t^{(\ell)} \in \mathbb{R}^d$ ($\ell = 0, 1, \dots, L$) vivem no mesmo espaço vetorial que o estado final $\mathbf{h}_t^{(L)}$. Isso motiva a técnica diagnóstica conhecida como ***logit lens***: aplicar a normalização final e a matriz $\mathbf{W}_U$ diretamente a qualquer camada intermediária $\ell$:'
+
+  - type: formula
+    id: cap04-eq-logit-lens
+    label: "(4.6)"
+    latex: |
+      \mathbf{z}_t^{(\ell)} = \mathbf{W}_U\,\operatorname{Norm}\!\left(\mathbf{h}_t^{(\ell)}\right),
+      \qquad
+      \mathbf{p}_t^{(\ell)} = \operatorname{softmax}\!\left(\mathbf{z}_t^{(\ell)}\right).
+    annotations:
+      - symbol: '\mathbf{h}_t^{(\ell)} \in \mathbb{R}^d'
+        meaning: 'Estado do fluxo residual imediatamente após o $\ell$-ésimo bloco *Transformer*.'
+      - symbol: '\mathbf{p}_t^{(\ell)}'
+        meaning: 'Distribuição decodificada na camada $\ell$ sem treinar nenhum classificador auxiliar.'
+
+  - type: callout
+    variant: intuition
+    title: 'O que o *logit lens* revela — e onde falha'
+    blocks:
+      - type: paragraph
+        text: 'Ao projetar $\mathbf{h}_t^{(\ell)}$ por $\mathbf{W}_U$ em cada camada $\ell = 0, 1, \dots, L$, observamos a previsão do modelo amadurecer progressivamente: camadas iniciais costumam refletir o próprio token de entrada ou continuações de bigramas rasos, enquanto camadas intermediárias e finais refinam gradualmente o alvo sintático e factual correto.'
+      - type: paragraph
+        text: 'Limite da ferramenta: o *logit lens* supõe que as camadas intermediárias já escrevem na mesma orientação de coordenadas esperada pela cabeça final $\mathbf{W}_U$. Quando camadas intermediárias usam subespaços rotacionados que só se alinham a $\mathbf{W}_U$ nos blocos finais, a leitura crua pode subestimar informações já computadas pelo modelo.'
+
+  - type: heading
+    id: cap04-implementacao-pytorch
+    level: 2
+    text: 'Verificação computacional em PyTorch e NumPy'
+
+  - type: paragraph
+    text: 'O bloco de código executável abaixo verifica numericamente em PyTorch e NumPy os quatro pilares deste capítulo: (1) a equivalência exata entre multiplicação *one-hot* e `nn.Embedding`; (2) a esparsidade exata do gradiente de entrada; (3) a identidade do gradiente acoplado sob *weight tying* da Equação [(4.4)](#cap04-eq-weight-tying-grad) (incluindo o invariante de soma zero das linhas de saída); e (4) o cálculo de parâmetros do perfil `modelo-7B`.'
+
+  - type: codewalk
+    id: cap04-code-embedding-tying
+    title: 'Equivalência *one-hot*, gradiente esparso, *weight tying* e contagem no `modelo-7B`'
+    language: "python"
+    executable: true
+    code: |
+      import numpy as np
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      torch.manual_seed(7)
+      V, d = 8, 4
+      emb = nn.Embedding(V, d)
+      ids = torch.tensor([1, 5, 1], dtype=torch.long)  # shape: (T,)
+
+      # 1. Equivalência exata: one-hot @ E == nn.Embedding(ids)
+      x_lookup = emb(ids)                              # (T, d)
+      x_onehot = F.one_hot(ids, num_classes=V).to(emb.weight.dtype)  # (T, V)
+      x_matmul = x_onehot @ emb.weight                 # (T, d)
+      assert torch.allclose(x_lookup, x_matmul, atol=1e-6)
+
+      # 2. Esparsidade exata do gradiente de entrada (sem weight tying)
+      loss_in = (x_lookup ** 2).sum()
+      loss_in.backward()
+      assert emb.weight.grad is not None
+      present = {1, 5}
+      for v in range(V):
+          grad_norm = float(emb.weight.grad[v].norm().item())
+          assert (grad_norm > 0.0) if (v in present) else (grad_norm == 0.0)
+
+      # 3. Weight tying (W_U = E): gradiente acoplado autograd vs. analítico
+      emb.weight.grad.zero_()
+      lm_head = nn.Linear(d, V, bias=False)
+      lm_head.weight = emb.weight                      # compartilha o mesmo tensor
+
+      x0 = emb(ids)                                    # (T, d)
+      x0.retain_grad()
+      h = torch.tanh(x0)                               # representação final simulada (T, d)
+      logits = lm_head(h)                              # (T, V)
+      targets = torch.tensor([2, 3, 6], dtype=torch.long)
+      loss_ce = F.cross_entropy(logits, targets, reduction="sum")
+      loss_ce.backward()
+
+      # Reconstrução analítica: grad_in + grad_out
+      probs = torch.softmax(logits.detach(), dim=-1)
+      y_oh = F.one_hot(targets, num_classes=V).to(probs.dtype)
+      grad_out = (probs - y_oh).T @ h.detach()         # (V, d)
+      grad_in = x_onehot.T @ x0.grad.detach()          # (V, d)
+      assert torch.allclose(grad_out.sum(dim=0), torch.zeros(d), atol=1e-6)
+      assert torch.allclose(emb.weight.grad, grad_in + grad_out, atol=1e-6)
+
+      # 4. Economia de parâmetros no perfil modelo-7B
+      v_7b, d_7b = 128_256, 4_096
+      saved_params = int(np.int64(v_7b) * np.int64(d_7b))
+      assert saved_params == 525_336_576
+    annotations:
+      - lines: "12-15"
+        note: 'Verifica `F.one_hot(ids, V) @ E == emb(ids)` com tolerância $10^{-6}$ em `(T, d)`.'
+        shape: "(T, V) @ (V, d) -> (T, d)"
+      - lines: "18-24"
+        note: 'Confirma que apenas as linhas dos tokens presentes (`{1, 5}`) recebem gradiente não nulo.'
+        eq_ref: "#cap04-eq-grad-esparso"
+      - lines: "27-37"
+        note: 'Atribui `lm_head.weight = emb.weight` (*weight tying*), calcula *logits* `(T, V)` e retropropaga entropia cruzada.'
+        shape: "(T, d) -> (T, V)"
+        eq_ref: "#cap04-eq-unembedding"
+      - lines: "40-45"
+        note: 'Compara o gradiente do *autograd* com a soma analítica $\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L} + \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}$ e valida soma nula das linhas de saída.'
+        eq_ref: "#cap04-eq-weight-tying-grad"
+      - lines: "48-50"
+        note: 'Quantifica a economia exata de $V \cdot d = 525\,336\,576$ parâmetros no `modelo-7B`.'
+
+  - type: heading
+    id: cap04-exercicios
+    level: 2
+    text: "Exercícios"
+
+  - type: exercise
+    id: cap04-ex-01
+    number: 1
+    level: warmup
+    title: 'Escala $\sqrt{d}$ na inicialização e custo *one-hot* versus indexação'
+    prompt:
+      - type: paragraph
+        text: 'Suponha uma matriz de *embeddings* $\mathbf{E} \in \mathbb{R}^{V \times d}$ com $V = 50\,000$ e $d = 64$, cujas entradas são inicializadas independentemente segundo $E_{vj} \sim \mathcal{N}(0, 1/d)$.'
+      - type: paragraph
+        text: '(a) Calcule a norma euclidiana quadrática esperada $\mathbb{E}[\|\mathbf{E}_{v, :}\|_2^2]$ antes do reescalonamento e $\mathbb{E}[\|\sqrt{d}\,\mathbf{E}_{v, :}\|_2^2]$ após multiplicar por $\sqrt{d}$ (Equação [(4.5)](#cap04-eq-escala-raiz-d)). (b) Quantos FLOPs exigiria multiplicar densamente $\mathbf{E}^\top \mathbf{e}_{x_t}$ para um único token em comparação com a indexação direta?'
+    hint:
+      - type: paragraph
+        text: 'Como $\mathbb{E}[E_{vj}] = 0$, temos $\mathbb{E}[E_{vj}^2] = \operatorname{Var}(E_{vj}) = 1/d$. Use a linearidade da esperança sobre as $d$ coordenadas e a fórmula $2Vd$ para multiplicação matriz–vetor densa.'
+    solution:
+      strategy: 'Aplicamos a linearidade da esperança à soma dos quadrados das $d = 64$ coordenadas e contabilizamos $2Vd$ FLOPs para o produto denso.'
+      steps:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}\!\left[\|\mathbf{E}_{v, :}\|_2^2\right]
+            &= \sum_{j=1}^{64} \mathbb{E}[E_{vj}^2] = 64 \cdot \frac{1}{64} = 1{,}0, \\
+            \mathbb{E}\!\left[\|\sqrt{d}\,\mathbf{E}_{v, :}\|_2^2\right]
+            &= d \cdot \mathbb{E}\!\left[\|\mathbf{E}_{v, :}\|_2^2\right] = 64 \cdot 1{,}0 = 64{,}0.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) Custo computacional:** multiplicar densamente $\mathbf{E}^\top \mathbf{e}_{x_t}$ custa $2Vd = 2 \times 50\,000 \times 64 = 6\,400\,000$ FLOPs ($6{,}4\text{ MFLOPs}$) por token, enquanto a indexação direta da linha $x_t$ executa zero FLOPs e apenas $64$ leituras contíguas em memória.'
+      sanity_check: 'Com norma quadrática esperada igual a $d = 64$, a variância média por coordenada de $\mathbf{x}_t^{(0)}$ é $64/64 = 1$, exatamente compatível com a escala $\Theta(1)$ das ativações normalizadas e das codificações posicionais sinusoidais.'
+      insight: 'A multiplicação por $\sqrt{d}$ não é um detalhe estético: sem ela, sob inicialização $1/d$, o vetor de *embedding* chegaria à primeira camada com magnitude $\sqrt{d}$ vezes menor que o sinal posicional somado.'
+      verified_by: "verification/cap04_verify.py::test_ex_4_1"
+
+  - type: exercise
+    id: cap04-ex-02
+    number: 2
+    level: fading
+    title: 'Gradiente acoplado com *weight tying* em dois passos com token repetido'
+    prompt:
+      - type: paragraph
+        text: 'Considere $V = 3$, $d = 2$ e $T = 2$ sob amarração de pesos ($\mathbf{W}_U = \mathbf{E}$) com $\mathbf{E} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ -1 & 1 \end{bmatrix}$. O token de entrada repete-se nas duas posições ($x_1 = 0, x_2 = 0$), os alvos são $y_1 = 1, y_2 = 2$, os estados finais são $\mathbf{h}_1 = [1,\; 0]^\top$ e $\mathbf{h}_2 = [0,\; 1]^\top$, e os gradientes retropropagados na entrada são $\mathbf{g}_1 = [0{,}5,\; -0{,}5]^\top$ e $\mathbf{g}_2 = [-0{,}2,\; 0{,}3]^\top$.'
+      - type: paragraph
+        text: 'O passo $t = 1$ já está resolvido: $\mathbf{z}_1 = [1,\; 0,\; -1]^\top$, $\mathbf{p}_1 \approx [0{,}665241,\; 0{,}244728,\; 0{,}090031]^\top$ e $\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_1 = (\mathbf{p}_1 - \mathbf{e}_1)\mathbf{h}_1^\top \approx \begin{bmatrix} 0{,}665241 & 0 \\ -0{,}755272 & 0 \\ 0{,}090031 & 0 \end{bmatrix}$.'
+      - type: paragraph
+        text: 'Complete o passo $t = 2$ ($\mathbf{z}_2$, $\mathbf{p}_2$ e $\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_2$), acumule o gradiente esparso de entrada $\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L}$ para o token repetido $x_1 = x_2 = 0$ e obtenha o gradiente total $\nabla_{\mathbf{E}} \mathcal{L}$.'
+    hint:
+      - type: paragraph
+        text: 'Como $\mathbf{h}_2 = [0,\; 1]^\top$, $\mathbf{z}_2$ é simplesmente a segunda coluna de $\mathbf{E}$ e $\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_2$ terá zeros exatos na primeira coluna. Lembre de somar $\mathbf{g}_1 + \mathbf{g}_2$ na linha $0$ de $\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L}$.'
+    solution:
+      strategy: 'Calculamos os *logits* e probabilidades de $t = 2$, formamos os produtos externos da Equação [(4.3)](#cap04-eq-grad-unembed), somamos $\mathbf{g}_1 + \mathbf{g}_2$ na linha $0$ conforme [(4.1)](#cap04-eq-grad-esparso) e combinamos ambos via [(4.4)](#cap04-eq-weight-tying-grad).'
+      steps:
+        - type: paragraph
+          text: '**Passo $t = 2$:** $\mathbf{z}_2 = \mathbf{E}\mathbf{h}_2 = [0,\; 1,\; 1]^\top$. As exponenciais são $1$, $e \approx 2{,}7183$ e $e \approx 2{,}7183$, somando $Z_2 \approx 6{,}4366$, logo $\mathbf{p}_2 \approx [0{,}155362,\; 0{,}422319,\; 0{,}422319]^\top$. Com alvo $y_2 = 2$:'
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_2
+            = (\mathbf{p}_2 - \mathbf{e}_2)\,\mathbf{h}_2^\top
+            \approx
+            \begin{bmatrix}
+              0 &  0{,}155362 \\
+              0 &  0{,}422319 \\
+              0 & -0{,}577681
+            \end{bmatrix}.
+        - type: paragraph
+          text: '**Gradiente esparso acumulado de entrada:** como $x_1 = x_2 = 0$, apenas a linha $0$ acumula $\mathbf{g}_1^\top + \mathbf{g}_2^\top = [0{,}5 - 0{,}2,\; -0{,}5 + 0{,}3] = [0{,}3,\; -0{,}2]$, ficando as linhas $1$ e $2$ nulas.'
+        - type: paragraph
+          text: '**Gradiente total sob *weight tying*:** somando $\nabla_{\mathbf{E}}^{\text{in}} \mathcal{L} + \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_1 + \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_2$:'
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{E}} \mathcal{L}
+            \approx
+            \begin{bmatrix}
+              0{,}3 + 0{,}665241 & -0{,}2 + 0{,}155362 \\
+             -0{,}755272         &  0{,}422319 \\
+              0{,}090031         & -0{,}577681
+            \end{bmatrix}
+            =
+            \begin{bmatrix}
+              0{,}965241 & -0{,}044638 \\
+             -0{,}755272 &  0{,}422319 \\
+              0{,}090031 & -0{,}577681
+            \end{bmatrix}.
+      sanity_check: 'Somando as três linhas de $\nabla_{\mathbf{E}}^{\text{out}} \mathcal{L} = \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_1 + \nabla_{\mathbf{E}}^{\text{out}} \mathcal{L}_2$, obtemos $[0{,}665241 - 0{,}755272 + 0{,}090031,\; 0{,}155362 + 0{,}422319 - 0{,}577681] = [0,\; 0]$, confirmando o invariante de soma zero do Checkpoint anterior.'
+      insight: 'Em sequências reais, tokens funcionais muito frequentes acumulam dezenas de termos $\mathbf{g}_t$ por sequência na linha correspondente de $\mathbf{E}$, enquanto o gradiente de saída distribui sinal densamente por todo o vocabulário.'
+      verified_by: "verification/cap04_verify.py::test_ex_4_2"
+
+  - type: exercise
+    id: cap04-ex-03
+    number: 3
+    level: application
+    title: 'Diagnóstico de anisotropia e restauração geométrica por centralização'
+    prompt:
+      - type: paragraph
+        text: 'Quatro tokens de um vocabulário possuem os seguintes *embeddings* em $\mathbb{R}^3$: $\mathbf{v}_1 = (3, 1, 0)$, $\mathbf{v}_2 = (3, -1, 0)$ (antônimos ao longo do segundo eixo), $\mathbf{v}_3 = (3, 0, 1)$ e $\mathbf{v}_4 = (3, 0, -1)$ (tópico ortogonal ao longo do terceiro eixo).'
+      - type: paragraph
+        text: '(a) Calcule as similaridades de cosseno brutas $\cos(\mathbf{v}_1, \mathbf{v}_2)$ e $\cos(\mathbf{v}_1, \mathbf{v}_3)$. Por que o ranking bruto parece absurdo do ponto de vista semântico? (b) Calcule a média global $\boldsymbol{\mu} = \frac{1}{4}\sum_{i=1}^4 \mathbf{v}_i$, centralize $\tilde{\mathbf{v}}_i = \mathbf{v}_i - \boldsymbol{\mu}$ e recalcule $\cos(\tilde{\mathbf{v}}_1, \tilde{\mathbf{v}}_2)$ e $\cos(\tilde{\mathbf{v}}_1, \tilde{\mathbf{v}}_3)$.'
+    hint:
+      - type: paragraph
+        text: 'Observe que todos os quatro vetores têm norma idêntica $\|\mathbf{v}_i\|_2 = \sqrt{3^2 + 1^2} = \sqrt{10}$ e compartilham a primeira coordenada igual a $3$.'
+    solution:
+      strategy: 'Calculamos diretamente o cosseno antes e depois de subtrair o vetor médio $\boldsymbol{\mu}$ para quantificar o viés geométrico induzido pela anisotropia.'
+      steps:
+        - type: paragraph
+          text: '**(a) Similaridades de cosseno brutas:** como $\|\mathbf{v}_i\|_2 = \sqrt{10}$ para todo $i \in \{1, 2, 3, 4\}$:'
+        - type: formula
+          latex: |
+            \cos(\mathbf{v}_1, \mathbf{v}_2) = \frac{3\cdot 3 + 1\cdot(-1) + 0}{10} = \frac{8}{10} = 0{,}80,
+            \qquad
+            \cos(\mathbf{v}_1, \mathbf{v}_3) = \frac{3\cdot 3 + 0 + 0}{10} = \frac{9}{10} = 0{,}90.
+        - type: paragraph
+          text: 'O resultado bruto sugere que tanto o par antônimo $(\mathbf{v}_1, \mathbf{v}_2)$ quanto o par ortogonal $(\mathbf{v}_1, \mathbf{v}_3)$ são quase sinônimos ($0{,}80$ e $0{,}90$!), porque a componente comum $(3, 0, 0)$ domina $90\%$ da energia quadrática de cada vetor.'
+        - type: paragraph
+          text: '**(b) Centralização pela média:** temos $\boldsymbol{\mu} = (3, 0, 0)$, resultando em $\tilde{\mathbf{v}}_1 = (0, 1, 0)$, $\tilde{\mathbf{v}}_2 = (0, -1, 0)$, $\tilde{\mathbf{v}}_3 = (0, 0, 1)$ e $\tilde{\mathbf{v}}_4 = (0, 0, -1)$. Agora:'
+        - type: formula
+          latex: |
+            \cos(\tilde{\mathbf{v}}_1, \tilde{\mathbf{v}}_2) = -1{,}00,
+            \qquad
+            \cos(\tilde{\mathbf{v}}_1, \tilde{\mathbf{v}}_3) = 0{,}00.
+      sanity_check: 'Após subtrair $\boldsymbol{\mu}$, a soma $\sum_{i=1}^4 \tilde{\mathbf{v}}_i = \mathbf{0}$, e as relações geométricas verdadeiras — oposição exata ($-1$) entre $\tilde{\mathbf{v}}_1$ e $\tilde{\mathbf{v}}_2$ e ortogonalidade ($0$) entre $\tilde{\mathbf{v}}_1$ e $\tilde{\mathbf{v}}_3$ — reaparecem integralmente.'
+      insight: 'Em tarefas de recuperação semântica ou *clustering* sobre *embeddings* extraídos de LLMs pré-treinados, remover a média (e opcionalmente os principais componentes comuns via decomposição em valores singulares, SVD) corrige a anisotropia do cone estreito sem retreinar o modelo.'
+      verified_by: "verification/cap04_verify.py::test_ex_4_3"
+
+  - type: exercise
+    id: cap04-ex-04
+    number: 4
+    level: diagnosis
+    title: 'Diagnóstico de *weight decay* em tokens raros e desbalanço sob *weight tying*'
+    prompt:
+      - type: paragraph
+        text: 'Um engenheiro treina um LLM sem amarração de pesos ($\mathbf{W}_U \neq \mathbf{E}$) usando AdamW com taxa de aprendizado constante $\eta = 3 \times 10^{-4}$ e *weight decay* $\lambda = 0{,}1$ aplicado inadvertidamente a **todos** os parâmetros, incluindo $\mathbf{E}$. Considere um token raro $v^\star$ que não ocorre em nenhum minilote durante $K = 10\,000$ passos (e depois por $K = 50\,000$ passos).'
+      - type: paragraph
+        text: '(a) Calcule o fator exato $(1 - \eta\lambda)^K$ pelo qual a norma $\|\mathbf{E}_{v^\star, :}\|_2$ é multiplicada em $K = 10\,000$ e $K = 50\,000$ passos (e verifique a aproximação exponencial $e^{-K\eta\lambda}$). (b) O que mudaria na dinâmica dessa mesma linha $v^\star$ se ativássemos *weight tying* ($\mathbf{W}_U = \mathbf{E}$)? (c) Proponha duas correções de engenharia para mitigar o problema.'
+    hint:
+      - type: paragraph
+        text: 'Calcule o produto $\eta\lambda = 3 \times 10^{-5}$ por passo. Para a parte (b), releia o [Teorema do gradiente acoplado](#cap04-thm-weight-tying-grad) sobre o sinal do gradiente de saída em tokens que nunca aparecem como alvo.'
+    solution:
+      strategy: 'Avaliamos a progressão geométrica de decaimento multiplicativo no AdamW sob gradiente nulo, contrastamos o comportamento sob *weight tying* usando a Equação [(4.4)](#cap04-eq-weight-tying-grad) e derivamos intervenções práticas de otimização.'
+      steps:
+        - type: paragraph
+          text: '**(a) Encolhimento da norma sem *weight tying*:** como $v^\star$ não aparece em nenhum lote, $\nabla_{\mathbf{E}_{v^\star, :}}\mathcal{L} = \mathbf{0}^\top$ em todos os $K$ passos, logo o momento de primeira ordem do AdamW permanece nulo e age somente o decaimento desacoplado com $\eta\lambda = 3 \times 10^{-4} \times 0{,}1 = 3 \times 10^{-5}$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            K = 10\,000:&\quad (1 - 3 \times 10^{-5})^{10\,000} \approx 0{,}7408 \quad (\text{queda de } 25{,}92\%,\; e^{-0{,}3} \approx 0{,}7408), \\
+            K = 50\,000:&\quad (1 - 3 \times 10^{-5})^{50\,000} \approx 0{,}2231 \quad (\text{queda de } 77{,}69\%,\; e^{-1{,}5} \approx 0{,}2231).
+            \end{aligned}
+        - type: paragraph
+          text: 'Em $50\,000$ passos, o vetor de *embedding* de $v^\star$ perde mais de três quartos de sua norma original sem jamais ter sido visto em um exemplo de treino.'
+        - type: paragraph
+          text: '**(b) Efeito sob *weight tying*:** com $\mathbf{W}_U = \mathbf{E}$, a linha $v^\star$ não fica mais congelada em gradiente zero — pela Equação [(4.4)](#cap04-eq-weight-tying-grad), ela recebe a cada passo o gradiente denso $+p_{t, v^\star}\mathbf{h}_t^\top$, sofrendo empurrões constantes na direção de $-\bar{\mathbf{h}}$ para suprimir sua probabilidade prevista. Além de sofrer *weight decay*, seu vetor migra para o cone de tokens raros (agravando anisotropia e desbalanço de norma entre tokens frequentes e raros).'
+        - type: paragraph
+          text: '**(c) Duas correções de engenharia:** (1) configurar grupos de parâmetros no AdamW com `weight_decay = 0.0` para $\mathbf{E}$ (ou usar *weight decay* mascarado apenas sobre linhas com gradiente não nulo); (2) em modelos grandes, desamarrar $\mathbf{W}_U \neq \mathbf{E}$ para isolar a dinâmica de supressão dos *logits* da tabela de representações de entrada (e auditar tokens “fantasmas” ou raríssimos na etapa de curadoria do tokenizador).'
+      sanity_check: 'Para $\epsilon = 3 \times 10^{-5} \ll 1$, a expansão $\ln(1 - \epsilon) \approx -\epsilon - \epsilon^2/2$ prevê diferença da ordem de $K\epsilon^2/2 \approx 4{,}5 \times 10^{-6}$ entre $(1-\epsilon)^K$ e $e^{-K\epsilon}$ em $K = 10\,000$, explicando por que ambos coincidem até a 4.ª casa decimal ($0{,}7408$).'
+      insight: 'O *weight decay* desacoplado do AdamW é excelente para pesos densos, mas interage de modo patológico com tabelas esparsas como *embeddings* — um diagnóstico clássico na engenharia de pré-treino de LLMs.'
+      verified_by: "verification/cap04_verify.py::test_ex_4_4"
+
+  - type: exercise
+    id: cap04-ex-05
+    number: 5
+    level: interleaved
+    title: 'Acoplamento entre tamanho de vocabulário (BPE/*Unigram*) e custo de *unembedding*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o projeto de um modelo com $d = 4\,096$ (como o `modelo-7B`), matrizes $\mathbf{E}$ e $\mathbf{W}_U$ **desamarradas**, avaliado sobre um documento de $1\,000$ palavras em português sob dois tokenizadores concorrentes ([Capítulo 02](cap02) e [Capítulo 03](cap03)):'
+      - type: list
+        style: bullet
+        items:
+          - text: '**Vocabulário A:** $V_A = 32\,000$, fertilidade em português de $1{,}45\text{ tokens/palavra}$;'
+          - text: '**Vocabulário B:** $V_B = 128\,256$, fertilidade em português de $1{,}12\text{ tokens/palavra}$.'
+      - type: paragraph
+        text: '(a) Calcule o total de parâmetros de entrada + saída ($2Vd$) em ambos os cenários. (b) Calcule o número de tokens $T$ gerados para o documento de $1\,000$ palavras e os FLOPs totais consumidos apenas pelo passo direto da cabeça de *unembedding* ($T \cdot 2Vd$) em A e B. (c) Explique o *trade-off* arquitetural: por que LLMs modernos ainda escolhem $V \approx 128\text{ k}$ mesmo pagando mais de $3\times$ mais FLOPs na cabeça de *unembedding*?'
+    hint:
+      - type: paragraph
+        text: 'Calcule $T = 1\,000 \times \text{fertilidade}$ para cada vocabulário e multiplique $T$ por $2Vd$. Para (c), compare o impacto da redução de $T$ sobre o custo quadrático $O(T^2)$ da atenção e sobre a latência de geração autorregressiva (um passo por token!).'
+    solution:
+      strategy: 'Quantificamos os parâmetros $2Vd$, os comprimentos $T_A$ e $T_B$ e os FLOPs da cabeça de *unembedding*, contrapondo esse sobrecusto à economia de comprimento $T$ e de termo quadrático $T^2$ no restante do *Transformer*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Parâmetros desamarrados ($2Vd$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{Params}_A &= 2 \times 32\,000 \times 4\,096 = 262\,144\,000 \approx 262{,}14\text{ M}, \\
+            \text{Params}_B &= 2 \times 128\,256 \times 4\,096 = 1\,050\,673\,152 \approx 1\,050{,}67\text{ M}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) Comprimentos $T$ e FLOPs da cabeça de *unembedding*:** para $1\,000$ palavras, $T_A = 1\,450$ tokens e $T_B = 1\,120$ tokens (redução de $22{,}76\%$ no comprimento). Multiplicando por $2Vd$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \operatorname{FLOPs}_{\text{out}, A} &= 1\,450 \times 262\,144\,000 = 380{,}108\,800\,000 \approx 380{,}11\text{ GFLOPs}, \\
+            \operatorname{FLOPs}_{\text{out}, B} &= 1\,120 \times 1\,050\,673\,152 = 1\,176\,753\,930\,240 \approx 1\,176{,}75\text{ GFLOPs}.
+            \end{aligned}
+        - type: paragraph
+          text: 'A razão $\frac{\operatorname{FLOPs}_{\text{out}, B}}{\operatorname{FLOPs}_{\text{out}, A}} \approx 3{,}096\times$: o vocabulário $4\times$ maior eleva em cerca de $3{,}10\times$ o custo da cabeça de saída para o mesmo texto.'
+        - type: paragraph
+          text: '**(c) Por que $V \approx 128\text{ k}$ compensa em modelos grandes:** (1) a cabeça de *unembedding* ocorre **uma única vez** no topo do modelo, ao passo que os $L = 32$ blocos *Transformer* intermediários processam todos os $T$ tokens — encurtar $T$ em $22{,}76\%$ economiza $22{,}76\%$ dos FLOPs lineares em todas as $32$ camadas e **$(1 - (1120/1450)^2) \approx 40{,}34\%$** do custo quadrático $O(T^2)$ da atenção (e $22{,}76\%$ da memória de cache de contexto); (2) na inferência autorregressiva, gerar o mesmo texto em português exige $330$ iterações sequenciais a menos, reduzindo diretamente a latência percebida pelo usuário.'
+      sanity_check: 'Observe a fatoração da razão de FLOPs: $\frac{T_B}{T_A} \cdot \frac{V_B}{V_A} = \frac{1120}{1450} \cdot \frac{128\,256}{32\,000} \approx 0{,}7724 \times 4{,}008 = 3{,}096$, batendo exatamente com a razão calculada diretamente.'
+      insight: 'O tamanho de vocabulário $V$ não é uma decisão isolada do tokenizador: ele redistribui custo entre a cabeça de *unembedding* (que cresce com $V$) e o tronco de $L$ camadas + geração sequencial (que caem com a fertilidade $T$).'
+      verified_by: "verification/cap04_verify.py::test_ex_4_5"
+
+  - type: paragraph
+    text: 'Concluímos aqui a Parte I: partindo de texto bruto, sabemos formular a modelagem autorregressiva, segmentar qualquer sequência por BPE, *WordPiece* ou *Unigram LM* e projetar esses índices em uma matriz contínua $\mathbf{X}_0 \in \mathbb{R}^{T \times d}$ pronta para o cálculo neural (além de decodificar estados finais de volta em *logits* via $\mathbf{W}_U$). Contudo, até este ponto cada linha $\mathbf{x}_t^{(0)}$ conhece exclusivamente a identidade do próprio token na posição $t$, sem nenhuma comunicação com o restante da frase. Na Parte II, abrimos o coração da arquitetura *Transformer*: o mecanismo de atenção escalonada, seus circuitos multicabeça e a geometria posicional.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: bengio2003neural
+        context: "Introduz representações distribuídas (*embeddings* aprendidos) para modelagem neural de linguagem."
+      - cite: press2017weighttying
+        context: 'Analisa teoricamente e empiricamente a amarração de pesos (*weight tying*) entre $\mathbf{E}$ e $\mathbf{W}_U$.'
+      - cite: vaswani2017attention
+        context: 'Estabelece o reescalonamento por $\sqrt{d}$ dos *embeddings* de entrada sob *weight tying* no *Transformer* original.'
+      - cite: elhage2021circuits
+        context: 'Formaliza a visão de fluxo residual compartilhado que fundamenta leituras diretas via $\mathbf{W}_U$ como o *logit lens*.'
+      - cite: dubey2024llama3
+        context: 'Referência empírica de LLM moderno com vocabulário amplo ($V = 128\,256$) e matrizes de *embedding* e *unembedding* desamarradas.'

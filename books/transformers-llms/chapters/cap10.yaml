@@ -1,0 +1,839 @@
+id: cap10
+kind: chapter
+number: "10"
+title: 'O bloco Transformer moderno: *Pre-Norm*, *RMSNorm*, *SwiGLU* e FLOPs'
+summary: 'Montagem completa do bloco *Transformer* moderno: estabilidade de gradientes em *Pre-Norm* com inicialização $1/\sqrt{2L}$, invariância e VJP exato da *RMSNorm* em $O(d)$, subcamadas *SwiGLU* ($\frac{8}{3}d$) e contagem exata de parâmetros e FLOPs ($2N$, $6ND$ e atenção quadrática) aplicada ao `modelo-7B`.'
+status: revisado
+reading_time_min: 14
+blocks:
+  - type: chapter_contract
+    context: 'Na Parte II construímos o mecanismo de atenção escalonada, suas variantes eficientes MQA/GQA/MLA ([Capítulo 07](cap07)) e a geometria rotacional do RoPE ([Capítulo 09](cap09)). Abrimos agora a Parte III acoplando essas peças dentro do bloco *Transformer* moderno completo — e contabilizando com exatidão cada parâmetro e operação de ponto flutuante (FLOP) que ele executa.'
+    prerequisites:
+      - 'Atenção multicabeça (MHA), circuitos QK/OV e atenção eficiente GQA ([Capítulo 06](cap06) e [Capítulo 07](cap07)).'
+      - 'Codificação posicional rotacional RoPE ([Capítulo 09](cap09)) e projeção de *embeddings*/*unembedding* ([Capítulo 04](cap04)).'
+      - 'Regra da cadeia matricial, *Vector-Jacobian Products* (VJPs) e variância de somas de variáveis aleatórias independentes.'
+    objectives:
+      - 'Explicar formalmente por que *Pre-Norm* preserva a norma dos gradientes em redes profundas ($L$ blocos) enquanto *Post-Norm* exige *warmup* frágil, e derivar a inicialização escalada $1/\sqrt{2L}$ nas projeções de saída.'
+      - 'Definir a *Root Mean Square Layer Normalization* (RMSNorm), demonstrar sua invariância exata a reescalonamento positivo e derivar seu VJP completo em custo $O(d)$.'
+      - 'Formular a subcamada *Feed-Forward* com *SwiGLU* e provar por que a largura $d_{\text{ff}} = \frac{8}{3}d$ iguala o orçamento paramétrico $8d^2$ de um MLP clássico $4d$.'
+      - 'Derivar a contagem exata de parâmetros e FLOPs ($2N$ por token na passagem direta, $6ND$ no treinamento e o termo quadrático da atenção) e implementar um `TransformerBlock` completo e verificado em PyTorch puro.'
+    key_terms:
+      - term: 'Arquitetura *Pre-Norm* e escala $1/\sqrt{2L}$'
+        role: 'Normalização aplicada antes de cada subcamada sobre um fluxo residual ininterrupto, combinada ao reescalonamento das projeções de saída ($\mathbf{W}_O, \mathbf{W}_2$) para conter o crescimento da variância com a profundidade $L$.'
+      - term: '*Root Mean Square Layer Normalization* (RMSNorm)'
+        role: 'Normalização que divide o vetor pela sua raiz média quadrática sem subtrair a média, garantindo invariância de escala com apenas uma redução em $O(d)$.'
+      - term: '*Swish-Gated Linear Unit* (SwiGLU)'
+        role: 'Subcamada *Feed-Forward Network* (FFN) com três matrizes onde um ramo ativado por *Sigmoid Linear Unit* (SiLU) modula multiplicativamente uma projeção linear paralela.'
+      - term: 'Multiplicação-acumulação (MAC = $2\text{ FLOPs}$)'
+        role: 'Unidade básica de contagem aritmética em multiplicações matriciais densas que fundamenta as regras $2N$ (passagem direta) e $6ND$ (treinamento).'
+      - term: 'Limiar quadrático da atenção ($T^\star$)'
+        role: 'Comprimento de contexto a partir do qual o custo quadrático da SDPA ($12 L D T d$ ou $6 L D T d$ causal) iguala o custo linear $6 N_{\text{matmul}} D$ das projeções.'
+
+  - type: paragraph
+    lead: true
+    text: 'Empilhar $L = 32$ ou $L = 80$ camadas de atenção e redes *Feed-Forward* (*Feed-Forward Networks*, FFNs) não é um mero exercício de colagem. Na arquitetura original de 2017 [@vaswani2017attention], colocar a normalização *depois* da soma residual (*Post-Norm*) fazia os gradientes perto da entrada desaparecerem ou divergirem sem um aquecimento (*warmup*) delicado da taxa de aprendizado. Os Grandes Modelos de Linguagem (LLMs) contemporâneos — como a família LLaMA 3 [@dubey2024llama3] — convergiram para um bloco compacto e notavelmente estável: **conexão residual *Pre-Norm***, ***RMSNorm***, **GQA com RoPE** e ***SwiGLU***.'
+
+  - type: callout
+    variant: intuition
+    id: cap10-int-barramento-residual
+    title: 'O fluxo residual como barramento compartilhado de leitura e escrita — e seu limite'
+    blocks:
+      - type: paragraph
+        text: 'Pense na sequência de representações $\mathbf{X}^{(\ell)} \in \mathbb{R}^{T \times d}$ como um **barramento compartilhado de memória** que atravessa o modelo da entrada até a saída. Em um bloco *Pre-Norm*, nenhuma camada sobrescreve o barramento: tanto o sub-bloco de atenção quanto o sub-bloco *SwiGLU* **leem** uma cópia normalizada do barramento, processam-na em seus subespaços internos e **somam** uma atualização aditiva de volta ao mesmo espaço $\mathbb{R}^d$.'
+      - type: paragraph
+        text: '**Onde a analogia deixa de valer:** em um barramento eletrônico ideal, cada leitura lê exatamente a mesma tensão gravada. Em um *Transformer Pre-Norm*, a *RMSNorm* reescala cada vetor pela sua norma antes de entregá-lo às subcamadas: conforme o barramento acumula somas ao longo de $L$ camadas, sua norma cresce (a menos que controlada pela escala $1/\sqrt{2L}$), reduzindo relativamente o peso de sinais gravados nas camadas iniciais.'
+
+  - type: diagram
+    id: cap10-diag-bloco-transformer
+    title: 'Anatomia completa do bloco *Transformer Pre-Norm* moderno com *shapes* integrados'
+    engine: svg_asset
+    src: "assets/diagrams/bloco-transformer-prenorm.svg"
+    caption: 'Fluxo de um bloco *Transformer Pre-Norm* moderno: via expressa superior do fluxo residual preservando gradiente direto $\mathbf{I} + \partial \mathcal{F}/\partial \mathbf{X}$, acoplada ao sub-bloco ① de atenção GQA + RoPE e ao sub-bloco ② *SwiGLU* ($\mathbf{W}_{\text{gate}} \equiv \mathbf{W}_1$, $\mathbf{W}_{\text{up}} \equiv \mathbf{W}_3$, $\mathbf{W}_{\text{down}} \equiv \mathbf{W}_2$), com todos os *shapes* anotados nos fios.'
+    alt: "Diagrama arquitetural do bloco Transformer Pre-Norm moderno. No topo, uma via expressa horizontal conduz X^(l) de shape (B, T, d) através de dois nós de soma residual até X^(l+1), acompanhada por uma seta tracejada de retropropagação indicando o gradiente direto I + dF/dX. Abaixo, o sub-bloco 1 aplica RMSNorm, projeta Q com RoPE (B, H, T, d_k), K com RoPE (B, H_kv, T, d_k) e V sem RoPE (B, H_kv, T, d_k), executa SDPA causal e projeta via W_O de volta à primeira soma residual. O sub-bloco 2 aplica RMSNorm, divide-se nos ramos paralelos SiLU(X W_gate) e X W_up de shape (B, T, d_ff), combina-os pelo produto de Hadamard e projeta via W_down de volta à segunda soma residual. O rodapé resume a pilha de L blocos seguida de RMSNorm final e unembedding W_U."
+
+  - type: heading
+    id: cap10-postnorm-vs-prenorm
+    level: 2
+    text: 'De *Post-Norm* (2017) a *Pre-Norm*: gradientes profundos e inicialização $1/\sqrt{2L}$'
+
+  - type: paragraph
+    text: 'Cada bloco *Transformer* $\ell \in \{0, \dots, L - 1\}$ compõe duas subcamadas residuais: a subcamada de atenção $\mathcal{F}_{\text{attn}}^{(\ell)}$ e a subcamada *Feed-Forward* $\mathcal{F}_{\text{ffn}}^{(\ell)}$. Para simplificar a análise de profundidade, numeremos as $2L$ subcamadas sequencialmente por $k = 1, \dots, 2L$, escrevendo $\mathbf{x}^{(0)}$ para a entrada pós-*embedding* e $\mathbf{x}^{(2L)}$ para a saída após o último bloco.'
+
+  - type: paragraph
+    text: 'A única mudança topológica entre o *Transformer* de Vaswani et al. [@vaswani2017attention] (*Post-Norm*) e o bloco moderno analisado por Xiong et al. [@xiong2020prenorm] (*Pre-Norm*) é a posição da camada de normalização $\operatorname{Norm}(\cdot)$ em relação à soma residual:'
+
+  - type: formula
+    id: cap10-eq-post-vs-pre
+    label: "(10.1)"
+    latex: |
+      \text{Post-Norm:}\quad \mathbf{x}^{(k)} = \operatorname{Norm}\!\bigl(\mathbf{x}^{(k-1)} + \mathcal{F}_k(\mathbf{x}^{(k-1)})\bigr),
+      \qquad
+      \text{Pre-Norm:}\quad \mathbf{x}^{(k)} = \mathbf{x}^{(k-1)} + \mathcal{F}_k\!\bigl(\operatorname{Norm}(\mathbf{x}^{(k-1)})\bigr).
+    annotations:
+      - symbol: '\mathcal{F}_k'
+        meaning: 'Subcamada $k$ ($k \in \{1, \dots, 2L\}$): alternadamente atenção GQA + RoPE (ímpar) e FFN *SwiGLU* (par).'
+      - symbol: '\operatorname{Norm}(\cdot)'
+        meaning: 'Normalização por token em $\mathbb{R}^d$ (*LayerNorm* no artigo original; *RMSNorm* nos LLMs modernos).'
+
+  - type: paragraph
+    text: 'À primeira vista, mover $\operatorname{Norm}$ para dentro do ramo residual parece cosmético. Contudo, na inicialização de uma rede profunda ($L \gg 1$), essa mudança altera radicalmente a propagação de variância na passagem direta e o perfil de normas dos gradientes na retropropagação [@xiong2020prenorm].'
+
+  - type: callout
+    variant: proposition
+    id: cap10-prop-prenorm-escala
+    title: 'Norma de gradientes em *Post-Norm* vs. *Pre-Norm* e inicialização $1/\sqrt{2L}$'
+    blocks:
+      - type: paragraph
+        text: 'Considere uma pilha de $L$ blocos ($2L$ subcamadas residuais) na inicialização, com entradas iniciais $\mathbf{x}^{(0)} \in \mathbb{R}^d$ de coordenadas com média zero e variância $\sigma_0^2 = 1$, e suponha que, para uma entrada normalizada de variância unitária, cada subcamada $\mathcal{F}_k$ produza saída de média zero, descorrelacionada do fluxo residual atual e com variância coordenada a coordenada igual a $\sigma_f^2$. Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Atenuação em *Post-Norm*:** quando $\sigma_f^2 = 1$, a soma pré-normalização $\mathbf{u}^{(k)} = \mathbf{x}^{(k-1)} + \mathcal{F}_k(\mathbf{x}^{(k-1)})$ possui variância esperada $2$ em cada coordenada, logo a Jacobiana de $\operatorname{Norm}(\mathbf{u}^{(k)})$ introduz um fator de contração de ordem $1/\sqrt{2}$ em **cada** subcamada ao longo do caminho identidade; após $2L$ subcamadas, os gradientes que alcançam camadas próximas à entrada sofrem atenuação severa frente aos gradientes próximos à saída [@xiong2020prenorm].'
+          - text: '**Via residual limpa em *Pre-Norm*:** desenrolando a recorrência da Equação [(10.1)](#cap10-eq-post-vs-pre), o gradiente da perda $\mathcal{L}$ em relação a qualquer estado intermediário $\mathbf{x}^{(m)}$ satisfaz'
+      - type: formula
+        id: cap10-eq-grad-prenorm
+        label: "(10.2)"
+        latex: |
+          \frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(m)}}
+          = \frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(2L)}}
+            \left(\mathbf{I}_d + \sum_{k=m+1}^{2L} \frac{\partial \mathcal{F}_k(\operatorname{Norm}(\mathbf{x}^{(k-1)}))}{\partial \mathbf{x}^{(m)}}\right),
+      - type: paragraph
+        text: 'preservando um termo identidade $\mathbf{I}_d$ sem contração multiplicativa entre a saída e qualquer camada $m$.'
+      - type: paragraph
+        text: '**(3) Escala $1/\sqrt{2L}$ nas projeções de saída:** em *Pre-Norm*, a variância do fluxo residual cresce como $\operatorname{Var}(x_i^{(k)}) = 1 + k\,\sigma_f^2$. Escalonar o desvio-padrão de inicialização das matrizes que escrevem no fluxo residual ($\mathbf{W}_O$ e $\mathbf{W}_2 \equiv \mathbf{W}_{\text{down}}$) por $1/\sqrt{2L}$ torna $\sigma_f^2 = \frac{1}{2L}$ e garante $\operatorname{Var}(x_i^{(2L)}) = 2 = O(1)$ independentemente da profundidade $L$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte (1) — *Post-Norm*:** seja $\mathbf{u}^{(k)} = \mathbf{x}^{(k-1)} + \mathcal{F}_k(\mathbf{x}^{(k-1)})$. Como $\mathbf{x}^{(k-1)}$ sai de $\operatorname{Norm}$, tem variância unitária por coordenada ($\mathbb{E}[\|\mathbf{x}^{(k-1)}\|_2^2] = d$). Sendo $\mathcal{F}_k(\mathbf{x}^{(k-1)})$ de média zero, descorrelacionado de $\mathbf{x}^{(k-1)}$ e com variância $\sigma_f^2 = 1$, a soma satisfaz:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\frac{1}{d}\|\mathbf{u}^{(k)}\|_2^2\right]
+            = \mathbb{E}\!\left[\frac{1}{d}\|\mathbf{x}^{(k-1)}\|_2^2\right]
+            + \mathbb{E}\!\left[\frac{1}{d}\|\mathcal{F}_k(\mathbf{x}^{(k-1)})\|_2^2\right]
+            = 1 + 1 = 2,
+        - type: paragraph
+          text: 'logo o denominador de normalização vale $\operatorname{RMS}(\mathbf{u}^{(k)}) \approx \sqrt{2}$. Pela regra da cadeia, a Jacobiana de uma subcamada *Post-Norm* é $\frac{\partial \mathbf{x}^{(k)}}{\partial \mathbf{x}^{(k-1)}} = \mathbf{J}_{\operatorname{Norm}}(\mathbf{u}^{(k)})\bigl(\mathbf{I}_d + \mathbf{J}_{\mathcal{F}_k}\bigr)$. Como veremos no [Teorema 10.1](#cap10-thm-rmsnorm-vjp), $\mathbf{J}_{\operatorname{Norm}}(\mathbf{u})$ tem norma espectral igual a $1/\operatorname{RMS}(\mathbf{u}) \approx 1/\sqrt{2}$ no subespaço ortogonal a $\mathbf{u}$ (e $0$ na direção de $\mathbf{u}$). Portanto, cada subcamada multiplica o sinal retropropagado pelo ramo identidade por $\approx 1/\sqrt{2}$: encadeando $2L - m$ subcamadas do topo até a camada $m$, o componente identidade atenua-se como $(1/\sqrt{2})^{2L - m} = 2^{-(2L - m)/2}$, concentrando a magnitude esperada dos gradientes perto da saída e desbalanceando os passos de atualização entre camadas [@xiong2020prenorm].'
+        - type: paragraph
+          text: '**Parte (2) — *Pre-Norm*:** somando a recorrência $\mathbf{x}^{(k)} - \mathbf{x}^{(k-1)} = \mathcal{F}_k(\operatorname{Norm}(\mathbf{x}^{(k-1)}))$ telescopicamente de $k = m + 1$ até $2L$, obtemos:'
+        - type: formula
+          latex: |
+            \mathbf{x}^{(2L)} = \mathbf{x}^{(m)} + \sum_{k=m+1}^{2L} \mathcal{F}_k\!\bigl(\operatorname{Norm}(\mathbf{x}^{(k-1)})\bigr).
+        - type: paragraph
+          text: 'Diferenciando em relação a $\mathbf{x}^{(m)}$ pela regra da cadeia (em *layout* numerador) resulta exatamente na Equação [(10.2)](#cap10-eq-grad-prenorm). Como nenhuma camada de normalização intercepta o termo $\mathbf{I}_d$, o gradiente da perda $\frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(2L)}}$ propaga-se integralmente até todas as camadas sem decaimento exponencial.'
+        - type: paragraph
+          text: '**Parte (3) — Escala $1/\sqrt{2L}$:** pela descorrelação entre as atualizações das $k$ subcamadas na inicialização, a variância de cada coordenada de $\mathbf{x}^{(k)}$ acumula-se aditivamente:'
+        - type: formula
+          latex: |
+            \operatorname{Var}\!\bigl(x_i^{(k)}\bigr)
+            = \operatorname{Var}\!\bigl(x_i^{(0)}\bigr) + \sum_{j=1}^{k} \operatorname{Var}\!\bigl(\mathcal{F}_{j, i}(\operatorname{Norm}(\mathbf{x}^{(j-1)}))\bigr)
+            = 1 + k\,\sigma_f^2.
+        - type: paragraph
+          text: 'Se mantivéssemos $\sigma_f^2 = 1$, a norma do fluxo residual cresceria como $\sqrt{1 + 2L}$: em $L = 32$ ($2L = 64$), $\operatorname{Var}(x_i^{(64)}) = 65$. Ao inicializar a projeção de saída linear de cada subcamada ($\mathbf{W}_O$ na atenção e $\mathbf{W}_2$ no FFN) multiplicada pelo fator determinístico $1/\sqrt{2L}$, sua variância de saída escala como $(1/\sqrt{2L})^2 = \frac{1}{2L}$, de modo que $\operatorname{Var}(x_i^{(2L)}) = 1 + 2L \cdot \frac{1}{2L} = 2 = O(1)$ para qualquer profundidade $L$.'
+
+  - type: checkpoint
+    id: cap10-chk-prenorm-final-norm
+    title: 'Por que todo *Transformer Pre-Norm* exige uma `RMSNorm` final extra?'
+    prompt: 'Compare o estado final $\mathbf{x}^{(2L)}$ que sai do último bloco em uma pilha *Post-Norm* versus uma pilha *Pre-Norm* antes de entrar na matriz de *unembedding* $\mathbf{W}_U \in \mathbb{R}^{V \times d}$. Por que a arquitetura *Pre-Norm* precisa obrigatoriamente de uma camada adicional `final_norm = RMSNorm(d)` imediatamente antes de $\mathbf{W}_U$, ao passo que a *Post-Norm* dispensa essa camada extra?'
+    answer:
+      - type: paragraph
+        text: 'Em uma arquitetura *Post-Norm*, a **última operação** do último bloco já é $\operatorname{Norm}(\mathbf{x}^{(2L-1)} + \mathcal{F}_{2L})$, portanto o vetor $\mathbf{x}^{(2L)}$ que chega a $\mathbf{W}_U$ já sai com norma controlada ($O(\sqrt{d})$). Em contraste, em uma arquitetura *Pre-Norm*, a última operação do último bloco é uma **soma residual não normalizada** $\mathbf{x}^{(2L)} = \mathbf{x}^{(2L-1)} + \mathcal{F}_{2L}(\operatorname{Norm}(\mathbf{x}^{(2L-1)}))$, cujo módulo cresce ao longo do treinamento e das $2L$ somas.'
+      - type: paragraph
+        text: 'Sem uma `RMSNorm` final antes de $\mathbf{W}_U$, a magnitude dos *logits* $\mathbf{z} = \mathbf{W}_U \mathbf{x}^{(2L)}$ (ou, para toda a sequência empilhada por linha, $\mathbf{Z} = \mathbf{H}^{(L)}\mathbf{W}_U^\top$) oscilaria diretamente com a norma acumulada do fluxo residual, saturando a *softmax* de saída e desestabilizando a entropia cruzada. *Critério de autoavaliação:* sua resposta está correta se apontou que o *Pre-Norm* termina em uma soma residual bruta sem normalização posterior, exigindo `RMSNorm` final para controlar a escala dos *logits*.'
+
+  - type: heading
+    id: cap10-rmsnorm-e-vjp
+    level: 2
+    text: '*RMSNorm*: invariância de escala e derivação exata do VJP em $O(d)$'
+
+  - type: paragraph
+    text: 'A *LayerNorm* clássica executa duas operações por token $\mathbf{x} \in \mathbb{R}^d$: subtrai a média $\mu = \frac{1}{d}\sum_{i=1}^d x_i$ (invariância a translação) e divide pelo desvio-padrão $\sigma = \sqrt{\frac{1}{d}\sum_{i=1}^d (x_i - \mu)^2 + \varepsilon}$ (invariância a reescalonamento), aplicando ganho $\boldsymbol{\gamma}$ e viés $\boldsymbol{\beta}$. Zhang e Sennrich [@zhang2019rmsnorm] demonstraram empiricamente que o ganho de estabilidade vem essencialmente da **invariância de escala**, não do recentramento da média — propondo a ***Root Mean Square Layer Normalization* (RMSNorm)**.'
+
+  - type: callout
+    variant: definition
+    id: cap10-def-rmsnorm
+    title: '*Root Mean Square Layer Normalization* (RMSNorm)'
+    blocks:
+      - type: paragraph
+        text: 'Dado um vetor de ativações $\mathbf{x} \in \mathbb{R}^d$, um vetor de ganho aprendível $\boldsymbol{\gamma} \in \mathbb{R}^d$ (inicializado em $\mathbf{1}_d$) e uma constante numérica $\varepsilon > 0$ (tipicamente $10^{-6}$ ou $10^{-5}$), definimos a raiz média quadrática (*Root Mean Square*) e a saída da *RMSNorm* [@zhang2019rmsnorm] por:'
+      - type: formula
+        id: cap10-eq-rmsnorm
+        label: "(10.3)"
+        latex: |
+          \operatorname{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \varepsilon},
+          \qquad
+          \hat{\mathbf{x}} = \frac{\mathbf{x}}{\operatorname{RMS}(\mathbf{x})},
+          \qquad
+          \mathbf{y} = \operatorname{RMSNorm}(\mathbf{x}; \boldsymbol{\gamma}) = \boldsymbol{\gamma} \odot \hat{\mathbf{x}}.
+        annotations:
+          - symbol: '\operatorname{RMS}(\mathbf{x})'
+            meaning: 'Escalar positivo equivalente a $\frac{1}{\sqrt{d}}\|\mathbf{x}\|_2$ quando $\varepsilon \to 0$; exige uma única passada de redução sobre $\mathbb{R}^d$.'
+          - symbol: '\hat{\mathbf{x}}'
+            meaning: 'Vetor normalizado sobre a esfera de raio $\sqrt{d}$ (quando $\varepsilon = 0$, $\|\hat{\mathbf{x}}\|_2^2 = d$).'
+          - symbol: '\boldsymbol{\gamma} \in \mathbb{R}^d'
+            meaning: 'Único vetor de parâmetros aprendíveis da camada (sem viés aditivo $\boldsymbol{\beta}$).'
+
+  - type: paragraph
+    text: 'A Equação [(10.3)](#cap10-eq-rmsnorm) exibe imediatamente duas vantagens estruturais. Primeira: no limite $\varepsilon \to 0$, para qualquer escalar estritamente positivo $c > 0$, $\operatorname{RMS}(c\mathbf{x}) = \sqrt{\frac{1}{d}\sum_i c^2 x_i^2} = c\,\operatorname{RMS}(\mathbf{x})$, logo $\operatorname{RMSNorm}(c\mathbf{x}; \boldsymbol{\gamma}) = \operatorname{RMSNorm}(\mathbf{x}; \boldsymbol{\gamma})$ (**invariância exata a reescalonamento positivo**). Segunda: ao eliminar $\mu$ e $\boldsymbol{\beta}$, a *RMSNorm* reduz o número de reduções sobre a dimensão oculta de $2$ para $1$ e economiza metade dos parâmetros de normalização, acelerando *kernels* *memory-bound* em GPU.'
+
+  - type: paragraph
+    text: 'Para entender como gradientes atravessam a *RMSNorm* — e implementá-la sem jamais materializar sua Jacobiana densa $d \times d$ — derivamos agora seu *Vector-Jacobian Product* (VJP) exato em tempo e memória $O(d)$.'
+
+  - type: callout
+    variant: theorem
+    id: cap10-thm-rmsnorm-vjp
+    title: 'VJP exato da *RMSNorm* em $O(d)$ e ortogonalidade radial'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\mathbf{x}, \boldsymbol{\gamma} \in \mathbb{R}^d$, $s = \operatorname{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\|\mathbf{x}\|_2^2 + \varepsilon}$, $\hat{\mathbf{x}} = \mathbf{x} / s$ e $\mathbf{y} = \boldsymbol{\gamma} \odot \hat{\mathbf{x}}$. Dado o gradiente a montante $\mathbf{g} = \nabla_{\mathbf{y}}\mathcal{L} \in \mathbb{R}^d$, defina o gradiente ponderado $\bar{\mathbf{g}} = \mathbf{g} \odot \boldsymbol{\gamma}$. Então:'
+      - type: formula
+        id: cap10-eq-rmsnorm-vjp
+        label: "(10.4)"
+        latex: |
+          \nabla_{\boldsymbol{\gamma}}\mathcal{L} = \mathbf{g} \odot \hat{\mathbf{x}},
+          \qquad
+          \nabla_{\mathbf{x}}\mathcal{L}
+          = \frac{1}{s}\left(\bar{\mathbf{g}} - \frac{\bar{\mathbf{g}}^\top \hat{\mathbf{x}}}{d}\,\hat{\mathbf{x}}\right)
+          = \frac{1}{s}\left(\bar{\mathbf{g}} - \frac{\bar{\mathbf{g}}^\top \mathbf{x}}{d s^2}\,\mathbf{x}\right).
+      - type: paragraph
+        text: 'Além disso, no limite $\varepsilon = 0$ (com $\mathbf{x} \neq \mathbf{0}$), o gradiente em relação à entrada é **estritamente ortogonal à entrada**: $\mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L} = 0$, e o operador $\mathbf{P}_{\hat{\mathbf{x}}^\perp} = \mathbf{I}_d - \frac{1}{d}\hat{\mathbf{x}}\hat{\mathbf{x}}^\top$ é a projeção ortogonal sobre o hiperplano tangente à esfera de raio $\sqrt{d}$ em $\hat{\mathbf{x}}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Como $y_i = \gamma_i \hat{x}_i$ depende de $\gamma_i$ apenas na coordenada $i$, a regra da cadeia fornece imediatamente $\frac{\partial \mathcal{L}}{\partial \gamma_i} = \frac{\partial \mathcal{L}}{\partial y_i}\frac{\partial y_i}{\partial \gamma_i} = g_i \hat{x}_i$, ou seja, $\nabla_{\boldsymbol{\gamma}}\mathcal{L} = \mathbf{g} \odot \hat{\mathbf{x}}$.'
+        - type: paragraph
+          text: 'Para $\nabla_{\mathbf{x}}\mathcal{L}$, note que cada $\hat{x}_i = x_i / s$ depende de **todas** as coordenadas $x_j$ através do escalar $s = \left(\frac{1}{d}\sum_{k=1}^d x_k^2 + \varepsilon\right)^{1/2}$. Derivando $s$ em relação a $x_j$:'
+        - type: formula
+          latex: |
+            \frac{\partial s}{\partial x_j}
+            = \frac{1}{2s} \cdot \frac{2 x_j}{d}
+            = \frac{x_j}{d s}.
+        - type: paragraph
+          text: 'Aplicando a regra do quociente a $\hat{x}_i = x_i s^{-1}$ (com $\delta_{ij} = 1$ se $i = j$ e $0$ caso contrário):'
+        - type: formula
+          latex: |
+            \frac{\partial \hat{x}_i}{\partial x_j}
+            = \frac{\delta_{ij}}{s} - \frac{x_i}{s^2}\frac{\partial s}{\partial x_j}
+            = \frac{\delta_{ij}}{s} - \frac{x_i x_j}{d s^3}
+            = \frac{1}{s}\left(\delta_{ij} - \frac{\hat{x}_i \hat{x}_j}{d}\right).
+        - type: paragraph
+          text: 'Como $\frac{\partial \mathcal{L}}{\partial \hat{x}_i} = g_i \gamma_i = \bar{g}_i$, aplicamos a regra da cadeia somando sobre todos os índices $i = 1, \dots, d$:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial x_j}
+            = \sum_{i=1}^{d} \bar{g}_i \frac{\partial \hat{x}_i}{\partial x_j}
+            = \frac{1}{s}\sum_{i=1}^{d} \bar{g}_i \left(\delta_{ij} - \frac{\hat{x}_i \hat{x}_j}{d}\right)
+            = \frac{1}{s}\left(\bar{g}_j - \frac{1}{d}\left(\sum_{i=1}^{d} \bar{g}_i \hat{x}_i\right)\hat{x}_j\right).
+        - type: paragraph
+          text: 'Em notação vetorial, isso equivale à Equação [(10.4)](#cap10-eq-rmsnorm-vjp), exigindo apenas um produto interno $\bar{\mathbf{g}}^\top \hat{\mathbf{x}}$ e operações elemento a elemento — custo estrito $O(d)$ sem construir a matriz $d \times d$.'
+        - type: paragraph
+          text: 'Por fim, quando $\varepsilon = 0$, temos $d s^2 = \|\mathbf{x}\|_2^2 = \mathbf{x}^\top \mathbf{x}$ (e $\|\hat{\mathbf{x}}\|_2^2 = d$). Tomando o produto interno de $\mathbf{x}$ com $\nabla_{\mathbf{x}}\mathcal{L}$:'
+        - type: formula
+          latex: |
+            \mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L}
+            = \frac{1}{s}\left(\mathbf{x}^\top \bar{\mathbf{g}} - \frac{\bar{\mathbf{g}}^\top \mathbf{x}}{d s^2}\,(\mathbf{x}^\top \mathbf{x})\right)
+            = \frac{1}{s}\bigl(\mathbf{x}^\top \bar{\mathbf{g}} - \bar{\mathbf{g}}^\top \mathbf{x}\bigr)
+            = 0.
+        - type: paragraph
+          text: 'Além disso, $\mathbf{P}_{\hat{\mathbf{x}}^\perp}^2 = \left(\mathbf{I}_d - \frac{1}{d}\hat{\mathbf{x}}\hat{\mathbf{x}}^\top\right)^2 = \mathbf{I}_d - \frac{2}{d}\hat{\mathbf{x}}\hat{\mathbf{x}}^\top + \frac{\|\hat{\mathbf{x}}\|_2^2}{d^2}\hat{\mathbf{x}}\hat{\mathbf{x}}^\top = \mathbf{P}_{\hat{\mathbf{x}}^\perp}$ e $\mathbf{P}_{\hat{\mathbf{x}}^\perp}^\top = \mathbf{P}_{\hat{\mathbf{x}}^\perp}$, confirmando que se trata da projeção ortogonal sobre o hiperplano $\hat{\mathbf{x}}^\perp$.'
+
+  - type: worked_example
+    id: cap10-ex-trabalhado-rmsnorm
+    title: 'Exemplo 10.1: Passagem direta e VJP exato da *RMSNorm* em $d = 4$'
+    setup: 'Considere $\mathbf{x} = (3,\; 4,\; 0,\; 0)^\top \in \mathbb{R}^4$ com $\varepsilon = 0$, ganho $\boldsymbol{\gamma} = (1,\; 2,\; 1,\; 1)^\top$ e gradiente a montante $\mathbf{g} = \nabla_{\mathbf{y}}\mathcal{L} = (1,\; -1,\; 2,\; 0)^\top$.'
+    steps:
+      - label: "Passo 1: Passagem direta (RMS, vetor normalizado e saída)"
+        text: 'Calculamos a raiz média quadrática $s = \operatorname{RMS}(\mathbf{x})$, o vetor normalizado $\hat{\mathbf{x}}$ e a saída $\mathbf{y}$ pela Equação [(10.3)](#cap10-eq-rmsnorm):'
+        formula: |
+          \begin{aligned}
+          s &= \sqrt{\frac{3^2 + 4^2 + 0^2 + 0^2}{4}} = \sqrt{\frac{25}{4}} = 2{,}5, \\
+          \hat{\mathbf{x}} &= \frac{\mathbf{x}}{2{,}5} = (1{,}2,\; 1{,}6,\; 0,\; 0)^\top,
+          \qquad
+          \mathbf{y} = \boldsymbol{\gamma} \odot \hat{\mathbf{x}} = (1{,}2,\; 3{,}2,\; 0,\; 0)^\top.
+          \end{aligned}
+      - label: "Passo 2: Gradiente do ganho e projeção intermediária"
+        text: 'Pela Equação [(10.4)](#cap10-eq-rmsnorm-vjp), computamos $\nabla_{\boldsymbol{\gamma}}\mathcal{L} = \mathbf{g} \odot \hat{\mathbf{x}}$, o gradiente ponderado $\bar{\mathbf{g}} = \mathbf{g} \odot \boldsymbol{\gamma}$ e o escalar $\bar{\mathbf{g}}^\top \hat{\mathbf{x}} / d$:'
+        formula: |
+          \begin{aligned}
+          \nabla_{\boldsymbol{\gamma}}\mathcal{L} &= (1 \cdot 1{,}2,\; (-1) \cdot 1{,}6,\; 2 \cdot 0,\; 0 \cdot 0)^\top = (1{,}2,\; -1{,}6,\; 0,\; 0)^\top, \\
+          \bar{\mathbf{g}} &= (1 \cdot 1,\; (-1) \cdot 2,\; 2 \cdot 1,\; 0 \cdot 1)^\top = (1,\; -2,\; 2,\; 0)^\top, \\
+          \frac{\bar{\mathbf{g}}^\top \hat{\mathbf{x}}}{d} &= \frac{1(1{,}2) + (-2)(1{,}6) + 2(0) + 0(0)}{4} = \frac{-2{,}0}{4} = -0{,}5.
+          \end{aligned}
+      - label: "Passo 3: Gradiente da entrada e verificação de ortogonalidade (complete!)"
+        faded: true
+        prompt: 'Substitua $\bar{\mathbf{g}}$, $\hat{\mathbf{x}}$, $s = 2{,}5$ e $\bar{\mathbf{g}}^\top \hat{\mathbf{x}}/d = -0{,}5$ na Equação [(10.4)](#cap10-eq-rmsnorm-vjp) para obter $\nabla_{\mathbf{x}}\mathcal{L}$, e verifique numericamente que $\mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L} = 0$.'
+        text: 'Subtraindo $(-0{,}5)\hat{\mathbf{x}}$ de $\bar{\mathbf{g}}$ e dividindo por $s = 2{,}5$:'
+        formula: |
+          \begin{aligned}
+          \bar{\mathbf{g}} - (-0{,}5)\hat{\mathbf{x}}
+          &= (1,\; -2,\; 2,\; 0)^\top + (0{,}6,\; 0{,}8,\; 0,\; 0)^\top
+           = (1{,}6,\; -1{,}2,\; 2{,}0,\; 0)^\top, \\
+          \nabla_{\mathbf{x}}\mathcal{L}
+          &= \frac{1}{2{,}5}(1{,}6,\; -1{,}2,\; 2{,}0,\; 0)^\top
+           = (0{,}64,\; -0{,}48,\; 0{,}80,\; 0)^\top.
+          \end{aligned}
+          \qquad
+          \mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L} = 3(0{,}64) + 4(-0{,}48) + 0 + 0 = 1{,}92 - 1{,}92 = 0.
+    takeaway: 'O termo corretivo $-\frac{\bar{\mathbf{g}}^\top \hat{\mathbf{x}}}{d}\hat{\mathbf{x}}$ remove exatamente a componente radial do gradiente: em uma camada *RMSNorm*, perturbações paralelas a $\mathbf{x}$ não mudam a saída e recebem gradiente rigorosamente nulo.'
+    verified_by: "verification/cap10_verify.py::test_worked_example_rmsnorm"
+
+  - type: heading
+    id: cap10-swiglu-e-oito-tercos
+    level: 2
+    text: 'Subcamada *Feed-Forward* com *SwiGLU* e a regra $d_{\text{ff}} = \frac{8}{3}d$'
+
+  - type: paragraph
+    text: 'Enquanto a subcamada de atenção mistura informações **entre posições** da sequência (interação ao longo de $T$), a subcamada *Feed-Forward Network* (FFN) atua **ponto a ponto** em cada posição $t$ isoladamente, aplicando uma transformação não linear de alta capacidade ao vetor $\mathbf{x}_t \in \mathbb{R}^d$. No *Transformer* original [@vaswani2017attention], essa subcamada era um MLP clássico de duas matrizes com expansão $4d$:'
+
+  - type: formula
+    id: cap10-eq-ffn-classico
+    label: "(10.5)"
+    latex: |
+      \operatorname{FFN}_{\text{clássico}}(\mathbf{x}) = \operatorname{ReLU}(\mathbf{x}\mathbf{W}_1 + \mathbf{b}_1)\mathbf{W}_2 + \mathbf{b}_2,
+      \qquad
+      \mathbf{W}_1 \in \mathbb{R}^{d \times 4d},\; \mathbf{W}_2 \in \mathbb{R}^{4d \times d},
+    annotations:
+      - symbol: '8 d^2'
+        meaning: 'Número total de pesos matriciais do FFN clássico ($d \cdot 4d + 4d \cdot d = 8d^2$, omitindo os $5d$ vieses).'
+
+  - type: paragraph
+    text: 'Shazeer [@shazeer2020glu] mostrou que substituir o MLP padrão por uma ***Gated Linear Unit* (GLU)** — na qual um ramo linear controla multiplicativamente (“porta”) um segundo ramo linear — melhora consistentemente a perplexidade por FLOP em modelos de linguagem. A variante que se tornou padrão da indústria (LLaMA, Qwen, DeepSeek) utiliza a função de ativação ***Sigmoid Linear Unit* (SiLU)**, também conhecida como *Swish* com $\beta = 1$, originando o ***Swish-Gated Linear Unit* (SwiGLU)**.'
+
+  - type: callout
+    variant: definition
+    id: cap10-def-swiglu
+    title: 'Subcamada *SwiGLU* (sem vieses aditivos)'
+    blocks:
+      - type: paragraph
+        text: 'Dado um vetor de entrada $\mathbf{x} \in \mathbb{R}^d$ (tratado como linha $\mathbf{x} \in \mathbb{R}^{1 \times d}$ na convenção de sequências empilhadas $\mathbf{X} \in \mathbb{R}^{T \times d}$) e três matrizes de pesos $\mathbf{W}_1, \mathbf{W}_3 \in \mathbb{R}^{d \times d_{\text{ff}}}$ e $\mathbf{W}_2 \in \mathbb{R}^{d_{\text{ff}} \times d}$, a subcamada *SwiGLU* [@shazeer2020glu] define-se por:'
+      - type: formula
+        id: cap10-eq-swiglu
+        label: "(10.6)"
+        latex: |
+          \operatorname{SwiGLU}(\mathbf{x})
+          = \bigl(\operatorname{SiLU}(\mathbf{x}\mathbf{W}_1) \odot (\mathbf{x}\mathbf{W}_3)\bigr)\mathbf{W}_2,
+          \qquad
+          \operatorname{SiLU}(z) = z\,\sigma(z) = \frac{z}{1 + e^{-z}}.
+        annotations:
+          - symbol: '\mathbf{W}_1 \equiv \mathbf{W}_{\text{gate}}'
+            meaning: 'Projeção da porta suave (*gate*), de dimensão $d \times d_{\text{ff}}$ (rotulada $\mathbf{W}_{\text{gate}}$ no diagrama acima).'
+          - symbol: '\mathbf{W}_3 \equiv \mathbf{W}_{\text{up}}'
+            meaning: 'Projeção ascendente linear paralela (*up*), de dimensão $d \times d_{\text{ff}}$ (rotulada $\mathbf{W}_{\text{up}}$).'
+          - symbol: '\mathbf{W}_2 \equiv \mathbf{W}_{\text{down}}'
+            meaning: 'Projeção descendente de volta ao fluxo residual (*down*), de dimensão $d_{\text{ff}} \times d$ (inicializada com escala $1/\sqrt{2L}$).'
+
+  - type: paragraph
+    text: 'Por que a dimensão intermediária $d_{\text{ff}}$ do *SwiGLU* é escolhida como $\frac{8}{3}d$ em vez de $4d$? Porque o *SwiGLU* possui **três** matrizes em vez de duas: seu orçamento paramétrico (e computacional) vale $P_{\text{SwiGLU}} = 3 d\, d_{\text{ff}}$. Para preservar exatamente o mesmo orçamento $8d^2$ do FFN clássico da Equação [(10.5)](#cap10-eq-ffn-classico), impomos:'
+
+  - type: formula
+    id: cap10-eq-regra-oito-tercos
+    label: "(10.7)"
+    latex: |
+      3\,d\,d_{\text{ff}} = 8\,d^2
+      \quad \Longleftrightarrow \quad
+      d_{\text{ff}} = \frac{8}{3}\,d \approx 2{,}6667\,d.
+
+  - type: paragraph
+    text: 'Na engenharia prática de GPUs, duas refinações acompanham a Equação [(10.7)](#cap10-eq-regra-oito-tercos). Primeiro, arredonda-se $d_{\text{ff}}$ para cima ao **múltiplo de $256$** (ou $128$) mais próximo, garantindo ocupação máxima dos núcleos matriciais (*Tensor Cores*). Segundo, quando o bloco troca MHA por GQA (como no `modelo-7B` inspirado no LLaMA 3 8B [@dubey2024llama3]), a redução de $4\times$ em $\mathbf{W}_K$ e $\mathbf{W}_V$ libera $1{,}5 d^2$ parâmetros por bloco, frequentemente reinvestidos em um $d_{\text{ff}}$ ampliado (por exemplo, $1{,}3 \times \frac{8}{3} \cdot 4\,096 \approx 14\,199{,}5$, arredondado ao múltiplo de $256$ para **$d_{\text{ff}} = 14\,336 = 56 \times 256$**).'
+
+  - type: callout
+    variant: pitfall
+    id: cap10-pit-vieses-silu
+    title: 'Por que remover vieses lineares — e o detalhe sutil da não monotonicidade da SiLU'
+    blocks:
+      - type: paragraph
+        text: 'LLMs modernos removem os vetores de viés $\mathbf{b}$ de praticamente todas as camadas lineares ($\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O, \mathbf{W}_1, \mathbf{W}_2, \mathbf{W}_3$). Empiricamente, eliminar vieses estabiliza o treinamento em escala e simplifica *kernels* fundidos sem perda de perplexidade — além de manter o bloco homogêneo sob o controle da *RMSNorm*.'
+      - type: paragraph
+        text: 'Quanto à $\operatorname{SiLU}(z) = z\sigma(z)$, evite imaginá-la como uma “ReLU apenas arredondada na origem”: diferentemente da ReLU, a SiLU é **não monotônica** para $z < 0$, atingindo um mínimo global negativo em $z^\star \approx -1{,}2785$ (onde $\operatorname{SiLU}(z^\star) \approx -0{,}2785$, como você provará no Exercício 4). Esse pequeno vale negativo permite fluxo de gradiente não nulo para entradas moderadamente negativas, reduzindo neurônios permanentemente inativos.'
+
+  - type: heading
+    id: cap10-contagem-parametros-flops
+    level: 2
+    text: 'Contagem exata de parâmetros e FLOPs: $2N$, $6ND$ e o termo quadrático'
+
+  - type: paragraph
+    text: 'Antes de treinar ou servir um LLM, precisamos prever seu custo computacional com precisão de engenharia. Todo o cálculo de FLOPs de um *Transformer* moderno repousa sobre uma regra aritmética elementar: multiplicar $\mathbf{A} \in \mathbb{R}^{m \times k}$ por $\mathbf{B} \in \mathbb{R}^{k \times n}$ exige, para cada uma das $m n$ entradas da matriz produto, $k$ multiplicações e $k - 1 \approx k$ adições — totalizando **$2 m n k$ FLOPs** (isto é, $1\text{ MAC} = 2\text{ FLOPs}$).'
+
+  - type: callout
+    variant: proposition
+    id: cap10-prop-6nd-flops
+    title: 'Regra $2N$ (passagem direta), $6ND$ (treinamento) e custo quadrático da atenção'
+    blocks:
+      - type: paragraph
+        text: 'Seja um modelo *Transformer* de $L$ blocos, dimensão oculta $d$, $H$ cabeças ($H d_k = d$) e $N_{\text{matmul}}$ parâmetros pertencentes às suas matrizes de projeção linear densas (incluindo $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O, \mathbf{W}_1, \mathbf{W}_2, \mathbf{W}_3$ nas $L$ camadas e a projeção de *unembedding* $\mathbf{W}_U \in \mathbb{R}^{V \times d}$, com $\mathbf{Z} = \mathbf{H}^{(L)}\mathbf{W}_U^\top$, excluindo buscas em tabela de *embedding* $\mathbf{E}$ e operações $O(d)$ de *RMSNorm*/RoPE). Ao processar um lote de $B$ sequências de comprimento $T$ ($D = B T$ tokens):'
+      - type: formula
+        id: cap10-eq-flops-gerais
+        label: "(10.8)"
+        latex: |
+          \begin{aligned}
+          \operatorname{FLOPs}_{\text{fwd}}(D, T)
+          &= 2\,N_{\text{matmul}}\,D + \underbrace{4\,L\,D\,T\,d}_{\text{SDPA cheia}\;(\text{ou } 2\,L\,D\,T\,d\text{ causal})}, \\
+          \operatorname{FLOPs}_{\text{treino}}(D, T)
+          &= 6\,N_{\text{matmul}}\,D + \underbrace{12\,L\,D\,T\,d}_{\text{SDPA cheia}\;(\text{ou } 6\,L\,D\,T\,d\text{ causal})}.
+          \end{aligned}
+        annotations:
+          - symbol: '2\,N_{\text{matmul}}\,D'
+            meaning: 'Custo da passagem direta das projeções lineares ($\approx 2N$ FLOPs por token na inferência).'
+          - symbol: '6\,N_{\text{matmul}}\,D'
+            meaning: 'Fórmula canônica de treinamento [@kaplan2020scaling; @hoffmann2022chinchilla]: $2$ (direta) $+ 4$ (retropropagação) por parâmetro por token.'
+          - symbol: '12\,L\,D\,T\,d'
+            meaning: 'Termo quadrático da atenção SDPA ($\mathbf{Q}\mathbf{K}^\top$, $\mathbf{A}\mathbf{V}$ e seus 4 produtos matriciais no VJP); cai pela metade ($6 L D T d$) em *kernels* que pulam o triângulo superior mascarado.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) Projeções lineares ($2N_{\text{matmul}}D$ e $6N_{\text{matmul}}D$):** considere qualquer camada linear $\mathbf{Y} = \mathbf{X}\mathbf{W}$ com $\mathbf{X} \in \mathbb{R}^{D \times d_{\text{in}}}$ e $\mathbf{W} \in \mathbb{R}^{d_{\text{in}} \times d_{\text{out}}}$, contendo $N_{\mathbf{W}} = d_{\text{in}} d_{\text{out}}$ parâmetros.'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Passagem direta:'
+              text: 'Multiplicar $(D \times d_{\text{in}})$ por $(d_{\text{in}} \times d_{\text{out}})$ custa $2 D d_{\text{in}} d_{\text{out}} = 2 N_{\mathbf{W}} D$ FLOPs.'
+            - title: 'Retropropagação (gradiente dos pesos):'
+              text: 'Dado $\mathbf{G} = \nabla_{\mathbf{Y}}\mathcal{L} \in \mathbb{R}^{D \times d_{\text{out}}}$, o produto $\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{X}^\top \mathbf{G}$ multiplica $(d_{\text{in}} \times D)$ por $(D \times d_{\text{out}})$, custando $2 d_{\text{in}} D d_{\text{out}} = 2 N_{\mathbf{W}} D$ FLOPs.'
+            - title: 'Retropropagação (gradiente das ativações):'
+              text: 'O produto $\nabla_{\mathbf{X}}\mathcal{L} = \mathbf{G}\mathbf{W}^\top$ multiplica $(D \times d_{\text{out}})$ por $(d_{\text{out}} \times d_{\text{in}})$, custando novamente $2 D d_{\text{out}} d_{\text{in}} = 2 N_{\mathbf{W}} D$ FLOPs.'
+        - type: paragraph
+          text: 'Somando as três multiplicações matriciais em todas as projeções densas do modelo, cada parâmetro matricial consome $2$ FLOPs/token na passagem direta e $2 + 2 + 2 = 6$ FLOPs/token em um passo completo de treinamento, resultando em $2 N_{\text{matmul}} D$ e $6 N_{\text{matmul}} D$. (Operações elemento a elemento como *RMSNorm*, *SiLU*, RoPE e soma residual são $O(L D d)$, desprezíveis frente a $O(L D d^2)$ para $d \ge 1\,024$.)'
+        - type: paragraph
+          text: '**(2) Termo quadrático da atenção SDPA:** em uma camada, para cada uma das $B$ sequências e $H$ cabeças (lembrando que em GQA as chaves/valores são repetidos para atender às $H$ consultas), a passagem direta realiza duas multiplicações matriciais quadráticas em $T$: (i) $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top$ de $(T \times d_k)$ por $(d_k \times T)$, custando $2 T^2 d_k$ FLOPs por cabeça; e (ii) $\mathbf{O} = \mathbf{A}\mathbf{V}$ de $(T \times T)$ por $(T \times d_k)$, custando outros $2 T^2 d_k$ FLOPs por cabeça. Somando sobre $L$ camadas, $B$ sequências e $H$ cabeças (com $H d_k = d$ e $B T = D$):'
+        - type: formula
+          latex: |
+            \operatorname{FLOPs}_{\text{SDPA, fwd}}
+            = L \cdot B \cdot H \cdot (2 T^2 d_k + 2 T^2 d_k)
+            = 4 L B T^2 (H d_k)
+            = 4 L D T d.
+        - type: paragraph
+          text: 'Na retropropagação da SDPA (conforme o VJP derivado no [Capítulo 05](cap05)), cada uma das duas multiplicações matriciais $\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{A}\mathbf{V}$ exige **duas** multiplicações de mesmo porte ($\nabla_{\mathbf{V}} = \mathbf{A}^\top \nabla_{\mathbf{O}}$, $\nabla_{\mathbf{A}} = \nabla_{\mathbf{O}}\mathbf{V}^\top$, $\nabla_{\mathbf{Q}} = \nabla_{\mathbf{S}}\mathbf{K}$ e $\nabla_{\mathbf{K}} = \nabla_{\mathbf{S}}^\top \mathbf{Q}$), custando $2 \times 4 L D T d = 8 L D T d$ FLOPs — totalizando $4 + 8 = 12 L D T d$ FLOPs no treinamento (a convenção adotada em Hoffmann et al. [@hoffmann2022chinchilla]). Quando um *kernel* causal ignora explicitamente o triângulo estritamente superior $j > i$ (onde $A_{ij} = 0$), apenas $\frac{T(T+1)}{2} \approx \frac{T^2}{2}$ pares são computados, dividindo ambos os termos por $2$: $2 L D T d$ no *forward* e $6 L D T d$ no treinamento.'
+
+  - type: worked_example
+    id: cap10-ex-trabalhado-modelo7b
+    title: 'Exemplo 10.2: Anatomia exata de parâmetros e FLOPs do `modelo-7B`'
+    setup: 'Aplique as fórmulas do capítulo ao perfil de referência `modelo-7B` (inspirado no LLaMA 3 8B [@dubey2024llama3]): $L = 32$, $d = 4\,096$, $H = 32$, $H_{\text{kv}} = 8$ ($d_k = 128$), $d_{\text{ff}} = 14\,336$, $V = 128\,256$, sem vieses lineares e **sem *weight tying*** ($\mathbf{W}_U \neq \mathbf{E}$, cf. [Capítulo 04](cap04)).'
+    steps:
+      - label: "Passo 1: Parâmetros de um único bloco Transformer (GQA + SwiGLU + RMSNorm)"
+        text: 'Somamos as quatro matrizes de atenção GQA, as três matrizes *SwiGLU* e os dois vetores de ganho da *RMSNorm*:'
+        formula: |
+          \begin{aligned}
+          N_{\text{attn}} &= d(H d_k) + 2 d(H_{\text{kv}} d_k) + (H d_k)d
+                           = 4\,096(4\,096 + 1\,024 + 1\,024 + 4\,096) = 41\,943\,040, \\
+          N_{\text{SwiGLU}} &= 3\,d\,d_{\text{ff}} = 3 \times 4\,096 \times 14\,336 = 176\,160\,768, \\
+          N_{\text{RMSNorm}} &= 2\,d = 8\,192, \\
+          N_{\text{bloco}} &= 41\,943\,040 + 176\,160\,768 + 8\,192 = 218\,112\,000.
+          \end{aligned}
+      - label: "Passo 2: Modelo completo (32 blocos, embeddings e unembedding)"
+        text: 'Multiplicamos $N_{\text{bloco}}$ por $L = 32$ e somamos a `RMSNorm` final ($4\,096$), a tabela de *embedding* $\mathbf{E}$ ($V d = 525\,336\,576$) e a cabeça de *unembedding* $\mathbf{W}_U$ ($V d = 525\,336\,576$):'
+        formula: |
+          \begin{aligned}
+          N_{\text{32 blocos}} &= 32 \times 218\,112\,000 = 6\,979\,584\,000, \\
+          N_{\text{total}} &= 6\,979\,584\,000 + 4\,096 + 2 \times 525\,336\,576 = 8\,030\,261\,248 \approx 8{,}03\text{ bilhões}, \\
+          N_{\text{matmul}} &= 32 \times (41\,943\,040 + 176\,160\,768) + 525\,336\,576 = 7\,504\,658\,432 \approx 7{,}505\text{ bilhões}.
+          \end{aligned}
+      - label: "Passo 3: FLOPs/token no treino em contexto curto vs. ultralongo (complete!)"
+        faded: true
+        prompt: 'Usando a Equação [(10.8)](#cap10-eq-flops-gerais) com $D = 1$ token, compare o custo linear $6 N_{\text{matmul}}$ com o termo quadrático da SDPA (tanto na convenção cheia $12 L T d$ quanto na causal $6 L T d$) para $T = 4\,096$ e $T = 65\,536$. Em qual regime a atenção passa a dominar o treinamento?'
+        text: 'O custo linear por token é fixo em $6 N_{\text{matmul}} = 6 \times 7\,504\,658\,432 = 45\,027\,950\,592 \approx 45{,}03\text{ GFLOPs/token}$. Para o termo quadrático ($L d = 32 \times 4\,096 = 131\,072$):'
+        formula: |
+          \begin{aligned}
+          T = 4\,096:&\quad 12 L T d = 6{,}44\text{ GFLOPs}\;(12{,}52\%\text{ do total}), \qquad 6 L T d = 3{,}22\text{ GFLOPs}\;(6{,}68\%), \\
+          T = 65\,536:&\quad 12 L T d = 103{,}08\text{ GFLOPs}\;(69{,}60\%\text{ do total}), \qquad 6 L T d = 51{,}54\text{ GFLOPs}\;(53{,}37\%).
+          \end{aligned}
+    takeaway: 'Em contextos de $4\text{ k}$ tokens, o bloco *SwiGLU* domina amplamente ($80{,}8\%$ dos parâmetros de cada bloco) e a atenção quadrática representa apenas $6{,}7\%$–$12{,}5\%$ dos FLOPs de treino; em contextos de $64\text{ k}$, a atenção quadrática ultrapassa metade de todo o orçamento computacional.'
+    verified_by: "verification/cap10_verify.py::test_worked_example_modelo7b"
+
+  - type: table
+    id: cap10-tab-anatomia-7b
+    caption: 'Decomposição exata de parâmetros e FLOPs de treinamento por token no perfil `modelo-7B` ($L = 32$, $d = 4\,096$, $H = 32$, $H_{\text{kv}} = 8$, $d_{\text{ff}} = 14\,336$, $V = 128\,256$, sem *weight tying*).'
+    columns:
+      - "Componente"
+      - "Parâmetros"
+      - 'Fração de $N_{\text{total}}$'
+      - 'FLOPs/token (treino, $T = 4\,096$)'
+      - 'FLOPs/token (treino, $T = 65\,536$)'
+    align: ["left", "right", "right", "right", "right"]
+    rows:
+      - ['Projeções GQA ($32$ blocos)', '1 342 177 280', '16,71%', '8,05 GFLOPs', '8,05 GFLOPs']
+      - ['Subcamadas *SwiGLU* ($32$ blocos)', '5 637 144 576', '70,20%', '33,82 GFLOPs', '33,82 GFLOPs']
+      - ['*RMSNorm* ($64$ de bloco $+$ $1$ final)', '266 240', '0,003%', '$\approx 0$ ($O(Ld)$)', '$\approx 0$ ($O(Ld)$)']
+      - ['*Embedding* de entrada ($\mathbf{E}$)', '525 336 576', '6,54%', '$0$ (*lookup*)', '$0$ (*lookup*)']
+      - ['Cabeça de *unembedding* ($\mathbf{W}_U$)', '525 336 576', '6,54%', '3,15 GFLOPs', '3,15 GFLOPs']
+      - ['SDPA quadrática (causal: $6 L T d$)', '—', '—', '3,22 GFLOPs', '51,54 GFLOPs']
+      - ['**Total (com SDPA causal)**', '**8 030 261 248**', '**100,00%**', '**48,25 GFLOPs**', '**96,57 GFLOPs**']
+
+  - type: checkpoint
+    id: cap10-chk-6nd-unembedding
+    title: 'Por que $\mathbf{E}$ não entra nos $6ND$ FLOPs, mas $\mathbf{W}_U$ entra integralmente?'
+    prompt: 'Na Tabela acima, tanto a matriz de *embedding* $\mathbf{E} \in \mathbb{R}^{V \times d}$ quanto a matriz de *unembedding* $\mathbf{W}_U \in \mathbb{R}^{V \times d}$ possuem exatamente $525\,336\,576$ parâmetros ($6{,}54\%$ do modelo cada). Explique por que $\mathbf{E}$ contribui com $0$ FLOPs matriciais enquanto $\mathbf{W}_U$ consome $3{,}15\text{ GFLOPs/token}$ no treinamento.'
+    answer:
+      - type: paragraph
+        text: 'Na entrada do modelo, converter o índice inteiro de token $x_t \in \{1, \dots, V\}$ em seu vetor $\mathbf{e}_{x_t} \in \mathbb{R}^d$ é equivalente a multiplicar um vetor *one-hot* por $\mathbf{E}$, operação executada na prática como uma **indexação direta de linha em memória** (*lookup*), sem multiplicações nem adições (e, na retropropagação, atualiza-se apenas a linha $x_t$ correspondente, cf. [Capítulo 04](cap04)).'
+      - type: paragraph
+        text: 'Já na saída, para obter os *logits* $\mathbf{Z} = \mathbf{H}^{(L)}\mathbf{W}_U^\top$ sobre todo o vocabulário $\mathcal{V}$, o modelo precisa calcular o produto interno do estado oculto final contra **todas** as $V = 128\,256$ linhas de $\mathbf{W}_U$ — uma multiplicação matricial densa de custo $2 V d$ no *forward* e $6 V d = 6 \times 525\,336\,576 \approx 3{,}15\text{ GFLOPs/token}$ no treinamento. *Critério de autoavaliação:* sua resposta está correta se distinguiu a indexação esparsa *lookup* de $\mathbf{E}$ da projeção densa sobre todas as $V$ classes em $\mathbf{W}_U$.'
+
+  - type: heading
+    id: cap10-implementacao-bloco
+    level: 2
+    text: 'Implementação completa do `TransformerBlock` moderno em PyTorch'
+
+  - type: paragraph
+    text: 'O bloco de código executável a seguir reúne todas as peças das Partes II e III em um **`TransformerBlock` completo em PyTorch puro**: `RMSNorm` (com verificação do VJP analítico da Equação [(10.4)](#cap10-eq-rmsnorm-vjp) contra `torch.autograd`), RoPE $O(d_k)$, GQA causal, `SwiGLUFFN`, inicialização escalada $1/\sqrt{2L}$ nas projeções de saída (`w_o` e `w_down`) e conferência exata da fórmula de contagem de parâmetros.'
+
+  - type: codewalk
+    id: cap10-code-transformer-block
+    title: '`TransformerBlock` moderno (*Pre-Norm* + *RMSNorm* + GQA/RoPE + *SwiGLU*) e verificação do VJP'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Tuple
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      class RMSNorm(nn.Module):
+          def __init__(self, d: int, eps: float = 1e-6) -> None:
+              super().__init__()
+              self.eps = eps
+              self.weight = nn.Parameter(torch.ones(d))
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              # x: (..., d)
+              rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+              return (x / rms) * self.weight
+
+      def rmsnorm_vjp_analytic(
+          x: torch.Tensor, gamma: torch.Tensor, g: torch.Tensor, eps: float = 1e-6
+      ) -> Tuple[torch.Tensor, torch.Tensor]:
+          d = x.shape[-1]
+          s = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+          x_hat = x / s
+          reduce_dims = tuple(range(x.ndim - 1))
+          grad_gamma = (g * x_hat).sum(dim=reduce_dims) if reduce_dims else (g * x_hat)
+          g_bar = g * gamma
+          proj = (g_bar * x_hat).sum(dim=-1, keepdim=True) / d
+          grad_x = (g_bar - proj * x_hat) / s
+          return grad_x, grad_gamma
+
+      def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+          # x: (B, H, T, dk), cos/sin: (1, 1, T, dk // 2)
+          xe, xo = x[..., 0::2], x[..., 1::2]
+          return torch.stack((xe * cos - xo * sin, xe * sin + xo * cos), dim=-1).flatten(-2)
+
+      class GroupedQueryAttention(nn.Module):
+          def __init__(self, d: int, h: int, h_kv: int, num_layers: int) -> None:
+              super().__init__()
+              assert d % h == 0 and h % h_kv == 0
+              self.h, self.h_kv, self.dk = h, h_kv, d // h
+              self.wq = nn.Linear(d, h * self.dk, bias=False)
+              self.wk = nn.Linear(d, h_kv * self.dk, bias=False)
+              self.wv = nn.Linear(d, h_kv * self.dk, bias=False)
+              self.wo = nn.Linear(h * self.dk, d, bias=False)
+              nn.init.normal_(self.wo.weight, mean=0.0, std=0.02 / math.sqrt(2.0 * num_layers))
+
+          def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+              B, T, d = x.shape
+              q = self.wq(x).view(B, T, self.h, self.dk).transpose(1, 2)
+              k = self.wk(x).view(B, T, self.h_kv, self.dk).transpose(1, 2)
+              v = self.wv(x).view(B, T, self.h_kv, self.dk).transpose(1, 2)
+              q = apply_rope(q, cos, sin)
+              k = apply_rope(k, cos, sin)
+              rep = self.h // self.h_kv
+              k = k.repeat_interleave(rep, dim=1)
+              v = v.repeat_interleave(rep, dim=1)
+              scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.dk)
+              mask = torch.triu(torch.ones(T, T, device=x.device, dtype=torch.bool), diagonal=1)
+              scores = scores.masked_fill(mask, float("-inf"))
+              attn = F.softmax(scores, dim=-1)
+              out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, T, d)
+              return self.wo(out)
+
+      class SwiGLUFFN(nn.Module):
+          def __init__(self, d: int, d_ff: int, num_layers: int) -> None:
+              super().__init__()
+              self.w_gate = nn.Linear(d, d_ff, bias=False)  # W_1
+              self.w_up = nn.Linear(d, d_ff, bias=False)    # W_3
+              self.w_down = nn.Linear(d_ff, d, bias=False)  # W_2
+              nn.init.normal_(self.w_down.weight, mean=0.0, std=0.02 / math.sqrt(2.0 * num_layers))
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+      class TransformerBlock(nn.Module):
+          def __init__(self, d: int, h: int, h_kv: int, d_ff: int, num_layers: int) -> None:
+              super().__init__()
+              self.norm1 = RMSNorm(d)
+              self.attn = GroupedQueryAttention(d, h, h_kv, num_layers)
+              self.norm2 = RMSNorm(d)
+              self.ffn = SwiGLUFFN(d, d_ff, num_layers)
+
+          def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+              h = x + self.attn(self.norm1(x), cos, sin)
+              return h + self.ffn(self.norm2(h))
+
+      torch.manual_seed(42)
+      # 1) Validar VJP analítico da RMSNorm contra torch.autograd em float64
+      x_t = torch.randn(3, 5, 16, dtype=torch.float64, requires_grad=True)
+      gam_t = torch.randn(16, dtype=torch.float64, requires_grad=True)
+      g_up = torch.randn(3, 5, 16, dtype=torch.float64)
+      rms_t = torch.sqrt(x_t.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+      y_t = (x_t / rms_t) * gam_t
+      y_t.backward(g_up)
+      gx_ana, gg_ana = rmsnorm_vjp_analytic(x_t.detach(), gam_t.detach(), g_up, eps=1e-6)
+      assert torch.allclose(x_t.grad, gx_ana, atol=1e-12)
+      assert torch.allclose(gam_t.grad, gg_ana, atol=1e-12)
+
+      # 2) Validar TransformerBlock completo e contagem exata de parâmetros
+      B, T, d, h, h_kv, d_ff, L = 2, 6, 32, 4, 2, 88, 12
+      dk = d // h
+      blk = TransformerBlock(d, h, h_kv, d_ff, num_layers=L)
+      idx = torch.arange(0, dk // 2, dtype=torch.float32)
+      angles = torch.outer(torch.arange(T, dtype=torch.float32), 10000.0 ** (-2.0 * idx / dk))
+      cos, sin = angles.cos()[None, None], angles.sin()[None, None]
+      x_in = torch.randn(B, T, d)
+      y_out = blk(x_in, cos, sin)
+      assert y_out.shape == (B, T, d)
+      n_actual = sum(p.numel() for p in blk.parameters())
+      n_expected = d * (h * dk + 2 * h_kv * dk + h * dk) + 3 * d * d_ff + 2 * d
+      assert n_actual == n_expected
+      print(f"OK | VJP err < 1e-12 | shape={tuple(y_out.shape)} | params={n_actual}")
+    annotations:
+      - lines: "18-29"
+        note: 'Implementação $O(d)$ do VJP analítico da *RMSNorm*, validada com erro $< 10^{-12}$ contra `torch.autograd`.'
+        shape: "(..., d) -> (..., d), (d,)"
+        eq_ref: "#cap10-eq-rmsnorm-vjp"
+      - lines: "45,70"
+        note: 'Inicialização escalada por $1/\sqrt{2L}$ exclusivamente nas matrizes que somam ao fluxo residual (`wo` e `w_down`).'
+        eq_ref: "#cap10-eq-grad-prenorm"
+      - lines: "64-73"
+        note: 'Subcamada *SwiGLU* sem vieses combinando `w_gate` ($\mathbf{W}_1$), `w_up` ($\mathbf{W}_3$) e `w_down` ($\mathbf{W}_2$).'
+        shape: "(B, T, d) -> (B, T, d_ff) -> (B, T, d)"
+        eq_ref: "#cap10-eq-swiglu"
+      - lines: "83-85"
+        note: 'Equações *Pre-Norm* completas do bloco: a soma residual atravessa diretamente `x -> h -> out`.'
+        shape: "(B, T, d) -> (B, T, d)"
+        eq_ref: "#cap10-eq-post-vs-pre"
+      - lines: "108-111"
+        note: 'Confere numericamente a identidade exata de contagem de parâmetros do bloco GQA + *SwiGLU* + *RMSNorm*.'
+
+  - type: heading
+    id: cap10-exercicios
+    level: 2
+    text: "Exercícios"
+
+  - type: exercise
+    id: cap10-ex-01
+    number: 1
+    level: warmup
+    title: 'Contagem manual de parâmetros e FLOPs em um bloco mínimo (`micro-config`)'
+    prompt:
+      - type: paragraph
+        text: 'Considere um único bloco *Transformer Pre-Norm* moderno sem vieses com $d = 8$, $H = 2$ cabeças de consulta, $H_{\text{kv}} = 1$ cabeça de chave/valor (MQA, $d_k = 4$) e largura *SwiGLU* $d_{\text{ff}} = 24$ (exatamente $3d$ para aritmética limpa).'
+      - type: paragraph
+        text: '(a) Calcule o número exato de parâmetros em cada matriz ($\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$, as três matrizes *SwiGLU* e as duas *RMSNorm*) e o total $N_{\text{bloco}}$. (b) Quantos FLOPs lineares de passagem direta ($2 N_{\text{matmul}}$) esse bloco executa por token?'
+    hint:
+      - type: paragraph
+        text: 'Note que $H d_k = 8$ e $H_{\text{kv}} d_k = 4$. Para (b), lembre-se de excluir os $2d$ parâmetros da *RMSNorm* da contagem matricial $N_{\text{matmul}}$.'
+    solution:
+      strategy: 'Calculamos cada matriz a partir de suas dimensões $(d_{\text{in}}, d_{\text{out}})$, somamos os componentes do bloco e multiplicamos os parâmetros matriciais por $2$ FLOPs/parâmetro.'
+      steps:
+        - type: paragraph
+          text: '**(a) Contagem de parâmetros do bloco:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            |\mathbf{W}_Q| &= 8 \times 8 = 64, \quad
+            |\mathbf{W}_K| = 8 \times 4 = 32, \quad
+            |\mathbf{W}_V| = 8 \times 4 = 32, \quad
+            |\mathbf{W}_O| = 8 \times 8 = 64, \\
+            N_{\text{attn}} &= 64 + 32 + 32 + 64 = 192, \\
+            N_{\text{SwiGLU}} &= 3 \times (8 \times 24) = 576, \qquad
+            N_{\text{RMSNorm}} = 2 \times 8 = 16, \\
+            N_{\text{bloco}} &= 192 + 576 + 16 = 784\text{ parâmetros}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) FLOPs lineares na passagem direta por token:** os parâmetros de projeção matricial são $N_{\text{matmul, bloco}} = 192 + 576 = 768$. Pela regra $2N$ da Equação [(10.8)](#cap10-eq-flops-gerais):'
+        - type: formula
+          latex: |
+            \operatorname{FLOPs}_{\text{lin, fwd}} = 2 \times 768 = 1\,536\text{ FLOPs/token}.
+      sanity_check: 'A razão $N_{\text{SwiGLU}} / N_{\text{bloco}} = 576 / 784 \approx 73{,}5\%$, coerente com a dominância do FFN observada também em escala de bilhões de parâmetros.'
+      insight: 'Mesmo em um bloco didático minúsculo ($d = 8$), a anatomia de proporções é idêntica à de um LLM de produção: três quartos dos pesos vivem no *SwiGLU*.'
+      verified_by: "verification/cap10_verify.py::test_ex_10_1"
+
+  - type: exercise
+    id: cap10-ex-02
+    number: 2
+    level: fading
+    title: 'Dimensionamento $\frac{8}{3}d$, alinhamento a $256$ e ponto de cruzamento $T^\star$'
+    prompt:
+      - type: paragraph
+        text: 'Você está especificando um modelo intermediário de $L = 24$ blocos, $d = 2\,048$, $H = 16$, $H_{\text{kv}} = 4$ ($d_k = 128$) e $V = 32\,768$, usando *SwiGLU* sem vieses.'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo dado:** aplicando a regra da Equação [(10.7)](#cap10-eq-regra-oito-tercos), $d_{\text{ff}}^{\text{bruto}} = \frac{8}{3} \times 2\,048 \approx 5\,461{,}33$. Arredondando para cima ao múltiplo de $256$ mais próximo, obtemos $d_{\text{ff}} = 22 \times 256 = 5\,632$.'
+          - text: '**Complete:** calcule o número total de parâmetros matriciais $N_{\text{matmul}}$ (incluindo os $24$ blocos e $\mathbf{W}_U$, sem $\mathbf{E}$ nem *RMSNorm*) e encontre o comprimento crítico de contexto $T^\star$ no qual o custo quadrático da atenção iguala exatamente o custo linear $6 N_{\text{matmul}}$ por token (tanto para SDPA cheia $12 L T d$ quanto para SDPA causal $6 L T d$).'
+    hint:
+      - type: paragraph
+        text: 'Em cada bloco, $N_{\text{attn}} = 2d^2 + 2d(H_{\text{kv}} d_k) = 2{,}5 d^2$ e $N_{\text{SwiGLU}} = 3 d\, d_{\text{ff}}$. Depois iguale $12 L T^\star d = 6 N_{\text{matmul}}$ (e repita com $6 L T^\star d$).'
+    solution:
+      strategy: 'Somamos os parâmetros matriciais dos $24$ blocos e do *unembedding* e isolamos $T^\star$ diretamente da Equação [(10.8)](#cap10-eq-flops-gerais).'
+      steps:
+        - type: paragraph
+          text: '**Parâmetros matriciais por bloco e no modelo:** com $d = 2\,048$, $H_{\text{kv}} d_k = 512$ e $d_{\text{ff}} = 5\,632$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{attn}} &= 2\,048 \times (2\,048 + 512 + 512 + 2\,048) = 10\,485\,760, \\
+            N_{\text{SwiGLU}} &= 3 \times 2\,048 \times 5\,632 = 34\,603\,008, \\
+            N_{\text{matmul, bloco}} &= 10\,485\,760 + 34\,603\,008 = 45\,088\,768, \\
+            N_{\text{matmul}} &= 24 \times 45\,088\,768 + 32\,768 \times 2\,048 = 1\,082\,130\,432 + 67\,108\,864 = 1\,149\,239\,296.
+            \end{aligned}
+        - type: paragraph
+          text: '**Comprimento crítico $T^\star$:** igualando os FLOPs por token ($D = 1$) da Equação [(10.8)](#cap10-eq-flops-gerais), com $L d = 24 \times 2\,048 = 49\,152$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            T^\star_{\text{cheia}} &= \frac{6 N_{\text{matmul}}}{12 L d} = \frac{N_{\text{matmul}}}{2 L d} = \frac{1\,149\,239\,296}{98\,304} \approx 11\,690{,}7\text{ tokens}, \\
+            T^\star_{\text{causal}} &= \frac{6 N_{\text{matmul}}}{6 L d} = \frac{N_{\text{matmul}}}{L d} = \frac{1\,149\,239\,296}{49\,152} \approx 23\,381{,}3\text{ tokens}.
+            \end{aligned}
+      sanity_check: 'Pela estimativa aproximada $N_{\text{bloco}} \approx (2{,}5 + 8{,}25)d^2 = 10{,}75 d^2$, esperamos $T^\star_{\text{cheia}} \approx 5{,}375 d \approx 11\,008$ tokens; incluindo o termo extra de $\mathbf{W}_U$, o valor sobe ligeiramente para $11\,691$ tokens, conferindo plenamente.'
+      insight: 'O ponto de cruzamento $T^\star$ escala linearmente com a largura $d$ do modelo: modelos mais estreitos entram no regime dominado pela atenção quadrática em contextos muito mais curtos do que modelos largos.'
+      verified_by: "verification/cap10_verify.py::test_ex_10_2"
+
+  - type: exercise
+    id: cap10-ex-03
+    number: 3
+    level: engineering
+    title: 'Experimento diagnóstico em `micro_llm`: explosão de variância sem $1/\sqrt{2L}$ e queda de gradientes em *Post-Norm*'
+    prompt:
+      - type: paragraph
+        text: 'Suponha que você esteja construindo a pilha de $L = 32$ blocos do `micro_llm` ($d = 128$, $H = 4$, $H_{\text{kv}} = 2$, $d_{\text{ff}} = 384$) e precise validar a estabilidade numérica na inicialização **antes** de rodar o primeiro passo de otimização.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Projete um protocolo de teste determinístico em PyTorch comparando três pilhas de $L = 32$ camadas na inicialização (com pesos lineares sorteados com desvio-padrão $1/\sqrt{d_{\text{in}}}$): **(A) *Pre-Norm* sem escala $1/\sqrt{2L}$**, **(B) *Pre-Norm* com escala $1/\sqrt{2L}$ em $\mathbf{W}_O$ e $\mathbf{W}_2$** e **(C) *Post-Norm* padrão**.'
+          - text: 'Preveja quantitativamente a razão esperada da variância de ativação $\operatorname{Var}(\mathbf{x}^{(32)}) / \operatorname{Var}(\mathbf{x}^{(0)})$ nas configurações (A) e (B), bem como a razão entre a norma do gradiente na camada $0$ e na camada $31$ ($\|\nabla_{\mathbf{x}^{(0)}}\mathcal{L}\| / \|\nabla_{\mathbf{x}^{(31)}}\mathcal{L}\|$) em (B) versus (C).'
+          - text: 'Explique por que inicializar $\boldsymbol{\gamma} = \mathbf{1}_d$ na *RMSNorm* é adequado, mas zerar completamente $\mathbf{W}_O = \mathbf{0}$ e $\mathbf{W}_2 = \mathbf{0}$ na inicialização quebraria o fluxo de gradiente nos pesos internos da primeira iteração.'
+    hint:
+      - type: paragraph
+        text: 'Em (2), use a [Proposição 10.1](#cap10-prop-prenorm-escala) para a variância acumulada em $2L = 64$ subcamadas. Em (3), observe o que acontece com $\nabla_{\mathbf{W}_1}\mathcal{L}$ quando $\mathbf{W}_2 = \mathbf{0}$!'
+    solution:
+      strategy: 'Traduzimos diretamente a [Proposição 10.1](#cap10-prop-prenorm-escala) em métricas diagnósticas de variância direta e perfil de norma de gradientes camada a camada, verificando também a armadilha da inicialização nula exata.'
+      steps:
+        - type: paragraph
+          text: '**(1) Protocolo diagnóstico:** gere um tensor de entrada $\mathbf{x}^{(0)} \sim \mathcal{N}(0, 1)$ de *shape* `(4, 16, 128)` com `requires_grad=True`, passe-o pelas $L = 32$ camadas salvando cada estado intermediário $\mathbf{x}^{(\ell)}$ com `retain_grad()`, calcule uma perda escalar simples sobre a saída (por exemplo, $\mathcal{L} = \frac{1}{2}\|\mathbf{x}^{(32)} - \mathbf{y}_{\text{alvo}}\|_2^2$) e execute `loss.backward()`. Registre, para cada $\ell \in \{0, \dots, 32\}$, a variância empírica $\operatorname{Var}(\mathbf{x}^{(\ell)})$ e a norma do gradiente $\|\nabla_{\mathbf{x}^{(\ell)}}\mathcal{L}\|_2$.'
+        - type: paragraph
+          text: '**(2) Previsões quantitativas:** na configuração **(A)** (*Pre-Norm* sem escala $1/\sqrt{2L}$), se cada subcamada contribui com variância $O(\sigma_f^2)$, a variância cresce linearmente com $2L = 64$, resultando em $\operatorname{Var}(\mathbf{x}^{(32)}) / \operatorname{Var}(\mathbf{x}^{(0)}) \gg 1$ (tipicamente $15\times$–$65\times$ dependendo da variância da *SwiGLU*). Na configuração **(B)** (*Pre-Norm* com escala $1/\sqrt{64} = 1/8$ em $\mathbf{W}_O, \mathbf{W}_2$), a variância final permanece estável em $O(1)$ ($\approx 1{,}2$–$2{,}0\times$) e a razão de gradientes $\|\nabla_{\mathbf{x}^{(0)}}\mathcal{L}\| / \|\nabla_{\mathbf{x}^{(31)}}\mathcal{L}\|$ permanece próxima de $1$ (ordem $O(1)$). Na configuração **(C)** (*Post-Norm*), a variância de ativação fica travada em $1$ por construção, mas a norma dos gradientes decai rapidamente da saída até a camada $0$, gerando razão $\|\nabla_{\mathbf{x}^{(0)}}\mathcal{L}\| / \|\nabla_{\mathbf{x}^{(31)}}\mathcal{L}\| \ll 1$ (ordens de grandeza menor em $L = 32$).'
+        - type: paragraph
+          text: '**(3) Por que não zerar $\mathbf{W}_O$ e $\mathbf{W}_2$:** no passo $0$, o gradiente que entra no sub-bloco *SwiGLU* para atualizar $\mathbf{W}_1$ e $\mathbf{W}_3$ é proporcional a $(\nabla_{\mathbf{y}}\mathcal{L})\,\mathbf{W}_2^\top$. Se $\mathbf{W}_2 = \mathbf{0}$, então $\nabla_{\mathbf{W}_1}\mathcal{L} = \mathbf{0}$ e $\nabla_{\mathbf{W}_3}\mathcal{L} = \mathbf{0}$ no passo $0$ (apenas $\mathbf{W}_2$ recebe gradiente, pois $\nabla_{\mathbf{W}_2}\mathcal{L} = \mathbf{h}_{\text{mid}}^\top \nabla_{\mathbf{y}}\mathcal{L} \neq \mathbf{0}$), desperdiçando simetria e atrasando o aquecimento inicial — ao passo que $\sigma_0 / \sqrt{2L}$ preserva a variância controlada *e* gradientes não nulos em todas as matrizes desde o passo $0$.'
+      sanity_check: 'Nosso script de verificação `verification/cap10_verify.py::test_ex_10_3` executa exatamente esse experimento com $L = 32$ blocos em PyTorch, confirmando variância contida em (B) frente a (A) e forte atenuação de gradiente em (C) frente a (B).'
+      insight: 'Diagnósticos de uma única passagem direta/reversa na inicialização revelam patologias de profundidade em milissegundos, antes de queimar horas de GPU.'
+      verified_by: "verification/cap10_verify.py::test_ex_10_3"
+
+  - type: exercise
+    id: cap10-ex-04
+    number: 4
+    level: proof
+    title: 'Invariância de escala da *RMSNorm* e mínimo global único da *SiLU*'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre rigorosamente os dois resultados abaixo:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'No limite $\varepsilon = 0$, prove que $f(\mathbf{x}) = \operatorname{RMSNorm}(\mathbf{x}; \boldsymbol{\gamma})$ é positivamente homogênea de grau $0$ ($f(c\mathbf{x}) = f(\mathbf{x})$ para todo $c > 0$ e $\mathbf{x} \neq \mathbf{0}$) e deduza a identidade de ortogonalidade $\mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L} = 0$ diretamente pelo **Teorema de Euler para funções homogêneas** (sem precisar expandir coordenadas).'
+          - text: 'Para $\operatorname{SiLU}(z) = z\,\sigma(z)$ com $\sigma(z) = (1 + e^{-z})^{-1}$, derive sua primeira derivada $\operatorname{SiLU}''(z) = \sigma(z)\bigl(1 + z(1 - \sigma(z))\bigr)$ e prove que $\operatorname{SiLU}(z)$ possui um **único mínimo global estritamente negativo** em $z^\star \in (-2, -1)$, satisfazendo a equação transcendente $z^\star + 1 + e^{z^\star} = 0$.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), diferencie $\mathcal{L}(f(c\mathbf{x})) = \mathcal{L}(f(\mathbf{x}))$ em relação ao escalar $c$ e avalie em $c = 1$! Em (2), use $\sigma''(z) = \sigma(z)(1 - \sigma(z))$ e estude o sinal de $h(z) = 1 + z(1 - \sigma(z)) = \sigma(z)(1 + z + e^{-z}) \cdot e^{z}$... ou simplifique diretamente $1 + z \frac{e^{-z}}{1 + e^{-z}} = \frac{1 + e^{-z} + z e^{-z}}{1 + e^{-z}} = \frac{e^z + 1 + z}{e^z + 1}$!'
+    solution:
+      strategy: 'Aplicamos diferenciação direcional radial para obter a ortogonalidade do VJP em duas linhas e reduzimos o sinal de $\operatorname{SiLU}''(z)$ a uma função estritamente crescente simples.'
+      steps:
+        - type: paragraph
+          text: '**Parte (1) — Homogeneidade e ortogonalidade via Euler:** para qualquer $c > 0$ e $\mathbf{x} \neq \mathbf{0}$, com $\varepsilon = 0$:'
+        - type: formula
+          latex: |
+            \operatorname{RMS}(c\mathbf{x})
+            = \sqrt{\frac{1}{d}\sum_{i=1}^{d} (c x_i)^2}
+            = |c|\,\operatorname{RMS}(\mathbf{x})
+            = c\,\operatorname{RMS}(\mathbf{x})
+            \implies
+            f(c\mathbf{x}) = \boldsymbol{\gamma} \odot \frac{c\mathbf{x}}{c\,\operatorname{RMS}(\mathbf{x})} = f(\mathbf{x}).
+        - type: paragraph
+          text: 'Logo, para qualquer perda diferenciável $\mathcal{L}(\mathbf{y})$, a função escalar $\phi(c) := \mathcal{L}(f(c\mathbf{x}))$ é constante para todo $c > 0$, portanto $\phi''(1) = 0$. Aplicando a regra da cadeia em $c = 1$:'
+        - type: formula
+          latex: |
+            0 = \left.\frac{\mathrm{d}}{\mathrm{d}c}\mathcal{L}\bigl(f(c\mathbf{x})\bigr)\right|_{c=1}
+            = \bigl(\nabla_{\mathbf{x}}\mathcal{L}\bigr)^\top \left.\frac{\mathrm{d}(c\mathbf{x})}{\mathrm{d}c}\right|_{c=1}
+            = \mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L}.
+        - type: paragraph
+          text: '**Parte (2) — Derivada e mínimo global da SiLU:** como $\sigma''(z) = \sigma(z)(1 - \sigma(z))$ e $1 - \sigma(z) = \frac{e^{-z}}{1 + e^{-z}}$, a regra do produto fornece:'
+        - type: formula
+          latex: |
+            \operatorname{SiLU}'(z)
+            = \sigma(z) + z\,\sigma(z)\bigl(1 - \sigma(z)\bigr)
+            = \sigma(z)\bigl(1 + z(1 - \sigma(z))\bigr)
+            = \sigma(z)\,\frac{1 + e^{-z} + z e^{-z}}{1 + e^{-z}}
+            = \sigma(z)\,\frac{e^z + 1 + z}{e^z + 1}.
+        - type: paragraph
+          text: 'Como $\sigma(z) > 0$ e $e^z + 1 > 0$ para todo $z \in \mathbb{R}$, o sinal de $\operatorname{SiLU}''(z)$ coincide exatamente com o sinal de $q(z) := e^z + z + 1$. Note que $q''(z) = e^z + 1 > 0$ para todo $z \in \mathbb{R}$, logo $q$ é estritamente crescente em $\mathbb{R}$. Avaliando nos extremos de $(-2, -1)$: $q(-2) = e^{-2} - 1 \approx -0{,}8647 < 0$ e $q(-1) = e^{-1} > 0$. Pelo Teorema do Valor Intermediário e pela monotonicidade estrita, existe um **único** $z^\star \in (-2, -1)$ tal que $q(z^\star) = 0$ (numericamente $z^\star \approx -1{,}278465$), com $\operatorname{SiLU}''(z) < 0$ para $z < z^\star$ e $\operatorname{SiLU}''(z) > 0$ para $z > z^\star$. Portanto $z^\star$ é o único mínimo global de $\operatorname{SiLU}$, valendo $\operatorname{SiLU}(z^\star) = z^\star \sigma(z^\star) \approx -0{,}278465 < 0$.'
+      sanity_check: 'Note a identidade curiosa no ponto mínimo: como $e^{z^\star} = -(1 + z^\star)$, temos $\sigma(z^\star) = \frac{e^{z^\star}}{1 + e^{z^\star}} = \frac{-(1 + z^\star)}{-z^\star} = \frac{1 + z^\star}{z^\star}$, logo $\operatorname{SiLU}(z^\star) = z^\star \cdot \frac{1 + z^\star}{z^\star} = 1 + z^\star \approx -0{,}278465$ — conferindo no 6.º dígito!'
+      insight: 'A ortogonalidade radial $\mathbf{x}^\top \nabla_{\mathbf{x}}\mathcal{L} = 0$ não é um acidente algébrico da *RMSNorm*: é consequência universal de qualquer camada invariante a reescalonamento positivo.'
+      verified_by: "verification/cap10_verify.py::test_ex_10_4"
+
+  - type: exercise
+    id: cap10-ex-05
+    number: 5
+    level: interleaved
+    title: 'Impacto conjunto de GQA ([Capítulo 07](cap07)) e *weight tying* ([Capítulo 04](cap04)) em $N$ e $6ND$'
+    prompt:
+      - type: paragraph
+        text: 'Conecte o `modelo-7B` do [Exemplo 10.2](#cap10-ex-trabalhado-modelo7b) ($L = 32$, $d = 4\,096$, $H = 32$, $d_k = 128$, $d_{\text{ff}} = 14\,336$, $V = 128\,256$) às escolhas arquiteturais do [Capítulo 04](cap04) (*weight tying*) e do [Capítulo 07](cap07) (MHA versus GQA):'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Quanto cresceriam $N_{\text{total}}$ e $N_{\text{matmul}}$ se substituíssemos GQA ($H_{\text{kv}} = 8$) por MHA completa ($H_{\text{kv}} = 32$), mantendo *weight tying* desativado? Qual a redução percentual em $N_{\text{total}}$ e nos FLOPs lineares de treinamento ($6 N_{\text{matmul}} D$ para $D = 10^{12}$ tokens) obtida ao adotar GQA?'
+          - text: 'Partindo agora do `modelo-7B` com GQA, quanto economizamos em $N_{\text{total}}$ ao ativar *weight tying* ($\mathbf{W}_U = \mathbf{E}$)? Essa economia reduz os FLOPs lineares de treinamento $6 N_{\text{matmul}} D$? Justifique rigorosamente.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), trocar $H_{\text{kv}} = 32$ para $H_{\text{kv}} = 8$ remove $2 d (24 d_k)$ parâmetros por bloco. Em (2), pergunte-se se amarrar $\mathbf{W}_U = \mathbf{E}$ elimina a multiplicação matricial densa na cabeça de saída!'
+    solution:
+      strategy: 'Comparamos diretamente as contagens exatas de MHA vs. GQA e separamos o conceito de armazenamento de parâmetros ($N_{\text{total}}$) do número de multiplicações matriciais executadas ($N_{\text{matmul}}$).'
+      steps:
+        - type: paragraph
+          text: '**(1) MHA ($H_{\text{kv}} = 32$) versus GQA ($H_{\text{kv}} = 8$):** em MHA, cada bloco tem $N_{\text{attn, MHA}} = 4 d^2 = 67\,108\,864$ (contra $41\,943\,040$ em GQA — diferença de $25\,165\,824$ parâmetros por bloco). Ao longo de $L = 32$ blocos, a economia de GQA é de $32 \times 25\,165\,824 = 805\,306\,368$ parâmetros:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{total, MHA}} &= 8\,030\,261\,248 + 805\,306\,368 = 8\,835\,567\,616 \quad (\text{GQA reduz } 9{,}11\%), \\
+            N_{\text{matmul, MHA}} &= 7\,504\,658\,432 + 805\,306\,368 = 8\,309\,964\,800, \\
+            6 N_{\text{matmul, MHA}} \cdot 10^{12} &\approx 4{,}9860 \times 10^{22}\text{ FLOPs}
+            \quad \longrightarrow \quad
+            6 N_{\text{matmul, GQA}} \cdot 10^{12} \approx 4{,}5028 \times 10^{22}\text{ FLOPs}\;(-9{,}69\%).
+            \end{aligned}
+        - type: paragraph
+          text: '**(2) Efeito do *weight tying* ($\mathbf{W}_U = \mathbf{E} \in \mathbb{R}^{V \times d}$):** amarrar a cabeça de saída à tabela de entrada elimina $V d = 128\,256 \times 4\,096 = 525\,336\,576$ parâmetros armazenados, reduzindo $N_{\text{total}}$ de $8\,030\,261\,248$ para $7\,504\,924\,672$ ($-6{,}54\%$). **Contudo, a economia nos FLOPs lineares de treinamento é exatamente ZERO:** mesmo quando $\mathbf{W}_U$ compartilha memória com $\mathbf{E}$, a camada de saída continua precisando executar a mesma multiplicação densa $\mathbf{Z} = \mathbf{H}^{(L)}\mathbf{W}_U^\top = \mathbf{H}^{(L)}\mathbf{E}^\top$ sobre todos os $V = 128\,256$ tokens do vocabulário (e seu VJP completo de $6 V d D$ FLOPs).'
+      sanity_check: 'Note que a economia percentual em FLOPs do GQA ($9{,}69\%$) é ligeiramente maior que em $N_{\text{total}}$ ($9{,}11\%$) justamente porque $N_{\text{matmul}}$ exclui os $525{,}3\text{ M}$ parâmetros da tabela de *embedding* $\mathbf{E}$, tornando o denominador menor.'
+      insight: 'Nem toda redução de $N_{\text{total}}$ reduz FLOPs: GQA reduz simultaneamente memória de *KV cache* ($4\times$), parâmetros e FLOPs de treino ($\approx 9{,}7\%$); já o *weight tying* economiza apenas memória de pesos, mantendo os FLOPs da cabeça de saída inalterados.'
+      verified_by: "verification/cap10_verify.py::test_ex_10_5"
+
+  - type: paragraph
+    text: 'Dominamos agora cada parafuso do bloco *Transformer* moderno — da geometria de gradientes *Pre-Norm* com inicialização $1/\sqrt{2L}$ ao VJP exato da *RMSNorm*, à regra $\frac{8}{3}d$ do *SwiGLU* e à contabilidade precisa de parâmetros e FLOPs ($2N$, $6ND$ e atenção quadrática). Uma pergunta estratégica emerge de imediato ao olhar a Tabela de decomposição do `modelo-7B`: se mais de $70\%$ dos parâmetros e FLOPs vivem nas subcamadas *SwiGLU*, como podemos multiplicar a capacidade paramétrica de um modelo **sem** multiplicar proporcionalmente o custo computacional por token? No próximo capítulo, responderemos a essa pergunta analisando as quatro famílias arquiteturais de máscaras de visibilidade e mergulhando na matemática dos modelos ***Mixture of Experts* (MoE) esparsos**.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: xiong2020prenorm
+        context: 'Demonstra teoricamente por que *Post-Norm* concentra gradientes grandes perto da saída (exigindo *warmup*) enquanto *Pre-Norm* mantém gradientes bem-comportados na inicialização.'
+      - cite: zhang2019rmsnorm
+        context: 'Introduz a *Root Mean Square Layer Normalization* (RMSNorm), mostrando que a invariância a reescalonamento dispensa o recentramento da média.'
+      - cite: shazeer2020glu
+        context: 'Propõe *SwiGLU* e outras variantes de *Gated Linear Units* (GLU) que superam FFNs clássicos sob orçamento computacional fixo.'
+      - cite: vaswani2017attention
+        context: 'Arquitetura *Transformer* original (*Post-Norm* e FFN $4d$) usada como linha de base histórica.'
+      - cite: dubey2024llama3
+        context: 'Especificação de referência do *Transformer* moderno (`modelo-7B` com *Pre-Norm*, *RMSNorm*, GQA, RoPE e *SwiGLU* com $d_{\text{ff}} = 14\,336$).'
+      - cite: kaplan2020scaling
+        context: 'Populariza a aproximação analítica $C \approx 6ND$ para o orçamento de treinamento de modelos autorregressivos.'
+      - cite: hoffmann2022chinchilla
+        context: 'Detalha a contabilidade completa de FLOPs de treinamento incluindo o termo quadrático $12 L D T d$ da atenção e a projeção de *unembedding*.'

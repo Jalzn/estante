@@ -1,0 +1,1115 @@
+id: cap01
+kind: chapter
+number: "01"
+title: "Modelagem autorregressiva, entropia cruzada, perplexidade e BPB"
+summary: 'Formulação probabilística da modelagem autorregressiva, prova formal da equivalência entre entropia cruzada e divergência KL, perplexidade, *bits-per-byte* (BPB) e a trajetória dos $n$-gramas ao modelo neural de Bengio e às RNNs.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: >-
+      No [Capítulo 00](cap00), diagnosticamos por que sequências simbólicas de comprimento variável
+      rompem com a estrutura rígida dos MLPs fixos. Antes de projetar tokenizadores ou mecanismos de
+      atenção, precisamos definir matematicamente qual distribuição de probabilidade um modelo de
+      linguagem estima e qual métrica permite avaliá-lo sem vieses de segmentação.
+    prerequisites:
+      - 'Regra do produto de probabilidades condicionais e propriedades elementares de logaritmos (incluindo mudança de base $\log_2 a = \ln a / \ln 2$).'
+      - 'Entropia de Shannon $H(P)$, entropia cruzada $H(P, Q)$ e divergência de Kullback–Leibler $D_{\mathrm{KL}}(P \| Q)$ (Volume 01).'
+      - 'Função *softmax*, desigualdade de Jensen para funções côncavas/convexas e derivação de gradientes (Volume 01).'
+    objectives:
+      - 'Formular a fatoração autorregressiva de uma sequência simbólica e derivar a função de perda de verossimilhança logarítmica negativa (*Negative Log-Likelihood*, NLL).'
+      - 'Provar formalmente que minimizar a entropia cruzada média por token equivale a minimizar a divergência $D_{\mathrm{KL}}(P_{\text{dados}} \| P_{\boldsymbol{\theta}})$.'
+      - 'Calcular e interpretar perplexidade ($\operatorname{PPL}$) e *bits-per-byte* (BPB), provando por que perplexidades brutas não são comparáveis entre tokenizadores distintos.'
+      - 'Contrastar a maldição da dimensionalidade nos modelos $n$-gramas, o salto das representações distribuídas de Bengio et al. (2003) e o duplo gargalo sequencial e de estado fixo das Redes Neurais Recorrentes (*Recurrent Neural Networks*, RNNs).'
+    key_terms:
+      - term: 'Modelagem autorregressiva'
+        role: 'Fatoração exata da probabilidade conjunta de uma sequência no produto de probabilidades condicionais de cada token dado o prefixo anterior.'
+      - term: 'Verossimilhança logarítmica negativa (*Negative Log-Likelihood*, NLL)'
+        role: 'Perda média $-\frac{1}{T}\sum_{t=1}^T \log p_{\boldsymbol{\theta}}(x_t \mid x_{<t})$ em *nats* otimizada no pré-treinamento de LLMs.'
+      - term: 'Perplexidade ($\operatorname{PPL}$)'
+        role: 'Exponencial da NLL média por token ($\exp(\mathcal{L})$), interpretável como o tamanho efetivo médio do conjunto de escolhas equiprováveis do modelo.'
+      - term: '*Bits-Per-Byte* (BPB)'
+        role: 'Taxa de entropia cruzada em *bits* normalizada pelo número fixo de *bytes* UTF-8 do texto bruto, permitindo comparação justa entre tokenizadores distintos.'
+      - term: 'Rede Neural Recorrente (*Recurrent Neural Network*, RNN)'
+        role: 'Arquitetura sequencial que comprime o histórico de entrada em um estado oculto de dimensão fixa $\mathbf{h}_t$, sujeita a execução sequencial $O(T)$ e instabilidade de gradientes em longo alcance.'
+
+  - type: paragraph
+    lead: true
+    text: >-
+      Considere a frase em português “O teorema garante que a série ___”. Se um modelo opera sobre
+      um vocabulário de $V = 50\,000$ tokens, quantas sequências distintas de apenas $T = 100$
+      tokens existem? São $V^T = 50\,000^{100} \approx 10^{470}$ combinações — um número
+      incomparavelmente maior do que os cerca de $10^{80}$ átomos do universo observável. É
+      impossível armazenar ou estimar diretamente uma tabela de probabilidades conjuntas sobre esse
+      espaço; toda a engenharia moderna de modelos de linguagem nasce da forma como fatoramos e
+      parametrizamos essa distribuição.
+
+  - type: heading
+    id: cap01-regra-cadeia-nll
+    level: 2
+    text: "Fatoração autorregressiva e perda de verossimilhança logarítmica negativa"
+
+  - type: paragraph
+    text: >-
+      Em vez de atribuir de uma só vez um número a uma frase completa, podemos decompor o problema
+      em uma sucessão de apostas condicionais da esquerda para a direita: primeiro prevemos o token
+      $x_1$, depois $x_2$ dado $x_1$, depois $x_3$ dado $(x_1, x_2)$, e assim sucessivamente até que
+      o modelo emita um símbolo explícito de encerramento. Essa decomposição não é uma aproximação:
+      ela é uma identidade exata da teoria das probabilidades conhecida como regra da cadeia.
+
+  - type: callout
+    variant: definition
+    id: cap01-def-lm-autorregressivo
+    title: "Modelo de linguagem autorregressivo"
+    blocks:
+      - type: paragraph
+        text: >-
+          Seja $\mathcal{V}$ um vocabulário finito de tamanho $|\mathcal{V}| = V$ contendo um token
+          especial de fim de sequência $\langle\text{eos}\rangle \in \mathcal{V}$, e denote por
+          $\mathcal{V}^*_{\text{eos}}$ o conjunto de todas as sequências finitas
+          $\mathbf{x} = (x_1, \dots, x_T)$ tais que $x_T = \langle\text{eos}\rangle$ e
+          $x_t \neq \langle\text{eos}\rangle$ para $t < T$. Um **modelo de linguagem
+          autorregressivo** parametrizado por $\boldsymbol{\theta}$ define uma distribuição de
+          probabilidade sobre $\mathbf{x}$ pela regra da cadeia probabilística:
+      - type: formula
+        id: cap01-eq-regra-cadeia
+        label: "(1.1)"
+        latex: |
+          p_{\boldsymbol{\theta}}(\mathbf{x})
+          = p_{\boldsymbol{\theta}}(x_1, x_2, \dots, x_T)
+          = \prod_{t=1}^{T} p_{\boldsymbol{\theta}}(x_t \mid x_{<t})
+        annotations:
+          - symbol: 'x_{<t} = (x_1, \dots, x_{t-1})'
+            meaning: 'Prefixo estritamente anterior à posição $t$, com $x_{<1} = \varnothing$ (ou token inicial $\langle\text{bos}\rangle$).'
+          - symbol: 'p_{\boldsymbol{\theta}}(x_t \mid x_{<t})'
+            meaning: 'Distribuição condicional categórica sobre $\mathcal{V}$ obtida via $\operatorname{softmax}(\mathbf{z}_t)$, onde $\mathbf{z}_t \in \mathbb{R}^V$ são os *logits* na posição $t$.'
+      - type: paragraph
+        text: >-
+          O token $\langle\text{eos}\rangle$ não é um detalhe cosmético: sem ele, um modelo que
+          define distribuições para cada comprimento $T$ somaria $1$ em cada comprimento isolado,
+          fazendo a soma total sobre sequências de comprimentos arbitrários divergir. A inclusão de
+          $\langle\text{eos}\rangle$ (com probabilidade de parada não nula em horizonte finito)
+          assegura $\sum_{\mathbf{x} \in \mathcal{V}^*_{\text{eos}}} p_{\boldsymbol{\theta}}(\mathbf{x}) = 1$.
+
+  - type: paragraph
+    text: >-
+      Ajustar $\boldsymbol{\theta}$ por máxima verossimilhança diretamente sobre o produto da
+      [Equação (1.1)](#cap01-eq-regra-cadeia) encontra um obstáculo numérico imediato: multiplicar
+      milhares de probabilidades em $(0, 1)$ provoca *underflow* em ponto flutuante (o produto
+      colapsa a `0.0`), além de acoplar todos os fatores na regra do produto do cálculo. Como o
+      logaritmo natural é estritamente crescente, maximizar $p_{\boldsymbol{\theta}}(\mathbf{x})$
+      equivale exatamente a minimizar o logaritmo negativo, que transforma produtos em somas
+      numericamente estáveis. Normalizando pelo comprimento $T$, obtemos a perda de
+      **verossimilhança logarítmica negativa** (*Negative Log-Likelihood*, NLL) média por token:
+
+  - type: formula
+    id: cap01-eq-nll
+    label: "(1.2)"
+    latex: |
+      \mathcal{L}_{\mathrm{NLL}}(\boldsymbol{\theta}; \mathbf{x})
+      = -\frac{1}{T} \log p_{\boldsymbol{\theta}}(\mathbf{x})
+      = -\frac{1}{T} \sum_{t=1}^{T} \log p_{\boldsymbol{\theta}}(x_t \mid x_{<t})
+    annotations:
+      - symbol: '\mathcal{L}_{\mathrm{NLL}}'
+        meaning: 'Perda média por token medida em *nats* (base $e$), estritamente não negativa ($\ge 0$).'
+      - symbol: '-\log p_{\boldsymbol{\theta}}(x_t \mid x_{<t})'
+        meaning: 'Surpresa (*self-information*) atribuída pelo modelo ao token verdadeiro $x_t$ dado o contexto $x_{<t}$.'
+
+  - type: paragraph
+    text: >-
+      Do ponto de vista da teoria da informação [@shannon1948communication], a NLL empírica em um
+      corpus $\mathcal{D}$ é o estimador amostral da entropia cruzada entre a distribuição real dos
+      dados $P_{\text{dados}}$ e o modelo $P_{\boldsymbol{\theta}}$. O teorema a seguir formaliza
+      essa conexão e garante que otimizar a [Equação (1.2)](#cap01-eq-nll) alinha exatamente cada
+      distribuição condicional do modelo à distribuição geradora dos dados.
+
+  - type: callout
+    variant: theorem
+    id: cap01-thm-ce-kl
+    title: "Equivalência entre entropia cruzada média por token e divergência KL"
+    blocks:
+      - type: paragraph
+        text: >-
+          Seja $P_{\text{dados}}$ a distribuição geradora sobre sequências finitas
+          $\mathbf{x} = (x_1, \dots, x_T) \in \mathcal{V}^*_{\text{eos}}$ com comprimento esperado
+          finito $\bar{T} = \mathbb{E}_{\mathbf{x} \sim P_{\text{dados}}}[T] \in (0, \infty)$, e
+          seja $P_{\boldsymbol{\theta}}(\mathbf{x}) = \prod_{t=1}^T p_{\boldsymbol{\theta}}(x_t \mid x_{<t})$
+          um modelo autorregressivo com $P_{\boldsymbol{\theta}}(\mathbf{x}) > 0$ sempre que
+          $P_{\text{dados}}(\mathbf{x}) > 0$. Defina a entropia cruzada total
+          $H(P_{\text{dados}}, P_{\boldsymbol{\theta}}) = \mathbb{E}_{\mathbf{x} \sim P_{\text{dados}}}[-\log P_{\boldsymbol{\theta}}(\mathbf{x})]$
+          e a taxa média de entropia cruzada por token
+          $\bar{H}(P_{\text{dados}}, P_{\boldsymbol{\theta}}) = \frac{1}{\bar{T}} H(P_{\text{dados}}, P_{\boldsymbol{\theta}})$.
+          Então:
+      - type: list
+        style: numbered
+        items:
+          - text: '$H(P_{\text{dados}}, P_{\boldsymbol{\theta}}) = H(P_{\text{dados}}) + D_{\mathrm{KL}}\!\left(P_{\text{dados}} \,\|\, P_{\boldsymbol{\theta}}\right)$, onde $H(P_{\text{dados}})$ independe de $\boldsymbol{\theta}$;'
+          - text: '$\arg\min_{\boldsymbol{\theta}} \bar{H}(P_{\text{dados}}, P_{\boldsymbol{\theta}}) = \arg\min_{\boldsymbol{\theta}} D_{\mathrm{KL}}\!\left(P_{\text{dados}} \,\|\, P_{\boldsymbol{\theta}}\right)$, com mínimo global atingido se e somente se $p_{\boldsymbol{\theta}}(x_t \mid x_{<t}) = p_{\text{dados}}(x_t \mid x_{<t})$ para todo prefixo $x_{<t}$ de probabilidade positiva.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            Partimos da definição da entropia cruzada sobre o suporte
+            $\mathcal{S} = \{\mathbf{x} : P_{\text{dados}}(\mathbf{x}) > 0\}$, somando e subtraindo
+            $\log P_{\text{dados}}(\mathbf{x})$ dentro da esperança:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            H(P_{\text{dados}}, P_{\boldsymbol{\theta}})
+            &= -\sum_{\mathbf{x} \in \mathcal{S}} P_{\text{dados}}(\mathbf{x}) \log P_{\boldsymbol{\theta}}(\mathbf{x}) \\
+            &= -\sum_{\mathbf{x} \in \mathcal{S}} P_{\text{dados}}(\mathbf{x}) \log P_{\text{dados}}(\mathbf{x})
+               + \sum_{\mathbf{x} \in \mathcal{S}} P_{\text{dados}}(\mathbf{x}) \log \frac{P_{\text{dados}}(\mathbf{x})}{P_{\boldsymbol{\theta}}(\mathbf{x})} \\
+            &= H(P_{\text{dados}}) + D_{\mathrm{KL}}\!\left(P_{\text{dados}} \,\|\, P_{\boldsymbol{\theta}}\right).
+            \end{aligned}
+        - type: paragraph
+          text: >-
+            Para estabelecer a não negatividade e a unicidade do mínimo, aplicamos a desigualdade
+            elementar $\log u \le u - 1$ (válida para todo $u > 0$, com igualdade se e somente se
+            $u = 1$, consequência imediata da concavidade estrita de $\log$) à variável
+            $u(\mathbf{x}) = P_{\boldsymbol{\theta}}(\mathbf{x}) / P_{\text{dados}}(\mathbf{x})$:
+        - type: formula
+          latex: |
+            -D_{\mathrm{KL}}\!\left(P_{\text{dados}} \,\|\, P_{\boldsymbol{\theta}}\right)
+            = \sum_{\mathbf{x} \in \mathcal{S}} P_{\text{dados}}(\mathbf{x}) \log \frac{P_{\boldsymbol{\theta}}(\mathbf{x})}{P_{\text{dados}}(\mathbf{x})}
+            \le \sum_{\mathbf{x} \in \mathcal{S}} P_{\text{dados}}(\mathbf{x})\!\left(\frac{P_{\boldsymbol{\theta}}(\mathbf{x})}{P_{\text{dados}}(\mathbf{x})} - 1\right)
+            = \sum_{\mathbf{x} \in \mathcal{S}} P_{\boldsymbol{\theta}}(\mathbf{x}) - 1 \le 0.
+        - type: paragraph
+          text: >-
+            Logo $D_{\mathrm{KL}}(P_{\text{dados}} \| P_{\boldsymbol{\theta}}) \ge 0$, com igualdade
+            se e somente se $P_{\boldsymbol{\theta}}(\mathbf{x}) = P_{\text{dados}}(\mathbf{x})$
+            para todo $\mathbf{x} \in \mathcal{S}$ (e zero fora de $\mathcal{S}$). Aplicando a
+            regra da cadeia tanto a $P_{\text{dados}}$ quanto a $P_{\boldsymbol{\theta}}$, a razão
+            logarítmica decompõe-se por posição:
+        - type: formula
+          latex: |
+            D_{\mathrm{KL}}\!\left(P_{\text{dados}} \,\|\, P_{\boldsymbol{\theta}}\right)
+            = \mathbb{E}_{\mathbf{x} \sim P_{\text{dados}}}\!\left[
+                \sum_{t=1}^{T} \log \frac{p_{\text{dados}}(x_t \mid x_{<t})}{p_{\boldsymbol{\theta}}(x_t \mid x_{<t})}
+              \right]
+            = \sum_{t=1}^{\infty} P_{\text{dados}}(T \ge t)\,
+              \mathbb{E}_{x_{<t} \mid T \ge t}\!\left[
+                D_{\mathrm{KL}}\!\left(p_{\text{dados}}(\cdot \mid x_{<t}) \,\|\, p_{\boldsymbol{\theta}}(\cdot \mid x_{<t})\right)
+              \right].
+        - type: paragraph
+          text: >-
+            Como cada divergência condicional na soma é não negativa, a soma zera se e somente se
+            $p_{\boldsymbol{\theta}}(\cdot \mid x_{<t}) = p_{\text{dados}}(\cdot \mid x_{<t})$ para
+            todo prefixo $x_{<t}$ alcançável com probabilidade positiva. Finalmente, dividindo a
+            identidade (1) pelo escalar positivo constante $\bar{T} = \mathbb{E}[T]$ (que depende
+            apenas de $P_{\text{dados}}$ e não de $\boldsymbol{\theta}$), obtemos
+            $\bar{H}(P_{\text{dados}}, P_{\boldsymbol{\theta}}) = \frac{1}{\bar{T}} H(P_{\text{dados}}) + \frac{1}{\bar{T}} D_{\mathrm{KL}}(P_{\text{dados}} \| P_{\boldsymbol{\theta}})$.
+            Como somar uma constante e multiplicar por $1/\bar{T} > 0$ preserva o conjunto de
+            minimizadores, concluímos que minimizar $\bar{H}(P_{\text{dados}}, P_{\boldsymbol{\theta}})$
+            equivale exatamente a minimizar $D_{\mathrm{KL}}(P_{\text{dados}} \| P_{\boldsymbol{\theta}})$.
+
+  - type: paragraph
+    text: >-
+      Um corolário prático importante do [Teorema 1.1](#cap01-thm-ce-kl) é a existência de um piso
+      irredutível: mesmo um modelo perfeito jamais atinge perda zero na linguagem natural, pois a
+      própria entropia intrínseca da língua $\frac{1}{\bar{T}} H(P_{\text{dados}}) > 0$ reflete a
+      ambiguidade genuína do próximo token.
+
+  - type: heading
+    id: cap01-perplexidade-bpb
+    level: 2
+    text: "Perplexidade, vocabulário efetivo e a invariância de *bits-per-byte* (BPB)"
+
+  - type: paragraph
+    text: >-
+      Embora a perda $\mathcal{L}_{\mathrm{NLL}}$ em *nats* seja ideal para otimização por
+      gradiente, ela tem uma leitura pouco intuitiva: quão melhor é uma perda de $2{,}0$ *nats* em
+      comparação a $3{,}0$ *nats*? Imagine um modelo fictício que, a cada posição, escolhe
+      uniformemente entre $k$ tokens equiprováveis, atribuindo probabilidade $1/k$ ao token correto.
+      Sua perda seria $-\log(1/k) = \log k$, de modo que $k = e^{\mathcal{L}}$. Essa conversão
+      define a **perplexidade**.
+
+  - type: callout
+    variant: definition
+    id: cap01-def-perplexidade
+    title: 'Perplexidade ($\operatorname{PPL}$)'
+    blocks:
+      - type: paragraph
+        text: >-
+          A **perplexidade** de um modelo autorregressivo avaliado sobre uma sequência
+          $\mathbf{x} = (x_1, \dots, x_T)$ é a exponencial de sua NLL média por token:
+      - type: formula
+        id: cap01-eq-perplexidade
+        label: "(1.3)"
+        latex: |
+          \operatorname{PPL}(\mathbf{x})
+          = \exp\!\left(\mathcal{L}_{\mathrm{NLL}}(\boldsymbol{\theta}; \mathbf{x})\right)
+          = \exp\!\left(-\frac{1}{T}\sum_{t=1}^{T} \log p_{\boldsymbol{\theta}}(x_t \mid x_{<t})\right)
+          = \left(\prod_{t=1}^{T} \frac{1}{p_{\boldsymbol{\theta}}(x_t \mid x_{<t})}\right)^{1/T}
+        annotations:
+          - symbol: '\left(\prod_{t=1}^T p_t^{-1}\right)^{1/T}'
+            meaning: 'Média geométrica dos inversos das probabilidades atribuídas aos tokens corretos (*branching factor* efetivo médio).'
+      - type: paragraph
+        text: >-
+          Nos dois extremos teóricos: um modelo oráculo determinístico ($p_t = 1$ sempre) tem
+          $\mathcal{L}_{\mathrm{NLL}} = 0$ e $\operatorname{PPL} = 1$; já um modelo totalmente
+          uniforme sobre um vocabulário de tamanho $V$ ($p_t = 1/V$) tem
+          $\mathcal{L}_{\mathrm{NLL}} = \log V$ e $\operatorname{PPL} = V$.
+
+  - type: chart
+    id: cap01-chart-ppl-entropia
+    title: 'Relação exponencial entre entropia cruzada $\mathcal{L}$ (em *nats*) e perplexidade $\exp(\mathcal{L})$'
+    kind: line
+    x_label: "Entropia cruzada média por token L (nats)"
+    y_label: "Perplexidade PPL = exp(L) (tokens eq.)"
+    y_min: 0
+    y_max: 95
+    labels: ["0,0", "0,5", "1,0", "1,5", "2,0", "2,5", "3,0", "3,5", "4,0", "4,5"]
+    series:
+      - name: "Perplexidade exp(L)"
+        values: [1.00, 1.65, 2.72, 4.48, 7.39, 12.18, 20.09, 33.12, 54.60, 90.02]
+        style: solid
+    annotations:
+      - axis: x
+        at: "2,0"
+        label: "PPL = 7,39"
+      - axis: x
+        at: "3,0"
+        label: "PPL = 20,09"
+      - axis: x
+        at: "4,0"
+        label: "PPL = 54,60"
+    caption: >-
+      Reduções lineares na perda em *nats* produzem quedas multiplicativas na perplexidade: cair
+      de $4{,}0$ para $3{,}0$ *nats* reduz o vocabulário efetivo de $54{,}60$ para $20{,}09$
+      (um fator constante $e \approx 2{,}718$ por *nat*).
+    alt: >-
+      Gráfico de linha exponencial crescente com entropia cruzada em nats no eixo horizontal de 0,0
+      a 4,5 e perplexidade no eixo vertical de 0 a 95. A curva inicia em 1,00 no ponto 0,0, passa
+      pelas marcas anotadas de 7,39 em 2,0 nats, 20,09 em 3,0 nats e 54,60 em 4,0 nats, atingindo
+      90,02 em 4,5 nats.
+    source: "Cálculo sintético exato de exp(L) verificado em verification/cap01_verify.py."
+
+  - type: paragraph
+    text: >-
+      A perplexidade é sedutoramente fácil de interpretar — mas esconde uma armadilha severa sempre
+      que comparamos dois modelos treinados com **tokenizadores diferentes**. O exemplo trabalhado a
+      seguir expõe o paradoxo em números exatos.
+
+  - type: worked_example
+    id: cap01-ex-trab-nll-ppl-bpb
+    title: "Exemplo 1.1: NLL, perplexidade e o paradoxo da troca de tokenizador"
+    setup: >-
+      Considere a frase em português `"o café esfriou na mesa"`, que possui $22$ caracteres e
+      exatamente $N_{\text{bytes}} = 23$ *bytes* em UTF-8 (pois a letra acentuada `é` ocupa $2$
+      *bytes*). Suponha dois modelos probabilísticos que atribuem **exatamente a mesma probabilidade
+      conjunta** $P(s) = 5 \times 10^{-8}$ à frase inteira, mas usando segmentações diferentes: o
+      **Modelo A** segmenta a frase em $T_A = 5$ tokens com probabilidades condicionais
+      $[0{,}10,\; 0{,}01,\; 0{,}005,\; 0{,}20,\; 0{,}05]$; o **Modelo B** usa um tokenizador mais
+      granular que divide a mesma frase em $T_B = 10$ tokens com probabilidades
+      $[0{,}25,\; 0{,}40,\; 0{,}10,\; 0{,}10,\; 0{,}05,\; 0{,}10,\; 0{,}50,\; 0{,}40,\; 0{,}25,\; 0{,}20]$.
+    steps:
+      - label: "Passo 1 — NLL total, NLL média e perplexidade do Modelo A"
+        text: >-
+          Verificamos primeiro o produto conjunto:
+          $0{,}10 \times 0{,}01 \times 0{,}005 \times 0{,}20 \times 0{,}05 = 5 \times 10^{-8}$.
+          Tomando o logaritmo natural negativo e dividindo por $T_A = 5$:
+        formula: |
+          -\log P_A(s) = -\log(5 \times 10^{-8}) \approx 16{,}8112\text{ nats}, \quad
+          \mathcal{L}_A = \frac{16{,}8112}{5} \approx 3{,}3622\text{ nats/token}, \quad
+          \operatorname{PPL}_A = e^{3{,}3622} \approx 28{,}85
+      - label: "Passo 2 — NLL média e perplexidade do Modelo B"
+        text: >-
+          No Modelo B, cada fator de A foi quebrado em dois passos cujo produto é idêntico
+          ($0{,}25 \times 0{,}40 = 0{,}10$, etc.), logo $P_B(s) = 5 \times 10^{-8}$ e a NLL total é
+          rigorosamente a mesma ($16{,}8112\text{ nats}$). Porém, ao dividir por $T_B = 10$:
+        formula: |
+          \mathcal{L}_B = \frac{16{,}8112}{10} \approx 1{,}6811\text{ nats/token}, \quad
+          \operatorname{PPL}_B = e^{1{,}6811} = \sqrt{\operatorname{PPL}_A} \approx 5{,}37
+      - label: "Passo 3 — Normalização invariante em *bits-per-byte* (BPB)"
+        faded: true
+        prompt: >-
+          Calcule a taxa de *bits-per-byte* ($\operatorname{BPB}$) de ambos os modelos convertendo
+          a NLL total de *nats* para *bits* (dividindo por $\ln 2 \approx 0{,}69315$) e dividindo
+          pelo comprimento invariante $N_{\text{bytes}} = 23$. O que você observa comparando
+          $\operatorname{BPB}_A$ e $\operatorname{BPB}_B$?
+        text: >-
+          Como ambos os modelos atribuem a mesma NLL total $-\log P(s) \approx 16{,}8112\text{ nats}$
+          aos mesmos $N_{\text{bytes}} = 23$ *bytes* UTF-8, a conversão para *bits* fornece
+          $16{,}8112 / \ln 2 \approx 24{,}2535\text{ bits}$ para ambos, resultando em:
+        formula: |
+          \operatorname{BPB}_A = \operatorname{BPB}_B
+          = \frac{-\log P(s)}{N_{\text{bytes}} \ln 2}
+          = \frac{16{,}8112}{23 \times 0{,}69315}
+          \approx 1{,}0545\text{ bits/byte}
+    takeaway: >-
+      O Modelo B exibiu uma perplexidade $5{,}37\times$ menor do que o Modelo A ($5{,}37$ contra
+      $28{,}85$) sem ter melhorado um único *bit* na compressão real da frase! Normalizar pelos
+      *bytes* do texto bruto elimina completamente essa ilusão.
+    verified_by: "verification/cap01_verify.py::verify_worked_example_1"
+
+  - type: paragraph
+    text: >-
+      O [Exemplo 1.1](#cap01-ex-trab-nll-ppl-bpb) motiva a métrica canônica de avaliação comparativa
+      na literatura moderna de LLMs: ***bits-per-byte* (BPB)**, que mede quantos *bits* em média um
+      codificador aritmético ótimo guiado pelo modelo gastaria para comprimir cada *byte* UTF-8 do
+      texto original [@shannon1948communication].
+
+  - type: callout
+    variant: definition
+    id: cap01-def-bpb
+    title: "*Bits-Per-Byte* (BPB)"
+    blocks:
+      - type: paragraph
+        text: >-
+          Dado um texto bruto $s$ cuja representação UTF-8 ocupa $N_{\text{bytes}}(s)$ *bytes* e
+          cuja tokenização produz a sequência $\mathbf{x} = (x_1, \dots, x_T)$, a taxa
+          ***bits-per-byte*** do modelo $p_{\boldsymbol{\theta}}$ sobre $s$ é:
+      - type: formula
+        id: cap01-eq-bpb
+        label: "(1.4)"
+        latex: |
+          \operatorname{BPB}(s)
+          = \frac{-\sum_{t=1}^{T} \log_2 p_{\boldsymbol{\theta}}(x_t \mid x_{<t})}{N_{\text{bytes}}(s)}
+          = \frac{T}{N_{\text{bytes}}(s)\,\ln 2}\,\mathcal{L}_{\mathrm{NLL}}(\boldsymbol{\theta}; \mathbf{x})
+          = \frac{\log_2 \operatorname{PPL}(\mathbf{x})}{\bar{b}}
+        annotations:
+          - symbol: 'N_{\text{bytes}}(s)'
+            meaning: 'Número de *bytes* UTF-8 do texto original — grandeza puramente do texto, invariante ao tokenizador.'
+          - symbol: '\bar{b} = N_{\text{bytes}}(s) / T'
+            meaning: 'Média de *bytes* por token do tokenizador adotado (eficiência de compressão da segmentação).'
+      - type: paragraph
+        text: >-
+          Como cada *byte* sem compressão consome $8\text{ bits}$, um valor $\operatorname{BPB} < 1$
+          significa que o modelo comprime o texto a menos de um oitavo do tamanho bruto em UTF-8.
+          Além disso, sob a hipótese de uma bijeção exata entre sequências de tokens válidas e
+          *strings* UTF-8 (a menos de efeitos negligíveis de segmentações múltiplas), o numerador
+          $-\log_2 P_{\boldsymbol{\theta}}(s)$ compara diretamente as probabilidades atribuídas ao
+          **mesmo texto** por qualquer par de modelos.
+
+  - type: callout
+    variant: pitfall
+    id: cap01-pitfall-ppl-tokenizadores
+    title: "Armadilha comum: comparar perplexidades entre vocabulários diferentes"
+    blocks:
+      - type: paragraph
+        text: >-
+          Aumentar o vocabulário $V$ (por exemplo, de $32\,000$ para $128\,256$ tokens) tende a
+          **reduzir $T$** e **elevar $\bar{b}$** (cada token passa a cobrir mais *bytes*). Pela
+          [Equação (1.4)](#cap01-eq-bpb), para um mesmo $\operatorname{BPB}$ real, temos
+          $\operatorname{PPL} = 2^{\bar{b}\,\operatorname{BPB}}$: um tokenizador com tokens mais
+          longos terá perplexidade por token **mais alta** justamente porque cada passo prevê mais
+          informação de uma só vez.
+      - type: paragraph
+        text: >-
+          Portanto, comparar $\operatorname{PPL}$ bruta entre modelos com tokenizadores distintos
+          penaliza injustamente vocabulários maiores e premia artificialmente modelos em nível de
+          caractere. Para comparações entre famílias distintas, utilize sempre $\operatorname{BPB}$
+          (ou *bits-per-character*, BPC, em corpus homogêneo).
+
+  - type: checkpoint
+    id: cap01-chk-ppl-bpb-invariancia
+    title: "Quem comprime melhor o corpus?"
+    prompt: >-
+      Avaliados no mesmo conjunto de validação em português, o Modelo A ($V = 32\,000$, média de
+      $\bar{b}_A = 4{,}0$ *bytes*/token) atinge $\operatorname{PPL}_A = 14{,}8$, enquanto o
+      Modelo B ($V = 128\,256$, média de $\bar{b}_B = 4{,}8$ *bytes*/token) atinge
+      $\operatorname{PPL}_B = 18{,}2$. Sem abrir a resposta, preveja qual modelo possui **menor**
+      $\operatorname{BPB}$ e estime a diferença aproximada.
+    answer:
+      - type: paragraph
+        text: >-
+          O **Modelo B** comprime melhor o texto, apesar da perplexidade por token mais alta!
+          Aplicando a [Equação (1.4)](#cap01-eq-bpb):
+          $\operatorname{BPB}_A = \frac{\log_2(14{,}8)}{4{,}0} \approx \frac{3{,}8875}{4{,}0} \approx 0{,}9719\text{ bits/byte}$
+          e
+          $\operatorname{BPB}_B = \frac{\log_2(18{,}2)}{4{,}8} \approx \frac{4{,}1859}{4{,}8} \approx 0{,}8721\text{ bits/byte}$.
+      - type: paragraph
+        text: >-
+          **Critério de autoavaliação:** sua resposta está correta se você identificou o Modelo B
+          como vencedor, converteu $\operatorname{PPL}$ via $\log_2(\operatorname{PPL}) / \bar{b}$
+          (em torno de $0{,}97$ contra $0{,}87\text{ bits/byte}$, cerca de $0{,}10\text{ bit/byte}$
+          melhor) e evitou julgar pela perplexidade bruta $14{,}8 < 18{,}2$.
+
+  - type: heading
+    id: cap01-ngramas-bengio-rnns
+    level: 2
+    text: "Dos $n$-gramas às redes neurais: esparsidade, Bengio (2003) e o gargalo das RNNs"
+
+  - type: paragraph
+    text: >-
+      A [Equação (1.1)](#cap01-eq-regra-cadeia) define **o que** queremos estimar
+      ($p_{\boldsymbol{\theta}}(x_t \mid x_{<t})$), mas não **como** parametrizar essa função
+      quando o prefixo $x_{<t}$ cresce arbitrariamente. A história da modelagem de linguagem nos
+      últimos oitenta anos é uma sequência de três grandes saltos para domar esse condicionamento —
+      e cada limitação não resolvida explica diretamente a arquitetura que estudaremos no restante
+      do livro.
+
+  - type: heading
+    id: cap01-ngramas
+    level: 3
+    text: "Modelos $n$-gramas: a maldição da dimensionalidade e esparsidade"
+
+  - type: paragraph
+    text: >-
+      A primeira estratégia clássica impõe uma **hipótese de Markov de ordem $n - 1$**: o próximo
+      token depende apenas dos $n - 1$ tokens imediatamente anteriores,
+      $p(x_t \mid x_{<t}) \approx p(x_t \mid x_{t-n+1}, \dots, x_{t-1})$. Dado um corpus de treino,
+      o estimador de máxima verossimilhança reduz-se a uma razão de contagens:
+      $\hat{p}_{\mathrm{MLE}}(x_t \mid h) = c(h, x_t) / c(h)$, onde $h = (x_{t-n+1}, \dots, x_{t-1})$.
+  - type: paragraph
+    text: >-
+      Essa simplicidade desmorona sob a **maldição da dimensionalidade**. Para cada um dos
+      $V^{n-1}$ contextos possíveis $h$, precisamos especificar $V - 1$ probabilidades livres,
+      totalizando $(V - 1)V^{n-1} \approx V^n$ parâmetros. Para um vocabulário modesto de
+      $V = 50\,000$ palavras e $n = 5$, temos $V^5 = 3{,}125 \times 10^{23}$ parâmetros! A imensa
+      maioria dos $5$-gramas gramaticalmente válidos jamais aparece em qualquer corpus finito,
+      produzindo contagens zero ($p = 0 \implies \operatorname{PPL} = +\infty$) e forçando
+      esquemas heurísticos de suavização e *backoff*. Pior: em um $n$-grama, símbolos são índices
+      discretos ortogonais — observar “o gato dormiu no tapete” não transfere nenhuma massa
+      probabilística para “o cão cochilou no sofá”.
+
+  - type: heading
+    id: cap01-bengio-neural-lm
+    level: 3
+    text: "O modelo neural probabilístico de Bengio et al. (2003)"
+
+  - type: paragraph
+    text: >-
+      Bengio, Ducharme, Vincent e Jauvin [@bengio2003neural] quebraram simultaneamente a explosão
+      exponencial e a cegueira semântica substituindo tabelas de contagens por **representações
+      distribuídas contínuas** (*embeddings*). Cada token $v \in \mathcal{V}$ é mapeado para um
+      vetor denso $\mathbf{e}_v \in \mathbb{R}^d$; os $n - 1$ vetores do contexto são concatenados
+      em $\mathbf{u}_t = [\mathbf{e}_{x_{t-n+1}}; \dots; \mathbf{e}_{x_{t-1}}] \in \mathbb{R}^{(n-1)d}$
+      e alimentados a um MLP de uma camada oculta de largura $h$:
+
+  - type: formula
+    id: cap01-eq-bengio
+    label: "(1.5)"
+    latex: |
+      \mathbf{z}_t = \mathbf{b} + \mathbf{W}_2 \tanh(\mathbf{c} + \mathbf{W}_1 \mathbf{u}_t) + \mathbf{W}_3 \mathbf{u}_t,
+      \qquad
+      p_{\boldsymbol{\theta}}(\cdot \mid x_{t-n+1:t-1}) = \operatorname{softmax}(\mathbf{z}_t)
+    annotations:
+      - symbol: '\mathbf{u}_t \in \mathbb{R}^{(n-1)d}'
+        meaning: 'Concatenação dos *embeddings* dos $n-1$ tokens da janela de contexto.'
+      - symbol: '\mathbf{W}_1 \in \mathbb{R}^{h \times (n-1)d},\; \mathbf{W}_2 \in \mathbb{R}^{V \times h}'
+        meaning: 'Pesos do MLP cuja suavidade permite generalizar para combinações inéditas de tokens semanticamente próximos.'
+
+  - type: paragraph
+    text: >-
+      O salto é duplo: primeiro, o número de parâmetros cresce apenas **linearmente** com o tamanho
+      da janela $n$ e com $V$ — em torno de $O(Vd + n d h + V h)$ em vez de $O(V^n)$; segundo, se
+      $\mathbf{e}_{\text{gato}} \approx \mathbf{e}_{\text{cão}}$, a continuidade da função
+      [Equação (1.5)](#cap01-eq-bengio) transfere automaticamente probabilidade para frases nunca
+      vistas no treino. Ainda assim, persiste a limitação estrutural do MLP que identificamos no
+      [Capítulo 00](cap00): a janela de contexto continua **fixa** em $n - 1$ tokens, tornando
+      invisível qualquer informação fora dessa borda.
+
+  - type: heading
+    id: cap01-gargalo-rnns
+    level: 3
+    text: "Redes Neurais Recorrentes e o duplo gargalo da recorrência"
+
+  - type: paragraph
+    text: >-
+      Para eliminar o teto rígido da janela $n - 1$, as Redes Neurais Recorrentes (RNNs) e suas
+      variantes com portas (*Long Short-Term Memory*, LSTM, e *Gated Recurrent Unit*, GRU) mantêm
+      um vetor de estado oculto $\mathbf{h}_t \in \mathbb{R}^d$ atualizado recursivamente a cada
+      novo token:
+  - type: formula
+    id: cap01-eq-rnn
+    label: "(1.6)"
+    latex: |
+      \mathbf{h}_t = \phi(\mathbf{W}_h \mathbf{h}_{t-1} + \mathbf{W}_x \mathbf{e}_{x_t} + \mathbf{b}_h),
+      \qquad
+      \mathbf{z}_t = \mathbf{W}_o \mathbf{h}_t + \mathbf{b}_o
+    annotations:
+      - symbol: '\mathbf{h}_t \in \mathbb{R}^d'
+        meaning: 'Estado oculto de dimensão fixa que deve resumir todo o prefixo $x_1, \dots, x_t$.'
+      - symbol: '\mathbf{W}_h \in \mathbb{R}^{d \times d}'
+        meaning: 'Matriz de transição recorrente aplicada repetidamente a cada passo temporal.'
+
+  - type: paragraph
+    text: >-
+      Embora teoricamente capazes de carregar informação de distância arbitrária, as RNNs esbarram
+      em **dois gargalos estruturais** que travaram sua escalabilidade para trilhões de tokens:
+  - type: list
+    style: numbered
+    items:
+      - title: "Gargalo computacional sequencial ($O(T)$ em profundidade temporal):"
+        text: >-
+          Na [Equação (1.6)](#cap01-eq-rnn), o cálculo de $\mathbf{h}_t$ depende estritamente de
+          $\mathbf{h}_{t-1}$. Mesmo durante o treinamento — quando todos os $T$ tokens do documento
+          já estão disponíveis na memória —, uma RNN não pode paralelizar as $T$ posições ao longo
+          do tempo, subutilizando GPUs projetadas para multiplicações matriciais massivamente
+          paralelas.
+      - title: "Compressão em estado fixo e instabilidade de gradientes em longo alcance:"
+        text: >-
+          Toda a história de um livro inteiro precisa atravessar o funil de um único vetor
+          $\mathbf{h}_{t-1} \in \mathbb{R}^d$ de capacidade fixa. Além disso, pela regra da cadeia
+          ao longo do tempo, a sensibilidade de $\mathbf{h}_t$ a um estado passado $\mathbf{h}_k$
+          envolve o produto de $t - k$ Jacobianas:
+          $\frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_k} = \prod_{j=k+1}^{t} \operatorname{diag}(\phi'(\mathbf{a}_j)) \mathbf{W}_h$.
+          Se o raio espectral efetivo for menor que $1$, o gradiente desaparece exponencialmente com
+          $t - k$; se for maior que $1$, explode — mesmo com portas de memória (LSTMs), o caminho
+          de dependência entre os tokens $k$ e $t$ permanece de comprimento $O(t - k)$.
+
+  - type: table
+    id: cap01-tab-comparacao-paradigmas
+    caption: "Comparação estrutural entre paradigmas de modelagem autorregressiva de linguagem."
+    columns:
+      - "Paradigma"
+      - "Alcance de contexto"
+      - "Parâmetros vs. contexto"
+      - "Paralelismo no treino (em $T$)"
+      - "Comprimento do caminho entre $k$ e $t$"
+    align:
+      - left
+      - left
+      - center
+      - center
+      - center
+    rows:
+      - - "Modelo $n$-grama"
+        - 'Fixo ($n - 1$ tokens)'
+        - '$O(V^n)$'
+        - "Total (contagens)"
+        - "N/A (tabela)"
+      - - "MLP Neural (Bengio, 2003)"
+        - 'Fixo ($n - 1$ tokens)'
+        - '$O(n d h)$'
+        - "Total"
+        - '$O(1)$ dentro de $n - 1$'
+      - - "RNN / LSTM"
+        - 'Ilimitado em teoria (funil $\mathbb{R}^d$)'
+        - '$O(d^2)$ (indep. de $T$)'
+        - 'Sequencial ($O(T)$ passos)'
+        - '$O(t - k)$'
+      - - "*Transformer* (Parte II em diante)"
+        - "Janela $T$ com acesso direto"
+        - 'Indep. de $T$ (camadas)'
+        - 'Total ($O(1)$ passos seq.)'
+        - '$O(1)$ via atenção'
+
+  - type: timeline
+    id: cap01-timeline-evolucao-lm
+    title: "Da entropia de Shannon aos modelos de raciocínio (1948–2025)"
+    events:
+      - date: "1948"
+        title: "Entropia de fontes simbólicas"
+        summary: "Claude Shannon formaliza a entropia discreta, a taxa de informação da língua e o limite fundamental de compressão probabilística."
+        details: "No artigo fundador da teoria da informação, Shannon já estima a entropia do inglês usando aproximações de Markov ($n$-gramas) de ordens crescentes."
+        tag: "Fundamento"
+        cite: shannon1948communication
+      - date: "2003"
+        title: "Modelo de linguagem neural probabilístico"
+        summary: "Bengio et al. introduzem *embeddings* densos compartilhados para superar a maldição da dimensionalidade dos $n$-gramas."
+        details: "Aprende simultaneamente a representação vetorial das palavras e a função de probabilidade condicional por máxima verossimilhança."
+        tag: "Neural LM"
+        cite: bengio2003neural
+      - date: "2016"
+        title: "Tokenização de subpalavras com BPE"
+        summary: "Sennrich, Haddow e Birch adaptam *Byte-Pair Encoding* (BPE) para eliminar o gargalo de palavras raras e vocabulários abertos."
+        details: "Estabelece o paradigma de subpalavras posteriormente levado ao nível de *bytes* UTF-8 nos LLMs modernos."
+        tag: "Tokenização"
+        cite: sennrich2016bpe
+      - date: "2017"
+        title: "Arquitetura *Transformer* e autoatenção"
+        summary: "Vaswani et al. substituem recorrência por atenção escalonada multicabeça, reduzindo o caminho entre tokens para $O(1)$ e liberando paralelismo pleno em $T$."
+        details: "Remove o gargalo sequencial do treinamento de RNNs e define a espinha dorsal arquitetural da década seguinte."
+        tag: "Arquitetura"
+        cite: vaswani2017attention
+      - date: "2020"
+        title: "Aprendizado em contexto em escala (GPT-3)"
+        summary: "Brown et al. escalam um *Transformer Decoder-Only* para 175 bilhões de parâmetros e evidenciam adaptação *few-shot* sem atualização de pesos."
+        details: "Consolida a modelagem puramente autorregressiva como interface geral para múltiplas tarefas linguísticas."
+        tag: "Escala"
+        cite: brown2020gpt3
+      - date: "2022"
+        title: "Leis de escala ótimas (Chinchilla) e alinhamento RLHF"
+        summary: 'Hoffmann et al. derivam o escalonamento proporcional $N \propto D$ sob orçamento computacional fixo, enquanto o alinhamento com preferências humanas consolida o ciclo SFT + RLHF.'
+        details: "No mesmo ano, InstructGPT [@ouyang2022instructgpt] demonstra que modelos menores alinhados por feedback humano superam modelos base muito maiores em utilidade."
+        tag: "Escala & Pós-treino"
+        cite: hoffmann2022chinchilla
+      - date: "2022–2023"
+        title: "Atenção *IO-aware* (*FlashAttention*) e DPO"
+        summary: "Dao et al. reescrevem a atenção exata para a hierarquia HBM/SRAM sem aproximações; em 2023, DPO elimina o modelo de recompensa explícito no alinhamento."
+        details: "Ao lado de *FlashAttention*, a Otimização Direta de Preferências [@rafailov2023dpo] reformula o objetivo variacional do RLHF em uma perda supervisionada fechada."
+        tag: "Sistemas & Alinhamento"
+        cite: dao2022flashattention
+      - date: "2025"
+        title: "Raciocínio via recompensas verificáveis (DeepSeek-R1)"
+        summary: "DeepSeek-R1 demonstra a emergência de cadeias longas de raciocínio e autoverificação usando aprendizado por reforço com recompensas verificáveis (RLVR)."
+        details: "Conecta escalonamento em tempo de teste e algoritmos sem rede crítica (GRPO) à superação de limitações de raciocínio em um único passo."
+        tag: "Raciocínio"
+        cite: deepseek2025r1
+    caption: "Linha do tempo dos marcos conceituais e algorítmicos que estruturam as sete Partes deste livro."
+
+  - type: checkpoint
+    id: cap01-chk-gargalo-rnn
+    title: "Diagnóstico do gargalo de longo alcance"
+    prompt: >-
+      Considere um documento técnico em que a definição de um símbolo ocorre na posição $k = 12$ e
+      seu uso decisivo aparece na posição $t = 212$. Compare o que acontece ao treinar (a) um
+      modelo neural de Bengio com janela $n = 16$ e (b) uma RNN clássica com estado $\mathbf{h}_t \in \mathbb{R}^{512}$:
+      qual falha estrutural distinta atinge cada um dos dois modelos?
+    answer:
+      - type: paragraph
+        text: >-
+          **(a) Modelo de Bengio ($n = 16$):** a dependência é **estruturalmente impossível** de
+          capturar, pois o condicionamento olha apenas para os $15$ tokens anteriores
+          ($t - 15 = 197$ até $211$), excluindo completamente a posição $k = 12$.
+      - type: paragraph
+        text: >-
+          **(b) RNN clássica:** a posição $k = 12$ está formalmente no escopo do estado oculto, mas
+          o sinal precisa sobreviver a **$t - k = 200$ compressões sucessivas** dentro do mesmo
+          vetor fixo $\mathbb{R}^{512}$ (competindo com os $199$ tokens intermediários), e o
+          gradiente $\partial \mathbf{h}_{212} / \partial \mathbf{h}_{12}$ atravessa um produto de
+          $200$ matrizes Jacobianas, além de exigir $212$ passos estritamente sequenciais na GPU.
+      - type: paragraph
+        text: >-
+          **Critério de autoavaliação:** sua resposta está completa se distinguiu o corte rígido de
+          janela do modelo de Bengio do duplo problema da RNN (funil de estado fixo + profundidade
+          sequencial e produto de $200$ Jacobianas).
+
+  - type: heading
+    id: cap01-exercicios
+    level: 2
+    text: "Exercícios"
+
+  - type: exercise
+    id: cap01-ex-01
+    number: 1
+    level: warmup
+    title: "Cálculo completo de NLL, entropia em *bits*, perplexidade e BPB"
+    prompt:
+      - type: paragraph
+        text: >-
+          Um modelo autorregressivo avalia uma sequência sintética de $T = 5$ tokens correspondente
+          a um texto UTF-8 de $N_{\text{bytes}} = 20$ *bytes*, atribuindo ao token correto em cada
+          posição as probabilidades condicionais:
+          $p_1 = 0{,}20$, $p_2 = 0{,}50$, $p_3 = 0{,}10$, $p_4 = 0{,}25$ e $p_5 = 0{,}40$.
+      - type: paragraph
+        text: >-
+          Calcule: (a) a probabilidade conjunta $P(\mathbf{x})$; (b) a perda média
+          $\mathcal{L}_{\mathrm{NLL}}$ em *nats*/token e a entropia cruzada equivalente em
+          *bits*/token; (c) a perplexidade $\operatorname{PPL}(\mathbf{x})$; e (d) a taxa
+          $\operatorname{BPB}(\mathbf{x})$.
+    hint:
+      - type: paragraph
+        text: >-
+          Multiplique primeiro as cinco probabilidades para notar uma potência exata de $10$; em
+          seguida use $\ln(10^3) = 3 \ln 10$, $\operatorname{PPL} = \exp(\mathcal{L}_{\mathrm{NLL}})$
+          e $\operatorname{BPB} = \frac{-\log_2 P(\mathbf{x})}{N_{\text{bytes}}}$.
+    solution:
+      strategy: >-
+        Calculamos a probabilidade conjunta diretamente pelo produto dos cinco fatores e derivamos
+        todas as métricas a partir de $-\log P(\mathbf{x})$, evitando erros acumulados de
+        arredondamento.
+      steps:
+        - type: paragraph
+          text: >-
+            **(a) Probabilidade conjunta:**
+            $P(\mathbf{x}) = 0{,}20 \times 0{,}50 \times 0{,}10 \times 0{,}25 \times 0{,}40 = 0{,}001 = 10^{-3}$.
+        - type: paragraph
+          text: >-
+            **(b) NLL em *nats* e entropia cruzada em *bits*:** a NLL total é
+            $-\ln(10^{-3}) = 3\ln 10 \approx 6{,}9078\text{ nats}$. Dividindo por $T = 5$:
+        - type: formula
+          latex: |
+            \mathcal{L}_{\mathrm{NLL}} = \frac{6{,}9078}{5} \approx 1{,}3816\text{ nats/token},
+            \qquad
+            H_{\text{bits}} = \frac{\mathcal{L}_{\mathrm{NLL}}}{\ln 2} \approx 1{,}9932\text{ bits/token}
+        - type: paragraph
+          text: >-
+            **(c) Perplexidade:**
+            $\operatorname{PPL}(\mathbf{x}) = (10^3)^{1/5} = 10^{0{,}6} \approx 3{,}9811$.
+        - type: paragraph
+          text: >-
+            **(d) *Bits-per-byte* (BPB):** com $\bar{b} = 20 / 5 = 4{,}0\text{ bytes/token}$:
+        - type: formula
+          latex: |
+            \operatorname{BPB} = \frac{H_{\text{bits}}}{\bar{b}}
+            = \frac{1{,}9932}{4{,}0} \approx 0{,}4983\text{ bits/byte}
+      sanity_check: >-
+        Como $H_{\text{bits}} \approx 1{,}993\text{ bits/token} \approx 2\text{ bits/token}$,
+        devemos ter $\operatorname{PPL} = 2^{H_{\text{bits}}} \approx 2^{2} = 4$ (bate com
+        $3{,}9811$) e, com $4$ *bytes* por token, $\operatorname{BPB} \approx 2 / 4 = 0{,}50$
+        (bate com $0{,}4983$).
+      insight: >-
+        A identidade $\operatorname{PPL} = 2^{H_{\text{bits}}}$ oferece um atalho mental rápido:
+        cada $1\text{ bit/token}$ reduzido na entropia cruzada corta a perplexidade exatamente pela
+        metade.
+      verified_by: "verification/cap01_verify.py::verify_ex_1"
+
+  - type: exercise
+    id: cap01-ex-02
+    number: 2
+    level: fading
+    title: "Completamento: unigrama versus bigrama suavizado por Laplace"
+    prompt:
+      - type: paragraph
+        text: >-
+          Considere o minicorpus sintético de treinamento composto por $4$ frases delimitadas por
+          $\langle\text{bos}\rangle$ e $\langle\text{eos}\rangle$:
+          (1) `⟨bos⟩ o gato dorme ⟨eos⟩`; (2) `⟨bos⟩ o gato corre ⟨eos⟩`;
+          (3) `⟨bos⟩ o cão dorme ⟨eos⟩`; (4) `⟨bos⟩ o cão late ⟨eos⟩`.
+          O vocabulário de predição (excluindo $\langle\text{bos}\rangle$, incluindo
+          $\langle\text{eos}\rangle$) tem tamanho $V = 7$ e o corpus soma $N = 16$ tokens preditos.
+      - type: paragraph
+        text: >-
+          Queremos avaliar a frase de teste inédita `⟨bos⟩ o gato late ⟨eos⟩` ($T = 4$ tokens
+          preditos) sob suavização de Laplace ($\alpha = 1$), onde
+          $p_{\text{uni}}(w) = \frac{c(w) + 1}{N + V}$ e
+          $p_{\text{bi}}(w_t \mid w_{t-1}) = \frac{c(w_{t-1}, w_t) + 1}{c(w_{t-1}) + V}$.
+          **Passos iniciais dados:** as contagens unigramas são $c(\text{o}) = 4$,
+          $c(\text{gato}) = 2$, $c(\text{cão}) = 2$, $c(\text{dorme}) = 2$, $c(\text{corre}) = 1$,
+          $c(\text{late}) = 1$ e $c(\langle\text{eos}\rangle) = 4$; no modelo bigrama, as duas
+          primeiras probabilidades da frase de teste são
+          $p_{\text{bi}}(\text{o} \mid \langle\text{bos}\rangle) = \frac{4 + 1}{4 + 7} = \frac{5}{11}$
+          e $p_{\text{bi}}(\text{gato} \mid \text{o}) = \frac{2 + 1}{4 + 7} = \frac{3}{11}$.
+      - type: paragraph
+        text: >-
+          **Complete a resolução:** (a) calcule as duas probabilidades bigramas restantes,
+          $p_{\text{bi}}(\text{late} \mid \text{gato})$ e
+          $p_{\text{bi}}(\langle\text{eos}\rangle \mid \text{late})$, bem como a NLL e a
+          perplexidade do modelo bigrama; (b) calcule as quatro probabilidades, a NLL e a
+          perplexidade do modelo unigrama; (c) explique o papel crucial de $\alpha = 1$ na transição
+          $(\text{gato}, \text{late})$.
+    hint:
+      - type: paragraph
+        text: >-
+          No corpus de treino, `gato` aparece $2$ vezes como contexto ($c(\text{gato}) = 2$) e
+          nunca seguido de `late` ($c(\text{gato}, \text{late}) = 0$); já `late` aparece $1$ vez e
+          sempre seguido de $\langle\text{eos}\rangle$.
+    solution:
+      strategy: >-
+        Completamos as contagens de contexto para os dois últimos bigramas, computamos todas as
+        probabilidades unigramas sobre o denominador comum $N + V = 23$ e comparamos as
+        perplexidades resultantes.
+      steps:
+        - type: paragraph
+          text: >-
+            **(a) Completando o modelo bigrama:** temos $c(\text{gato}) = 2$ com
+            $c(\text{gato}, \text{late}) = 0$, e $c(\text{late}) = 1$ com
+            $c(\text{late}, \langle\text{eos}\rangle) = 1$. Logo:
+        - type: formula
+          latex: |
+            p_{\text{bi}}(\text{late} \mid \text{gato}) = \frac{0 + 1}{2 + 7} = \frac{1}{9},
+            \qquad
+            p_{\text{bi}}(\langle\text{eos}\rangle \mid \text{late}) = \frac{1 + 1}{1 + 7} = \frac{2}{8} = \frac{1}{4}
+        - type: paragraph
+          text: >-
+            Calculando a NLL média sobre os $T = 4$ tokens preditos:
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{bi}}
+            = -\frac{1}{4}\left(\ln\frac{5}{11} + \ln\frac{3}{11} + \ln\frac{1}{9} + \ln\frac{1}{4}\right)
+            \approx 1{,}4178\text{ nats},
+            \qquad
+            \operatorname{PPL}_{\text{bi}} = e^{1{,}4178} \approx 4{,}13
+        - type: paragraph
+          text: >-
+            **(b) Modelo unigrama suavizado ($N + V = 16 + 7 = 23$):** as quatro probabilidades são
+            $p_{\text{uni}}(\text{o}) = 5/23$, $p_{\text{uni}}(\text{gato}) = 3/23$,
+            $p_{\text{uni}}(\text{late}) = 2/23$ e $p_{\text{uni}}(\langle\text{eos}\rangle) = 5/23$:
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{uni}}
+            = -\frac{1}{4}\left(\ln\frac{5}{23} + \ln\frac{3}{23} + \ln\frac{2}{23} + \ln\frac{5}{23}\right)
+            \approx 1{,}8828\text{ nats},
+            \qquad
+            \operatorname{PPL}_{\text{uni}} = e^{1{,}8828} \approx 6{,}57
+        - type: paragraph
+          text: >-
+            **(c) Papel da suavização:** sem $\alpha = 1$, o bigrama inédito $(\text{gato}, \text{late})$
+            receberia probabilidade $0$, fazendo $-\ln 0 = +\infty$ e $\operatorname{PPL}_{\text{bi}} = +\infty$.
+            A suavização de Laplace transfere massa probabilística pequena para eventos não
+            observados, mantendo a distribuição estritamente positiva.
+      sanity_check: >-
+        Ambas as perplexidades devem ser estritamente menores do que o limite uniforme $V = 7$
+        ($4{,}13 < 6{,}57 < 7$), e o modelo bigrama vence o unigrama porque captura transições
+        estruturais fortes (`⟨bos⟩ -> o`, `o -> gato`, `late -> ⟨eos⟩`) mesmo pagando penalidade no
+        par inédito `(gato, late)`.
+      insight: >-
+        A suavização de Laplace evita $\operatorname{PPL} = \infty$, mas rouba massa de forma
+        uniforme para todos os pares ausentes — sem distinguir “o gato late” (sintaticamente
+        plausível) de “o gato o”. Modelos neurais com *embeddings* resolvem essa esparsidade pela
+        geometria contínua.
+      verified_by: "verification/cap01_verify.py::verify_ex_2"
+
+  - type: exercise
+    id: cap01-ex-03
+    number: 3
+    level: application
+    title: "Comparação justa entre dois LLMs e ponto de empate em BPB"
+    prompt:
+      - type: paragraph
+        text: >-
+          Dois LLMs concorrentes são avaliados exatamente no mesmo conjunto de validação técnico em
+          português:
+          o **Modelo 1** ($V_1 = 32\,000$) possui média de $\bar{b}_1 = 3{,}6$ *bytes*/token e
+          perplexidade $\operatorname{PPL}_1 = 11{,}5$;
+          o **Modelo 2** ($V_2 = 128\,256$) possui média de $\bar{b}_2 = 4{,}7$ *bytes*/token e
+          perplexidade $\operatorname{PPL}_2 = 16{,}0$.
+      - type: paragraph
+        text: >-
+          (a) Calcule $\operatorname{BPB}_1$ e $\operatorname{BPB}_2$ e determine qual modelo
+          comprime melhor o texto.
+          (b) Mantendo fixos $\bar{b}_1$, $\bar{b}_2$ e $\operatorname{PPL}_1$, derive a expressão
+          fechada e o valor numérico da **perplexidade crítica** $\operatorname{PPL}_2^\star$ acima
+          da qual o Modelo 2 passaria a ser inferior ao Modelo 1 em *bits-per-byte*.
+    hint:
+      - type: paragraph
+        text: >-
+          Iguale $\frac{\log_2 \operatorname{PPL}_2^\star}{\bar{b}_2} = \frac{\log_2 \operatorname{PPL}_1}{\bar{b}_1}$
+          e isole $\operatorname{PPL}_2^\star$ elevando $2$ a ambos os lados.
+    solution:
+      strategy: >-
+        Convertemos ambas as perplexidades para a escala invariante $\operatorname{BPB}$ pela
+        [Equação (1.4)](#cap01-eq-bpb) e resolvemos a equação de igualdade $\operatorname{BPB}_2 = \operatorname{BPB}_1$
+        para $\operatorname{PPL}_2^\star$.
+      steps:
+        - type: paragraph
+          text: >-
+            **(a) Cálculo de BPB:**
+        - type: formula
+          latex: |
+            \operatorname{BPB}_1 = \frac{\log_2(11{,}5)}{3{,}6} \approx \frac{3{,}5236}{3{,}6} \approx 0{,}9788\text{ bits/byte},
+            \qquad
+            \operatorname{BPB}_2 = \frac{\log_2(16{,}0)}{4{,}7} = \frac{4{,}0}{4{,}7} \approx 0{,}8511\text{ bits/byte}
+        - type: paragraph
+          text: >-
+            Como $0{,}8511 < 0{,}9788$, o **Modelo 2** é substancialmente superior (economiza cerca
+            de $0{,}1277\text{ bit/byte}$, ou $13{,}0\%$ menos *bits* por *byte*).
+        - type: paragraph
+          text: >-
+            **(b) Perplexidade crítica de empate:** impondo $\operatorname{BPB}_2 = \operatorname{BPB}_1$:
+        - type: formula
+          latex: |
+            \frac{\log_2 \operatorname{PPL}_2^\star}{\bar{b}_2} = \frac{\log_2 \operatorname{PPL}_1}{\bar{b}_1}
+            \;\implies\;
+            \log_2 \operatorname{PPL}_2^\star = \frac{\bar{b}_2}{\bar{b}_1}\log_2 \operatorname{PPL}_1
+            \;\implies\;
+            \operatorname{PPL}_2^\star = \operatorname{PPL}_1^{\,\bar{b}_2 / \bar{b}_1}
+        - type: paragraph
+          text: >-
+            Substituindo os valores numéricos:
+            $\operatorname{PPL}_2^\star = 11{,}5^{\,4{,}7 / 3{,}6} = 11{,}5^{\,1{,}3056} \approx 24{,}25$.
+            Apenas acima de $\operatorname{PPL}_2 \approx 24{,}25$ o Modelo 2 perderia para o
+            Modelo 1 em compressão real.
+      sanity_check: >-
+        Se $\bar{b}_2 = \bar{b}_1$, a fórmula reduz-se a $\operatorname{PPL}_2^\star = \operatorname{PPL}_1$;
+        se $\bar{b}_2 = 2\bar{b}_1$ (cada token cobre o dobro de *bytes*), o empate ocorre em
+        $\operatorname{PPL}_2^\star = \operatorname{PPL}_1^2$, exatamente como vimos no
+        [Exemplo 1.1](#cap01-ex-trab-nll-ppl-bpb).
+      insight: >-
+        A lei de potência $\operatorname{PPL}_2^\star = \operatorname{PPL}_1^{\,\bar{b}_2 / \bar{b}_1}$
+        mostra por que relatórios técnicos sérios sempre publicam BPB (ou o tamanho do vocabulário
+        e $\bar{b}$) ao comparar gerações de LLMs com tokenizadores distintos.
+      verified_by: "verification/cap01_verify.py::verify_ex_3"
+
+  - type: exercise
+    id: cap01-ex-04
+    number: 4
+    level: diagnosis
+    title: 'Diagnóstico: distribuição defeituosa sem $\langle\text{eos}\rangle$ e viés na agregação de perplexidades'
+    prompt:
+      - type: paragraph
+        text: >-
+          Um pesquisador encontra dois resultados estranhos no *pipeline* de avaliação de um LLM e
+          pede seu diagnóstico técnico:
+      - type: list
+        style: numbered
+        items:
+          - text: >-
+              **Sintoma A:** o código gera sequências sem incluir o token $\langle\text{eos}\rangle$
+              no vocabulário $\mathcal{V}$, interrompendo a geração apenas quando atinge um limite
+              externo arbitrário. Por que o produto $\prod_{t=1}^T p(x_t \mid x_{<t})$ deixa de
+              definir uma distribuição de probabilidade válida sobre o conjunto $\mathcal{V}^*$ de
+              todas as sequências finitas?
+          - text: >-
+              **Sintoma B:** para calcular a perplexidade em um corpus de duas frases — Frase 1
+              ($T_1 = 2$ tokens, $\operatorname{PPL}_1 = 4{,}0$) e Frase 2 ($T_2 = 6$ tokens,
+              $\operatorname{PPL}_2 = 16{,}0$) —, o *script* calculou tanto a média aritmética
+              simples $\frac{1}{2}(\operatorname{PPL}_1 + \operatorname{PPL}_2)$ quanto a média
+              ponderada $\frac{T_1 \operatorname{PPL}_1 + T_2 \operatorname{PPL}_2}{T_1 + T_2}$.
+              Calcule ambos os valores errados, compare-os com a perplexidade exata do corpus
+              $\operatorname{PPL}_{\text{corpus}}$ e explique pela desigualdade de Jensen por que a
+              média aritmética ponderada das perplexidades **sempre superestima** a perplexidade
+              verdadeira quando as NLLs por frase diferem.
+    hint:
+      - type: paragraph
+        text: >-
+          Para (a), some $\prod_{t=1}^T p(x_t \mid x_{<t})$ sobre todas as sequências de comprimento
+          fixo $T$, depois some sobre $T = 1, 2, 3, \dots$. Para (b), agregue primeiro as NLLs
+          totais (em *nats*) antes de aplicar $\exp(\cdot)$, e lembre que $f(u) = e^u$ é
+          estritamente convexa.
+    solution:
+      strategy: >-
+        Verificamos a condição de normalização total sobre $\mathcal{V}^*$ para o Sintoma A e
+        comparamos a agregação linear no espaço da NLL versus no espaço da perplexidade para o
+        Sintoma B.
+      steps:
+        - type: paragraph
+          text: >-
+            **(a) Falha de normalização sem $\langle\text{eos}\rangle$:** para qualquer comprimento
+            fixo $T \ge 1$, a soma sobre todas as sequências de tamanho $T$ já vale exatamente $1$:
+            $\sum_{\mathbf{x} \in \mathcal{V}^T} \prod_{t=1}^T p(x_t \mid x_{<t}) = 1$. Somando
+            sobre todos os comprimentos $T = 1, 2, 3, \dots$, obtemos $\sum_{T=1}^\infty 1 = +\infty$,
+            violando o axioma de normalização probabilística. O token $\langle\text{eos}\rangle$
+            aloca parte da massa de cada prefixo ao evento de encerramento, fazendo a soma sobre
+            todos os comprimentos convergir para $1$.
+        - type: paragraph
+          text: >-
+            **(b) Comparação numérica das agregações:** a média aritmética simples fornece
+            $\frac{4 + 16}{2} = 10{,}00$; a média aritmética ponderada por tokens fornece
+            $\frac{2 \times 4 + 6 \times 16}{8} = \frac{104}{8} = 13{,}00$. Contudo, a perplexidade
+            exata do corpus agrega primeiro a NLL total sobre todos os $T_1 + T_2 = 8$ tokens:
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{corpus}}
+            = \frac{T_1 \ln \operatorname{PPL}_1 + T_2 \ln \operatorname{PPL}_2}{T_1 + T_2}
+            = \frac{2 \ln 4 + 6 \ln 16}{8}
+            \;\implies\;
+            \operatorname{PPL}_{\text{corpus}} = 4^{2/8} \cdot 16^{6/8} = \sqrt{2} \cdot 8 \approx 11{,}3137
+        - type: paragraph
+          text: >-
+            **Prova do viés sistemático via Jensen:** sendo $w_m = T_m / \sum_j T_j$ os pesos que
+            somam $1$ e $\mathcal{L}_m = \ln \operatorname{PPL}_m$, como $\exp(\cdot)$ é
+            estritamente convexa, a desigualdade de Jensen implica:
+        - type: formula
+          latex: |
+            \operatorname{PPL}_{\text{corpus}}
+            = \exp\!\left(\sum_{m} w_m \mathcal{L}_m\right)
+            < \sum_{m} w_m \exp(\mathcal{L}_m)
+            = \sum_{m} w_m \operatorname{PPL}_m
+        - type: paragraph
+          text: >-
+            sempre que existam duas frases com $\mathcal{L}_i \neq \mathcal{L}_j$ (no exemplo,
+            $11{,}3137 < 13{,}00$).
+      sanity_check: >-
+        No caso degenerado em que $\operatorname{PPL}_1 = \operatorname{PPL}_2 = c$, todas as três
+        expressões coincidem com $c$; assim que as frases têm dificuldades distintas, uma única
+        frase anômala com $\operatorname{PPL} = 10\,000$ distorce violentamente a média aritmética,
+        enquanto o cálculo correto pondera aditivamente na escala logarítmica.
+      insight: >-
+        Em avaliação de LLMs, **sempre** acumule a soma das NLLs e a contagem total de tokens ao
+        longo de todos os minilotes e aplique $\exp(\cdot)$ apenas uma única vez ao final — jamais
+        faça média de perplexidades já exponenciadas.
+      verified_by: "verification/cap01_verify.py::verify_ex_4"
+
+  - type: exercise
+    id: cap01-ex-05
+    number: 5
+    level: proof
+    title: "Sensibilidade extrema da perplexidade e gradiente exato da NLL sobre *logits*"
+    prompt:
+      - type: paragraph
+        text: >-
+          Demonstre formalmente os dois resultados fundamentais a seguir:
+      - type: list
+        style: numbered
+        items:
+          - text: >-
+              **(Sensibilidade a um erro extremo):** se um modelo atribui probabilidade $1$ em
+              $T - 1$ posições de uma sequência de comprimento $T$ e probabilidade $\epsilon \in (0, 1)$
+              na única posição restante, prove que $\operatorname{PPL} = \epsilon^{-1/T}$ (calcule
+              o valor numérico para $T = 10$ e $\epsilon = 10^{-4}$) e conclua o limite quando
+              $\epsilon \to 0^+$.
+          - text: >-
+              **(Gradiente exato da perda por posição):** seja $\mathbf{z}_t \in \mathbb{R}^V$ o
+              vetor de *logits* na posição $t$, $\mathbf{p}_t = \operatorname{softmax}(\mathbf{z}_t)$
+              e $\ell_t(\mathbf{z}_t) = -\log p_{t, y}$ a NLL para o token alvo $y = x_t$. Prove
+              sem saltos algébricos que $\nabla_{\mathbf{z}_t} \ell_t = \mathbf{p}_t - \mathbf{e}_y$,
+              onde $\mathbf{e}_y \in \{0, 1\}^V$ é o vetor *one-hot* com $1$ na coordenada $y$.
+    hint:
+      - type: paragraph
+        text: >-
+          Para (b), escreva primeiro
+          $\ell_t(\mathbf{z}_t) = -z_{t, y} + \log\sum_{v=1}^V e^{z_{t, v}}$ e derive parcialmente
+          em relação a uma coordenada genérica $z_{t, j}$, distinguindo $j = y$ e $j \neq y$ com o
+          delta de Kronecker $\delta_{jy}$.
+    solution:
+      strategy: >-
+        Aplicamos diretamente a definição de perplexidade para (a) e derivamos coordenada a
+        coordenada a forma log-soma-exponencial da NLL para (b).
+      steps:
+        - type: paragraph
+          text: >-
+            **(a) Prova para um único erro $\epsilon$:** como $-\log(1) = 0$ nas $T - 1$ posições
+            perfeitas, a NLL média vale $\mathcal{L} = -\frac{1}{T}\log\epsilon = \log(\epsilon^{-1/T})$.
+            Aplicando $\exp(\cdot)$, segue imediatamente $\operatorname{PPL} = \epsilon^{-1/T}$.
+            Para $T = 10$ e $\epsilon = 10^{-4}$, temos
+            $\operatorname{PPL} = (10^{-4})^{-1/10} = 10^{0{,}4} \approx 2{,}5119$. Quando
+            $\epsilon \to 0^+$, $\epsilon^{-1/T} \to +\infty$: um único evento verdadeiro ao qual o
+            modelo atribui probabilidade nula destrói completamente a perplexidade.
+        - type: paragraph
+          text: >-
+            **(b) Derivação de $\nabla_{\mathbf{z}_t} \ell_t$:** expandindo a definição da *softmax*:
+        - type: formula
+          latex: |
+            \ell_t(\mathbf{z}_t)
+            = -\log\!\left(\frac{e^{z_{t, y}}}{\sum_{v=1}^{V} e^{z_{t, v}}}\right)
+            = -z_{t, y} + \log\!\left(\sum_{v=1}^{V} e^{z_{t, v}}\right)
+        - type: paragraph
+          text: >-
+            Derivando em relação a uma coordenada arbitrária $z_{t, j}$ ($j \in \{1, \dots, V\}$)
+            pela regra da cadeia:
+        - type: formula
+          latex: |
+            \frac{\partial \ell_t}{\partial z_{t, j}}
+            = -\delta_{jy} + \frac{1}{\sum_{v=1}^{V} e^{z_{t, v}}} \cdot e^{z_{t, j}}
+            = p_{t, j} - \delta_{jy}
+        - type: paragraph
+          text: >-
+            Reunindo todas as $V$ coordenadas em forma vetorial, onde $(\mathbf{e}_y)_j = \delta_{jy}$,
+            obtemos exatamente $\nabla_{\mathbf{z}_t} \ell_t = \mathbf{p}_t - \mathbf{e}_y$.
+      sanity_check: >-
+        A soma das componentes do gradiente vale
+        $\sum_{j=1}^V (p_{t, j} - \delta_{jy}) = 1 - 1 = 0$, refletindo a invariância da *softmax*
+        a translações constantes $\mathbf{z}_t \mapsto \mathbf{z}_t + c\mathbf{1}$ (direção do
+        vetor $\mathbf{1}$ pertence ao núcleo). Além disso, no ótimo $p_{t, y} \to 1$, temos
+        $\nabla_{\mathbf{z}_t}\ell_t \to \mathbf{0}$, e a fórmula bate com diferenças finitas a
+        precisão $10^{-8}$ em `cap01_verify.py`.
+      insight: >-
+        A simplicidade de $\nabla_{\mathbf{z}_t}\ell_t = \mathbf{p}_t - \mathbf{e}_y$ explica por
+        que a entropia cruzada casa perfeitamente com a *softmax*: o gradiente tem magnitude limitada
+        em $[-1, 1]$, empurra o *logit* correto para cima com força $1 - p_{t, y}$ e puxa cada
+        *logit* incorreto $j \neq y$ para baixo proporcionalmente à massa errada $p_{t, j}$ que ele
+        roubou.
+      verified_by: "verification/cap01_verify.py::verify_ex_5"
+
+  - type: divider
+    label: "Ponte para o Capítulo 02"
+
+  - type: paragraph
+    text: >-
+      Agora temos a fundação probabilística completa: sabemos que um modelo de linguagem estima a
+      fatoração autorregressiva $p_{\boldsymbol{\theta}}(x_t \mid x_{<t})$, provamos que minimizar
+      entropia cruzada equivale a minimizar divergência KL e demonstramos por que BPB é indispensável
+      para comparar modelos com tokenizadores diferentes. Resta resolver a primeira decisão concreta
+      da arquitetura: **como transformar texto bruto em português, inglês ou código na sequência
+      discreta $(x_1, \dots, x_T)$ sem perder cobertura nem explodir $T$?** No [Capítulo 02](cap02),
+      construiremos do zero o algoritmo *Byte-Pair Encoding* (BPE) em nível de *bytes* UTF-8 e
+      diagnosticaremos suas patologias estruturais.
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: shannon1948communication
+        context: "Fundamenta entropia discreta, entropia cruzada, compressão ótima e a análise informacional da língua natural."
+      - cite: bengio2003neural
+        context: "Introduz o modelo de linguagem neural probabilístico com representações distribuídas, rompendo a esparsidade dos n-gramas."
+      - cite: sennrich2016bpe
+        context: "Adapta BPE para subpalavras em modelos neurais, preparando diretamente o algoritmo estudado no Capítulo 02."
+      - cite: vaswani2017attention
+        context: "Introduz a arquitetura Transformer, eliminando o gargalo sequencial O(T) e o funil de estado fixo das RNNs."
+      - cite: brown2020gpt3
+        context: "Marco do escalonamento de modelagem autorregressiva Decoder-Only e aprendizado em contexto."
+      - cite: hoffmann2022chinchilla
+        context: "Estabelece as leis de escala computacionalmente ótimas relacionando perda de entropia cruzada, parâmetros e tokens."
+      - cite: ouyang2022instructgpt
+        context: "Consolida o pós-treinamento por RLHF sobre modelos autorregressivos pré-treinados."
+      - cite: dao2022flashattention
+        context: "Reformula a computação exata da atenção para a hierarquia de memória HBM/SRAM."
+      - cite: rafailov2023dpo
+        context: "Deriva a otimização direta de preferências sobre políticas autorregressivas sem modelo de recompensa explícito."
+      - cite: deepseek2025r1
+        context: "Evidencia a emergência de raciocínio verificado via aprendizado por reforço em modelos de linguagem modernos."

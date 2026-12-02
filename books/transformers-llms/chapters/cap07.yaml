@@ -1,0 +1,721 @@
+id: cap07
+kind: chapter
+number: "07"
+title: 'Atenção eficiente em escala: MQA, GQA e *Multi-Head Latent Attention* (MLA)'
+summary: 'Gargalo do *KV cache* na decodificação autorregressiva, *Multi-Query Attention* (MQA), *Grouped-Query Attention* (GQA) com *uptraining*, e derivação matricial completa da *Multi-Head Latent Attention* (MLA) com prova de absorção matricial e *Decoupled RoPE*.'
+status: revisado
+reading_time_min: 14
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 06](cap06) provamos que dividir a atenção em $H$ cabeças de largura $d_k = d / H$ mantém constantes tanto os parâmetros ($4 d^2$) quanto os FLOPs matriciais. Porém, durante a inferência autorregressiva token a token, armazenar e reler chaves e valores separados para todas as $H$ cabeças cria o principal gargalo de memória e largura de banda dos LLMs modernos: o *KV cache*. Neste capítulo, estudamos as três arquiteturas que resolvem esse gargalo — MQA, GQA e MLA.'
+    prerequisites:
+      - 'Formulação matricial da MHA, rastreamento de *shapes* e circuitos QK/OV ([Capítulo 06](cap06)).'
+      - 'SDPA causal, máscara $\mathbf{M}$ e contagem de FLOPs ([Capítulo 05](cap05)).'
+      - 'Associatividade e transposição de produtos matriciais, posto baixo e precisão `BF16`/`FP8` básica (Volume 01).'
+    objectives:
+      - 'Calcular o orçamento exato do *Key-Value cache* (*KV cache*) em função de $B, T, L, H_{\text{kv}}, d_k$ e da precisão em *bytes* $b$.'
+      - 'Contrastar *Multi-Query Attention* (MQA) e *Grouped-Query Attention* (GQA), explicando o agrupamento $G = H / H_{\text{kv}}$ e o procedimento de *uptraining*.'
+      - 'Derivar a compressão conjunta de baixo posto da *Multi-Head Latent Attention* (MLA), provar a dupla **absorção matricial** ($\widetilde{\mathbf{W}}^{Q,(h)}$ e $\widetilde{\mathbf{W}}_O^{(h)}$) e justificar o ***Decoupled RoPE***.'
+      - 'Verificar em PyTorch a igualdade numérica exata entre a MLA expandida e a MLA com absorção matricial operando apenas sobre o cache latente.'
+    key_terms:
+      - term: '*Key-Value cache* (*KV cache*)'
+        role: 'Memória persistente em GPU que armazena chaves e valores já computados dos tokens anteriores para evitar recomputá-los a cada passo da geração autorregressiva.'
+      - term: '*Multi-Query Attention* (MQA)'
+        role: 'Variante com $H_{\text{kv}} = 1$, na qual todas as $H$ cabeças de consulta compartilham um único par de chave e valor, comprimindo o *KV cache* em $H\times$.'
+      - term: '*Grouped-Query Attention* (GQA)'
+        role: 'Interpolação entre MHA e MQA com $H_{\text{kv}}$ cabeças de chave/valor atendendo a grupos de $G = H / H_{\text{kv}}$ consultas, com suporte a conversão por *uptraining*.'
+      - term: '*Multi-Head Latent Attention* (MLA)'
+        role: 'Arquitetura que comprime chaves e valores conjuntamente em um vetor latente $\mathbf{c}_t^{KV} \in \mathbb{R}^{d_c}$ e usa absorção matricial para evitar materializar $\mathbf{K}^C, \mathbf{V}^C$ no *decode*.'
+      - term: '*Decoupled RoPE*'
+        role: 'Separação entre um subespaço de conteúdo compatível com absorção matricial e um pequeno subespaço posicional rotacionado de dimensão $d_R$.'
+
+  - type: paragraph
+    lead: true
+    text: 'Durante a geração autorregressiva de uma resposta (*decode*), um LLM produz um novo token por iteração. Para evitar recomputar $\mathbf{x}_s \mathbf{W}_K^{(h)}$ e $\mathbf{x}_s \mathbf{W}_V^{(h)}$ para todos os tokens passados $s < t$ em toda iteração, armazenamos esses vetores na memória de alta largura de banda da GPU (*High-Bandwidth Memory*, HBM) no chamado ***Key-Value cache* (*KV cache*)**. Na MHA padrão do [Capítulo 06](cap06), o preço dessa comodidade é brutal: no perfil `modelo-7B` ($L = 32$, $H = 32$, $d_k = 128$, em `BF16` de $2\text{ bytes}$), cada token ocupa $512\text{ KiB}$ de cache; um lote modesto de $B = 16$ usuários com contexto de $32\,768$ tokens exige **$256\text{ GiB}$ só para o *KV cache*** — mais de $18\times$ a memória ocupada pelos próprios pesos do modelo! Além de esgotar a VRAM, ler centenas de gigabytes da HBM para gerar um único token estrangula completamente a largura de banda de memória.'
+
+  - type: heading
+    id: cap07-kv-cache-mqa-gqa
+    level: 2
+    text: 'Do *KV cache* da MHA ao compartilhamento em MQA e GQA'
+
+  - type: paragraph
+    text: 'Em uma arquitetura de atenção com $L$ camadas, $H_{\text{kv}}$ cabeças distintas de chave/valor por camada, dimensão $d_k = d_v$ por cabeça e precisão de $b$ *bytes* por escalar ($b = 2$ em `BF16`/`FP16`; $b = 1$ em `FP8`), o fator $2$ corresponde ao armazenamento conjunto de chaves ($\mathbf{K}$) e valores ($\mathbf{V}$):'
+
+  - type: formula
+    id: cap07-eq-kv-cache
+    label: "(7.1)"
+    latex: |
+      \operatorname{Mem}_{\text{KV/token}} = 2 \cdot L \cdot H_{\text{kv}} \cdot d_k \cdot b,
+      \qquad
+      \operatorname{Mem}_{\text{KV}}(B, T) = B \cdot T \cdot \operatorname{Mem}_{\text{KV/token}},
+    annotations:
+      - symbol: '2'
+        meaning: 'Um tensor para chaves ($\mathbf{K}$) e outro para valores ($\mathbf{V}$).'
+      - symbol: 'H_{\text{kv}}'
+        meaning: 'Número de cabeças KV armazenadas por camada ($H_{\text{kv}} = H$ na MHA; $1 < H_{\text{kv}} < H$ na GQA; $H_{\text{kv}} = 1$ na MQA).'
+      - symbol: 'b'
+        meaning: '*Bytes* por elemento numérico ($b = 2$ para `BF16`, $b = 1$ para `FP8`).'
+
+  - type: paragraph
+    text: 'A Equação [(7.1)](#cap07-eq-kv-cache) mostra que o *KV cache* escala linearmente com $H_{\text{kv}}$. Em 2019, Shazeer [@shazeer2019mqa] propôs a ***Multi-Query Attention* (MQA)**, fixando $H_{\text{kv}} = 1$: mantêm-se todas as $H$ cabeças de consulta $\mathbf{W}_Q^{(h)} \in \mathbb{R}^{d \times d_k}$, mas projeta-se apenas **um único par** $\mathbf{K}, \mathbf{V} \in \mathbb{R}^{T \times d_k}$ compartilhado por todas elas. A economia no *KV cache* é imediata e dramática ($H\times$ menor — $32\times$ no `modelo-7B`!), acelerando fortemente o *decode*. Contudo, comprimir todas as chaves e valores em um único subespaço de dimensão $d_k$ pode degradar a qualidade de tarefas complexas e introduzir instabilidades de treinamento.'
+
+  - type: paragraph
+    text: 'Para equilibrar expressividade e largura de banda, Ainslie et al. [@ainslie2023gqa] introduziram a ***Grouped-Query Attention* (GQA)**: escolhemos um divisor $H_{\text{kv}}$ de $H$ (por exemplo, $H = 32$ e $H_{\text{kv}} = 8$, padrão adotado em famílias como LLaMA 3 [@dubey2024llama3]), dividindo as $H$ cabeças de consulta em $H_{\text{kv}}$ grupos de tamanho $G = H / H_{\text{kv}}$. Todas as $G$ consultas do grupo $g \in \{1, \dots, H_{\text{kv}}\}$ atendem ao mesmo par $(\mathbf{K}^{(g)}, \mathbf{V}^{(g)})$, reduzindo o *KV cache* em exatamente $G\times$ (fator $4\times$ na GQA-8) com perda de qualidade empiricamente desprezível frente à MHA.'
+
+  - type: paragraph
+    text: 'Um ganho operacional importante da GQA é o ***uptraining*** [@ainslie2023gqa]: não é necessário pré-treinar um modelo do zero para migrar um *checkpoint* MHA já treinado para GQA. Agrupam-se as matrizes originais $\mathbf{W}_K^{(h)}$ e $\mathbf{W}_V^{(h)}$ em blocos contíguos de tamanho $G$, inicializa-se cada cabeça KV compartilhada pela **média aritmética** do grupo ($\mathbf{W}_K^{(g)} = \frac{1}{G}\sum_{h \in \mathcal{G}_g}\mathbf{W}_K^{(h)}$ e analogamente para $\mathbf{W}_V^{(g)}$) e executa-se uma fase curta de retreinamento contínuo ($\approx 5\%$ do orçamento original), recuperando praticamente toda a qualidade da MHA com o *KV cache* reduzido em $G\times$.'
+
+  - type: diagram
+    id: cap07-diag-mha-gqa-mla
+    title: 'Comparação estrutural entre MHA, MQA, GQA e *Multi-Head Latent Attention* (MLA)'
+    engine: svg_asset
+    src: "assets/diagrams/mha-gqa-mla.svg"
+    caption: 'Contraste lado a lado do mapeamento entre consultas e chaves/valores e do tamanho proporcional do *KV cache* (ilustrado para $H = 8, d_k = 128$; MLA com $d_c = 128, d_R = 64$): MHA armazena todos os $H$ pares KV ($100\%$); MQA reduz a $1$ par ($12{,}5\%$); GQA agrupa consultas em $H_{\text{kv}}$ pares ($25\%$); MLA armazena apenas o vetor latente conjunto $\mathbf{c}_t^{KV}$ e a chave posicional compartilhada $\mathbf{k}_t^R$ ($9{,}4\%$), evitando materializar chaves e valores no *decode* via absorção matricial.'
+    alt: "Diagrama comparativo em quatro colunas verticais para H = 8 cabeças de consulta e d_k = 128: (1) MHA com conexões 1 para 1 armazenando 8 K e 8 V (100%, 2 048 valores por token); (2) MQA com todas as 8 consultas convergindo para 1 K e 1 V (12,5%, 256 valores); (3) GQA com 2 grupos de 4 consultas convergindo para 2 K e 2 V (25%, 512 valores); (4) MLA comprimindo a entrada em um vetor latente único c_t^KV de dimensão d_c = 128 mais uma chave RoPE desacoplada k_t^R de dimensão d_R = 64 (9,4%, 192 valores), com absorção matricial de W^UK em W^Q e de W^UV em W^O."
+
+  - type: checkpoint
+    id: cap07-chk-gqa-flops-vs-cache
+    title: 'O que realmente diminui quando trocamos MHA por GQA-8?'
+    prompt: 'Ao substituir MHA ($H = 32, H_{\text{kv}} = 32$) por GQA-8 ($H = 32, H_{\text{kv}} = 8$) mantendo $d_k = 128$, os FLOPs do produto interno de atenção $\mathbf{Q}\mathbf{K}^\top$ ($2 H T^2 d_k$) também caem em $4\times$? Justifique indicando exatamente quais custos diminuem e quais permanecem iguais.'
+    answer:
+      - type: paragraph
+        text: '**Não!** Os FLOPs de $\mathbf{Q}\mathbf{K}^\top$ (e de $\mathbf{A}\mathbf{V}$) permanecem exatamente iguais a $2 H T^2 d_k$ (e $2 H T^2 d_v$), porque ainda existem **$H = 32$ consultas distintas** computando $32$ matrizes de *scores* $T \times T$ — cada chave do grupo apenas é reutilizada (via *broadcast*) por $G = 4$ consultas. O que efetivamente cai em $4\times$ são: (1) o tamanho e o tráfego de leitura/escrita do ***KV cache*** em HBM (o gargalo dominante no *decode*) e (2) os parâmetros e FLOPs das projeções lineares $\mathbf{W}_K$ e $\mathbf{W}_V$ (caindo de $2 d^2$ para $2 d^2 / 4 = 0{,}5 d^2$).'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se você negou a queda nos FLOPs de $\mathbf{Q}\mathbf{K}^\top$, explicou o reuso das chaves pelas $G = 4$ consultas do grupo e identificou corretamente a redução de $4\times$ no *KV cache* e nas matrizes $\mathbf{W}_K, \mathbf{W}_V$.'
+
+  - type: heading
+    id: cap07-mla-derivacao-absorcao
+    level: 2
+    text: '*Multi-Head Latent Attention* (MLA): compressão conjunta e absorção matricial'
+
+  - type: paragraph
+    text: 'MQA e GQA comprimem o *KV cache* reduzindo o número de cabeças $H_{\text{kv}}$ — o que força consultas diferentes do mesmo grupo a enxergarem exatamente o mesmo vetor de chave e o mesmo vetor de valor. Será possível manter **$H$ cabeças de chave e valor inteiramente distintas** e, ainda assim, comprimir o *KV cache* **mais** do que a GQA-4 ou GQA-8? A resposta positiva veio com a ***Multi-Head Latent Attention* (MLA)**, introduzida no DeepSeek-V2 [@deepseek2024v2].'
+
+  - type: paragraph
+    text: 'A ideia central é fatorar as projeções de chaves e valores por meio de um **gargalo latente conjunto de baixo posto**. Para cada token $\mathbf{x}_t \in \mathbb{R}^d$, primeiro projetamos para um vetor comprimido único $\mathbf{c}_t^{KV} \in \mathbb{R}^{d_c}$ (com $d_c \ll 2 H d_k$, por exemplo $d_c = 512$ frente a $2 H d_k = 8\,192$ no `modelo-7B`), e reconstruímos as chaves e valores de conteúdo de cada cabeça $h \in \{1, \dots, H\}$ por matrizes de expansão específicas da cabeça:'
+
+  - type: formula
+    id: cap07-eq-mla-compressao
+    label: "(7.2)"
+    latex: |
+      \mathbf{c}_t^{KV} = \mathbf{x}_t \mathbf{W}^{DKV} \in \mathbb{R}^{d_c},
+      \qquad
+      \mathbf{k}_t^{C,(h)} = \mathbf{c}_t^{KV} \mathbf{W}^{UK,(h)} \in \mathbb{R}^{d_k},
+      \qquad
+      \mathbf{v}_t^{C,(h)} = \mathbf{c}_t^{KV} \mathbf{W}^{UV,(h)} \in \mathbb{R}^{d_v},
+    annotations:
+      - symbol: '\mathbf{W}^{DKV} \in \mathbb{R}^{d \times d_c}'
+        meaning: 'Projeção de compressão (*down-projection*) compartilhada por chaves e valores.'
+      - symbol: '\mathbf{c}_t^{KV} \in \mathbb{R}^{d_c}'
+        meaning: 'Vetor latente comprimido: **único** vetor de conteúdo armazenado no cache para o token $t$.'
+      - symbol: '\mathbf{W}^{UK,(h)} \in \mathbb{R}^{d_c \times d_k},\; \mathbf{W}^{UV,(h)} \in \mathbb{R}^{d_c \times d_v}'
+        meaning: 'Projeções de expansão (*up-projections*) exclusivas da cabeça $h$, devolvendo chaves e valores específicos de cada cabeça.'
+
+  - type: paragraph
+    text: '*(Nota de engenharia: no treinamento do DeepSeek-V2 [@deepseek2024v2], aplica-se também uma compressão análoga $\mathbf{c}_t^Q = \mathbf{x}_t \mathbf{W}^{DQ}$ sobre as consultas para reduzir a memória de ativações durante o *backward*; como consultas não entram no *KV cache* de inferência, omitimos $\mathbf{W}^{DQ}$ na derivação abaixo para manter o foco no gargalo do cache — toda a álgebra estende-se de forma imediata substituindo $\mathbf{W}^{Q,(h)}$ por $\mathbf{W}^{DQ}\mathbf{W}^{UQ,(h)}$.)*'
+
+  - type: paragraph
+    text: 'Armazenar apenas $\mathbf{c}_s^{KV} \in \mathbb{R}^{d_c}$ no cache reduz drasticamente a memória em HBM, mas levanta uma objeção imediata: se a cada passo de decodificação $t$ tivéssemos de expandir $\mathbf{c}_s^{KV} \mathbf{W}^{UK,(h)}$ e $\mathbf{c}_s^{KV} \mathbf{W}^{UV,(h)}$ para todos os $s \le t$ e todas as $H$ cabeças, gastaríamos uma quantidade proibitiva de computação e memória intermediária! O golpe de mestre algébrico da MLA é que **nunca precisamos materializar $\mathbf{K}^C$ nem $\mathbf{V}^C$ durante o *decode*** — graças à **absorção matricial** (*matrix absorption*).'
+
+  - type: callout
+    variant: theorem
+    id: cap07-thm-absorcao-mla
+    title: 'Absorção matricial exata na inferência da MLA'
+    blocks:
+      - type: paragraph
+        text: 'Considere a MLA da Equação [(7.2)](#cap07-eq-mla-compressao) na passagem de decodificação do token $t$, com matriz latente em cache $\mathbf{C}_{\le t}^{KV} = [\mathbf{c}_1^{KV}; \dots; \mathbf{c}_t^{KV}] \in \mathbb{R}^{t \times d_c}$ (empilhada por linha), consultas de conteúdo $\mathbf{q}_t^{C,(h)} = \mathbf{x}_t \mathbf{W}^{Q,(h)} \in \mathbb{R}^{1 \times d_k}$ e blocos de saída $\mathbf{W}_O^{(h)} \in \mathbb{R}^{d_v \times d}$. Defina as duas matrizes absorvidas (fixas após o treinamento):'
+      - type: formula
+        id: cap07-eq-absorcao-mla
+        label: "(7.3)"
+        latex: |
+          \widetilde{\mathbf{W}}^{Q,(h)} := \mathbf{W}^{Q,(h)}\bigl(\mathbf{W}^{UK,(h)}\bigr)^\top \in \mathbb{R}^{d \times d_c},
+          \qquad
+          \widetilde{\mathbf{W}}_O^{(h)} := \mathbf{W}^{UV,(h)}\mathbf{W}_O^{(h)} \in \mathbb{R}^{d_c \times d}.
+        annotations:
+          - symbol: '\widetilde{\mathbf{W}}^{Q,(h)} \in \mathbb{R}^{d \times d_c}'
+            meaning: 'Projeção de consulta com $\mathbf{W}^{UK,(h)}$ absorvida: projeta $\mathbf{x}_t$ diretamente no espaço latente $\mathbb{R}^{d_c}$.'
+          - symbol: '\widetilde{\mathbf{W}}_O^{(h)} \in \mathbb{R}^{d_c \times d}'
+            meaning: 'Projeção de saída com $\mathbf{W}^{UV,(h)}$ absorvida: mapeia a combinação latente diretamente ao fluxo residual $\mathbb{R}^d$.'
+      - type: paragraph
+        text: 'Então, para toda cabeça $h \in \{1, \dots, H\}$ e todo passo $t \ge 1$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Absorção de chaves ($\mathbf{W}^{UK}$ em $\mathbf{W}^Q$):** para todo $s \le t$, o produto interno de conteúdo satisfaz exatamente $\mathbf{q}_t^{C,(h)}(\mathbf{k}_s^{C,(h)})^\top = (\mathbf{x}_t \widetilde{\mathbf{W}}^{Q,(h)})(\mathbf{c}_s^{KV})^\top$, de modo que o vetor completo de *scores* é obtido sem expandir $\mathbf{K}_{\le t}^{C,(h)}$.'
+          - text: '**Absorção de valores ($\mathbf{W}^{UV}$ em $\mathbf{W}_O$):** dada a linha de pesos de atenção $\mathbf{a}_t^{(h)} \in [0, 1]^{1 \times t}$, a contribuição da cabeça $h$ ao fluxo residual satisfaz exatamente $\mathbf{a}_t^{(h)} \mathbf{V}_{\le t}^{C,(h)} \mathbf{W}_O^{(h)} = \bigl(\mathbf{a}_t^{(h)} \mathbf{C}_{\le t}^{KV}\bigr)\widetilde{\mathbf{W}}_O^{(h)}$, eliminando completamente a expansão de $\mathbf{V}_{\le t}^{C,(h)}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte (1) — Absorção de $\mathbf{W}^{UK,(h)}$:** substituindo $\mathbf{q}_t^{C,(h)} = \mathbf{x}_t \mathbf{W}^{Q,(h)}$ e $\mathbf{k}_s^{C,(h)} = \mathbf{c}_s^{KV}\mathbf{W}^{UK,(h)}$ (tratados como vetores linha em $\mathbb{R}^{1 \times d_k}$) e aplicando $(\mathbf{U}\mathbf{V})^\top = \mathbf{V}^\top \mathbf{U}^\top$ junto à associatividade do produto matricial:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbf{q}_t^{C,(h)}\bigl(\mathbf{k}_s^{C,(h)}\bigr)^\top
+            &= \bigl(\mathbf{x}_t \mathbf{W}^{Q,(h)}\bigr)\bigl(\mathbf{c}_s^{KV}\mathbf{W}^{UK,(h)}\bigr)^\top \\
+            &= \mathbf{x}_t \mathbf{W}^{Q,(h)}\bigl(\mathbf{W}^{UK,(h)}\bigr)^\top \bigl(\mathbf{c}_s^{KV}\bigr)^\top \\
+            &= \Bigl(\mathbf{x}_t \widetilde{\mathbf{W}}^{Q,(h)}\Bigr)\bigl(\mathbf{c}_s^{KV}\bigr)^\top.
+            \end{aligned}
+        - type: paragraph
+          text: 'Empilhando sobre $s = 1, \dots, t$, o vetor de *scores* de conteúdo da cabeça $h$ é exatamente $\tilde{\mathbf{q}}_t^{(h)}(\mathbf{C}_{\le t}^{KV})^\top \in \mathbb{R}^{1 \times t}$, onde $\tilde{\mathbf{q}}_t^{(h)} := \mathbf{x}_t \widetilde{\mathbf{W}}^{Q,(h)} \in \mathbb{R}^{1 \times d_c}$ depende apenas do token atual $t$.'
+        - type: paragraph
+          text: '**Parte (2) — Absorção de $\mathbf{W}^{UV,(h)}$:** pelo Teorema da Decomposição Aditiva do [Capítulo 06](cap06), a contribuição da cabeça $h$ ao fluxo residual é $\mathbf{o}_t^{(h)}\mathbf{W}_O^{(h)} = \mathbf{a}_t^{(h)}\mathbf{V}_{\le t}^{C,(h)}\mathbf{W}_O^{(h)}$. Substituindo $\mathbf{V}_{\le t}^{C,(h)} = \mathbf{C}_{\le t}^{KV}\mathbf{W}^{UV,(h)}$ e reassociando o produto:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbf{a}_t^{(h)}\mathbf{V}_{\le t}^{C,(h)}\mathbf{W}_O^{(h)}
+            &= \mathbf{a}_t^{(h)}\Bigl(\mathbf{C}_{\le t}^{KV}\mathbf{W}^{UV,(h)}\Bigr)\mathbf{W}_O^{(h)} \\
+            &= \Bigl(\mathbf{a}_t^{(h)}\mathbf{C}_{\le t}^{KV}\Bigr)\Bigl(\mathbf{W}^{UV,(h)}\mathbf{W}_O^{(h)}\Bigr)
+            = \mathbf{u}_t^{(h)}\widetilde{\mathbf{W}}_O^{(h)},
+            \end{aligned}
+        - type: paragraph
+          text: 'onde $\mathbf{u}_t^{(h)} := \mathbf{a}_t^{(h)}\mathbf{C}_{\le t}^{KV} \in \mathbb{R}^{1 \times d_c}$ é a média ponderada dos próprios vetores latentes em cache. Somando sobre $h = 1, \dots, H$ obtemos $\sum_{h=1}^H \mathbf{u}_t^{(h)}\widetilde{\mathbf{W}}_O^{(h)}$, idêntico bit a bit (em aritmética exata) à MLA expandida.'
+
+  - type: worked_example
+    id: cap07-ex-trab-mla-absorcao
+    title: 'Exemplo 7.1: Verificação numérica da dupla absorção matricial na MLA'
+    setup: 'Considere uma cabeça MLA ($H = 1$) com $T = 3, d = 4, d_c = 2, d_k = d_v = 2$ no passo de decodificação $t = 3$, com entradas $\mathbf{X} = \begin{pmatrix} 1 & 0 & 1 & 0 \\ 0 & 1 & 0 & 1 \\ 1 & 1 & 0 & 1 \end{pmatrix}$ e pesos $\mathbf{W}^{DKV} = \begin{pmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 0 \\ 0 & 1 \end{pmatrix}$, $\mathbf{W}^Q = \begin{pmatrix} 1 & 0 \\ 0 & 1 \\ 0 & 0 \\ 0 & 1 \end{pmatrix}$, $\mathbf{W}^{UK} = \begin{pmatrix} 1 & 1 \\ 0 & 1 \end{pmatrix}$, $\mathbf{W}^{UV} = \begin{pmatrix} 1 & 0 \\ 1 & 2 \end{pmatrix}$ e $\mathbf{W}_O = \begin{pmatrix} 1 & 0 & 1 & 0 \\ 0 & 1 & 0 & -1 \end{pmatrix}$. Compare a passagem expandida com a passagem absorvida.'
+    steps:
+      - label: 'Passo 1 — Cache latente C^{KV} e passagem expandida (materializando K^C e V^C)'
+        text: 'Projetamos $\mathbf{C}^{KV} = \mathbf{X}\mathbf{W}^{DKV}$ e expandimos $\mathbf{K}^C = \mathbf{C}^{KV}\mathbf{W}^{UK}$, $\mathbf{V}^C = \mathbf{C}^{KV}\mathbf{W}^{UV}$:'
+        formula: |
+          \mathbf{C}^{KV} =
+          \begin{pmatrix} 2 & 0 \\ 0 & 2 \\ 1 & 2 \end{pmatrix},
+          \quad
+          \mathbf{K}^C =
+          \begin{pmatrix} 2 & 2 \\ 0 & 2 \\ 1 & 3 \end{pmatrix},
+          \quad
+          \mathbf{V}^C =
+          \begin{pmatrix} 2 & 0 \\ 2 & 4 \\ 3 & 4 \end{pmatrix}.
+      - label: 'Passo 2 — Scores na forma expandida vs. forma absorvida'
+        text: 'Na forma expandida, $\mathbf{q}_3 = \mathbf{x}_3 \mathbf{W}^Q = (1,\; 2)$, logo $\mathbf{q}_3 (\mathbf{K}^C)^\top = (6,\; 4,\; 7)$. Na forma absorvida, pré-computamos $\widetilde{\mathbf{W}}^Q = \mathbf{W}^Q (\mathbf{W}^{UK})^\top = \begin{pmatrix} 1 & 0 \\ 1 & 1 \\ 0 & 0 \\ 1 & 1 \end{pmatrix}$ e $\widetilde{\mathbf{W}}_O = \mathbf{W}^{UV}\mathbf{W}_O = \begin{pmatrix} 1 & 0 & 1 & 0 \\ 1 & 2 & 1 & -2 \end{pmatrix}$. Assim $\tilde{\mathbf{q}}_3 = \mathbf{x}_3 \widetilde{\mathbf{W}}^Q = (3,\; 2)$ — um vetor diferente de $\mathbf{q}_3$! — mas multiplicado contra $\mathbf{C}^{KV}$ produz exatamente os mesmos *scores* brutos:'
+        formula: |
+          \tilde{\mathbf{q}}_3 (\mathbf{C}^{KV})^\top
+          = (3,\; 2) \begin{pmatrix} 2 & 0 & 1 \\ 0 & 2 & 2 \end{pmatrix}
+          = (6,\; 4,\; 7)
+          = \mathbf{q}_3 (\mathbf{K}^C)^\top.
+      - label: 'Passo 3 — Pesos de atenção a_3 e agregação latente u_3'
+        text: 'Dividindo $(6, 4, 7)$ por $\sqrt{2}$ obtemos $(4{,}242641,\; 2{,}828427,\; 4{,}949747)$, cuja *softmax* é $\mathbf{a}_3 \approx (0{,}305695,\; 0{,}074320,\; 0{,}619985)$. Agregando diretamente o cache latente $\mathbf{C}^{KV}$:'
+        formula: |
+          \mathbf{u}_3 = \mathbf{a}_3 \mathbf{C}^{KV} \approx (1{,}231376,\; 1{,}388609).
+      - label: 'Passo 4 — Projeção final absorvida y_3 = u_3 W̃_O'
+        faded: true
+        prompt: 'Multiplique $\mathbf{u}_3 \approx (1{,}231376,\; 1{,}388609)$ pela matriz absorvida $\widetilde{\mathbf{W}}_O = \begin{pmatrix} 1 & 0 & 1 & 0 \\ 1 & 2 & 1 & -2 \end{pmatrix}$ para obter $\mathbf{y}_3 \in \mathbb{R}^{1 \times 4}$, e confira que o resultado coincide exatamente com $(\mathbf{a}_3 \mathbf{V}^C)\mathbf{W}_O$.'
+        text: 'Aplicando $\mathbf{u}_3 \widetilde{\mathbf{W}}_O = \bigl(u_{3,1} + u_{3,2},\; 2 u_{3,2},\; u_{3,1} + u_{3,2},\; -2 u_{3,2}\bigr)$:'
+        formula: |
+          \mathbf{y}_3 = \mathbf{u}_3 \widetilde{\mathbf{W}}_O
+          \approx (2{,}619985,\; 2{,}777219,\; 2{,}619985,\; -2{,}777219)
+          = (\mathbf{a}_3 \mathbf{V}^C)\mathbf{W}_O.
+    takeaway: 'Embora $\tilde{\mathbf{q}}_3 = (3, 2) \neq \mathbf{q}_3 = (1, 2)$ e $\mathbf{u}_3 \in \mathbb{R}^2$ viva no espaço latente comprimido, a dupla absorção reproduz exatamente os mesmos *scores* e a mesma saída final sem nunca tocar em $\mathbf{K}^C$ ou $\mathbf{V}^C$.'
+    verified_by: "verification/cap07_verify.py::test_worked_example_7_1"
+
+  - type: heading
+    id: cap07-decoupled-rope
+    level: 2
+    text: 'Por que rotações posicionais quebram a absorção — e a solução *Decoupled RoPE*'
+
+  - type: paragraph
+    text: 'Há uma sutileza arquitetural decisiva na MLA que liga diretamente a eficiência de memória ao tema posicional dos próximos capítulos. Como veremos formalmente no Capítulo 09, LLMs modernos injetam informação de posição relativa multiplicando consultas e chaves por uma matriz ortogonal de rotação dependente do índice temporal — o *Rotary Position Embedding* (RoPE) [@su2021roformer]: $\mathbf{q}_t \mapsto \mathbf{q}_t \mathbf{R}_t$ e $\mathbf{k}_s \mapsto \mathbf{k}_s \mathbf{R}_s$, satisfazendo $\mathbf{R}_t \mathbf{R}_s^\top = \mathbf{R}_{t-s}$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap07-pitfall-rope-quebra-absorcao
+    title: 'Armadilha da não comutatividade: RoPE ingênuo destrói a absorção matricial!'
+    blocks:
+      - type: paragraph
+        text: 'Se aplicássemos a rotação posicional $\mathbf{R}_t$ diretamente sobre $\mathbf{q}_t^{C,(h)}$ e $\mathbf{R}_s$ sobre $\mathbf{k}_s^{C,(h)} = \mathbf{c}_s^{KV}\mathbf{W}^{UK,(h)}$, o produto interno assumiria a forma:'
+      - type: formula
+        latex: |
+          \bigl(\mathbf{x}_t \mathbf{W}^{Q,(h)} \mathbf{R}_t\bigr)\bigl(\mathbf{c}_s^{KV} \mathbf{W}^{UK,(h)} \mathbf{R}_s\bigr)^\top
+          = \mathbf{x}_t \mathbf{W}^{Q,(h)} \underbrace{\mathbf{R}_t \mathbf{R}_s^\top}_{\mathbf{R}_{t-s}} \bigl(\mathbf{W}^{UK,(h)}\bigr)^\top \bigl(\mathbf{c}_s^{KV}\bigr)^\top.
+      - type: paragraph
+        text: 'Como a matriz $\mathbf{R}_{t-s}$ está **presa no meio** entre $\mathbf{W}^{Q,(h)}$ e $(\mathbf{W}^{UK,(h)})^\top$ e **varia com a distância relativa $t - s$**, torna-se matematicamente impossível fundir $\mathbf{W}^{Q,(h)}$ e $(\mathbf{W}^{UK,(h)})^\top$ em uma única matriz estática $\widetilde{\mathbf{W}}^{Q,(h)}$! Seria obrigatório reexpandir $\mathbf{c}_s^{KV}\mathbf{W}^{UK,(h)}$ para todos os $s \le t$ a cada token decodificado, anulando o benefício da MLA.'
+
+  - type: paragraph
+    text: 'A solução elegante do DeepSeek-V2 [@deepseek2024v2] é o ***Decoupled RoPE*** (RoPE desacoplado): em vez de misturar conteúdo e posição nas mesmas coordenadas, **concatenamos dois subespaços ortogonais** — uma parte de conteúdo de dimensão $d_k$ *sem* rotação (que preserva $100\%$ da absorção matricial) e uma pequena parte posicional rotacionada de dimensão $d_R$ (com uma única chave posicional $\mathbf{k}_s^R \in \mathbb{R}^{1 \times d_R}$ compartilhada entre todas as $H$ cabeças, exatamente no estilo MQA):'
+
+  - type: formula
+    id: cap07-eq-decoupled-rope
+    label: "(7.4)"
+    latex: |
+      \mathbf{q}_t^{(h)} = \bigl[\mathbf{q}_t^{C,(h)},\; \mathbf{q}_t^{R,(h)}\bigr] \in \mathbb{R}^{1 \times (d_k + d_R)},
+      \qquad
+      \mathbf{k}_s^{(h)} = \bigl[\mathbf{k}_s^{C,(h)},\; \mathbf{k}_s^{R}\bigr] \in \mathbb{R}^{1 \times (d_k + d_R)},
+    annotations:
+      - symbol: '\mathbf{q}_t^{C,(h)},\; \mathbf{k}_s^{C,(h)} \in \mathbb{R}^{1 \times d_k}'
+        meaning: 'Subespaço de conteúdo livre de rotação: avaliado em inferência via $\tilde{\mathbf{q}}_t^{(h)}(\mathbf{c}_s^{KV})^\top$.'
+      - symbol: '\mathbf{q}_t^{R,(h)} = (\mathbf{x}_t \mathbf{W}^{QR,(h)})\mathbf{R}_t'
+        meaning: 'Subespaço posicional rotacionado específico da cabeça $h$ ($d_R = 64$ no DeepSeek-V2).'
+      - symbol: '\mathbf{k}_s^{R} = (\mathbf{x}_s \mathbf{W}^{KR})\mathbf{R}_s \in \mathbb{R}^{1 \times d_R}'
+        meaning: 'Única chave posicional rotacionada por token, compartilhada por todas as $H$ cabeças e salva no cache junto a $\mathbf{c}_s^{KV}$.'
+
+  - type: paragraph
+    text: 'Como o produto interno de vetores concatenados separa-se em uma soma de dois produtos internos independentes, os *scores* da MLA completa escrevem-se como:'
+
+  - type: formula
+    id: cap07-eq-mla-score-total
+    label: "(7.5)"
+    latex: |
+      S_{ts}^{(h)}
+      = \frac{\mathbf{q}_t^{C,(h)}\bigl(\mathbf{k}_s^{C,(h)}\bigr)^\top + \mathbf{q}_t^{R,(h)}\bigl(\mathbf{k}_s^{R}\bigr)^\top}{\sqrt{d_k + d_R}} + M_{ts}
+      = \frac{\tilde{\mathbf{q}}_t^{(h)}\bigl(\mathbf{c}_s^{KV}\bigr)^\top + \mathbf{q}_t^{R,(h)}\bigl(\mathbf{k}_s^{R}\bigr)^\top}{\sqrt{d_k + d_R}} + M_{ts}.
+    annotations:
+      - symbol: '\sqrt{d_k + d_R}'
+        meaning: 'Escalonamento pela dimensão total concatenada $d_k + d_R$, preservando variância unitária pelo Teorema do [Capítulo 05](cap05).'
+      - symbol: '(\mathbf{c}_s^{KV},\; \mathbf{k}_s^R)'
+        meaning: 'Par completo armazenado no cache da MLA: apenas $d_c + d_R$ escalares por camada por token!'
+
+  - type: paragraph
+    text: 'Assim, o custo de memória do cache da MLA por token em $L$ camadas reduz-se a $\operatorname{Mem}_{\text{MLA/token}} = L \cdot (d_c + d_R) \cdot b$, dispensando o fator $2$ (pois chaves e valores de conteúdo compartilham $\mathbf{c}_t^{KV}$) e o fator $H$ (pois $\mathbf{c}_t^{KV}$ e $\mathbf{k}_t^R$ são compartilhados entre todas as cabeças). No Capítulo 09, derivaremos em detalhe a álgebra das matrizes ortogonais $\mathbf{R}_t$ que alimentam essa parcela posicional.'
+
+  - type: heading
+    id: cap07-comparativo-quantitativo-kv
+    level: 2
+    text: 'Comparativo quantitativo no `modelo-7B` e verificação em PyTorch'
+
+  - type: paragraph
+    text: 'Para dimensionar concretamente o impacto de cada esquema, avaliamos agora a memória de *KV cache* por token em `BF16` ($b = 2\text{ bytes}$) no perfil de referência `modelo-7B` ($L = 32$, $d = 4\,096$, $H = 32$, $d_k = 128$), adotando para a MLA as dimensões padrão do DeepSeek-V2 ($d_c = 512$, $d_R = 64$, totalizando $576$ escalares por camada — equivalente a apenas $2{,}25$ cabeças KV convencionais).'
+
+  - type: chart
+    id: cap07-chart-kv-cache-variantes
+    title: 'Memória de *KV cache* por token em `BF16` no `modelo-7B` ($L = 32, H = 32, d_k = 128$)'
+    kind: bar
+    x_label: "Variante de atenção"
+    y_label: "KV cache por token (KiB/tok)"
+    y_min: 0
+    y_max: 560
+    labels: ["MHA (H_kv=32)", "GQA-8", "GQA-4", "MLA (512+64)", "MQA (H_kv=1)"]
+    series:
+      - name: "KV cache (KiB/token em BF16)"
+        values: [512.0, 128.0, 64.0, 36.0, 16.0]
+        style: solid
+    annotations:
+      - axis: y
+        at: 128
+        label: "Referência LLaMA 3 (GQA-8)"
+      - axis: x
+        at: "MLA (512+64)"
+        label: "14,22× menor que MHA"
+    caption: 'Comparação exata em `KiB/token` (`BF16`) no `modelo-7B`: GQA-8 corta o cache em $4\times$, GQA-4 em $8\times$, MLA ($d_c = 512, d_R = 64$) em $14{,}22\times$ e MQA em $32\times$.'
+    alt: "Gráfico de barras comparando a memória de KV cache por token em KiB (BF16) para o modelo-7B de 32 camadas: MHA com 512 KiB/token, GQA-8 com 128 KiB/token (marcada como referência LLaMA 3), GQA-4 com 64 KiB/token, MLA (d_c=512, d_R=64) com 36 KiB/token (14,22 vezes menor que MHA) e MQA com 16 KiB/token."
+    source: 'Cálculo exato via Equação [(7.1)](#cap07-eq-kv-cache) verificado em `verification/cap07_verify.py` (arquiteturas de [@shazeer2019mqa; @ainslie2023gqa; @deepseek2024v2]).'
+
+  - type: table
+    id: cap07-tab-comparativo-variantes
+    caption: 'Resumo comparativo de memória de *KV cache* e capacidade de atendimento simultâneo ($B_{\max}$ em $16\text{ GiB}$ de cache com $T = 8\,192$) no `modelo-7B` (`BF16`).'
+    columns:
+      - 'Arquitetura'
+      - 'Escalares em cache / camada'
+      - 'KiB / token ($32$ cam.)'
+      - 'Compressão vs. MHA'
+      - 'Cache para $T = 8\,192$ ($B = 1$)'
+      - '$B_{\max}$ em $16\text{ GiB}$'
+    align:
+      - left
+      - right
+      - right
+      - right
+      - right
+      - right
+    rows:
+      - - 'MHA ($H_{\text{kv}} = 32$)'
+        - '$8\,192$'
+        - '$512{,}0$'
+        - '$1{,}00\times$'
+        - '$4{,}0000\text{ GiB}$'
+        - '$4$'
+      - - 'GQA-8 ($H_{\text{kv}} = 8$)'
+        - '$2\,048$'
+        - '$128{,}0$'
+        - '$4{,}00\times$'
+        - '$1{,}0000\text{ GiB}$'
+        - '$16$'
+      - - 'GQA-4 ($H_{\text{kv}} = 4$)'
+        - '$1\,024$'
+        - '$64{,}0$'
+        - '$8{,}00\times$'
+        - '$0{,}5000\text{ GiB}$'
+        - '$32$'
+      - - 'MLA ($d_c = 512, d_R = 64$)'
+        - '$576$'
+        - '$36{,}0$'
+        - '$14{,}22\times$'
+        - '$0{,}28125\text{ GiB}$'
+        - '$56$'
+      - - 'MQA ($H_{\text{kv}} = 1$)'
+        - '$256$'
+        - '$16{,}0$'
+        - '$32{,}00\times$'
+        - '$0{,}1250\text{ GiB}$'
+        - '$128$'
+
+  - type: worked_example
+    id: cap07-ex-trab-orcamento-kv
+    title: 'Exemplo 7.2: Lote máximo simultâneo $B_{\max}$ sob orçamento de $16\text{ GiB}$ de cache'
+    setup: 'Em um servidor de inferência executando o `modelo-7B` ($L = 32, H = 32, d_k = 128$) em `BF16` ($b = 2$), após reservar memória para os pesos e ativações restam exatamente $16\text{ GiB}$ para o *KV cache*. Calcule quantas sequências simultâneas de comprimento $T = 8\,192$ ($B_{\max}$) cabem em MHA, GQA-8 e MLA ($d_c = 512, d_R = 64$).'
+    steps:
+      - label: 'Passo 1 — Custo por sequência na MHA e na GQA-8'
+        text: 'Pela Equação [(7.1)](#cap07-eq-kv-cache), na MHA temos $512\text{ KiB/token} = 2^{-11}\text{ GiB/token}$ (pois $1\text{ GiB} = 2^{20}\text{ KiB}$). Multiplicando por $T = 8\,192 = 2^{13}$:'
+        formula: |
+          \begin{aligned}
+          \operatorname{Mem}_{\text{MHA}}(1, 8\,192) &= \frac{512 \times 8\,192}{1\,048\,576} = 4{,}0000\text{ GiB} \implies B_{\max}^{\text{MHA}} = \left\lfloor \frac{16}{4} \right\rfloor = 4, \\
+          \operatorname{Mem}_{\text{GQA-8}}(1, 8\,192) &= \frac{4{,}0000}{4} = 1{,}0000\text{ GiB} \implies B_{\max}^{\text{GQA-8}} = \left\lfloor \frac{16}{1} \right\rfloor = 16.
+          \end{aligned}
+      - label: 'Passo 2 — Custo por sequência e lote máximo na MLA'
+        faded: true
+        prompt: 'Para a MLA com $d_c = 512$ e $d_R = 64$, calcule primeiro $\operatorname{Mem}_{\text{MLA/token}} = L(d_c + d_R)b$ em KiB, depois o consumo em GiB para $T = 8\,192$ e o inteiro $B_{\max}^{\text{MLA}} = \lfloor 16 / \operatorname{Mem}_{\text{MLA}}(1, 8\,192) \rfloor$.'
+        text: 'Substituindo $L = 32$, $d_c + d_R = 576$ e $b = 2$:'
+        formula: |
+          \begin{aligned}
+          \operatorname{Mem}_{\text{MLA/token}} &= 32 \times 576 \times 2 = 36\,864\text{ B} = 36{,}0\text{ KiB/token}, \\
+          \operatorname{Mem}_{\text{MLA}}(1, 8\,192) &= \frac{36 \times 8\,192}{1\,048\,576} = \frac{9}{32} = 0{,}28125\text{ GiB}, \\
+          B_{\max}^{\text{MLA}} &= \left\lfloor \frac{16}{9/32} \right\rfloor = \left\lfloor \frac{512}{9} \right\rfloor = \lfloor 56{,}888\dots \rfloor = 56.
+          \end{aligned}
+    takeaway: 'Sob exatamente o mesmo *hardware* e o mesmo contexto de $8\,192$ tokens, migrar de MHA para MLA eleva a capacidade de atendimento simultâneo de $4$ para $56$ sequências — um ganho de $14\times$ na concorrência do servidor.'
+    verified_by: "verification/cap07_verify.py::test_worked_example_7_2"
+
+  - type: checkpoint
+    id: cap07-chk-mla-posto-vs-mqa
+    title: 'Por que a MLA supera a MQA mesmo com cache quase tão pequeno?'
+    prompt: 'Na Tabela acima, a MLA ($36\text{ KiB/tok}$) armazena apenas $2{,}25\times$ mais escalares por token do que a MQA ($16\text{ KiB/tok}$), mas atinge desempenho igual ou superior ao da MHA completa ($512\text{ KiB/tok}$). Onde reside a capacidade expressiva extra da MLA que a MQA não possui?'
+    answer:
+      - type: paragraph
+        text: 'Na MQA, todas as $H = 32$ cabeças leem exatamente os **mesmos** $128$ números de chave e os **mesmos** $128$ números de valor, sem projeções individuais. Na MLA, embora apenas um vetor latente $\mathbf{c}_t^{KV} \in \mathbb{R}^{512}$ fique em cache, cada cabeça $h \in \{1, \dots, 32\}$ dispõe de **suas próprias matrizes de expansão $\mathbf{W}^{UK,(h)}$ e $\mathbf{W}^{UV,(h)}$** (absorvidas em $\widetilde{\mathbf{W}}^{Q,(h)}$ e $\widetilde{\mathbf{W}}_O^{(h)}$ no *decode*), extraindo $32$ visões lineares distintas e especializadas a partir do espaço latente de dimensão $512$.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está satisfatória se você contrastou o compartilhamento rígido de $\mathbf{k}_t, \mathbf{v}_t$ na MQA com a existência de projeções individuais $\mathbf{W}^{UK,(h)}, \mathbf{W}^{UV,(h)}$ por cabeça na MLA agindo sobre o gargalo latente $\mathbb{R}^{d_c}$.'
+
+  - type: codewalk
+    id: cap07-code-mla-absorcao
+    title: 'MLA com *Decoupled RoPE* em PyTorch: expandida vs. absorção matricial no *decode*'
+    language: python
+    executable: true
+    code: |
+      import math
+      import torch
+
+      def apply_simple_rot(x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+          """Rotação ortogonal 2x2 didática (prévia simplificada do RoPE do Cap. 09)."""
+          # x: (..., T, d_R) com d_R par; pos: (T,)
+          d_r = x.shape[-1]
+          freqs = 1.0 / (10000.0 ** (torch.arange(0, d_r, 2, dtype=x.dtype) / d_r))
+          angles = pos.unsqueeze(-1) * freqs.unsqueeze(0)  # (T, d_R/2)
+          cos_a, sin_a = torch.cos(angles), torch.sin(angles)
+          x_even, x_odd = x[..., 0::2], x[..., 1::2]
+          out = torch.empty_like(x)
+          out[..., 0::2] = x_even * cos_a - x_odd * sin_a
+          out[..., 1::2] = x_even * sin_a + x_odd * cos_a
+          return out
+
+      torch.manual_seed(2025)
+      T, d, H, d_k, d_v, d_c, d_R = 6, 16, 4, 4, 4, 6, 4
+
+      X = torch.randn(T, d, dtype=torch.float64)
+      pos = torch.arange(T, dtype=torch.float64)
+      W_DKV = torch.randn(d, d_c, dtype=torch.float64) / math.sqrt(d)
+      W_Q = torch.randn(H, d, d_k, dtype=torch.float64) / math.sqrt(d)
+      W_QR = torch.randn(H, d, d_R, dtype=torch.float64) / math.sqrt(d)
+      W_KR = torch.randn(d, d_R, dtype=torch.float64) / math.sqrt(d)
+      W_UK = torch.randn(H, d_c, d_k, dtype=torch.float64) / math.sqrt(d_c)
+      W_UV = torch.randn(H, d_c, d_v, dtype=torch.float64) / math.sqrt(d_c)
+      W_O = torch.randn(H, d_v, d, dtype=torch.float64) / math.sqrt(H * d_v)
+
+      # Cache comprimido: apenas C_KV (T, d_c) e K_R (T, d_R)
+      C_KV = X @ W_DKV
+      K_R = apply_simple_rot(X @ W_KR, pos)
+      scale = math.sqrt(d_k + d_R)
+
+      # Passo de decode do último token t = T - 1
+      x_t = X[-1:]
+      pos_t = pos[-1:]
+
+      # Via 1: MLA expandida (materializa K_C e V_C de todas as cabeças)
+      y_expanded = torch.zeros(1, d, dtype=torch.float64)
+      for h in range(H):
+          q_c = x_t @ W_Q[h]                                  # (1, d_k)
+          q_r = apply_simple_rot(x_t @ W_QR[h], pos_t)        # (1, d_R)
+          k_c = C_KV @ W_UK[h]                                # (T, d_k)
+          v_c = C_KV @ W_UV[h]                                # (T, d_v)
+          q_full = torch.cat([q_c, q_r], dim=-1)              # (1, d_k + d_R)
+          k_full = torch.cat([k_c, K_R], dim=-1)              # (T, d_k + d_R)
+          a_h = torch.softmax((q_full @ k_full.T) / scale, dim=-1)
+          y_expanded = y_expanded + (a_h @ v_c) @ W_O[h]
+
+      # Via 2: MLA absorvida (ZERO materialização de K_C ou V_C!)
+      y_absorbed = torch.zeros(1, d, dtype=torch.float64)
+      for h in range(H):
+          W_Q_tilde = W_Q[h] @ W_UK[h].T                      # (d, d_c)
+          W_O_tilde = W_UV[h] @ W_O[h]                        # (d_c, d)
+          q_tilde = x_t @ W_Q_tilde                           # (1, d_c)
+          q_r = apply_simple_rot(x_t @ W_QR[h], pos_t)        # (1, d_R)
+          scores_h = (q_tilde @ C_KV.T + q_r @ K_R.T) / scale # (1, T)
+          a_h = torch.softmax(scores_h, dim=-1)
+          u_h = a_h @ C_KV                                    # (1, d_c)
+          y_absorbed = y_absorbed + u_h @ W_O_tilde
+
+      err = (y_expanded - y_absorbed).abs().max().item()
+      assert err < 1e-12, f"Divergência inesperada: {err}"
+      mha_cache_elems = 2 * H * d_k
+      mla_cache_elems = d_c + d_R
+      print(
+          f"MLA expandida == MLA absorvida (erro = {err:.2e}); "
+          f"cache/token: MHA={mha_cache_elems} vs MLA={mla_cache_elems} "
+          f"({mha_cache_elems / mla_cache_elems:.2f}x menor)."
+      )
+    annotations:
+      - lines: "30-32"
+        note: 'Calcula e armazena no cache apenas o vetor latente compartilhado `C_KV` e a única chave posicional rotacionada `K_R`.'
+        shape: "C_KV: (T, d_c), K_R: (T, d_R)"
+        eq_ref: "#cap07-eq-mla-compressao"
+      - lines: "40-49"
+        note: 'Referência expandida: reconstrói `k_c` e `v_c`, concatena a parte posicional *Decoupled RoPE* e aplica atenção completa.'
+        shape: "q_full: (1, d_k + d_R), k_full: (T, d_k + d_R)"
+        eq_ref: "#cap07-eq-decoupled-rope"
+      - lines: "52-61"
+        note: 'Inferência absorvida: pré-funde `W_Q_tilde` e `W_O_tilde`, calcula os *scores* somando o termo latente e o termo RoPE, agrega diretamente `u_h = a_h @ C_KV` e projeta ao fluxo residual.'
+        shape: "W_Q_tilde: (d, d_c), W_O_tilde: (d_c, d)"
+        eq_ref: "#cap07-eq-absorcao-mla"
+
+  - type: divider
+    label: "Exercícios"
+
+  - type: heading
+    id: cap07-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap07-ex-01
+    number: 1
+    level: warmup
+    title: 'Memória de *KV cache* em `BF16` versus `FP8` para contexto de $4\,096$ tokens'
+    prompt:
+      - type: paragraph
+        text: 'Considere o `modelo-7B` ($L = 32, H = 32, d_k = 128$) processando uma única sequência ($B = 1$) de comprimento $T = 4\,096$ tokens.'
+      - type: paragraph
+        text: '(a) Calcule o consumo total de *KV cache* em GiB para `BF16` ($b = 2$) sob quatro esquemas: MHA ($H_{\text{kv}} = 32$), GQA-8 ($H_{\text{kv}} = 8$), MLA ($d_c = 512, d_R = 64$) e MQA ($H_{\text{kv}} = 1$). (b) Recalcule os quatro valores caso o *KV cache* seja quantizado para `FP8` ($b = 1$) na inferência.'
+    hint:
+      - type: paragraph
+        text: 'Use $1\text{ GiB} = 1\,024^3 = 1\,073\,741\,824\text{ bytes}$ (ou aproveite diretamente os valores em `KiB/token` multiplicando por $4\,096 / 1\,048\,576 = 1 / 256$).'
+    solution:
+      strategy: 'Multiplicamos o custo por token em KiB pelo fator $T / 2^{20} = 4\,096 / 1\,048\,576 = 1/256\text{ GiB/KiB}$ em `BF16`, e dividimos por $2$ para obter `FP8`.'
+      steps:
+        - type: paragraph
+          text: '**(a) Em `BF16` ($b = 2$ bytes):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{MHA:}\quad & \frac{512}{256} = 2{,}0000\text{ GiB}, \\
+            \text{GQA-8:}\quad & \frac{128}{256} = 0{,}5000\text{ GiB}, \\
+            \text{MLA (512+64):}\quad & \frac{36}{256} = \frac{9}{64} = 0{,}140625\text{ GiB} \approx 0{,}1406\text{ GiB}, \\
+            \text{MQA:}\quad & \frac{16}{256} = \frac{1}{16} = 0{,}0625\text{ GiB}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) Em `FP8` ($b = 1$ byte):** como o cache é estritamente proporcional a $b$, todos os valores caem exatamente pela metade: MHA $= 1{,}0000\text{ GiB}$, GQA-8 $= 0{,}2500\text{ GiB}$, MLA $= 0{,}0703\text{ GiB}$ ($72\text{ MiB}$) e MQA $= 0{,}03125\text{ GiB}$ ($32\text{ MiB}$).'
+      sanity_check: 'Para $T = 4\,096$ (metade de $T = 8\,192$ do Exemplo 7.2), os consumos em `BF16` devem ser exatamente metade dos valores da Tabela (`4,00`, `1,00`, `0,28125`, `0,125` GiB) — o que bate perfeitamente.'
+      insight: 'Combinar compressão arquitetural (MLA) com quantização de cache (`FP8`) reduz um cache de $2{,}0\text{ GiB}$ para apenas $72\text{ MiB}$ — uma compressão composta de $28{,}44\times$!'
+      verified_by: "verification/cap07_verify.py::test_ex_7_1"
+
+  - type: exercise
+    id: cap07-ex-02
+    number: 2
+    level: fading
+    title: 'Inicialização de *uptraining* de MHA ($H = 4$) para GQA-2 ($H_{\text{kv}} = 2$)'
+    prompt:
+      - type: paragraph
+        text: 'Considere um *checkpoint* MHA com $H = 4$ cabeças ($d_k = 2$) no passo $t = 2$, cujas consultas em $t = 2$ são $\mathbf{q}^{(1)} = (1, 0)$, $\mathbf{q}^{(2)} = (0, 1)$, $\mathbf{q}^{(3)} = (1, 1)$ e $\mathbf{q}^{(4)} = (1, -1)$, e cujas chaves nos tokens $s = 1$ e $s = 2$ são:'
+      - type: formula
+        latex: |
+          \mathbf{k}_1^{(1)} = (2, 0),\;\; \mathbf{k}_2^{(1)} = (0, 2);
+          \qquad
+          \mathbf{k}_1^{(2)} = (0, 2),\;\; \mathbf{k}_2^{(2)} = (2, 0);
+      - type: formula
+        latex: |
+          \mathbf{k}_1^{(3)} = (2, 2),\;\; \mathbf{k}_2^{(3)} = (0, 0);
+          \qquad
+          \mathbf{k}_1^{(4)} = (2, 0),\;\; \mathbf{k}_2^{(4)} = (0, 2).
+      - type: paragraph
+        text: 'Convertemos esse *checkpoint* para GQA-2 agrupando $\mathcal{G}_1 = \{1, 2\}$ e $\mathcal{G}_2 = \{3, 4\}$ pela média das chaves dentro de cada grupo. Para o Grupo $1$, já obtivemos $\bar{\mathbf{k}}_1^{(1)} = \frac{1}{2}((2, 0)+(0, 2)) = (1, 1)$ e $\bar{\mathbf{k}}_2^{(1)} = (1, 1)$ — de modo que, antes de qualquer retreinamento, tanto a Cabeça $1$ quanto a Cabeça $2$ passam dos pesos originais $(0{,}8044,\; 0{,}1956)$ para pesos uniformes $(0{,}5000,\; 0{,}5000)$.'
+      - type: paragraph
+        text: 'Complete a análise para o Grupo $2$: (a) calcule as chaves médias $\bar{\mathbf{k}}_1^{(2)}$ e $\bar{\mathbf{k}}_2^{(2)}$; (b) compare os *scores* escalonados (por $1/\sqrt{2}$) e pesos de *softmax* das Cabeças $3$ e $4$ antes (MHA) e imediatamente após a média (GQA-2 sem retreinamento); (c) explique por que o Grupo $1$ sofreu colapso total da discriminação enquanto o Grupo $2$ preservou a ordenação dos tokens, e conecte isso à necessidade do *uptraining*.'
+    hint:
+      - type: paragraph
+        text: 'Some vetores coordenada a coordenada e divida por $2$: $\bar{\mathbf{k}}_s^{(2)} = \frac{1}{2}(\mathbf{k}_s^{(3)} + \mathbf{k}_s^{(4)})$. Para a *softmax* de dois elementos $(s_1, s_2)$, lembre que $a_1 = \sigma(s_1 - s_2)$.'
+    solution:
+      strategy: 'Computamos as chaves médias do Grupo $2$, avaliamos os novos produtos internos escalonados por $1/\sqrt{2}$ e contrastamos o impacto geométrico de promediar chaves ortogonais versus chaves parcialmente alinhadas.'
+      steps:
+        - type: paragraph
+          text: '**(a) Chaves médias do Grupo $2$:**'
+        - type: formula
+          latex: |
+            \bar{\mathbf{k}}_1^{(2)} = \frac{1}{2}\bigl((2, 2) + (2, 0)\bigr) = (2,\; 1),
+            \qquad
+            \bar{\mathbf{k}}_2^{(2)} = \frac{1}{2}\bigl((0, 0) + (0, 2)\bigr) = (0,\; 1).
+        - type: paragraph
+          text: '**(b) Comparação de *scores* e pesos nas Cabeças $3$ e $4$ (escala $1/\sqrt{2} \approx 0{,}7071$):**'
+        - type: list
+          style: bullet
+          items:
+            - text: '**Cabeça $3$ ($\mathbf{q}^{(3)} = (1, 1)$):** na MHA, *scores* $(4/\sqrt{2},\; 0) \approx (2{,}8284,\; 0)$ $\implies \mathbf{a}_{\text{MHA}}^{(3)} \approx (0{,}9442,\; 0{,}0558)$. Na GQA-2 inicial, *scores* $(3/\sqrt{2},\; 1/\sqrt{2}) \approx (2{,}1213,\; 0{,}7071)$ (diferença $\sqrt{2}$) $\implies \mathbf{a}_{\text{GQA}}^{(3)} \approx (0{,}8044,\; 0{,}1956)$.'
+            - text: '**Cabeça $4$ ($\mathbf{q}^{(4)} = (1, -1)$):** na MHA, *scores* $(2/\sqrt{2},\; -2/\sqrt{2}) \approx (1{,}4142,\; -1{,}4142)$ (diferença $2\sqrt{2}$) $\implies \mathbf{a}_{\text{MHA}}^{(4)} \approx (0{,}9442,\; 0{,}0558)$. Na GQA-2 inicial, *scores* $(1/\sqrt{2},\; -1/\sqrt{2}) \approx (0{,}7071,\; -0{,}7071)$ (diferença $\sqrt{2}$) $\implies \mathbf{a}_{\text{GQA}}^{(4)} \approx (0{,}8044,\; 0{,}1956)$.'
+        - type: paragraph
+          text: '**(c) Diagnóstico e papel do *uptraining*:** no Grupo $1$, as Cabeças $1$ e $2$ tinham chaves ortogonais com papéis invertidos entre $s = 1$ e $s = 2$, fazendo a média cancelar completamente a diferença ($\bar{\mathbf{k}}_1^{(1)} = \bar{\mathbf{k}}_2^{(1)}$) e colapsando a atenção para uniforme $(0{,}5,\; 0{,}5)$. No Grupo $2$, ambas concordavam na direção da primeira coordenada para o token $1$, preservando a preferência correta pelo token $1$ (apenas atenuando a nitidez de $94{,}4\%$ para $80{,}4\%$). Isso explica por que a simples média de pesos sem *uptraining* degrada a perplexidade — e por que poucos passos de retreinamento bastam para que $\mathbf{W}_Q^{(h)}$ e as chaves compartilhadas se readaptem.'
+      sanity_check: 'Observe que nas Cabeças $3$ e $4$ a diferença de *scores* $s_1 - s_2$ caiu exatamente pela metade ($2\sqrt{2} \to \sqrt{2}$), gerando a mesma distribuição $\sigma(\sqrt{2}) \approx 0{,}8044$ em ambas as cabeças.'
+      insight: 'A média por grupo no *uptraining* é uma inicialização *warm-start* (não um operador equivalente): quanto mais alinhadas as cabeças agrupadas, menor o choque inicial sobre os padrões de atenção.'
+      verified_by: "verification/cap07_verify.py::test_ex_7_2"
+
+  - type: exercise
+    id: cap07-ex-03
+    number: 3
+    level: engineering
+    title: 'Parâmetros e custo de *decode* da MLA absorvida versus expandida'
+    prompt:
+      - type: paragraph
+        text: 'Considere o `modelo-7B` ($d = 4\,096, H = 32, d_k = d_v = 128$) comparando MHA, GQA-8 ($H_{\text{kv}} = 8$) e MLA com *Decoupled RoPE* ($d_c = 512, d_R = 64$, sem compressão de consultas: matrizes $\mathbf{W}^Q, \mathbf{W}^{QR}, \mathbf{W}^{DKV}, \mathbf{W}^{KR}, \mathbf{W}^{UK}, \mathbf{W}^{UV}, \mathbf{W}_O$).'
+      - type: paragraph
+        text: '(a) Calcule o número exato de parâmetros por camada de atenção nas três arquiteturas e compare em porcentagem frente à MHA ($4 d^2$). (b) Em um passo de *decode* do token $t$ com histórico de comprimento $t$, compare os FLOPs dependentes de $t$ na **MLA ingênua** (reexpandindo $\mathbf{K}_{\le t}^C$ e $\mathbf{V}_{\le t}^C$ a partir de $\mathbf{C}_{\le t}^{KV}$ a cada passo) contra a **MLA absorvida** (operando diretamente sobre $\mathbf{C}_{\le t}^{KV}$ e $\mathbf{K}_{\le t}^R$). (c) Comparando a MLA absorvida contra a MHA convencional no *decode*, os FLOPs sobre o cache são maiores ou menores? Por que a MLA ainda é muito mais rápida no *decode*?'
+    hint:
+      - type: paragraph
+        text: 'Em (a), some as dimensões das sete matrizes da MLA: $d(H d_k) + d(H d_R) + d d_c + d d_R + d_c(H d_k) + d_c(H d_v) + (H d_v)d$. Em (b), lembre que expandir $t$ vetores de dimensão $d_c$ para $H d_k$ custa $2 t d_c (H d_k)$ FLOPs só para $\mathbf{K}^C$ (e outro tanto para $\mathbf{V}^C$).'
+    solution:
+      strategy: 'Contamos exatamente os parâmetros de cada projeção linear no `modelo-7B` e contrastamos o custo aritmético $O(H t d_c)$ da forma absorvida com o custo $O(H t d_k d_c)$ da reexpansão ingênua e com o gargalo de banda de HBM.'
+      steps:
+        - type: paragraph
+          text: '**(a) Parâmetros por camada no `modelo-7B` ($d = 4\,096, H d_k = 4\,096, H d_R = 2\,048, d_c = 512, d_R = 64$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{MHA:} &\quad 4 d^2 = 67\,108\,864 \;\; (100{,}00\%), \\
+            \text{GQA-8:} &\quad 2 d^2 + 2 d(1\,024) = 41\,943\,040 \;\; (62{,}50\%), \\
+            \text{MLA:} &\quad 2 d^2 + d(2\,048) + d(512) + d(64) + 2(512)(4\,096) \\
+                        &\quad = 33\,554\,432 + 8\,388\,608 + 2\,097\,152 + 262\,144 + 4\,194\,304 \\
+                        &\quad = 48\,496\,640 \;\; (72{,}27\%).
+            \end{aligned}
+        - type: paragraph
+          text: 'Mesmo com sete matrizes e $32$ cabeças de conteúdo distintas + *Decoupled RoPE*, a MLA tem **$27{,}73\%$ menos parâmetros** por camada do que a MHA!'
+        - type: paragraph
+          text: '**(b) FLOPs dependentes de $t$ por passo de *decode* (ignorando o termo pequeno de RoPE $2 H t d_R$):**'
+        - type: list
+          style: bullet
+          items:
+            - text: '**MLA ingênua (reexpandindo cache):** expandir $\mathbf{K}_{\le t}^C$ e $\mathbf{V}_{\le t}^C$ custa $4 H t d_k d_c$, mais $4 H t d_k$ da atenção $= 4 H t d_k (d_c + 1)$. Com $d_k = 128, d_c = 512$, são $4 H t \cdot 65\,664$ FLOPs!'
+            - text: '**MLA absorvida:** calcular $\tilde{\mathbf{q}}_t^{(h)}(\mathbf{C}_{\le t}^{KV})^\top$ e $\mathbf{a}_t^{(h)}\mathbf{C}_{\le t}^{KV}$ custa apenas $2 H t d_c + 2 H t d_c = 4 H t d_c$ (mais $2 H t d_R$ da parcela posicional), isto é, $4 H t \cdot 512 + 2 H t \cdot 64 = 4 H t \cdot 544$ FLOPs — uma redução aritmética de **$120{,}7\times$** sobre a reexpansão ingênua!'
+        - type: paragraph
+          text: '**(c) MLA absorvida vs. MHA convencional no *decode*:** na MHA (com $\mathbf{K}, \mathbf{V}$ já materializados), o custo aritmético sobre o cache é $4 H t d_k = 4 H t \cdot 128$. Portanto, a MLA absorvida executa cerca de $544 / 128 = 4{,}25\times$ **mais FLOPs** na atenção durante o *decode* do que a MHA! Apesar disso, ela é dramaticamente mais rápida na prática porque o *decode* de LLMs é fortemente limitado pela **largura de banda de memória HBM** (e não pelos FLOPs): reduzir em **$14{,}22\times$** o volume de *bytes* lidos do cache da HBM libera o gargalo real e permite lotes $14\times$ maiores.'
+      sanity_check: 'Na razão de FLOPs $4 H t d_k (d_c + 1) / (4 H t d_c) = d_k (1 + 1/d_c) \approx 128{,}25$, vemos imediatamente que a absorção elimina o fator multiplicativo $d_k$ do laço sobre o histórico $t$.'
+      insight: 'A MLA troca um pequeno aumento de FLOPs (recurso abundante e ocioso durante o *decode*) por uma redução de $14\times$ no tráfego de memória HBM (o recurso escasso) — antecipando a análise *Roofline* que formalizaremos na Parte V.'
+      verified_by: "verification/cap07_verify.py::test_ex_7_3"
+
+  - type: exercise
+    id: cap07-ex-04
+    number: 4
+    level: proof
+    title: 'Circuitos QK e OV efetivos na MLA com *Decoupled RoPE*'
+    prompt:
+      - type: paragraph
+        text: 'Combine o Teorema da Decomposição Aditiva do [Capítulo 06](cap06) com o [Teorema 7.1](#cap07-thm-absorcao-mla) (Equação [(7.3)](#cap07-eq-absorcao-mla)). Para uma camada MLA completa com $H$ cabeças e *Decoupled RoPE* (Equações [(7.2)](#cap07-eq-mla-compressao)–[(7.5)](#cap07-eq-mla-score-total)), demonstre que:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Somando sobre todas as $H$ cabeças, a saída da camada no passo de decodificação $t$ escreve-se sem materializar $\mathbf{K}^C$ ou $\mathbf{V}^C$ como $\mathbf{y}_t = \sum_{h=1}^H \bigl(\mathbf{a}_t^{(h)}\mathbf{C}_{\le t}^{KV}\bigr)\widetilde{\mathbf{W}}_O^{(h)}$, onde $\mathbf{a}_t^{(h)} = \operatorname{softmax}\!\Bigl(\frac{\tilde{\mathbf{q}}_t^{(h)}(\mathbf{C}_{\le t}^{KV})^\top + \mathbf{q}_t^{R,(h)}(\mathbf{K}_{\le t}^R)^\top}{\sqrt{d_k + d_R}}\Bigr)$.'
+          - text: 'Na forma de circuitos sobre o fluxo residual $\mathbf{x}_t, \mathbf{x}_s \in \mathbb{R}^{1 \times d}$, o termo de conteúdo dos *scores* equivale a uma forma bilinear $\mathbf{x}_t \mathbf{W}_{QK}^{C,(h)} \mathbf{x}_s^\top$ e a escrita no fluxo residual equivale a $\sum_{h=1}^H \mathbf{a}_t^{(h)} \mathbf{X}_{\le t} \mathbf{W}_{OV}^{C,(h)}$, onde $\mathbf{W}_{QK}^{C,(h)} = \mathbf{W}^{Q,(h)}(\mathbf{W}^{UK,(h)})^\top (\mathbf{W}^{DKV})^\top$ e $\mathbf{W}_{OV}^{C,(h)} = \mathbf{W}^{DKV}\mathbf{W}^{UV,(h)}\mathbf{W}_O^{(h)}$.'
+          - text: 'Os postos desses circuitos efetivos satisfazem $\operatorname{rank}(\mathbf{W}_{QK}^{C,(h)}) \le \min(d_k, d_c)$ e $\operatorname{rank}(\mathbf{W}_{OV}^{C,(h)}) \le \min(d_v, d_c)$, enquanto a soma $\sum_{h=1}^H \mathbf{W}_{OV}^{C,(h)}$ tem posto limitado por $\min(d, H d_v, d_c) = d_c$ (e não $d$!).'
+    hint:
+      - type: paragraph
+        text: 'Em (1), use a separabilidade do produto interno de vetores concatenados $[\mathbf{u}_1, \mathbf{u}_2][\mathbf{v}_1, \mathbf{v}_2]^\top = \mathbf{u}_1\mathbf{v}_1^\top + \mathbf{u}_2\mathbf{v}_2^\top$. Em (3), observe que $\mathbf{W}^{DKV} \in \mathbb{R}^{d \times d_c}$ é fator esquerdo **comum** a todas as $H$ parcelas de $\sum_{h=1}^H \mathbf{W}_{OV}^{C,(h)}$!'
+    solution:
+      strategy: 'Expandimos os produtos internos concatenados na Equação [(7.5)](#cap07-eq-mla-score-total), substituímos $\mathbf{c}_s^{KV} = \mathbf{x}_s \mathbf{W}^{DKV}$ e fatoramos $\mathbf{W}^{DKV}$ para fora da soma multicabeça.'
+      steps:
+        - type: paragraph
+          text: '**(1) Absorção completa com *Decoupled RoPE*:** pela definição de produto interno em blocos concatenados, para cada cabeça $h$ e posição $s \le t$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbf{q}_t^{(h)}\bigl(\mathbf{k}_s^{(h)}\bigr)^\top
+            &= \bigl[\mathbf{q}_t^{C,(h)},\; \mathbf{q}_t^{R,(h)}\bigr]
+               \begin{bmatrix} (\mathbf{k}_s^{C,(h)})^\top \\ (\mathbf{k}_s^{R})^\top \end{bmatrix} \\
+            &= \mathbf{q}_t^{C,(h)}\bigl(\mathbf{k}_s^{C,(h)}\bigr)^\top + \mathbf{q}_t^{R,(h)}\bigl(\mathbf{k}_s^{R}\bigr)^\top
+            = \tilde{\mathbf{q}}_t^{(h)}\bigl(\mathbf{c}_s^{KV}\bigr)^\top + \mathbf{q}_t^{R,(h)}\bigl(\mathbf{k}_s^{R}\bigr)^\top,
+            \end{aligned}
+        - type: paragraph
+          text: 'onde a última igualdade vem da Parte (1) do [Teorema 7.1](#cap07-thm-absorcao-mla). Empilhando $s = 1, \dots, t$, dividindo por $\sqrt{d_k + d_R}$ e aplicando a *softmax* obtemos exatamente $\mathbf{a}_t^{(h)}$. Pela Parte (2) do mesmo teorema somada sobre $h = 1, \dots, H$, segue $\mathbf{y}_t = \sum_{h=1}^H (\mathbf{a}_t^{(h)}\mathbf{C}_{\le t}^{KV})\widetilde{\mathbf{W}}_O^{(h)}$.'
+        - type: paragraph
+          text: '**(2) Circuitos QK e OV efetivos sobre $\mathbf{X}$:** substituindo $\mathbf{c}_s^{KV} = \mathbf{x}_s \mathbf{W}^{DKV}$ (e $\mathbf{C}_{\le t}^{KV} = \mathbf{X}_{\le t}\mathbf{W}^{DKV}$):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \tilde{\mathbf{q}}_t^{(h)}\bigl(\mathbf{c}_s^{KV}\bigr)^\top
+            &= \mathbf{x}_t \Bigl(\mathbf{W}^{Q,(h)}\bigl(\mathbf{W}^{UK,(h)}\bigr)^\top \bigl(\mathbf{W}^{DKV}\bigr)^\top\Bigr)\mathbf{x}_s^\top
+            = \mathbf{x}_t \mathbf{W}_{QK}^{C,(h)}\mathbf{x}_s^\top, \\
+            \bigl(\mathbf{a}_t^{(h)}\mathbf{C}_{\le t}^{KV}\bigr)\widetilde{\mathbf{W}}_O^{(h)}
+            &= \mathbf{a}_t^{(h)}\mathbf{X}_{\le t}\Bigl(\mathbf{W}^{DKV}\mathbf{W}^{UV,(h)}\mathbf{W}_O^{(h)}\Bigr)
+            = \mathbf{a}_t^{(h)}\mathbf{X}_{\le t}\mathbf{W}_{OV}^{C,(h)}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(3) Limitantes de posto individual e coletivo:** como $\mathbf{W}_{QK}^{C,(h)}$ passa por dimensões internas $d_k$ e $d_c$, vale $\operatorname{rank}(\mathbf{W}_{QK}^{C,(h)}) \le \min(d_k, d_c)$; analogamente $\operatorname{rank}(\mathbf{W}_{OV}^{C,(h)}) \le \min(d_v, d_c)$. Porém, diferentemente da MHA do Exercício 4 do [Capítulo 06](cap06), ao somar os $H$ circuitos OV, podemos fatorar $\mathbf{W}^{DKV} \in \mathbb{R}^{d \times d_c}$ à esquerda:'
+        - type: formula
+          latex: |
+            \sum_{h=1}^{H} \mathbf{W}_{OV}^{C,(h)}
+            = \mathbf{W}^{DKV}\left(\sum_{h=1}^{H} \mathbf{W}^{UV,(h)}\mathbf{W}_O^{(h)}\right).
+        - type: paragraph
+          text: 'Como o fator comum $\mathbf{W}^{DKV}$ tem apenas $d_c$ colunas, a soma de todos os circuitos OV tem posto estritamente limitado por $\operatorname{rank}(\mathbf{W}^{DKV}) \le d_c$ (por exemplo, $512$ em vez de $4\,096$) — mas note que isso restringe apenas o **subespaço de leitura** em $\mathbf{x}_s$; como cada cabeça pondera tokens distintos por $\mathbf{a}_t^{(h)}$ e escreve via $\mathbf{W}_O^{(h)}$ próprio, a imagem somada no fluxo residual ainda abrange todo $\mathbb{R}^d$!'
+      sanity_check: 'Em `verification/cap07_verify.py::test_ex_7_4`, para $d = 16, H = 4, d_k = d_v = 4, d_c = 6$, verificamos $\operatorname{rank}(\mathbf{W}_{OV}^{C,(h)}) = 4 = \min(4, 6)$ e $\operatorname{rank}(\sum_h \mathbf{W}_{OV}^{C,(h)}) = 6 = d_c < d$, enquanto os vetores de saída gerados por entradas aleatórias têm posto cheio $d = 16$.'
+      insight: 'A MLA impõe um gargalo de posto $d_c$ compartilhado apenas na **leitura** de $\mathbf{x}_s$ (o que torna o cache minúsculo), mantendo cada cabeça livre para escrever em todo o espaço residual $\mathbb{R}^d$ com pesos de atenção próprios $\mathbf{a}_t^{(h)}$.'
+      verified_by: "verification/cap07_verify.py::test_ex_7_4"
+
+  - type: exercise
+    id: cap07-ex-05
+    number: 5
+    level: interleaved
+    title: 'Orçamento integrado de memória: tokenização em PT-BR ([Cap. 02](cap02)/[04](cap04)), projeções ([Cap. 06](cap06)) e *KV cache* ([Cap. 07](cap07))'
+    prompt:
+      - type: paragraph
+        text: 'Projete o orçamento de memória em `BF16` ($b = 2$) para um serviço atendendo simultaneamente $B = 8$ documentos jurídicos de $5\,000$ palavras cada em português no `modelo-7B` ($V = 128\,256$, $d = 4\,096$, $L = 32$, $H = 32$, $d_k = 128$, matrizes $\mathbf{E}$ e $\mathbf{W}_U$ desamarradas), com fertilidade de $1{,}12\text{ tokens/palavra}$ ([Capítulo 02](cap02) e [Capítulo 04](cap04)).'
+      - type: paragraph
+        text: '(a) Calcule o comprimento em tokens $T$ de cada documento e o total de tokens ativos no lote $B \cdot T$. (b) Calcule em GiB a memória fixa ocupada em `BF16` por: (i) *embeddings* + *unembedding* ($2Vd$, [Capítulo 04](cap04)) e (ii) todas as $32$ camadas de projeções de atenção MHA ($L \cdot 4 d^2$, [Capítulo 06](cap06)). (c) Calcule em GiB o tamanho do *KV cache* para o lote inteiro ($B = 8, T = 5\,600$) em MHA, GQA-8 e MLA ($d_c = 512, d_R = 64$), e discuta como a escolha da arquitetura de atenção altera o componente dominante da memória do sistema.'
+    hint:
+      - type: paragraph
+        text: 'Obtenha $T = 5\,000 \times 1{,}12 = 5\,600$ tokens por documento ($44\,800$ tokens no lote). Converta *bytes* para GiB dividindo por $1\,024^3 = 1\,073\,741\,824$.'
+    solution:
+      strategy: 'Integramos fertilidade de tokenização, orçamento de pesos de entrada/saída e de atenção, e fórmula do *KV cache* em `BF16` para contrastar pesos fixos com estado dinâmico dependente de $B \cdot T$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Tokens por documento e no lote:** cada documento gera $T = 5\,000 \times 1{,}12 = 5\,600$ tokens; no lote de $B = 8$ documentos, há $B \cdot T = 8 \times 5\,600 = 44\,800$ tokens ativos simultaneamente no cache.'
+        - type: paragraph
+          text: '**(b) Memória fixa de pesos em `BF16` ($2\text{ bytes/parâmetro}$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{Emb + Unemb:} &\quad \frac{2 \times 128\,256 \times 4\,096 \times 2}{1\,024^3} = \frac{2\,101\,346\,304}{1\,073\,741\,824} \approx 1{,}9570\text{ GiB}, \\
+            \text{Projeções MHA ($32$ cam.):} &\quad \frac{32 \times 4 \times 4\,096^2 \times 2}{1\,024^3} = \frac{4\,294\,967\,296}{1\,073\,741\,824} = 4{,}0000\text{ GiB}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(c) Memória dinâmica do *KV cache* para $44\,800$ tokens em `BF16`:** multiplicando $44\,800$ por $512$, $128$ e $36\text{ KiB/token}$ e dividindo por $1\,048\,576\text{ KiB/GiB}$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{MHA:} &\quad \frac{44\,800 \times 512}{1\,048\,576} = 21{,}8750\text{ GiB}, \\
+            \text{GQA-8:} &\quad \frac{44\,800 \times 128}{1\,048\,576} = 5{,}46875 \approx 5{,}4688\text{ GiB}, \\
+            \text{MLA (512+64):} &\quad \frac{44\,800 \times 36}{1\,048\,576} = 1{,}538086 \approx 1{,}5381\text{ GiB}.
+            \end{aligned}
+        - type: paragraph
+          text: '**Interpretação sistêmica:** com MHA, o *KV cache* ($21{,}88\text{ GiB}$) eclipsa completamente tanto os pesos das $32$ camadas de atenção ($4{,}00\text{ GiB}$) quanto as tabelas de vocabulário ($1{,}96\text{ GiB}$) — sozinho ele quase estoura uma GPU de $24\text{ GiB}$! Com GQA-8, o cache cai para $5{,}47\text{ GiB}$ (da mesma ordem das projeções de atenção). Com MLA, o cache cai para apenas **$1{,}54\text{ GiB}$**, ficando **menor até do que as matrizes de *embedding* e *unembedding*** e viabilizando lotes muito maiores na mesma GPU.'
+      sanity_check: 'Conferência das razões: $21{,}875 / 5{,}46875 = 4{,}00$ exato (GQA-8) e $21{,}875 / 1{,}538086 = 512 / 36 = 14{,}222\dots$ exato (MLA); além disso, $32 \times 4 \times 2^{24} \times 2 = 2^{32}\text{ bytes} = 4{,}0000\text{ GiB}$ exatos.'
+      insight: 'Em inferência de contexto longo, decisões aparentemente distantes — a fertilidade do tokenizador em português, o tamanho do vocabulário e o esquema de atenção (MHA/GQA/MLA) — somam-se no mesmo orçamento físico de HBM.'
+      verified_by: "verification/cap07_verify.py::test_ex_7_5"
+
+  - type: paragraph
+    text: 'Com MQA, GQA e MLA fechamos o ciclo completo da engenharia de atenção em escala: sabemos como a atenção combina contexto, como se decompõe em circuitos QK/OV e como comprimir seu *KV cache* em mais de $14\times$ via absorção matricial. Porém, o *Decoupled RoPE* deixou escancarada uma lacuna fundamental: até este ponto, toda a álgebra da atenção trata a sequência como um conjunto desordenado — sem a máscara causal ela nem sequer sabe qual token veio antes, e mesmo com a máscara causal não conhece a distância exata entre dois tokens. No Capítulo 08, provaremos o teorema da equivariância a permutações e estudaremos as primeiras famílias de codificação posicional (posições absolutas, sinusoides e ALiBi), preparando o terreno para a geometria rotacional do RoPE no Capítulo 09.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: shazeer2019mqa
+        context: 'Propõe *Multi-Query Attention* (MQA), diagnosticando o gargalo de largura de banda do *KV cache* durante a decodificação autorregressiva.'
+      - cite: ainslie2023gqa
+        context: 'Introduz *Grouped-Query Attention* (GQA) e o método de *uptraining* por média de cabeças a partir de *checkpoints* MHA.'
+      - cite: deepseek2024v2
+        context: 'Formula a *Multi-Head Latent Attention* (MLA), a dupla absorção matricial em inferência e o *Decoupled RoPE*.'
+      - cite: dubey2024llama3
+        context: 'Referência de adoção em larga escala de GQA ($H = 32, H_{\text{kv}} = 8$) em modelos contemporâneos de código aberto.'
+      - cite: su2021roformer
+        context: 'Fonte original do *Rotary Position Embedding* (RoPE), cuja estrutura rotacional motiva o *Decoupled RoPE* na MLA.'
