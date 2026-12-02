@@ -18,14 +18,13 @@ npm --prefix app run validate-book -- --all
 npm --prefix app run build
 ```
 
-## Deploy automático no Cloudflare Pages
+## Deploy automático na Cloudflare (Workers Static Assets)
 
-Conecte este repositório no painel do Cloudflare (**Workers & Pages → Create → Pages → Connect to Git**) com as configurações abaixo:
+Conecte este repositório no painel da Cloudflare (**Workers & Pages → Create → Import a repository**) com as configurações abaixo (já configuradas em `wrangler.jsonc`):
 
-- **Production branch:** `main`
-- **Root directory:** `/` *(deixar vazio — necessário para acessar `books/`)*
+- **Project name:** `estante`
 - **Build command:** `npm --prefix app ci && npm --prefix app run build`
-- **Build output directory:** `app/dist`
+- **Deploy command:** `npx wrangler deploy`
 - **Environment variables:** `NODE_VERSION=22`
 
-Os cabeçalhos de cache e segurança estão definidos em `app/public/_headers`. O Cloudflare Pages aplica *fallback* automático para `/index.html` em rotas profundas de capítulos (`/livros/<slug>/<docId>`).
+Os cabeçalhos de cache e segurança estão definidos em `app/public/_headers` e o *fallback* de SPA (`not_found_handling: "single-page-application"`) em `wrangler.jsonc` garante funcionamento de rotas profundas de capítulos (`/livros/<slug>/<docId>`).
