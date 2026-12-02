@@ -1,306 +1,323 @@
-"""Verificacao computacional completa do Capitulo 01 (Algebra linear, normas, espectro e SVD).
+"""Script de verificacao computacional do Capitulo 01 (cap01.yaml).
 
-Executa assercoes sobre:
-- Gancho de composicao profunda (amplificacao/compressao em 30 camadas)
-- Exemplo 1.1 (SVD completa de matriz 2x3, normas e condicionamento)
-- Armadilha de autovalores vs. valores singulares (matriz de cisalhamento)
-- Exemplo 1.2 (Teorema de Eckart-Young na matriz 2x3)
-- Trecho de codewalk executavel (SVD, reconstrucao e posto baixo)
-- Exercicios 1 a 5 (calculos numericos, fatoracao de posto baixo e diagnostico transiente)
+Valida 100% dos calculos numericos de exemplos trabalhados, armadilhas,
+checkpoints, codewalk (projecao ortogonal, Gram-Schmidt e normas) e
+solucoes de exercicios usando Python 3.9+ e NumPy.
 """
 
-import math
+from typing import Tuple
 import numpy as np
 
 
-def verify_hook_amplification() -> None:
-    ratio = (1.2 / 0.5) ** 30
-    assert math.isclose(ratio, 2.4 ** 30, rel_tol=1e-12)
-    assert math.isclose(ratio, 2.548808761538e11, rel_tol=1e-9)
-    print(f"[OK] Gancho: (1.2 / 0.5)^30 = {ratio:.6e}")
+def projecao_ortogonal(
+    u: np.ndarray, v: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Decompoe u = u_par + u_perp ao longo da reta gerada por v."""
+    norma_v2 = float(np.dot(v, v))
+    if norma_v2 == 0.0:
+        raise ValueError("O vetor diretor v nao pode ser nulo.")
+    alpha = float(np.dot(v, u)) / norma_v2
+    u_par = alpha * v
+    u_perp = u - u_par
+    return u_par, u_perp
 
 
-def verify_worked_example_1_1() -> None:
-    """Exemplo 1.1: SVD completa da matriz retangular A (2x3)."""
-    A = np.array([[3.0, 2.0, 2.0], [2.0, 3.0, -2.0]])
-
-    # A A^T simetrica 2x2
-    AAT = A @ A.T
-    expected_AAT = np.array([[17.0, 8.0], [8.0, 17.0]])
-    assert np.allclose(AAT, expected_AAT, atol=1e-12)
-
-    eigvals = np.linalg.eigvalsh(AAT)[::-1]
-    assert np.allclose(eigvals, [25.0, 9.0], atol=1e-12)
-
-    # Vetores singulares analiticos
-    s = np.array([5.0, 3.0])
-    U = np.array([[1.0, 1.0], [1.0, -1.0]]) / np.sqrt(2.0)
-    v1 = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
-    v2 = np.array([1.0, -1.0, 4.0]) / (3.0 * np.sqrt(2.0))
-    v3 = np.array([2.0, -2.0, -1.0]) / 3.0
-    V = np.column_stack([v1, v2, v3])
-    Sigma = np.array([[5.0, 0.0, 0.0], [0.0, 3.0, 0.0]])
-
-    # Ortonormalidade
-    assert np.allclose(U.T @ U, np.eye(2), atol=1e-12)
-    assert np.allclose(V.T @ V, np.eye(3), atol=1e-12)
-
-    # Reconstrucao exata e espaco nulo
-    assert np.allclose(U @ Sigma @ V.T, A, atol=1e-12)
-    assert np.allclose(A @ v3, np.zeros(2), atol=1e-12)
-
-    # Conferencia com np.linalg.svd
-    _, svd_s, _ = np.linalg.svd(A, full_matrices=True)
-    assert np.allclose(svd_s, s, atol=1e-12)
-
-    # Normas e condicionamento
-    norm_2 = np.linalg.norm(A, ord=2)
-    norm_f = np.linalg.norm(A, ord="fro")
-    kappa = svd_s[0] / svd_s[1]
-    assert math.isclose(norm_2, 5.0, rel_tol=1e-12)
-    assert math.isclose(norm_f, math.sqrt(34.0), rel_tol=1e-12)
-    assert math.isclose(norm_f, 5.830951894845301, rel_tol=1e-12)
-    assert math.isclose(kappa, 5.0 / 3.0, rel_tol=1e-12)
-    print(f"[OK] Exemplo 1.1: s={svd_s}, ||A||_F={norm_f:.4f}, kappa={kappa:.4f}")
+def gram_schmidt_2d(
+    v1: np.ndarray, v2: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Ortonormaliza dois vetores linearmente independentes."""
+    q1 = v1 / np.linalg.norm(v1, ord=2)
+    _, v2_perp = projecao_ortogonal(v2, q1)
+    norma_perp = float(np.linalg.norm(v2_perp, ord=2))
+    if norma_perp <= 1e-12:
+        raise ValueError("Vetores linearmente dependentes.")
+    q2 = v2_perp / norma_perp
+    return q1, q2
 
 
-def verify_pitfall_shear() -> None:
-    """Armadilha: matriz de cisalhamento C com autovalores 1 e sigma_1 ~ 10.099."""
-    C = np.array([[1.0, 10.0], [0.0, 1.0]])
-    eigvals = np.linalg.eigvals(C)
-    assert np.allclose(eigvals, [1.0, 1.0], atol=1e-12)
-
-    s = np.linalg.svd(C, compute_uv=False)
-    # Analitico: C^T C = [[1, 10], [10, 101]], traco=102, det=1
-    # lambda = 51 +/- sqrt(51^2 - 1) = 51 +/- sqrt(2600)
-    lam1 = 51.0 + math.sqrt(2600.0)
-    lam2 = 51.0 - math.sqrt(2600.0)
-    s1_exact = math.sqrt(lam1)
-    s2_exact = math.sqrt(lam2)
-    kappa_exact = s1_exact / s2_exact
-
-    assert np.allclose(s, [s1_exact, s2_exact], atol=1e-12)
-    assert math.isclose(s1_exact, 10.099019513592784, rel_tol=1e-12)
-    assert math.isclose(s2_exact, 0.0990195135927848, rel_tol=1e-11)
-    assert math.isclose(kappa_exact, 51.0 + math.sqrt(2600.0), rel_tol=1e-11)
-    assert math.isclose(kappa_exact, 101.99019513592785, rel_tol=1e-11)
-    print(f"[OK] Pitfall shear: s1={s1_exact:.4f}, s2={s2_exact:.4f}, kappa={kappa_exact:.2f}")
+def comparar_normas(x: np.ndarray) -> Tuple[float, float, float]:
+    """Calcula as normas l1, l2 e l_infinito de um vetor x."""
+    l1 = float(np.linalg.norm(x, ord=1))
+    l2 = float(np.linalg.norm(x, ord=2))
+    linf = float(np.linalg.norm(x, ord=np.inf))
+    return l1, l2, linf
 
 
-def verify_interactive_lab_default() -> None:
-    """Confere as metricas da matriz padrao do interactive_lab svd-geometry-lab."""
-    A = np.array([[1.8, 0.7], [0.4, 0.9]])
-    s = np.linalg.svd(A, compute_uv=False)
-    kappa = s[0] / s[1]
-    assert s[0] > s[1] > 0.0
-    print(f"[OK] Lab default: s1={s[0]:.4f}, s2={s[1]:.4f}, kappa={kappa:.4f}")
+def verify_pitfall_and_checkpoint_1() -> None:
+    """Valida cap01-pitfall-base-contagem e cap01-chk-span-dimensao."""
+    # Armadilha: 3 vetores LD em R^3
+    v1 = np.array([1.0, 0.0, 1.0])
+    v2 = np.array([0.0, 1.0, 1.0])
+    v3 = np.array([2.0, -1.0, 1.0])
+    assert np.allclose(2.0 * v1 - v2 - v3, np.zeros(3), atol=1e-12)
+    assert np.linalg.matrix_rank(np.column_stack([v1, v2, v3])) == 2
+
+    # Base nao ortogonal em R^2 com angulo de 45 graus
+    e1 = np.array([1.0, 0.0])
+    d1 = np.array([1.0, 1.0])
+    cos_45 = float(np.dot(e1, d1) / (np.linalg.norm(e1) * np.linalg.norm(d1)))
+    assert np.isclose(np.degrees(np.arccos(cos_45)), 45.0, atol=1e-12)
+    assert np.linalg.matrix_rank(np.column_stack([e1, d1])) == 2
+
+    # Checkpoint 1: dim(span(S)) = 2 e w in span(S)
+    a1 = np.array([1.0, 2.0, -1.0])
+    a2 = np.array([2.0, 4.0, -2.0])
+    a3 = np.array([0.0, 1.0, 1.0])
+    w = np.array([1.0, 3.0, 0.0])
+    assert np.allclose(a2, 2.0 * a1, atol=1e-12)
+    assert np.linalg.matrix_rank(np.column_stack([a1, a2, a3])) == 2
+    assert np.allclose(1.0 * a1 + 1.0 * a3, w, atol=1e-12)
 
 
-def verify_worked_example_1_2() -> None:
-    """Exemplo 1.2: Aproximacao de posto 1 (Eckart-Young) de A (2x3)."""
-    A = np.array([[3.0, 2.0, 2.0], [2.0, 3.0, -2.0]])
-    u1 = np.array([1.0, 1.0]) / np.sqrt(2.0)
-    v1 = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
-    A1 = 5.0 * np.outer(u1, v1)
-    expected_A1 = np.array([[2.5, 2.5, 0.0], [2.5, 2.5, 0.0]])
-    assert np.allclose(A1, expected_A1, atol=1e-12)
+def verify_worked_example_1() -> None:
+    """Valida Exemplo 1.1 (cap01-ex-trab-projecao)."""
+    v1 = np.array([1.0, 2.0, 2.0])
+    u = np.array([3.0, 0.0, 3.0])
 
-    residual = A - A1
-    expected_res = np.array([[0.5, -0.5, 2.0], [-0.5, 0.5, -2.0]])
-    assert np.allclose(residual, expected_res, atol=1e-12)
+    assert np.linalg.matrix_rank(np.column_stack([v1, u])) == 2
+    assert np.isclose(np.dot(v1, v1), 9.0, atol=1e-12)
+    assert np.isclose(np.linalg.norm(v1, ord=2), 3.0, atol=1e-12)
+    assert np.isclose(np.dot(v1, u), 9.0, atol=1e-12)
 
-    err_fro = np.linalg.norm(residual, ord="fro")
-    err_2 = np.linalg.norm(residual, ord=2)
-    energy_ratio = 25.0 / 34.0
-    assert math.isclose(err_fro, 3.0, rel_tol=1e-12)
-    assert math.isclose(err_2, 3.0, rel_tol=1e-12)
-    assert math.isclose(energy_ratio, 0.7352941176470589, rel_tol=1e-12)
-    print(f"[OK] Exemplo 1.2: ||A-A1||_F={err_fro:.4f}, ||A-A1||_2={err_2:.4f}, energia={100*energy_ratio:.2f}%")
+    u_par, u_perp = projecao_ortogonal(u, v1)
+    assert np.allclose(u_par, np.array([1.0, 2.0, 2.0]), atol=1e-12)
+    assert np.allclose(u_perp, np.array([2.0, -2.0, 1.0]), atol=1e-12)
+    assert np.isclose(np.dot(v1, u_perp), 0.0, atol=1e-12)
+    assert np.isclose(np.linalg.norm(u_perp, ord=2), 3.0, atol=1e-12)
+    assert np.isclose(np.dot(u, u), 18.0, atol=1e-12)
+    assert np.isclose(
+        np.dot(u, u), np.dot(u_par, u_par) + np.dot(u_perp, u_perp), atol=1e-12
+    )
+
+    q1, q2 = gram_schmidt_2d(v1, u)
+    assert np.allclose(q1, np.array([1.0, 2.0, 2.0]) / 3.0, atol=1e-12)
+    assert np.allclose(q2, np.array([2.0, -2.0, 1.0]) / 3.0, atol=1e-12)
+    assert np.isclose(np.linalg.norm(q1, ord=2), 1.0, atol=1e-12)
+    assert np.isclose(np.linalg.norm(q2, ord=2), 1.0, atol=1e-12)
+    assert np.isclose(np.dot(q1, q2), 0.0, atol=1e-12)
+
+
+def verify_worked_example_2() -> None:
+    """Valida Exemplo 1.2 (cap01-ex-trab-normas-angulo)."""
+    a = np.array([3.0, 0.0, 0.0, 4.0])
+    b = np.array([2.0, 2.0, 2.0, 1.0])
+
+    a_l1, a_l2, a_linf = comparar_normas(a)
+    b_l1, b_l2, b_linf = comparar_normas(b)
+
+    assert np.isclose(a_l1, 7.0, atol=1e-12)
+    assert np.isclose(a_l2, 5.0, atol=1e-12)
+    assert np.isclose(a_linf, 4.0, atol=1e-12)
+
+    assert np.isclose(b_l1, 7.0, atol=1e-12)
+    assert np.isclose(b_l2, np.sqrt(13.0), atol=1e-12)
+    assert np.isclose(b_l2, 3.6056, atol=1e-4)
+    assert np.isclose(b_linf, 2.0, atol=1e-12)
+
+    dot_ab = float(np.dot(a, b))
+    assert np.isclose(dot_ab, 10.0, atol=1e-12)
+    cos_theta = dot_ab / (a_l2 * b_l2)
+    assert np.isclose(cos_theta, 2.0 / np.sqrt(13.0), atol=1e-12)
+    assert np.isclose(cos_theta, 0.5547, atol=1e-4)
+    theta_deg = float(np.degrees(np.arccos(cos_theta)))
+    assert np.isclose(theta_deg, 56.31, atol=1e-2)
+
+    d = b.shape[0]
+    assert np.isclose(np.sqrt(d) * b_l2, 2.0 * np.sqrt(13.0), atol=1e-12)
+    assert np.isclose(np.sqrt(d) * b_l2, 7.2111, atol=1e-4)
+    assert b_linf <= b_l2 <= b_l1 <= np.sqrt(d) * b_l2 <= d * b_linf + 1e-12
+
+
+def verify_checkpoint_2() -> None:
+    """Valida Checkpoint 2 (cap01-chk-normas-escala)."""
+    d = 100
+    e1 = np.zeros(d)
+    e1[0] = 1.0
+    ones = np.ones(d)
+
+    e1_l1, e1_l2, _ = comparar_normas(e1)
+    assert np.isclose(e1_l1 / e1_l2, 1.0, atol=1e-12)
+
+    o_l1, o_l2, _ = comparar_normas(ones)
+    assert np.isclose(o_l1, 100.0, atol=1e-12)
+    assert np.isclose(o_l2, 10.0, atol=1e-12)
+    assert np.isclose(o_l1 / o_l2, np.sqrt(d), atol=1e-12)
+
+    s_l1, s_l2, s_linf = comparar_normas(-3.0 * ones)
+    assert np.isclose(s_l1, 3.0 * o_l1, atol=1e-12)
+    assert np.isclose(s_l2, 3.0 * o_l2, atol=1e-12)
+    assert np.isclose(s_linf, 3.0, atol=1e-12)
+    assert np.isclose(s_l1 / s_l2, o_l1 / o_l2, atol=1e-12)
+
+
+def verify_codewalk() -> None:
+    """Valida as assercoes e propiedades do codewalk cap01-code-vetores-projecao."""
+    v1 = np.array([1.0, 2.0, 2.0])
+    u = np.array([3.0, 0.0, 3.0])
+    u_par, u_perp = projecao_ortogonal(u, v1)
+    assert np.allclose(u_par, [1.0, 2.0, 2.0])
+    assert np.allclose(u_perp, [2.0, -2.0, 1.0])
+    assert np.isclose(np.dot(v1, u_perp), 0.0, atol=1e-12)
+    assert np.isclose(np.dot(u, u), np.dot(u_par, u_par) + np.dot(u_perp, u_perp))
+    assert abs(np.dot(u, v1)) <= np.linalg.norm(u, 2) * np.linalg.norm(v1, 2) + 1e-12
+
+    q1, q2 = gram_schmidt_2d(v1, u)
+    assert np.isclose(np.linalg.norm(q1, 2), 1.0) and np.isclose(np.linalg.norm(q2, 2), 1.0)
+    assert np.isclose(np.dot(q1, q2), 0.0, atol=1e-12)
+
+    b = np.array([2.0, 2.0, 2.0, 1.0])
+    l1, l2, linf = comparar_normas(b)
+    d = b.shape[0]
+    assert linf <= l2 <= l1 <= np.sqrt(d) * l2 <= d * linf + 1e-12
 
 
 def verify_exercise_1() -> None:
-    """Exercicio 1 (warmup): normas vetoriais e matriz 2x2 antidiagonal."""
-    x = np.array([3.0, -4.0, 0.0, 12.0])
-    assert math.isclose(np.linalg.norm(x, ord=1), 19.0, rel_tol=1e-12)
-    assert math.isclose(np.linalg.norm(x, ord=2), 13.0, rel_tol=1e-12)
-    assert math.isclose(np.linalg.norm(x, ord=np.inf), 12.0, rel_tol=1e-12)
+    """Valida Exercicio 1 (cap01-ex-01)."""
+    u = np.array([2.0, -1.0, 2.0])
+    v = np.array([1.0, 2.0, -2.0])
 
-    M = np.array([[0.0, 4.0], [3.0, 0.0]])
-    s = np.linalg.svd(M, compute_uv=False)
-    assert np.allclose(s, [4.0, 3.0], atol=1e-12)
-    assert math.isclose(np.linalg.norm(M, ord=2), 4.0, rel_tol=1e-12)
-    assert math.isclose(np.linalg.norm(M, ord="fro"), 5.0, rel_tol=1e-12)
-    assert math.isclose(s[0] / s[1], 4.0 / 3.0, rel_tol=1e-12)
+    u_l1, u_l2, u_linf = comparar_normas(u)
+    v_l2 = float(np.linalg.norm(v, ord=2))
+    dot_uv = float(np.dot(u, v))
+    cos_theta = dot_uv / (u_l2 * v_l2)
+    theta_deg = float(np.degrees(np.arccos(cos_theta)))
 
-    eigvals = np.sort(np.linalg.eigvals(M).real)
-    assert np.allclose(eigvals, [-2.0 * math.sqrt(3.0), 2.0 * math.sqrt(3.0)], atol=1e-12)
-    print("[OK] Exercicio 1 verificado.")
+    assert np.isclose(u_l1, 5.0, atol=1e-12)
+    assert np.isclose(u_l2, 3.0, atol=1e-12)
+    assert np.isclose(u_linf, 2.0, atol=1e-12)
+    assert np.isclose(v_l2, 3.0, atol=1e-12)
+    assert np.isclose(dot_uv, -4.0, atol=1e-12)
+    assert np.isclose(cos_theta, -4.0 / 9.0, atol=1e-12)
+    assert np.isclose(cos_theta, -0.4444, atol=1e-4)
+    assert np.isclose(theta_deg, 116.39, atol=1e-2)
+    assert u_linf <= u_l2 <= u_l1 <= np.sqrt(3.0) * u_l2 <= 3.0 * u_linf + 1e-12
 
 
 def verify_exercise_2() -> None:
-    """Exercicio 2 (fading): SVD e aproximacao de posto 1 de B = [[4, 0], [3, -5]]."""
-    B = np.array([[4.0, 0.0], [3.0, -5.0]])
-    BTB = B.T @ B
-    assert np.allclose(BTB, np.array([[25.0, -15.0], [-15.0, 25.0]]), atol=1e-12)
+    """Valida Exercicio 2 (cap01-ex-02)."""
+    v1 = np.array([1.0, 1.0, 0.0])
+    v2 = np.array([1.0, -1.0, 0.0])
+    u = np.array([4.0, 2.0, 5.0])
 
-    s1 = 2.0 * math.sqrt(10.0)
-    s2 = math.sqrt(10.0)
-    v1 = np.array([1.0, -1.0]) / math.sqrt(2.0)
-    v2 = np.array([1.0, 1.0]) / math.sqrt(2.0)
-    u1 = (B @ v1) / s1
-    u2 = (B @ v2) / s2
+    assert np.isclose(np.dot(v1, v2), 0.0, atol=1e-12)
+    q1 = v1 / np.linalg.norm(v1, ord=2)
+    q2 = v2 / np.linalg.norm(v2, ord=2)
 
-    # Conferencia analitica de u1 e u2
-    # B v1 = [4, 8]^T / sqrt(2) -> u1 = [4, 8]^T / (2*sqrt(20)) = [1, 2]^T / sqrt(5)
-    # B v2 = [4, -2]^T / sqrt(2) -> u2 = [4, -2]^T / sqrt(20) = [2, -1]^T / sqrt(5)
-    assert np.allclose(u1, np.array([1.0, 2.0]) / math.sqrt(5.0), atol=1e-12)
-    assert np.allclose(u2, np.array([2.0, -1.0]) / math.sqrt(5.0), atol=1e-12)
+    c1 = float(np.dot(q1, u))
+    c2 = float(np.dot(q2, u))
+    assert np.isclose(c1, 3.0 * np.sqrt(2.0), atol=1e-12)
+    assert np.isclose(c2, np.sqrt(2.0), atol=1e-12)
 
-    U = np.column_stack([u1, u2])
-    V = np.column_stack([v1, v2])
-    assert np.allclose(U @ np.diag([s1, s2]) @ V.T, B, atol=1e-12)
-
-    # Aproximacao de posto 1: B1 = s1 * u1 v1^T = 2*sqrt(10) * ([1,2]/sqrt(5)) ([1,-1]/sqrt(2)) = 2 * [[1,-1],[2,-2]]
-    B1 = s1 * np.outer(u1, v1)
-    expected_B1 = np.array([[2.0, -2.0], [4.0, -4.0]])
-    assert np.allclose(B1, expected_B1, atol=1e-12)
-
-    err_fro = np.linalg.norm(B - B1, ord="fro")
-    assert math.isclose(err_fro, math.sqrt(10.0), rel_tol=1e-12)
-    assert math.isclose(s1 / s2, 2.0, rel_tol=1e-12)
-    print(f"[OK] Exercicio 2: s1={s1:.4f}, s2={s2:.4f}, kappa=2.0, ||B-B1||_F={err_fro:.4f}")
+    proj_u = c1 * q1 + c2 * q2
+    u_perp = u - proj_u
+    assert np.allclose(proj_u, np.array([4.0, 2.0, 0.0]), atol=1e-12)
+    assert np.allclose(u_perp, np.array([0.0, 0.0, 5.0]), atol=1e-12)
+    assert np.isclose(np.linalg.norm(u_perp, ord=2), 5.0, atol=1e-12)
+    assert np.isclose(np.dot(q1, u_perp), 0.0, atol=1e-12)
+    assert np.isclose(np.dot(q2, u_perp), 0.0, atol=1e-12)
+    assert np.isclose(np.dot(u, u), 45.0, atol=1e-12)
+    assert np.isclose(np.dot(proj_u, proj_u), 20.0, atol=1e-12)
+    assert np.isclose(np.dot(u_perp, u_perp), 25.0, atol=1e-12)
 
 
 def verify_exercise_3() -> None:
-    """Exercicio 3 (application): compressao de posto baixo de W (256 x 128)."""
-    m, d = 256, 128
-    sigmas = np.concatenate([np.full(8, 4.0), np.full(8, 1.0), np.full(112, 0.1)])
-    assert sigmas.shape == (128,)
+    """Valida Exercicio 3 (cap01-ex-03): distancia da origem a um hiperplano."""
+    w = np.array([3.0, 4.0, 0.0])
+    b = -10.0
+    norm_w = float(np.linalg.norm(w, ord=2))
+    assert np.isclose(norm_w, 5.0, atol=1e-12)
 
-    norm_2 = float(sigmas[0])
-    norm_f_sq = float(np.sum(sigmas ** 2))
-    norm_f = math.sqrt(norm_f_sq)
-    kappa = float(sigmas[0] / sigmas[-1])
+    x_star = -(b / (norm_w ** 2)) * w
+    assert np.allclose(x_star, np.array([1.2, 1.6, 0.0]), atol=1e-12)
+    assert np.isclose(np.dot(w, x_star) + b, 0.0, atol=1e-12)
+    dist = float(np.linalg.norm(x_star, ord=2))
+    assert np.isclose(dist, abs(b) / norm_w, atol=1e-12)
+    assert np.isclose(dist, 2.0, atol=1e-12)
 
-    # 8*16 + 8*1 + 112*0.01 = 128 + 8 + 1.12 = 137.12
-    assert math.isclose(norm_2, 4.0, rel_tol=1e-12)
-    assert math.isclose(norm_f_sq, 137.12, rel_tol=1e-12)
-    assert math.isclose(norm_f, math.sqrt(137.12), rel_tol=1e-12)
-    assert math.isclose(kappa, 40.0, rel_tol=1e-12)
-
-    # Erro para k = 8: soma de 8*1 + 112*0.01 = 9.12
-    err_k8 = math.sqrt(float(np.sum(sigmas[8:] ** 2)))
-    rel_k8 = err_k8 / norm_f
-    assert math.isclose(err_k8, math.sqrt(9.12), rel_tol=1e-12)
-    assert math.isclose(rel_k8, math.sqrt(9.12 / 137.12), rel_tol=1e-12)
-
-    # Erro para k = 16: soma de 112*0.01 = 1.12
-    err_k16 = math.sqrt(float(np.sum(sigmas[16:] ** 2)))
-    rel_k16 = err_k16 / norm_f
-    assert math.isclose(err_k16, math.sqrt(1.12), rel_tol=1e-12)
-    assert math.isclose(rel_k16, math.sqrt(1.12 / 137.12), rel_tol=1e-12)
-
-    # Parametros: original m*d = 32768; fatoracao k*(m+d) = 384*k
-    params_orig = m * d
-    params_k8 = 8 * (m + d)
-    params_k16 = 16 * (m + d)
-    assert params_orig == 32768
-    assert params_k8 == 3072
-    assert params_k16 == 6144
-    ratio_k8 = params_k8 / params_orig
-    ratio_k16 = params_k16 / params_orig
-    assert math.isclose(ratio_k8, 3.0 / 32.0, rel_tol=1e-12)   # 9.375%
-    assert math.isclose(ratio_k16, 6.0 / 32.0, rel_tol=1e-12)  # 18.75%
-
-    print(
-        f"[OK] Exercicio 3: ||W||_F={norm_f:.4f}, k=8 err={err_k8:.4f} ({100*rel_k8:.2f}%), "
-        f"k=16 err={err_k16:.4f} ({100*rel_k16:.2f}%)"
-    )
+    # Verifica que qualquer outro ponto no hiperplano tem norma >= dist
+    rng = np.random.default_rng(42)
+    for _ in range(50):
+        t = rng.normal(size=2)
+        # Vetores ortogonais a w: (-4, 3, 0) e (0, 0, 1)
+        x_other = x_star + t[0] * np.array([-4.0, 3.0, 0.0]) + t[1] * np.array([0.0, 0.0, 1.0])
+        assert np.isclose(np.dot(w, x_other) + b, 0.0, atol=1e-12)
+        assert np.linalg.norm(x_other, ord=2) >= dist - 1e-12
 
 
 def verify_exercise_4() -> None:
-    """Exercicio 4 (diagnosis): amplificacao transiente apesar de autovalores 0.9 < 1."""
-    W = np.array([[0.9, 5.0], [0.0, 0.9]])
-    eigvals = np.linalg.eigvals(W)
-    assert np.allclose(eigvals, [0.9, 0.9], atol=1e-12)
+    """Valida Exercicio 4 (cap01-ex-04): diagnostico de independencia e base."""
+    v1 = np.array([1.0, 1.0, 0.0])
+    v2 = np.array([1.0, 0.0, 1.0])
+    v3 = np.array([0.0, 1.0, -1.0])
+    v3_prime = np.array([0.0, 0.0, 1.0])
 
-    s = np.linalg.svd(W, compute_uv=False)
-    # Analitico: W^T W = [[0.81, 4.5], [4.5, 25.81]], traco = 26.62, det = 0.81^2 = 0.6561
-    # s1 = (sqrt(5^2 + (2*0.9)^2) + 5) / 2? Conferir via raiz do polinomio caracteristico:
-    # det(W) = 0.81 = s1 * s2; s1^2 + s2^2 = 26.62 => (s1 + s2)^2 = 26.62 + 1.62 = 28.24
-    # (s1 - s2)^2 = 26.62 - 1.62 = 25 => s1 - s2 = 5!
-    s1_exact = (math.sqrt(28.24) + 5.0) / 2.0
-    s2_exact = (math.sqrt(28.24) - 5.0) / 2.0
-    kappa_exact = s1_exact / s2_exact
+    # (A) v1 e v2 nao sao ortogonais (angulo 60 graus), mas sao LI
+    cos_12 = float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2)))
+    assert np.isclose(np.dot(v1, v2), 1.0, atol=1e-12)
+    assert np.isclose(cos_12, 0.5, atol=1e-12)
+    assert np.isclose(np.degrees(np.arccos(cos_12)), 60.0, atol=1e-12)
+    assert np.linalg.matrix_rank(np.column_stack([v1, v2])) == 2
 
-    assert np.allclose(s, [s1_exact, s2_exact], atol=1e-12)
-    assert math.isclose(s1_exact, 5.157066051117285, rel_tol=1e-12)
-    assert math.isclose(s2_exact, 0.15706605111728456, rel_tol=1e-11)
-    assert math.isclose(kappa_exact, 32.83374105627954, rel_tol=1e-11)
+    # (B) v3 = v1 - v2 -> conjunto LD de posto 2
+    assert np.allclose(v1 - v2, v3, atol=1e-12)
+    assert np.linalg.matrix_rank(np.column_stack([v1, v2, v3])) == 2
 
-    # Vetor unitario simples e2 = [0, 1]^T
-    e2 = np.array([0.0, 1.0])
-    norm_We2 = np.linalg.norm(W @ e2, ord=2)
-    assert math.isclose(norm_We2, math.sqrt(25.81), rel_tol=1e-12)
-    assert norm_We2 > 5.0
+    # Correcao: {v1, v2, v3_prime} forma base de R^3
+    B = np.column_stack([v1, v2, v3_prime])
+    assert np.linalg.matrix_rank(B) == 3
 
-    # Potencias W^t: amplificacao transiente e decaimento assintotico
-    # W^t = [[0.9^t, 5*t*0.9^(t-1)], [0, 0.9^t]]
-    norms_t = {}
-    for t in [1, 2, 5, 10, 50, 100]:
-        Wt = np.linalg.matrix_power(W, t)
-        expected_off = 5.0 * t * (0.9 ** (t - 1))
-        assert math.isclose(Wt[0, 1], expected_off, rel_tol=1e-12)
-        norms_t[t] = float(np.linalg.norm(Wt, ord=2))
-
-    # Pico de amplificacao transiente ocorre em torno de t = 9 ou 10
-    assert norms_t[1] > 5.0
-    assert norms_t[2] > 9.0
-    assert norms_t[5] > 16.0
-    assert norms_t[10] > 19.0
-    assert norms_t[100] < 0.02
-    print(
-        f"[OK] Exercicio 4: s1={s1_exact:.4f}, s2={s2_exact:.4f}, kappa={kappa_exact:.2f}, "
-        f"||W^1||_2={norms_t[1]:.3f}, ||W^2||_2={norms_t[2]:.3f}, ||W^5||_2={norms_t[5]:.3f}, "
-        f"||W^10||_2={norms_t[10]:.3f}, ||W^100||_2={norms_t[100]:.5f}"
-    )
+    # Verifica formula explicita de coordenadas para vetores arbitrarios
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        x = rng.normal(size=3)
+        c = np.array([x[1], x[0] - x[1], x[2] - x[0] + x[1]])
+        assert np.allclose(B @ c, x, atol=1e-12)
 
 
 def verify_exercise_5() -> None:
-    """Exercicio 5 (proof): validacao numerica da invariancia ortogonal e limitantes de norma."""
-    rng = np.random.default_rng(42)
-    A = rng.normal(size=(6, 4))
-    U, _ = np.linalg.qr(rng.normal(size=(6, 6)))
-    V, _ = np.linalg.qr(rng.normal(size=(4, 4)))
+    """Valida Exercicio 5 (cap01-ex-05): ortogonalidade -> LI e paralelogramo."""
+    # (a) Familia ortogonal nao nula em R^4 -> LI
+    Q = np.array([
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, -1.0, 1.0, -1.0],
+        [1.0, 1.0, -1.0, -1.0],
+    ]).T  # 3 vetores ortogonais em R^4
+    gram = Q.T @ Q
+    assert np.allclose(gram, np.diag(np.diag(gram)), atol=1e-12)
+    assert np.linalg.matrix_rank(Q) == 3
 
-    transformed = U @ A @ V.T
-    assert math.isclose(np.linalg.norm(transformed, ord=2), np.linalg.norm(A, ord=2), rel_tol=1e-12)
-    assert math.isclose(np.linalg.norm(transformed, ord="fro"), np.linalg.norm(A, ord="fro"), rel_tol=1e-12)
+    # (b) Identidade do paralelogramo em l2 para vetores aleatorios
+    rng = np.random.default_rng(123)
+    for _ in range(50):
+        u = rng.normal(size=5)
+        v = rng.normal(size=5)
+        lhs = np.linalg.norm(u + v, ord=2) ** 2 + np.linalg.norm(u - v, ord=2) ** 2
+        rhs = 2.0 * (np.linalg.norm(u, ord=2) ** 2 + np.linalg.norm(v, ord=2) ** 2)
+        assert np.isclose(lhs, rhs, atol=1e-10)
 
-    r = int(np.linalg.matrix_rank(A))
-    n2 = np.linalg.norm(A, ord=2)
-    nf = np.linalg.norm(A, ord="fro")
-    assert n2 <= nf <= math.sqrt(r) * n2
-
-    # Caso de igualdade inferior (posto 1)
-    A_rank1 = np.outer(np.array([1.0, 2.0, -1.0]), np.array([3.0, -2.0]))
-    assert math.isclose(np.linalg.norm(A_rank1, ord=2), np.linalg.norm(A_rank1, ord="fro"), rel_tol=1e-12)
-
-    # Caso de igualdade superior (valores singulares iguais, ex.: matriz ortogonal escalada)
-    Q_scaled = 3.0 * V
-    assert math.isclose(np.linalg.norm(Q_scaled, ord="fro"), math.sqrt(4) * np.linalg.norm(Q_scaled, ord=2), rel_tol=1e-12)
-    print("[OK] Exercicio 5 verificado.")
+    # Contraexemplo em l1
+    e1 = np.array([1.0, 0.0])
+    e2 = np.array([0.0, 1.0])
+    lhs_l1 = np.linalg.norm(e1 + e2, ord=1) ** 2 + np.linalg.norm(e1 - e2, ord=1) ** 2
+    rhs_l1 = 2.0 * (np.linalg.norm(e1, ord=1) ** 2 + np.linalg.norm(e2, ord=1) ** 2)
+    assert np.isclose(lhs_l1, 8.0, atol=1e-12)
+    assert np.isclose(rhs_l1, 4.0, atol=1e-12)
+    assert not np.isclose(lhs_l1, rhs_l1)
 
 
-if __name__ == "__main__":
-    verify_hook_amplification()
-    verify_worked_example_1_1()
-    verify_pitfall_shear()
-    verify_interactive_lab_default()
-    verify_worked_example_1_2()
+def main() -> None:
+    verify_pitfall_and_checkpoint_1()
+    verify_worked_example_1()
+    verify_worked_example_2()
+    verify_checkpoint_2()
+    verify_codewalk()
     verify_exercise_1()
     verify_exercise_2()
     verify_exercise_3()
     verify_exercise_4()
     verify_exercise_5()
-    print("Todas as verificacoes do Capitulo 01 passaram com sucesso.")
+    print("OK: todos os calculos e verificacoes do cap01 passaram com sucesso.")
+
+
+if __name__ == "__main__":
+    main()

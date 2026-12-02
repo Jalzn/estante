@@ -1,387 +1,369 @@
 id: cap05
 kind: chapter
 number: "05"
-title: 'Limites dos modelos lineares e anatomia formal do MLP'
-summary: 'Hiperplanos afins, prova da não separabilidade linear do XOR, solução construtiva por camada oculta ReLU, formulação matricial do MLP em minilote e análise das funções de ativação.'
+title: 'Cálculo matricial: matriz Jacobiana, diferenciais e gradientes'
+summary: 'Matriz Jacobiana no *layout* numerador, regra da cadeia matricial, método do diferencial com produto interno de Frobenius, gradientes de formas quadráticas e camadas lineares ($\nabla_{\mathbf{W}}\mathcal{L}$), e verificação numérica por diferenças finitas.'
 status: revisado
-reading_time_min: 12
+reading_time_min: 13
 blocks:
   - type: chapter_contract
-    context: 'No [Capítulo 04](cap04) formalizamos risco estatístico, perdas via MLE/KL e decomposição viés–variância. Agora definimos a classe de hipóteses $\mathcal{F}$: provamos o limite dos modelos lineares e construímos a anatomia formal do MLP.'
+    context: 'No [Capítulo 04](cap04) dominamos derivadas e o gradiente de funções escalares $f: \mathbb{R}^d \to \mathbb{R}$. Agora generalizamos a linearização local para funções vetoriais $f: \mathbb{R}^d \to \mathbb{R}^m$ e derivamos gradientes em relação a matrizes inteiras de pesos.'
     prerequisites:
-      - 'Multiplicação matricial e posto ([Capítulo 01](cap01)).'
-      - 'Derivadas e regra da cadeia ([Capítulo 02](cap02)).'
-      - 'Entropia cruzada, sigmoide e *softmax* ([Capítulo 04](cap04)).'
+      - 'Transformações lineares, multiplicação matricial, traço cíclico e produto interno de Frobenius ([Capítulo 02](cap02)).'
+      - 'Gradiente, diferenciabilidade e regra da cadeia multivariada ([Capítulo 04](cap04)).'
+      - 'Operações matriciais básicas em NumPy.'
     objectives:
-      - 'Interpretar geometricamente perceptron e regressão logística como hiperplanos afins em $\mathbb{R}^d$.'
-      - 'Demonstrar por contradição a impossibilidade linear do XOR e construir solução exata com dois neurônios ReLU.'
-      - 'Formular o *forward pass* de um MLP em exemplo único e minilote, rastreando *shapes* e parâmetros.'
-      - 'Comparar sigmoide, $\tanh$, ReLU, *Gaussian Error Linear Unit* (GELU) e *Sigmoid Linear Unit* (SiLU) e iniciar o motor `micro_mlp` em NumPy.'
+      - 'Definir a matriz Jacobiana no *layout* numerador e interpretá-la como a melhor aproximação afim de um mapa vetorial.'
+      - 'Aplicar a regra da cadeia matricial $\mathbf{J}_{g \circ f}(\mathbf{x}) = \mathbf{J}_g(f(\mathbf{x}))\,\mathbf{J}_f(\mathbf{x})$ respeitando o encaixe dimensional.'
+      - 'Derivar, pelo método do diferencial e produto interno de Frobenius, gradientes de formas quadráticas e de uma camada afim ($\nabla_{\mathbf{W}}\mathcal{L}, \nabla_{\mathbf{x}}\mathcal{L}, \nabla_{\mathbf{b}}\mathcal{L}$).'
+      - 'Validar gradientes e Jacobianos em NumPy por diferenças finitas centradas $O(h^2)$.'
     key_terms:
-      - term: 'Hiperplano afim ($\mathbf{w}^\top \mathbf{x} + b = 0$)'
-        role: 'Fronteira plana que divide $\mathbb{R}^d$ em dois semiespaços.'
-      - term: 'Pré-ativação ($\mathbf{z}^{(\ell)}$) e ativação ($\mathbf{h}^{(\ell)}$)'
-        role: 'Saída da camada $\ell$ antes e depois da não linearidade $\phi$.'
-      - term: 'Função de ativação ($\phi$)'
-        role: 'Não linearidade elemento a elemento que impede o colapso linear.'
-      - term: 'Minilote ($\mathbf{H}^{(\ell)} \in \mathbb{R}^{B \times m_\ell}$)'
-        role: 'Empilhamento de $B$ exemplos nas linhas para avaliação vetorizada.'
+      - term: 'Matriz Jacobiana ($\mathbf{J}_f \in \mathbb{R}^{m \times d}$)'
+        role: 'Transformação linear que aproxima localmente um mapa vetorial $f: \mathbb{R}^d \to \mathbb{R}^m$.'
+      - term: '*Layout* numerador'
+        role: 'Convenção em que as linhas indexam a saída ($m$) e as colunas indexam a entrada ($d$).'
+      - term: 'Regra da cadeia matricial'
+        role: 'Composição de mapas vetoriais convertida em produto de Jacobianas na mesma ordem.'
+      - term: 'Método do diferencial ($\mathrm{d}\mathcal{L}$)'
+        role: 'Técnica algébrica que extrai $\nabla_{\mathbf{W}}\mathcal{L}$ via $\mathrm{d}\mathcal{L} = \langle \nabla_{\mathbf{W}}\mathcal{L}, \mathrm{d}\mathbf{W}\rangle_F$.'
+      - term: 'Diferenças finitas centradas'
+        role: 'Estimador numérico de erro $O(h^2)$ usado para auditar gradientes analíticos.'
 
   - type: paragraph
     lead: true
-    text: 'Modelos lineares cortam o espaço de entrada com uma única lâmina plana. Essa geometria torna o treinamento convexo, mas fracassa até em quatro pontos: a tabela-verdade do OU exclusivo (XOR).'
+    text: 'Um Perceptron Multicamadas (MLP) não compõe números isolados: ele encadeia mapas vetoriais $\mathbb{R}^d \to \mathbb{R}^m \to \dots \to \mathbb{R}^k$ governados por matrizes de pesos $\mathbf{W} \in \mathbb{R}^{m \times d}$. Derivar entrada por entrada com índices soltos torna-se inviável já em duas camadas; o cálculo matricial empacota todas as derivadas parciais em operadores limpos e verificáveis [@deisenroth2020mml, cap. 5; @goodfellow2016dl, § 6.5].'
 
   - type: heading
-    id: cap05-modelos-lineares-xor
+    id: cap05-jacobiana-linearizacao
     level: 2
-    text: 'Hiperplanos afins e a impossibilidade linear do XOR'
+    text: 'Matriz Jacobiana como linearização de mapas vetoriais'
 
   - type: paragraph
-    text: 'Tanto o perceptron de Rosenblatt [@rosenblatt1958perceptron] quanto a regressão logística ([Capítulo 04](cap04)) avaliam o escore afim $s(\mathbf{x}) = \mathbf{w}^\top \mathbf{x} + b$. O perceptron decide por $\mathbb{I}[s(\mathbf{x}) > 0]$; a regressão logística emite $\hat{p} = \sigma(s(\mathbf{x}))$, cuja fronteira $\hat{p} = 0{,}5$ coincide com o mesmo hiperplano $\mathcal{H} = \{\mathbf{x} \in \mathbb{R}^d : \mathbf{w}^\top \mathbf{x} + b = 0\}$.'
-
-  - type: paragraph
-    text: 'O vetor $\mathbf{w}$ é ortogonal a $\mathcal{H}$ e aponta para o semiespaço positivo, enquanto $-b/\|\mathbf{w}\|_2$ fixa a distância assinada à origem. Como provaram Minsky e Papert [@minsky1969perceptrons], nenhuma reta única separa o XOR.'
-
-  - type: callout
-    variant: theorem
-    id: cap05-thm-xor
-    title: 'Impossibilidade de separação linear do XOR'
-    blocks:
-      - type: paragraph
-        text: 'No conjunto XOR em $\mathbb{R}^2$ — classe $0$ em $\{(0, 0), (1, 1)\}$ e classe $1$ em $\{(1, 0), (0, 1)\}$ — não existem $\mathbf{w} = [w_1, w_2]^\top$ e $b \in \mathbb{R}$ tais que $s(\mathbf{x}) = w_1 x_1 + w_2 x_2 + b$ separe estritamente as classes [@minsky1969perceptrons].'
-    proof:
-      collapsible: false
-      blocks:
-        - type: paragraph
-          text: 'Suponha por contradição que $s(0,0) < 0$, $s(1,1) < 0$, $s(1,0) > 0$ e $s(0,1) > 0$. Avaliando $s(x_1, x_2)$ nos quatro vértices:'
-        - type: formula
-          latex: |
-            \begin{aligned}
-            \text{(i)}\;\; & b < 0, & \qquad \text{(iii)}\;\; & w_1 + b > 0, \\
-            \text{(ii)}\;\; & w_1 + w_2 + b < 0, & \qquad \text{(iv)}\;\; & w_2 + b > 0.
-            \end{aligned}
-        - type: paragraph
-          text: 'Somando (i) e (ii) temos $w_1 + w_2 + 2b < 0$; somando (iii) e (iv) obtemos $w_1 + w_2 + 2b > 0$ — contradição. Inverter todos os sinais gera a contradição simétrica $0 > w_1 + w_2 + 2b > 0$. Logo o XOR não é linearmente separável.'
-
-  - type: paragraph
-    text: 'Se não podemos curvar o hiperplano, **transformamos o espaço de entrada** via uma camada oculta $\mathbf{h}^{(1)} = \phi(\mathbf{W}^{(1)}\mathbf{x} + \mathbf{b}^{(1)})$. Com ReLU, cada neurônio opera como uma **dobradura de papel (*origami* afim)** ao longo de $\mathbf{w}_i^\top \mathbf{x} + b_i = 0$. Limite da analogia: diferentemente de um *origami* isométrico, a camada ReLU altera distâncias e colapsa um semiespaço inteiro sobre zero.'
-
-  - type: worked_example
-    id: cap05-ex-trab-xor-relu
-    title: 'Exemplo 5.1: Resolução exata do XOR com dois neurônios ReLU'
-    setup: 'Com $\operatorname{ReLU}(z) = \max(0, z)$, defina $\mathbf{W}^{(1)} = \begin{bmatrix} 1 & 1 \\ 1 & 1 \end{bmatrix}$, $\mathbf{b}^{(1)} = \begin{bmatrix} 0 \\ -1 \end{bmatrix}$, $\mathbf{W}^{(2)} = \begin{bmatrix} 1 & -2 \end{bmatrix}$ e $b^{(2)} = 0$ [@goodfellow2016dl, § 6.1]. Verifique que $\hat{y} = \mathbf{W}^{(2)}\operatorname{ReLU}(\mathbf{W}^{(1)}\mathbf{x} + \mathbf{b}^{(1)}) + b^{(2)}$ calcula o XOR exato.'
-    verified_by: 'verification/cap05_verify.py::verify_worked_example_1'
-    steps:
-      - label: 'Passo 1 — Vértices $(0,0)$, $(1,0)$ e $(0,1)$'
-        text: 'Avaliando $\mathbf{z}^{(1)} = [x_1 + x_2,\; x_1 + x_2 - 1]^\top$ e $\mathbf{h}^{(1)} = \operatorname{ReLU}(\mathbf{z}^{(1)})$:'
-        formula: |
-          \begin{aligned}
-          (0, 0) &\mapsto \mathbf{z}^{(1)} = \begin{bmatrix} 0 \\ -1 \end{bmatrix} \mapsto \mathbf{h}^{(1)} = \begin{bmatrix} 0 \\ 0 \end{bmatrix} \mapsto \hat{y} = 0, \\
-          (1, 0),\; (0, 1) &\mapsto \mathbf{z}^{(1)} = \begin{bmatrix} 1 \\ 0 \end{bmatrix} \mapsto \mathbf{h}^{(1)} = \begin{bmatrix} 1 \\ 0 \end{bmatrix} \mapsto \hat{y} = 1.
-          \end{aligned}
-      - label: 'Passo 2 — Quarto vértice $(1, 1)$'
-        faded: true
-        prompt: 'Calcule $\mathbf{z}^{(1)}$, $\mathbf{h}^{(1)}$ e $\hat{y}$ para $\mathbf{x} = (1, 1)$.'
-        text: 'Em $(1, 1)$, ambos os neurônios ativam positivamente e o peso $-2$ cancela a soma:'
-        formula: |
-          \mathbf{z}^{(1)} = \begin{bmatrix} 2 \\ 1 \end{bmatrix},
-          \qquad
-          \mathbf{h}^{(1)} = \begin{bmatrix} 2 \\ 1 \end{bmatrix},
-          \qquad
-          \hat{y} = 1\cdot 2 - 2\cdot 1 = 0.
-      - label: 'Passo 3 — Separação no espaço oculto'
-        text: 'No plano $(h_1, h_2)$, a classe $1$ colapsa em $[1, 0]^\top$, enquanto a classe $0$ cai em $[0, 0]^\top$ e $[2, 1]^\top$ (sobre $h_1 - 2h_2 = 0$), agora linearmente separável.'
-    takeaway: 'A camada oculta dobra o domínio para tornar as classes linearmente separáveis na camada final.'
-
-  - type: checkpoint
-    id: cap05-chk-xor-logistica
-    title: 'A sigmoide na saída resolve o XOR?'
-    prompt: 'A regressão logística aplica a função não linear $\sigma(z)$ na saída: $\hat{p} = \sigma(\mathbf{w}^\top \mathbf{x} + b)$. Essa não linearidade basta para separar o XOR sem camada oculta? Justifique.'
-    answer:
-      - type: paragraph
-        text: '**Não.** Como $\sigma$ é estritamente crescente, $\hat{p} > 0{,}5 \iff \mathbf{w}^\top \mathbf{x} + b > 0$: a fronteira continua um único hiperplano afim ([Teorema 5.1](#cap05-thm-xor)).'
-      - type: paragraph
-        text: '**Critério:** correta se respondeu “não”, invocou monotonicidade estrita de $\sigma$ e notou que a não linearidade precisa estar *entre* camadas afins.'
-
-  - type: heading
-    id: cap05-anatomia-formal-mlp
-    level: 2
-    text: 'Anatomia formal do MLP: recursão, minilotes e parâmetros'
+    text: 'Considere uma função vetorial $f: \mathbb{R}^d \to \mathbb{R}^m$ com componentes escalares $f_1(\mathbf{x}), \dots, f_m(\mathbf{x})$. Quando perturbamos a entrada por $\Delta\mathbf{x} \in \mathbb{R}^d$, cada componente $i$ varia localmente como $f_i(\mathbf{x} + \Delta\mathbf{x}) \approx f_i(\mathbf{x}) + \nabla_{\mathbf{x}} f_i(\mathbf{x})^\top \Delta\mathbf{x}$ ([Capítulo 04](cap04#cap04-def-gradiente-parciais)). Empilhando essas $m$ linhas obtemos uma única transformação linear $m \times d$ ([Capítulo 02](cap02)) agindo sobre $\Delta\mathbf{x}$.'
 
   - type: callout
     variant: definition
-    id: cap05-def-mlp
-    title: 'Perceptron Multicamadas (MLP) de profundidade $L$'
+    id: cap05-def-jacobiana
+    title: 'Matriz Jacobiana no *layout* numerador'
     blocks:
       - type: paragraph
-        text: 'Para larguras $(m_0, m_1, \dots, m_L)$ com $m_0 = d$, $m_L = k$ e ativação elemento a elemento $\phi$, um MLP mapeia $\mathbf{h}^{(0)} = \mathbf{x} \in \mathbb{R}^d$ via [@goodfellow2016dl, cap. 6; @prince2023udl, cap. 4]:'
+        text: 'Para $f: \mathbb{R}^d \to \mathbb{R}^m$ diferenciável em $\mathbf{x}$, a **matriz Jacobiana** $\mathbf{J}_f(\mathbf{x}) \in \mathbb{R}^{m \times d}$ no *layout* numerador tem entrada $(i, j)$ dada por $(\mathbf{J}_f(\mathbf{x}))_{ij} = \frac{\partial f_i}{\partial x_j}(\mathbf{x})$:'
       - type: formula
-        id: cap05-eq-mlp-unico
-        label: "(5.1)"
         latex: |
-          \mathbf{z}^{(\ell)} = \mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)},
-          \qquad
-          \mathbf{h}^{(\ell)} = \phi\!\left(\mathbf{z}^{(\ell)}\right)
-          \quad (\ell = 1, \dots, L-1),
-          \qquad
-          \mathbf{z}^{(L)} = \mathbf{W}^{(L)}\mathbf{h}^{(L-1)} + \mathbf{b}^{(L)},
-        annotations:
-          - symbol: '\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}'
-            meaning: 'Pesos da camada $\ell$ (cada linha define um neurônio).'
-          - symbol: '\mathbf{b}^{(\ell)} \in \mathbb{R}^{m_\ell}'
-            meaning: 'Vieses da camada $\ell$.'
-          - symbol: '\mathbf{z}^{(L)} \in \mathbb{R}^k'
-            meaning: 'Saída linear (regressão) ou *logits* (classificação).'
+          \mathbf{J}_f(\mathbf{x})
+          = \frac{\partial f(\mathbf{x})}{\partial \mathbf{x}^\top}
+          = \begin{bmatrix}
+              \dfrac{\partial f_1}{\partial x_1} & \cdots & \dfrac{\partial f_1}{\partial x_d} \\
+              \vdots & \ddots & \vdots \\
+              \dfrac{\partial f_m}{\partial x_1} & \cdots & \dfrac{\partial f_m}{\partial x_d}
+            \end{bmatrix}
+          = \begin{bmatrix}
+              \nabla_{\mathbf{x}} f_1(\mathbf{x})^\top \\
+              \vdots \\
+              \nabla_{\mathbf{x}} f_m(\mathbf{x})^\top
+            \end{bmatrix} \in \mathbb{R}^{m \times d}.
       - type: paragraph
-        text: 'O total de parâmetros treináveis $\boldsymbol{\theta} = \{\mathbf{W}^{(\ell)}, \mathbf{b}^{(\ell)}\}_{\ell=1}^L$ é $P = \sum_{\ell=1}^L (m_\ell m_{\ell-1} + m_\ell)$.'
+        text: 'Geometricamente, $\mathbf{J}_f(\mathbf{x})$ fornece a melhor aproximação afim vetorial em torno de $\mathbf{x}$: $f(\mathbf{x} + \Delta\mathbf{x}) = f(\mathbf{x}) + \mathbf{J}_f(\mathbf{x})\,\Delta\mathbf{x} + o(\|\Delta\mathbf{x}\|_2)$. No caso escalar ($m = 1$), $\mathbf{J}_f(\mathbf{x}) = \nabla_{\mathbf{x}} f(\mathbf{x})^\top \in \mathbb{R}^{1 \times d}$ é vetor linha, enquanto o gradiente $\nabla_{\mathbf{x}} f(\mathbf{x}) \in \mathbb{R}^d$ permanece vetor coluna.'
 
   - type: paragraph
-    text: 'Em código vetorizado, empilhamos $B$ exemplos nas linhas de $\mathbf{H}^{(0)} = \mathbf{X} \in \mathbb{R}^{B \times d}$. Transpondo a relação de exemplo único, obtemos o *forward pass* em minilote:'
+    text: 'Dois casos aparecem em quase toda camada neural. Primeiro, para um mapa afim $f(\mathbf{x}) = \mathbf{A}\mathbf{x} + \mathbf{b}$ ($\mathbf{A} \in \mathbb{R}^{m \times d}$), temos $f_i(\mathbf{x}) = \sum_j A_{ij}x_j + b_i$, logo $\frac{\partial f_i}{\partial x_j} = A_{ij}$ e $\mathbf{J}_f(\mathbf{x}) = \mathbf{A}$. Segundo, para uma ativação aplicada elemento a elemento $\phi(\mathbf{u}) = [\phi(u_1), \dots, \phi(u_m)]^\top$, cada saída $i$ depende apenas de $u_i$, produzindo a Jacobiana diagonal $\mathbf{J}_\phi(\mathbf{u}) = \operatorname{diag}\bigl(\phi''(u_1), \dots, \phi''(u_m)\bigr)$.'
+
+  - type: heading
+    id: cap05-regra-cadeia-matricial
+    level: 2
+    text: 'Regra da cadeia matricial e composição de linearizações'
+
+  - type: paragraph
+    text: 'Sejam $f: \mathbb{R}^d \to \mathbb{R}^m$ e $g: \mathbb{R}^m \to \mathbb{R}^k$ diferenciáveis, com $\mathbf{u} = f(\mathbf{x})$ e $\mathbf{y} = g(\mathbf{u})$. Uma perturbação $\Delta\mathbf{x}$ provoca $\Delta\mathbf{u} \approx \mathbf{J}_f(\mathbf{x})\Delta\mathbf{x}$, que por sua vez provoca $\Delta\mathbf{y} \approx \mathbf{J}_g(\mathbf{u})\Delta\mathbf{u} \approx \mathbf{J}_g(f(\mathbf{x}))\,\mathbf{J}_f(\mathbf{x})\Delta\mathbf{x}$. A composição de funções corresponde exatamente à composição das transformações lineares locais:'
 
   - type: formula
-    id: cap05-eq-mlp-minilote
-    label: "(5.2)"
+    id: cap05-eq-regra-cadeia
+    label: "(5.1)"
     latex: |
-      \mathbf{Z}^{(\ell)} = \mathbf{H}^{(\ell-1)}(\mathbf{W}^{(\ell)})^\top + \mathbf{1}_B (\mathbf{b}^{(\ell)})^\top,
-      \qquad
-      \mathbf{H}^{(\ell)} = \phi\!\left(\mathbf{Z}^{(\ell)}\right).
+      \mathbf{J}_{g \circ f}(\mathbf{x}) = \mathbf{J}_g\!\bigl(f(\mathbf{x})\bigr)\,\mathbf{J}_f(\mathbf{x})
     annotations:
-      - symbol: '\mathbf{H}^{(\ell-1)} \in \mathbb{R}^{B \times m_{\ell-1}}'
-        meaning: 'Ativações do lote (*shape* `(B, m_{l-1})`).'
-      - symbol: '(\mathbf{W}^{(\ell)})^\top \in \mathbb{R}^{m_{\ell-1} \times m_\ell}'
-        meaning: 'Transposta dos pesos para produzir *shape* `(B, m_l)`.'
-      - symbol: '\mathbf{1}_B (\mathbf{b}^{(\ell)})^\top'
-        meaning: 'Replicação do viés nas $B$ linhas (*broadcasting* `+ b`).'
+      - symbol: '\mathbf{J}_f(\mathbf{x}) \in \mathbb{R}^{m \times d}'
+        meaning: 'Jacobiana da transformação interna $f: \mathbb{R}^d \to \mathbb{R}^m$ avaliada em $\mathbf{x}$.'
+      - symbol: '\mathbf{J}_g(f(\mathbf{x})) \in \mathbb{R}^{k \times m}'
+        meaning: 'Jacobiana da transformação externa $g: \mathbb{R}^m \to \mathbb{R}^k$ avaliada em $\mathbf{u} = f(\mathbf{x})$.'
 
   - type: diagram
-    id: cap05-diag-mlp-arquitetura
-    title: 'Anatomia de um MLP ($L = 3$) e fluxo de *shapes* em minilote'
-    engine: svg_asset
-    src: 'assets/diagrams/mlp-arquitetura.svg'
-    caption: 'MLP com duas camadas ocultas ($\mathbf{h}^{(1)}, \mathbf{h}^{(2)}$) e saída $\hat{\mathbf{y}} \in \mathbb{R}^k$, com operadores e *shapes* `(B, d)` até `(B, k)` integrados.'
-    alt: 'Diagrama de um MLP de três camadas parametrizadas mostrando camada de entrada x em R^d, camadas ocultas h^(1) e h^(2), saída y_hat em R^k, cartões com z^(l) = W^(l)h^(l-1) + b^(l) e h^(l) = phi(z^(l)), e faixa inferior detalhando shapes em minilote de (B, d) até (B, k).'
+    id: cap05-diag-cadeia-jacobianos
+    title: 'Regra da cadeia matricial e encaixe dimensional dos Jacobianos'
+    engine: mermaid
+    source: |
+      flowchart LR
+        X["Entrada x em R^d"] -->|"f: R^d -> R^m | J_f(x) (m x d)"| U["Intermediário u = f(x) em R^m"]
+        U -->|"g: R^m -> R^k | J_g(u) (k x m)"| Y["Saída y = g(u) em R^k"]
+        X -.->|"Composição g o f | J_g(u) J_f(x) = (k x m)(m x d) = (k x d)"| Y
+    caption: 'No *layout* numerador, a composição $g \circ f$ traduz-se diretamente no produto $\mathbf{J}_g(\mathbf{u})\,\mathbf{J}_f(\mathbf{x})$ com cancelamento natural da dimensão interna $m$.'
+    alt: 'Fluxograma da esquerda para a direita conectando Entrada x em R^d a Intermediário u = f(x) em R^m com seta rotulada pela Jacobiana J_f(x) de dimensão m por d, e deste à Saída y = g(u) em R^k com seta rotulada por J_g(u) de dimensão k por m. Uma seta tracejada inferior liga a entrada diretamente à saída com o rótulo Composição g o f e produto matricial J_g(u) J_f(x) resultando em dimensão k por d.'
 
   - type: callout
     variant: pitfall
-    id: cap05-pitfall-colapso-linear
-    title: 'Sem não linearidade, profundidade colapsa em uma camada afim'
+    id: cap05-pitfall-layout
+    title: '*Layout* numerador vs. denominador e erros silenciosos de transposição'
     blocks:
       - type: paragraph
-        text: 'Se $\phi(z) = z$ em todas as camadas, a associatividade matricial reduz a rede inteira a $\mathbf{z}^{(L)} = \mathbf{W}_{\mathrm{eq}}\mathbf{x} + \mathbf{b}_{\mathrm{eq}}$ com $\mathbf{W}_{\mathrm{eq}} = \mathbf{W}^{(L)}\cdots\mathbf{W}^{(1)}$. Cem camadas lineares têm a mesma classe funcional de uma única camada (ou menor, se houver gargalo de posto) e continuam incapazes de resolver o XOR.'
-
-  - type: heading
-    id: cap05-funcoes-ativacao
-    level: 2
-    text: 'Análise comparativa das funções de ativação'
-
-  - type: paragraph
-    text: 'A escolha de $\phi$ controla simultaneamente a geometria das representações e o comportamento das derivadas ao propagar gradientes:'
-
-  - type: list
-    style: bullet
-    items:
-      - title: 'Sigmoide $\sigma(z) = (1 + e^{-z})^{-1}$'
-        text: 'Derivada $\sigma^\prime(z) = \sigma(z)(1 - \sigma(z)) \in (0, 0{,}25]$. Satura em $\pm\infty$ e tem saída positiva (não centrada em zero).'
-      - title: 'Tangente hiperbólica $\tanh(z) = 2\sigma(2z) - 1$'
-        text: 'Ímpar, centrada em zero, imagem $(-1, 1)$ e $\tanh^\prime(z) = 1 - \tanh^2(z) \in (0, 1]$, mas ainda satura nos extremos.'
-      - title: 'ReLU $\operatorname{ReLU}(z) = \max(0, z)$ [@nair2010relu]'
-        text: 'Derivada $1$ para $z > 0$ e $0$ para $z < 0$. Não satura em $+\infty$ e gera esparsidade, mas pode sofrer com neurônios inativos (*dying ReLU*).'
-      - title: '*Gaussian Error Linear Unit* (GELU) [@hendrycks2016gelu]'
-        text: '$\operatorname{GELU}(z) = z\,\Phi(z) = \frac{z}{2}\big(1 + \operatorname{erf}(z/\sqrt{2})\big)$, suave ($C^\infty$), não saturante à direita e com mínimo em $z \approx -0{,}7518$.'
-      - title: '*Sigmoid Linear Unit* (SiLU)'
-        text: '$\operatorname{SiLU}(z) = z\,\sigma(z)$, suave ($C^\infty$), mínimo em $z \approx -1{,}2785$, barata e base de blocos SwiGLU em *Transformers* [@shazeer2020glu].'
-
-  - type: formula
-    id: cap05-eq-ativacoes-derivadas
-    label: "(5.3)"
-    latex: |
-      \begin{aligned}
-      \operatorname{GELU}(z) &= z\,\Phi(z), & \qquad \operatorname{GELU}^\prime(z) &= \Phi(z) + z\,\varphi(z), \\
-      \operatorname{SiLU}(z) &= z\,\sigma(z), & \qquad \operatorname{SiLU}^\prime(z) &= \sigma(z)\!\left(1 + z\,(1 - \sigma(z))\right).
-      \end{aligned}
-    annotations:
-      - symbol: '\Phi(z), \; \varphi(z)'
-        meaning: 'Acumulada e densidade $\varphi(z) = (2\pi)^{-1/2}e^{-z^2/2}$ da $\mathcal{N}(0, 1)$.'
-      - symbol: '\sigma(z)'
-        meaning: 'Sigmoide logística; ambas satisfazem $\phi^\prime(0) = 0{,}5$.'
-
-  - type: table
-    id: cap05-tab-ativacoes
-    caption: 'Comparação das cinco funções de ativação centrais.'
-    columns:
-      - 'Ativação'
-      - 'Imagem'
-      - 'Derivada $\phi^\prime(z)$'
-      - '$\phi^\prime(0)$'
-      - 'Propriedades'
-    align:
-      - left
-      - center
-      - left
-      - center
-      - left
-    rows:
-      - - '$\sigma(z)$'
-        - '$(0, 1)$'
-        - '$\sigma(z)(1-\sigma(z))$'
-        - '$0{,}25$'
-        - 'Satura em $\pm\infty$; média $> 0$'
-      - - '$\tanh(z)$'
-        - '$(-1, 1)$'
-        - '$1 - \tanh^2(z)$'
-        - '$1{,}00$'
-        - 'Satura em $\pm\infty$; ímpar'
-      - - '$\operatorname{ReLU}(z)$'
-        - '$[0, \infty)$'
-        - '$\mathbb{I}[z > 0]$'
-        - 'não definida'
-        - 'Não satura em $+\infty$; esparsa'
-      - - '$\operatorname{GELU}(z)$'
-        - '$[-0{,}17, \infty)$'
-        - '$\Phi(z) + z\,\varphi(z)$'
-        - '$0{,}50$'
-        - 'Suave $C^\infty$; vale em $-0{,}75$'
-      - - '$\operatorname{SiLU}(z)$'
-        - '$[-0{,}28, \infty)$'
-        - '$\sigma(z)[1 + z(1-\sigma(z))]$'
-        - '$0{,}50$'
-        - 'Suave $C^\infty$; vale em $-1{,}28$'
+        text: 'A literatura usa duas convenções opostas: no ***layout* numerador** (adotado neste livro e em [@deisenroth2020mml, § 5.2]), $\frac{\partial \mathbf{y}}{\partial \mathbf{x}^\top}$ tem formato $(m \times d)$ e a regra da cadeia preserva a ordem $\mathbf{J}_g\,\mathbf{J}_f$; no ***layout* denominador**, a matriz é transposta para $(d \times m)$ e a multiplicação inverte-se para $\mathbf{J}_f^\top\mathbf{J}_g^\top$. Misturar convenções gera *bugs* silenciosos quando $m = d$ (matrizes quadradas aceitam produtos na ordem errada sem erro de dimensão!): verifique sempre o encaixe dimensional e confirme numericamente.'
 
   - type: worked_example
-    id: cap05-ex-trab-ativacoes
-    title: 'Exemplo 5.2: Valores e derivadas das ativações em $z = 0$ e $z = -1$'
-    setup: 'Compare $\phi(z)$ e $\phi^\prime(z)$ em $z = 0$ e contraste GELU com SiLU em $z = -1$.'
-    verified_by: 'verification/cap05_verify.py::verify_worked_example_2'
+    id: cap05-ex-trab-jacobiana-composta
+    title: 'Exemplo 5.1: Jacobiana da composição não linear $\mathbf{y} = \tanh(\mathbf{A}\mathbf{x})$'
+    setup: 'Considere $f(\mathbf{x}) = \mathbf{A}\mathbf{x}$ e $g(\mathbf{u}) = \tanh(\mathbf{u})$ (elemento a elemento) com $\mathbf{A} = \begin{bmatrix} 1 & -1 \\ 0{,}5 & 1 \end{bmatrix}$ e $\mathbf{x} = \begin{bmatrix} 1 \\ 1 \end{bmatrix}$. Obtenha $\mathbf{J}_{g \circ f}(\mathbf{x})$ e estime $\Delta\mathbf{y}$ para $\Delta\mathbf{x} = [0{,}02;\, -0{,}01]^\top$.'
     steps:
-      - label: 'Passo 1 — Avaliação em $z = 0$'
-        text: 'Como $\sigma(0) = \Phi(0) = 0{,}5$ e $\tanh(0) = 0$:'
+      - label: 'Passo 1 — Avaliação intermediária e Jacobiana interna'
+        text: 'Calculamos $\mathbf{u} = \mathbf{A}\mathbf{x}$ e identificamos $\mathbf{J}_f(\mathbf{x}) = \mathbf{A}$:'
         formula: |
-          \sigma^\prime(0) = 0{,}25,
+          \mathbf{u} = \begin{bmatrix} 1 & -1 \\ 0{,}5 & 1 \end{bmatrix}\begin{bmatrix} 1 \\ 1 \end{bmatrix} = \begin{bmatrix} 0 \\ 1{,}5 \end{bmatrix},
           \qquad
-          \tanh^\prime(0) = 1{,}00,
-          \qquad
-          \operatorname{GELU}^\prime(0) = \operatorname{SiLU}^\prime(0) = 0{,}50.
-      - label: 'Passo 2 — Contraste de GELU e SiLU em $z = -1$'
+          \mathbf{J}_f(\mathbf{x}) = \mathbf{A}.
+      - label: 'Passo 2 — Jacobiana diagonal da ativação $\tanh$'
+        text: 'Usando $\frac{\mathrm{d}}{\mathrm{d}u}\tanh(u) = 1 - \tanh^2(u)$ ([Capítulo 04](cap04)), em $u_1 = 0$ temos $1 - 0 = 1$ e em $u_2 = 1{,}5$ temos $1 - \tanh^2(1{,}5) \approx 0{,}180707$:'
+        formula: |
+          \mathbf{J}_g(\mathbf{u}) = \begin{bmatrix} 1 & 0 \\ 0 & 0{,}180707 \end{bmatrix}.
+      - label: 'Passo 3 — Produto $\mathbf{J}_g(\mathbf{u})\mathbf{J}_f(\mathbf{x})$ e previsão linear'
         faded: true
-        prompt: 'Usando $\Phi(-1) \approx 0{,}1587$, $\varphi(-1) \approx 0{,}2420$ e $\sigma(-1) \approx 0{,}2689$, calcule $\operatorname{GELU}(-1)$, $\operatorname{GELU}^\prime(-1)$, $\operatorname{SiLU}(-1)$ e $\operatorname{SiLU}^\prime(-1)$.'
-        text: 'Aplicando a [Equação (5.3)](#cap05-eq-ativacoes-derivadas):'
+        prompt: 'Multiplique $\mathbf{J}_g(\mathbf{u})\,\mathbf{A}$ para obter $\mathbf{J}_{g \circ f}(\mathbf{x})$ e calcule $\Delta\mathbf{y}_{\text{lin}} = \mathbf{J}_{g \circ f}(\mathbf{x})\Delta\mathbf{x}$ para $\Delta\mathbf{x} = [0{,}02;\, -0{,}01]^\top$.'
+        text: 'Escalonando cada linha de $\mathbf{A}$ pela respectiva derivada de $\tanh$:'
         formula: |
-          \begin{aligned}
-          \operatorname{GELU}(-1) &\approx -0{,}1587, & \qquad \operatorname{GELU}^\prime(-1) &= \Phi(-1) - \varphi(-1) \approx -0{,}0833 < 0, \\
-          \operatorname{SiLU}(-1) &\approx -0{,}2689, & \qquad \operatorname{SiLU}^\prime(-1) &= \sigma(-1)^2 \approx 0{,}0723 > 0.
-          \end{aligned}
-    takeaway: 'Diferentemente da ReLU (derivada nula para $z < 0$), GELU e SiLU preservam gradientes não nulos em $z = -1$, com sinais opostos por terem mínimos em $-0{,}7518$ e $-1{,}2785$.'
-
-  - type: checkpoint
-    id: cap05-chk-ativacao-saturacao
-    title: 'Atenuação multiplicativa da sigmoide em profundidade'
-    prompt: 'Como $0 < \sigma^\prime(z) \le 0{,}25$, estime um limitante superior para $\prod_{\ell=1}^{10} \sigma^\prime(z^{(\ell)})$ em $10$ camadas sigmoides e compare com $10$ camadas ReLU ativas.'
-    answer:
-      - type: paragraph
-        text: 'Mesmo no melhor ponto ($z^{(\ell)} = 0$), $(0{,}25)^{10} = 2^{-20} \approx 9{,}54 \times 10^{-7}$ (atenuação $> 10^6\times$), contra $1^{10} = 1$ na ReLU ativa.'
-      - type: paragraph
-        text: '**Critério:** correta se obteve $\approx 9{,}54 \times 10^{-7}$, comparou com $1$ e reconheceu o risco de desvanecimento exponencial do gradiente (Capítulo 10).'
+          \mathbf{J}_{g \circ f}(\mathbf{x})
+          = \begin{bmatrix} 1 & -1 \\ 0{,}090353 & 0{,}180707 \end{bmatrix},
+          \qquad
+          \Delta\mathbf{y}_{\text{lin}}
+          = \begin{bmatrix} 0{,}02 - (-0{,}01) \\ 0{,}090353(0{,}02) + 0{,}180707(-0{,}01) \end{bmatrix}
+          = \begin{bmatrix} 0{,}03 \\ 0 \end{bmatrix}.
+    takeaway: 'A variação exata $\Delta\mathbf{y} = \tanh(\mathbf{A}(\mathbf{x}+\Delta\mathbf{x})) - \tanh(\mathbf{u})$ difere de $\Delta\mathbf{y}_{\text{lin}}$ em apenas $\|\Delta\mathbf{y} - \Delta\mathbf{y}_{\text{lin}}\|_2 \approx 9{,}00 \times 10^{-6}$; observe ainda como a saturação em $u_2 = 1{,}5$ atenua a segunda linha da Jacobiana em mais de $5\times$.'
+    verified_by: 'verification/cap05_verify.py::verify_worked_example_5_1'
 
   - type: heading
-    id: cap05-codigo-micro-mlp-forward
+    id: cap05-diferenciais-gradientes-matriciais
     level: 2
-    text: 'Primeira peça do `micro_mlp`: *forward pass* em minilote'
+    text: 'Método do diferencial, traço e gradientes em relação a matrizes'
 
   - type: paragraph
-    text: 'Iniciamos o motor `micro_mlp` em NumPy puro (consolidado no Apêndice C) com ativações `relu`, `gelu` (exata via `math.erf`), `silu` e propagação vetorizada `(B, d) -> ... -> (B, k)`.'
+    text: 'Em redes neurais, a entrada da perda $\mathcal{L}(\mathbf{W})$ frequentemente é uma matriz inteira $\mathbf{W} \in \mathbb{R}^{m \times d}$. Em vez de montar tensores de quarta ordem, definimos o **gradiente matricial** $\nabla_{\mathbf{W}}\mathcal{L} \in \mathbb{R}^{m \times d}$ com entradas $(\nabla_{\mathbf{W}}\mathcal{L})_{ij} = \frac{\partial\mathcal{L}}{\partial W_{ij}}$ — exatamente o mesmo formato de $\mathbf{W}$! Para extraí-lo sem memorização cega, usamos o **método do diferencial** acoplado ao produto interno de Frobenius ([Capítulo 02](cap02#cap02-def-normas-matriciais)):'
+
+  - type: formula
+    id: cap05-eq-diferencial-frobenius
+    label: "(5.2)"
+    latex: |
+      \mathrm{d}f = (\nabla_{\mathbf{x}} f)^\top \mathrm{d}\mathbf{x},
+      \qquad
+      \mathrm{d}\mathcal{L} = \langle \nabla_{\mathbf{W}}\mathcal{L},\, \mathrm{d}\mathbf{W}\rangle_F = \operatorname{tr}\!\bigl((\nabla_{\mathbf{W}}\mathcal{L})^\top \mathrm{d}\mathbf{W}\bigr)
+    annotations:
+      - symbol: '\mathrm{d}\mathbf{W} \in \mathbb{R}^{m \times d}'
+        meaning: 'Perturbação infinitesimal arbitrária da matriz de pesos.'
+      - symbol: '\operatorname{tr}(\mathbf{G}^\top \mathrm{d}\mathbf{W})'
+        meaning: 'Se $\mathrm{d}\mathcal{L} = \operatorname{tr}(\mathbf{G}^\top\mathrm{d}\mathbf{W})$ para todo $\mathrm{d}\mathbf{W}$, então $\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{G}$ de modo único.'
+
+  - type: paragraph
+    text: 'Veja a elegância desse método em três derivações centrais. Primeiro, para a forma linear $f(\mathbf{x}) = \mathbf{a}^\top \mathbf{x}$, o diferencial é $\mathrm{d}f = \mathbf{a}^\top \mathrm{d}\mathbf{x}$, donde $\nabla_{\mathbf{x}}(\mathbf{a}^\top\mathbf{x}) = \mathbf{a}$. Segundo, para a forma quadrática $f(\mathbf{x}) = \mathbf{x}^\top\mathbf{A}\mathbf{x}$, aplicamos a regra do produto e o fato de que um escalar coincide com sua transposta ($(\mathrm{d}\mathbf{x})^\top\mathbf{A}\mathbf{x} = \mathbf{x}^\top\mathbf{A}^\top\mathrm{d}\mathbf{x}$):'
+
+  - type: formula
+    id: cap05-eq-grad-quadratica
+    label: "(5.3)"
+    latex: |
+      \mathrm{d}(\mathbf{x}^\top\mathbf{A}\mathbf{x})
+      = (\mathrm{d}\mathbf{x})^\top\mathbf{A}\mathbf{x} + \mathbf{x}^\top\mathbf{A}\,\mathrm{d}\mathbf{x}
+      = \mathbf{x}^\top(\mathbf{A}^\top + \mathbf{A})\,\mathrm{d}\mathbf{x}
+      \;\Longrightarrow\;
+      \nabla_{\mathbf{x}}(\mathbf{x}^\top\mathbf{A}\mathbf{x}) = (\mathbf{A} + \mathbf{A}^\top)\mathbf{x}
+    annotations:
+      - symbol: '\mathbf{A} = \mathbf{A}^\top'
+        meaning: 'Quando $\mathbf{A}$ é simétrica, simplifica para $\nabla_{\mathbf{x}}(\frac{1}{2}\mathbf{x}^\top\mathbf{A}\mathbf{x}) = \mathbf{A}\mathbf{x}$.'
+
+  - type: paragraph
+    text: 'Terceiro — a derivação mais usada em todo o livro — considere uma **camada afim** $\mathbf{z} = \mathbf{W}\mathbf{x} + \mathbf{b}$ ($\mathbf{W} \in \mathbb{R}^{m \times d}$, $\mathbf{x} \in \mathbb{R}^d$, $\mathbf{b} \in \mathbb{R}^m$) seguida por uma perda escalar $\mathcal{L}(\mathbf{z})$. Como $\mathrm{d}\mathbf{z} = (\mathrm{d}\mathbf{W})\mathbf{x} + \mathbf{W}\,\mathrm{d}\mathbf{x} + \mathrm{d}\mathbf{b}$, substituímos em $\mathrm{d}\mathcal{L} = (\nabla_{\mathbf{z}}\mathcal{L})^\top \mathrm{d}\mathbf{z}$ e usamos a propriedade cíclica do traço ([Capítulo 02](cap02)) no escalar $(\nabla_{\mathbf{z}}\mathcal{L})^\top(\mathrm{d}\mathbf{W})\mathbf{x} = \operatorname{tr}\!\bigl((\nabla_{\mathbf{z}}\mathcal{L})^\top(\mathrm{d}\mathbf{W})\mathbf{x}\bigr) = \operatorname{tr}\!\bigl(\mathbf{x}(\nabla_{\mathbf{z}}\mathcal{L})^\top\mathrm{d}\mathbf{W}\bigr) = \operatorname{tr}\!\bigl(((\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top)^\top\mathrm{d}\mathbf{W}\bigr)$. Lendo os coeficientes de $\mathrm{d}\mathbf{W}$, $\mathrm{d}\mathbf{x}$ e $\mathrm{d}\mathbf{b}$ pela Equação [(5.2)](#cap05-eq-diferencial-frobenius), obtemos:'
+
+  - type: formula
+    id: cap05-eq-grad-pesos
+    label: "(5.4)"
+    latex: |
+      \nabla_{\mathbf{W}} \mathcal{L} = (\nabla_{\mathbf{z}} \mathcal{L})\,\mathbf{x}^\top \in \mathbb{R}^{m \times d},
+      \qquad
+      \nabla_{\mathbf{x}} \mathcal{L} = \mathbf{W}^\top (\nabla_{\mathbf{z}} \mathcal{L}) \in \mathbb{R}^d,
+      \qquad
+      \nabla_{\mathbf{b}} \mathcal{L} = \nabla_{\mathbf{z}} \mathcal{L} \in \mathbb{R}^m
+    annotations:
+      - symbol: '(\nabla_{\mathbf{z}} \mathcal{L})\,\mathbf{x}^\top'
+        meaning: 'Produto externo $(m \times 1)(1 \times d) = (m \times d)$, preservando exatamente o formato de $\mathbf{W}$.'
+      - symbol: '\mathbf{W}^\top (\nabla_{\mathbf{z}} \mathcal{L})'
+        meaning: 'Propaga o sinal de erro de volta da saída $\mathbb{R}^m$ para a entrada $\mathbb{R}^d$.'
+
+  - type: table
+    id: cap05-tab-identidades-matriciais
+    caption: 'Identidades essenciais de cálculo matricial (vetores coluna, *layout* numerador).'
+    columns:
+      - 'Expressão escalar'
+      - 'Gradiente'
+      - 'Formato'
+    align:
+      - left
+      - left
+      - center
+    rows:
+      - - '$f(\mathbf{x}) = \mathbf{a}^\top \mathbf{x}$'
+        - '$\nabla_{\mathbf{x}} f = \mathbf{a}$'
+        - '$d \times 1$'
+      - - '$f(\mathbf{x}) = \mathbf{x}^\top \mathbf{A}\mathbf{x}$'
+        - '$\nabla_{\mathbf{x}} f = (\mathbf{A} + \mathbf{A}^\top)\mathbf{x}$'
+        - '$d \times 1$'
+      - - '$f(\mathbf{x}) = \frac{1}{2}\|\mathbf{A}\mathbf{x} - \mathbf{y}\|_2^2$'
+        - '$\nabla_{\mathbf{x}} f = \mathbf{A}^\top(\mathbf{A}\mathbf{x} - \mathbf{y})$'
+        - '$d \times 1$'
+      - - '$f(\mathbf{W}) = \operatorname{tr}(\mathbf{A}^\top\mathbf{W})$'
+        - '$\nabla_{\mathbf{W}} f = \mathbf{A}$'
+        - '$m \times d$'
+      - - '$\mathbf{z} = \mathbf{W}\mathbf{x} + \mathbf{b},\ \mathcal{L}(\mathbf{z})$'
+        - '$\nabla_{\mathbf{W}}\mathcal{L} = (\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top$, $\nabla_{\mathbf{x}}\mathcal{L} = \mathbf{W}^\top(\nabla_{\mathbf{z}}\mathcal{L})$'
+        - '$m \times d$, $d \times 1$'
+
+  - type: worked_example
+    id: cap05-ex-trab-camada-afim
+    title: 'Exemplo 5.2: Gradientes exatos de uma camada afim com perda quadrática'
+    setup: 'Seja $\mathbf{z} = \mathbf{W}\mathbf{x} + \mathbf{b}$ e $\mathcal{L}(\mathbf{z}) = \frac{1}{2}\|\mathbf{z} - \mathbf{y}\|_2^2$ com $\mathbf{W} = \begin{bmatrix} 1 & -2 \\ 0{,}5 & 1 \end{bmatrix}$, $\mathbf{x} = \begin{bmatrix} 2 \\ -1 \end{bmatrix}$, $\mathbf{b} = \begin{bmatrix} -1 \\ 0{,}5 \end{bmatrix}$ e $\mathbf{y} = \begin{bmatrix} 1 \\ 1{,}5 \end{bmatrix}$.'
+    steps:
+      - label: 'Passo 1 — Avaliação direta (*forward*)'
+        text: 'Calculamos a pré-ativação $\mathbf{z}$, o resíduo $\mathbf{z} - \mathbf{y}$ e a perda escalar:'
+        formula: |
+          \mathbf{z} = \begin{bmatrix} 3 \\ 0{,}5 \end{bmatrix},
+          \qquad
+          \mathbf{z} - \mathbf{y} = \begin{bmatrix} 2 \\ -1 \end{bmatrix},
+          \qquad
+          \mathcal{L} = \frac{1}{2}\bigl(2^2 + (-1)^2\bigr) = 2{,}5.
+      - label: 'Passo 2 — Gradientes em $\mathbf{z}$, $\mathbf{W}$ e $\mathbf{b}$'
+        text: 'Como $\nabla_{\mathbf{z}}\mathcal{L} = \mathbf{z} - \mathbf{y}$, aplicamos diretamente a Equação [(5.4)](#cap05-eq-grad-pesos):'
+        formula: |
+          \nabla_{\mathbf{W}} \mathcal{L}
+          = \begin{bmatrix} 2 \\ -1 \end{bmatrix}\begin{bmatrix} 2 & -1 \end{bmatrix}
+          = \begin{bmatrix} 4 & -2 \\ -2 & 1 \end{bmatrix},
+          \qquad
+          \nabla_{\mathbf{b}} \mathcal{L} = \nabla_{\mathbf{z}} \mathcal{L} = \begin{bmatrix} 2 \\ -1 \end{bmatrix}.
+      - label: 'Passo 3 — Gradiente em $\mathbf{x}$ e previsão diferencial'
+        faded: true
+        prompt: 'Calcule $\nabla_{\mathbf{x}}\mathcal{L} = \mathbf{W}^\top (\nabla_{\mathbf{z}}\mathcal{L})$ e use $\mathrm{d}\mathcal{L} = (\nabla_{\mathbf{x}}\mathcal{L})^\top\Delta\mathbf{x}$ para prever a variação de $\mathcal{L}$ sob $\Delta\mathbf{x} = [0{,}01;\, 0]^\top$.'
+        text: 'Multiplicando $\mathbf{W}^\top$ pelo gradiente a jusante $\nabla_{\mathbf{z}}\mathcal{L}$:'
+        formula: |
+          \nabla_{\mathbf{x}} \mathcal{L}
+          = \begin{bmatrix} 1 & 0{,}5 \\ -2 & 1 \end{bmatrix}\begin{bmatrix} 2 \\ -1 \end{bmatrix}
+          = \begin{bmatrix} 1{,}5 \\ -5 \end{bmatrix},
+          \qquad
+          \mathrm{d}\mathcal{L} = 1{,}5 \times 0{,}01 = 0{,}015.
+    takeaway: 'A variação exata $\mathcal{L}(\mathbf{x} + \Delta\mathbf{x}) - \mathcal{L}(\mathbf{x}) = 0{,}0150625$ difere da previsão diferencial em apenas $6{,}25 \times 10^{-5} = O(\|\Delta\mathbf{x}\|_2^2)$, validando a Equação [(5.4)](#cap05-eq-grad-pesos).'
+    verified_by: 'verification/cap05_verify.py::verify_worked_example_5_2'
+
+  - type: checkpoint
+    id: cap05-chk-posto-gradiente-w
+    title: 'Posto do gradiente matricial: exemplo único vs. minilote'
+    prompt: 'Para $\mathbf{x} \neq \mathbf{0}$ e $\nabla_{\mathbf{z}}\mathcal{L} \neq \mathbf{0}$, qual é o posto da matriz $\nabla_{\mathbf{W}}\mathcal{L} = (\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top \in \mathbb{R}^{m \times d}$? O que muda quando fazemos a média do gradiente sobre um minilote de $B$ exemplos?'
+    answer:
+      - type: paragraph
+        text: 'Para um único exemplo, o produto externo $(\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top$ tem **posto $1$**, pois todas as colunas são múltiplos escalares de $\nabla_{\mathbf{z}}\mathcal{L}$. Em um minilote de $B$ exemplos, o gradiente médio soma $B$ matrizes de posto $1$, podendo atingir posto até $\min(B, m, d)$. *Critério de autoavaliação:* identificou posto $1$ no exemplo individual e o teto $\min(B, m, d)$ no minilote.'
+
+  - type: heading
+    id: cap05-verificacao-diferencas-finitas
+    level: 2
+    text: 'Verificação numérica por diferenças finitas centradas'
+
+  - type: paragraph
+    text: 'Erros de sinal ou transposição em gradientes matriciais frequentemente não quebram o programa — apenas degradam silenciosamente o treinamento. O antídoto padrão de engenharia é o ***gradcheck*** por diferenças finitas centradas. Expandindo $f(x \pm h)$ até a terceira ordem (que formalizaremos no [Capítulo 06](cap06)), os termos quadráticos $+\frac{1}{2}h^2 f''''(x)$ têm o mesmo sinal em $f(x + h)$ e $f(x - h)$ e, portanto, se cancelam exatamente na subtração $f(x + h) - f(x - h)$:'
+
+  - type: formula
+    id: cap05-eq-diferencas-finitas
+    label: "(5.5)"
+    latex: |
+      \underbrace{\frac{f(x + h) - f(x)}{h}}_{\text{unilateral}} = f'(x) + O(h),
+      \qquad
+      \underbrace{\frac{f(x + h) - f(x - h)}{2h}}_{\text{centrada}} = f'(x) + O(h^2)
+    annotations:
+      - symbol: 'O(h^2)'
+        meaning: 'Para $h = 10^{-6}$, a diferença centrada atinge erro de truncamento $\sim 10^{-12}$ vs. $\sim 10^{-6}$ na unilateral.'
+
+  - type: paragraph
+    text: 'Por exemplo, para $f(x) = e^x$ em $x = 1$ com $h = 10^{-4}$, a fórmula unilateral tem erro $1{,}36 \times 10^{-4}$, enquanto a centrada reduz o erro para $4{,}53 \times 10^{-9}$ — um ganho de mais de quatro ordens de grandeza! Em aritmética `float64` (precisão de máquina $\varepsilon_{\text{mach}} \approx 2{,}22 \times 10^{-16}$), escolher $h \approx 10^{-6}$ equilibra o erro de truncamento $O(h^2)$ contra o erro de cancelamento numérico $O(\varepsilon_{\text{mach}}/h)$.'
 
   - type: codewalk
-    id: cap05-cw-micro-mlp-forward
-    title: 'Módulo inicial do `micro_mlp`: camadas lineares e ativações'
+    id: cap05-code-gradcheck
+    title: 'Auditoria de gradientes matriciais e Jacobianos por diferenças finitas centradas'
     language: python
     executable: true
     code: |
-      import math
-      from typing import Callable, List
       import numpy as np
 
+      def grad_check_matrix(fn, A, eps=1e-6):
+          """Estima o gradiente de fn(A) por diferencas finitas centradas O(eps^2)."""
+          num_grad = np.zeros_like(A, dtype=float)
+          it = np.nditer(A, flags=["multi_index"], op_flags=["readwrite"])
+          while not it.finished:
+              idx = it.multi_index
+              orig = A[idx]
+              A[idx] = orig + eps
+              f_plus = fn(A)
+              A[idx] = orig - eps
+              f_minus = fn(A)
+              A[idx] = orig
+              num_grad[idx] = (f_plus - f_minus) / (2.0 * eps)
+              it.iternext()
+          return num_grad
 
-      def relu(z: np.ndarray) -> np.ndarray:
-          return np.maximum(0.0, z)
+      def jacobian_num(fn, x, eps=1e-6):
+          """Estima a matriz Jacobiana (m x d) no layout numerador."""
+          y0 = fn(x)
+          J = np.zeros((y0.size, x.size), dtype=float)
+          for j in range(x.size):
+              e_j = np.zeros_like(x, dtype=float)
+              e_j[j] = eps
+              J[:, j] = (fn(x + e_j) - fn(x - e_j)) / (2.0 * eps)
+          return J
 
+      W = np.array([[1.0, -2.0], [0.5, 1.0]])
+      x = np.array([2.0, -1.0])
+      b = np.array([-1.0, 0.5])
+      y = np.array([1.0, 1.5])
 
-      def silu(z: np.ndarray) -> np.ndarray:
-          return z / (1.0 + np.exp(-z))
+      # 1) Gradientes da camada afim com perda quadratica
+      z = W @ x + b
+      grad_z = z - y
+      grad_W_ana = np.outer(grad_z, x)
+      grad_x_ana = W.T @ grad_z
 
+      grad_W_num = grad_check_matrix(lambda M: 0.5 * np.sum((M @ x + b - y) ** 2), W.copy())
+      grad_x_num = grad_check_matrix(lambda v: 0.5 * np.sum((W @ v + b - y) ** 2), x.copy())
+      assert np.max(np.abs(grad_W_ana - grad_W_num)) < 1e-8
+      assert np.max(np.abs(grad_x_ana - grad_x_num)) < 1e-8
 
-      def gelu(z: np.ndarray) -> np.ndarray:
-          scale = 1.0 / math.sqrt(2.0)
-          erf_vals = np.array([math.erf(float(v) * scale) for v in z.ravel()], dtype=float)
-          return 0.5 * z * (1.0 + erf_vals.reshape(z.shape))
-
-
-      class LinearLayer:
-          def __init__(self, in_dim: int, out_dim: int, rng: np.random.Generator) -> None:
-              self.W = rng.normal(0.0, 1.0 / math.sqrt(in_dim), size=(out_dim, in_dim))
-              self.b = np.zeros(out_dim, dtype=float)
-
-          def forward(self, h_prev: np.ndarray) -> np.ndarray:
-              return h_prev @ self.W.T + self.b
-
-          def num_params(self) -> int:
-              return int(self.W.size + self.b.size)
-
-
-      class MLPForward:
-          def __init__(
-              self,
-              dims: List[int],
-              activation: Callable[[np.ndarray], np.ndarray],
-              seed: int = 0,
-          ) -> None:
-              rng = np.random.default_rng(seed)
-              self.layers = [
-                  LinearLayer(dims[i], dims[i + 1], rng) for i in range(len(dims) - 1)
-              ]
-              self.activation = activation
-
-          def forward(self, x: np.ndarray) -> np.ndarray:
-              h = x
-              for layer in self.layers[:-1]:
-                  h = self.activation(layer.forward(h))
-              return self.layers[-1].forward(h)
-
-          def count_parameters(self) -> int:
-              return sum(layer.num_params() for layer in self.layers)
-
-
-      # 1) Verificacao do XOR exato (Exemplo 5.1)
-      xor_net = MLPForward([2, 2, 1], activation=relu)
-      xor_net.layers[0].W = np.array([[1.0, 1.0], [1.0, 1.0]])
-      xor_net.layers[0].b = np.array([0.0, -1.0])
-      xor_net.layers[1].W = np.array([[1.0, -2.0]])
-      xor_net.layers[1].b = np.array([0.0])
-
-      x_xor = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-      y_xor = xor_net.forward(x_xor)
-      assert np.allclose(y_xor, np.array([[0.0], [1.0], [1.0], [0.0]]), atol=1e-12)
-
-      # 2) Forward em minilote (B=8, d=3) -> (8, 16) -> (8, 8) -> (8, 2)
-      x_batch = np.random.default_rng(7).normal(size=(8, 3))
-      for act in (relu, gelu, silu):
-          net = MLPForward([3, 16, 8, 2], activation=act, seed=42)
-          out = net.forward(x_batch)
-          assert out.shape == (8, 2) and np.all(np.isfinite(out))
-          assert net.count_parameters() == (16 * 3 + 16) + (8 * 16 + 8) + (2 * 8 + 2)
+      # 2) Regra da cadeia matricial para g(f(x)) = tanh(W x + b)
+      J_f = W
+      J_g = np.diag(1.0 - np.tanh(z) ** 2)
+      J_comp_ana = J_g @ J_f
+      J_comp_num = jacobian_num(lambda v: np.tanh(W @ v + b), x)
+      assert np.max(np.abs(J_comp_ana - J_comp_num)) < 1e-8
+      print("Gradcheck W max err:", np.max(np.abs(grad_W_ana - grad_W_num)))
+      print("Jacobian  J max err:", np.max(np.abs(J_comp_ana - J_comp_num)))
     annotations:
-      - lines: '6-17'
-        note: 'Ativações `relu`, `silu` e `gelu` exata em NumPy puro.'
-        eq_ref: '#cap05-eq-ativacoes-derivadas'
-      - lines: '25-26'
-        note: 'Equação vetorizada de minilote com *broadcasting* no viés.'
-        shape: '(B, m_{l-1}) @ (m_{l-1}, m_l) + (m_l,) -> (B, m_l)'
-        eq_ref: '#cap05-eq-mlp-minilote'
-      - lines: '45-49'
-        note: 'Propagação pelas $L-1$ camadas ocultas e saída linear final.'
-        shape: '(B, d) -> ... -> (B, k)'
-        eq_ref: '#cap05-eq-mlp-unico'
-      - lines: '56-64'
-        note: 'Validação numérica exata do XOR em lote `(4, 2) -> (4, 1)`.'
+      - lines: "3-17"
+        note: 'Percorre cada entrada $(i, j)$ de $\mathbf{A}$ e aplica a diferença finita centrada $O(\varepsilon^2)$.'
+        eq_ref: "#cap05-eq-diferencas-finitas"
+      - lines: "19-27"
+        note: 'Constrói a matriz Jacobiana coluna a coluna no *layout* numerador.'
+        shape: "(m, d)"
+      - lines: "34-38"
+        note: 'Gradientes analíticos da camada afim: produto externo para $\mathbf{W}$ e transposta para $\mathbf{x}$.'
+        shape: "grad_W: (2, 2); grad_x: (2,)"
+        eq_ref: "#cap05-eq-grad-pesos"
+      - lines: "45-49"
+        note: 'Confere $\mathbf{J}_{g \circ f}(\mathbf{x}) = \mathbf{J}_g(\mathbf{z})\mathbf{J}_f(\mathbf{x})$ contra a Jacobiana numérica.'
+        shape: "(2, 2) @ (2, 2) -> (2, 2)"
+        eq_ref: "#cap05-eq-regra-cadeia"
+
+  - type: checkpoint
+    id: cap05-chk-h-muito-pequeno
+    title: 'Por que $h = 10^{-16}$ quebra o *gradcheck* em `float64`?'
+    prompt: 'Se a diferença finita centrada tem erro $O(h^2)$, por que reduzir $h$ de $10^{-6}$ para $h = 10^{-16}$ em `float64` não produz erro $10^{-32}$, mas sim um valor totalmente errado (frequentemente igual a zero)?'
+    answer:
+      - type: paragraph
+        text: 'Em `float64`, a precisão relativa é $\varepsilon_{\text{mach}} \approx 2{,}22 \times 10^{-16}$. Para $x = 1$ e $h = 10^{-16} < \varepsilon_{\text{mach}}/2$, o ponto flutuante arredonda $x + h$ e $x - h$ de volta para o próprio $x$, zerando o numerador $f(x + h) - f(x - h) = 0$ (cancelamento catastrófico). *Critério de autoavaliação:* identificou o arredondamento em precisão finita (`float64`) e o erro de cancelamento $\sim \varepsilon_{\text{mach}}/h$ que domina quando $h$ é pequeno demais.'
 
   - type: heading
     id: cap05-exercicios
@@ -392,188 +374,190 @@ blocks:
     id: cap05-ex-01
     number: 1
     level: warmup
-    title: 'Contagem de parâmetros e *shapes* em minilote'
+    title: 'Gradiente de forma quadrática com matriz não simétrica'
     prompt:
       - type: paragraph
-        text: 'Para um MLP com larguras $(784, 256, 128, 10)$ e lote $B = 32$, liste os *shapes* de $\mathbf{W}^{(\ell)}, \mathbf{b}^{(\ell)}, \mathbf{Z}^{(\ell)}$ ($\ell = 1, 2, 3$) e calcule o total de parâmetros $P$.'
+        text: 'Considere $f(\mathbf{x}) = \mathbf{x}^\top\mathbf{A}\mathbf{x}$ com a matriz **não simétrica** $\mathbf{A} = \begin{bmatrix} 2 & 1 \\ 0 & 3 \end{bmatrix}$ e o ponto $\mathbf{x} = [1,\, -2]^\top$. (a) Calcule $\nabla_{\mathbf{x}} f(\mathbf{x})$ pela Equação [(5.3)](#cap05-eq-grad-quadratica); (b) compare com o resultado incorreto $2\mathbf{A}\mathbf{x}$ obtido por quem esquece o termo $\mathbf{A}^\top$; (c) confirme expandindo $f(x_1, x_2)$ explicitamente.'
     hint:
       - type: paragraph
-        text: 'Use $\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}$ e some $m_\ell(m_{\ell-1} + 1)$ nas três camadas.'
+        text: 'Some $\mathbf{A} + \mathbf{A}^\top$ antes de multiplicar por $\mathbf{x}$, e depois verifique derivando $f(x_1, x_2) = 2x_1^2 + x_1 x_2 + 3x_2^2$.'
     solution:
-      strategy: 'Aplicar a Definição 5.1 camada a camada.'
-      verified_by: 'verification/cap05_verify.py::verify_ex_01'
+      strategy: 'Aplicar a fórmula geral $(\mathbf{A} + \mathbf{A}^\top)\mathbf{x}$ e conferir por derivação parcial escalar.'
       steps:
-        - type: list
-          style: bullet
-          items:
-            - text: 'Camada $1$: `(256, 784)`, `(256,)`, `(32, 256)` — $200\,960$ parâmetros.'
-            - text: 'Camada $2$: `(128, 256)`, `(128,)`, `(32, 128)` — $32\,896$ parâmetros.'
-            - text: 'Camada $3$: `(10, 128)`, `(10,)`, `(32, 10)` — $1\,290$ parâmetros.'
+        - type: formula
+          latex: |
+            \mathbf{A} + \mathbf{A}^\top = \begin{bmatrix} 4 & 1 \\ 1 & 6 \end{bmatrix}
+            \;\Longrightarrow\;
+            \nabla_{\mathbf{x}} f(\mathbf{x})
+            = \begin{bmatrix} 4 & 1 \\ 1 & 6 \end{bmatrix}\begin{bmatrix} 1 \\ -2 \end{bmatrix}
+            = \begin{bmatrix} 2 \\ -11 \end{bmatrix}.
         - type: paragraph
-          text: 'Total: $P = 200\,960 + 32\,896 + 1\,290 = 235\,146$.'
-      sanity_check: '$85{,}5\%$ dos parâmetros concentram-se na primeira camada devido a $d = 784$.'
+          text: '(b) A fórmula incorreta $2\mathbf{A}\mathbf{x}$ daria $[0,\, -12]^\top \neq [2,\, -11]^\top$. (c) Expandindo $f(x_1, x_2) = 2x_1^2 + x_1 x_2 + 3x_2^2$, temos $\frac{\partial f}{\partial x_1} = 4x_1 + x_2 = 2$ e $\frac{\partial f}{\partial x_2} = x_1 + 6x_2 = -11$, confirmando $[2,\, -11]^\top$.'
+      sanity_check: 'Note que $\mathbf{x}^\top\mathbf{A}\mathbf{x} = \mathbf{x}^\top\left(\frac{\mathbf{A}+\mathbf{A}^\top}{2}\right)\mathbf{x}$, pois apenas a parte simétrica de $\mathbf{A}$ contribui para a forma quadrática.'
+      insight: 'A regra reduzida $2\mathbf{A}\mathbf{x}$ exige $\mathbf{A} = \mathbf{A}^\top$; em matrizes gerais, somar $\mathbf{A} + \mathbf{A}^\top$ (ou usar o método do diferencial) evita erros silenciosos de transposição.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_01'
 
   - type: exercise
     id: cap05-ex-02
     number: 2
     level: fading
-    title: 'Derivadas de $\tanh(z)$ e $\operatorname{SiLU}(z)$'
+    title: 'Regra da cadeia matricial e gradiente de pesos em composição não linear'
     prompt:
       - type: paragraph
-        text: 'Usando $\sigma^\prime(z) = \sigma(z)(1 - \sigma(z))$:'
-      - type: list
-        style: numbered
-        items:
-          - text: '*(Passo inicial dado)* Escreva $\tanh(z) = 2\sigma(2z) - 1$. Diferencie e prove $\tanh^\prime(z) = 1 - \tanh^2(z)$.'
-          - text: 'Derive $\operatorname{SiLU}^\prime(z)$ a partir de $z\,\sigma(z)$ e avalie $\tanh^\prime(1)$ e $\operatorname{SiLU}^\prime(1)$.'
+        text: 'Considere $h(\mathbf{x}) = \mathbf{v}^\top\phi(\mathbf{W}\mathbf{x})$ com $\phi(\mathbf{u}) = [u_1^2,\, u_2^2]^\top$, $\mathbf{W} = \begin{bmatrix} 1 & 2 \\ -1 & 1 \end{bmatrix}$, $\mathbf{x} = [1,\, 1]^\top$ e $\mathbf{v} = [2,\, -1]^\top$. Dados $\mathbf{u} = \mathbf{W}\mathbf{x} = [3,\, 0]^\top$ e $\mathbf{J}_\phi(\mathbf{u}) = \operatorname{diag}(6, 0)$: (a) calcule $\mathbf{J}_h(\mathbf{u}) = \mathbf{v}^\top\mathbf{J}_\phi(\mathbf{u})$ e $\nabla_{\mathbf{u}} h$; (b) obtenha $\mathbf{J}_h(\mathbf{x}) = \mathbf{J}_h(\mathbf{u})\mathbf{W}$, $\nabla_{\mathbf{x}} h$ e $\nabla_{\mathbf{W}} h$.'
     hint:
       - type: paragraph
-        text: 'Em (1), substitua $\sigma(2z) = \frac{1 + \tanh(z)}{2}$ após aplicar a regra da cadeia.'
+        text: 'Calcule primeiro o vetor linha $\mathbf{J}_h(\mathbf{u}) \in \mathbb{R}^{1 \times 2}$, transponha para ter o vetor coluna $\nabla_{\mathbf{u}} h$, e então use a Equação [(5.4)](#cap05-eq-grad-pesos) para $\nabla_{\mathbf{W}} h = (\nabla_{\mathbf{u}} h)\mathbf{x}^\top$.'
     solution:
-      strategy: 'Reduzir $\tanh^\prime$ via substituição algébrica e aplicar a regra do produto em SiLU.'
-      verified_by: 'verification/cap05_verify.py::verify_ex_02'
+      strategy: 'Encadear as Jacobianas no *layout* numerador e reaproveitar $\nabla_{\mathbf{u}} h$ para o gradiente em $\mathbf{W}$.'
       steps:
         - type: formula
           latex: |
-            \begin{aligned}
-            \tanh^\prime(z) &= 4\,\sigma(2z)(1-\sigma(2z)) = 4\left(\frac{1+\tanh z}{2}\right)\left(\frac{1-\tanh z}{2}\right) = 1 - \tanh^2(z), \\
-            \operatorname{SiLU}^\prime(z) &= \sigma(z) + z\,\sigma(z)(1-\sigma(z)) = \sigma(z)\!\left[1 + z(1-\sigma(z))\right].
-            \end{aligned}
-        - type: paragraph
-          text: 'Em $z = 1$ ($\tanh 1 \approx 0{,}7616$, $\sigma(1) \approx 0{,}7311$): $\tanh^\prime(1) \approx 0{,}4200$ e $\operatorname{SiLU}^\prime(1) \approx 0{,}9277$.'
-      sanity_check: 'Quando $z \to +\infty$, $\operatorname{SiLU}^\prime(z) \to 1$ enquanto $\tanh^\prime(z) \to 0$.'
-      insight: 'Em $z = 1$, a inclinação da SiLU já supera o dobro da $\tanh$, ilustrando a vantagem das ativações não saturantes à direita.'
+            \mathbf{J}_h(\mathbf{u}) = \begin{bmatrix} 2 & -1 \end{bmatrix}\begin{bmatrix} 6 & 0 \\ 0 & 0 \end{bmatrix} = \begin{bmatrix} 12 & 0 \end{bmatrix}
+            \;\Longrightarrow\;
+            \nabla_{\mathbf{u}} h = \begin{bmatrix} 12 \\ 0 \end{bmatrix}.
+        - type: formula
+          latex: |
+            \mathbf{J}_h(\mathbf{x}) = \begin{bmatrix} 12 & 0 \end{bmatrix}\begin{bmatrix} 1 & 2 \\ -1 & 1 \end{bmatrix} = \begin{bmatrix} 12 & 24 \end{bmatrix}
+            \;\Longrightarrow\;
+            \nabla_{\mathbf{x}} h = \begin{bmatrix} 12 \\ 24 \end{bmatrix},
+            \qquad
+            \nabla_{\mathbf{W}} h = (\nabla_{\mathbf{u}} h)\mathbf{x}^\top = \begin{bmatrix} 12 & 12 \\ 0 & 0 \end{bmatrix}.
+      sanity_check: 'Expandindo $h(\mathbf{x}) = 2(x_1 + 2x_2)^2 - (-x_1 + x_2)^2$, as derivadas parciais em $(1, 1)$ dão $[12,\, 24]^\top$, coincidindo exatamente com $\nabla_{\mathbf{x}} h$.'
+      insight: 'Como $u_2 = 0$ zera $\phi''(u_2)$, toda a segunda linha de $\nabla_{\mathbf{W}} h$ se anula — exatamente o mecanismo de bloqueio de gradientes que analisaremos na retropropagação ([Capítulo 15](cap15)).'
+      verified_by: 'verification/cap05_verify.py::verify_ex_02'
 
   - type: exercise
     id: cap05-ex-03
     number: 3
     level: engineering
-    title: 'Construção da porta XNOR (*Exclusive NOR*) e de um detector do quadrado $[0, 1]^2$'
+    title: 'Gradientes de uma camada linear em minilote e contrato de verificação'
     prompt:
       - type: paragraph
-        text: 'Construa manualmente os pesos de dois MLPs ReLU de $1$ camada oculta em $\mathbb{R}^2$:'
+        text: 'Em bibliotecas de *Deep Learning*, processamos $B$ exemplos simultaneamente como linhas de $\mathbf{X} \in \mathbb{R}^{B \times d}$: $\mathbf{Z} = \mathbf{X}\mathbf{W}^\top + \mathbf{1}_B\mathbf{b}^\top \in \mathbb{R}^{B \times m}$, com $\mathbf{W} \in \mathbb{R}^{m \times d}$, $\mathbf{b} \in \mathbb{R}^m$ e $\mathbf{1}_B \in \mathbb{R}^B$ o vetor de uns. Dada uma perda escalar $\mathcal{L}(\mathbf{Z})$ com gradiente $\mathbf{G} = \nabla_{\mathbf{Z}}\mathcal{L} \in \mathbb{R}^{B \times m}$:'
       - type: list
         style: numbered
         items:
-          - text: '**XNOR** (negação do XOR, *Exclusive NOR*: $1$ em $(0,0),(1,1)$; $0$ em $(1,0),(0,1)$) com $m_1 = 2$ neurônios.'
-          - text: '**Detector de $[0, 1]^2$:** com $m_1 = 4$ neurônios, obtenha $\hat{y}(\mathbf{x}) = +0{,}5$ em todo $\mathbf{x} \in [0, 1]^2$ e $\hat{y} < 0$ em $(-1, 0{,}5)$, $(0{,}5, 2)$ e $(2, 2)$.'
+          - text: 'Use o método do diferencial [(5.2)](#cap05-eq-diferencial-frobenius) e o traço cíclico para derivar $\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{G}^\top\mathbf{X}$, $\nabla_{\mathbf{X}}\mathcal{L} = \mathbf{G}\mathbf{W}$ e $\nabla_{\mathbf{b}}\mathcal{L} = \mathbf{G}^\top\mathbf{1}_B$.'
+          - text: 'Para $\mathcal{L}(\mathbf{Z}) = \frac{1}{2}\|\mathbf{Z} - \mathbf{Y}\|_F^2$, $\mathbf{X} = \begin{bmatrix} 1 & -1 \\ 2 & 0{,}5 \\ -1 & 3 \end{bmatrix}$, $\mathbf{W} = \begin{bmatrix} 0{,}5 & -1 \\ 1{,}5 & 2 \end{bmatrix}$, $\mathbf{b} = [0{,}2;\, -0{,}5]^\top$ e $\mathbf{Y} = \begin{bmatrix} 1 & 0 \\ 0{,}5 & 2 \\ -2 & 1 \end{bmatrix}$, calcule $\mathcal{L}$, $\nabla_{\mathbf{W}}\mathcal{L}$, $\nabla_{\mathbf{X}}\mathcal{L}$ e $\nabla_{\mathbf{b}}\mathcal{L}$, e implemente um teste com `grad_check_matrix` exigindo erro máximo $< 10^{-8}$.'
     hint:
       - type: paragraph
-        text: 'Em (1), use $1 - \operatorname{XOR}(\mathbf{x})$. Em (2), penalize violações das quatro faces com $-x_1$, $x_1 - 1$, $-x_2$ e $x_2 - 1$.'
+        text: 'Escreva $\mathrm{d}\mathbf{Z} = (\mathrm{d}\mathbf{X})\mathbf{W}^\top + \mathbf{X}(\mathrm{d}\mathbf{W})^\top + \mathbf{1}_B(\mathrm{d}\mathbf{b})^\top$, substitua em $\mathrm{d}\mathcal{L} = \operatorname{tr}(\mathbf{G}^\top \mathrm{d}\mathbf{Z})$ e use $\operatorname{tr}(\mathbf{M}^\top) = \operatorname{tr}(\mathbf{M})$ no termo com $(\mathrm{d}\mathbf{W})^\top$.'
     solution:
-      strategy: 'Inverter a saída do Exemplo 5.1 para XNOR e somar quatro penalizações ReLU de fronteira para o quadrado.'
-      verified_by: 'verification/cap05_verify.py::verify_ex_03'
+      strategy: 'Expandir $\mathrm{d}\mathcal{L} = \operatorname{tr}(\mathbf{G}^\top \mathrm{d}\mathbf{Z})$ em três parcelas independentes e validar numericamente cada matriz.'
       steps:
-        - type: paragraph
-          text: '(1) Mantendo $\mathbf{W}^{(1)}, \mathbf{b}^{(1)}$ do Exemplo 5.1, escolha $\mathbf{W}^{(2)} = [-1,\; 2]$ e $b^{(2)} = 1$, resultando em $\hat{y} = 1 - h_1 + 2h_2 \in \{1, 0, 0, 1\}$.'
         - type: formula
           latex: |
-            \mathbf{W}^{(1)} = \begin{bmatrix} -1 & 0 \\ 1 & 0 \\ 0 & -1 \\ 0 & 1 \end{bmatrix},
-            \quad
-            \mathbf{b}^{(1)} = \begin{bmatrix} 0 \\ -1 \\ 0 \\ -1 \end{bmatrix},
-            \quad
-            \mathbf{W}^{(2)} = \begin{bmatrix} -1 & -1 & -1 & -1 \end{bmatrix},
-            \quad
-            b^{(2)} = 0{,}5.
+            \begin{aligned}
+            \mathrm{d}\mathcal{L}
+            &= \operatorname{tr}\!\bigl(\mathbf{G}^\top (\mathrm{d}\mathbf{X})\mathbf{W}^\top\bigr)
+            + \operatorname{tr}\!\bigl(\mathbf{G}^\top \mathbf{X}(\mathrm{d}\mathbf{W})^\top\bigr)
+            + \operatorname{tr}\!\bigl(\mathbf{G}^\top \mathbf{1}_B(\mathrm{d}\mathbf{b})^\top\bigr) \\
+            &= \operatorname{tr}\!\bigl((\mathbf{G}\mathbf{W})^\top \mathrm{d}\mathbf{X}\bigr)
+            + \operatorname{tr}\!\bigl((\mathbf{G}^\top\mathbf{X})^\top \mathrm{d}\mathbf{W}\bigr)
+            + (\mathbf{G}^\top\mathbf{1}_B)^\top \mathrm{d}\mathbf{b}.
+            \end{aligned}
         - type: paragraph
-          text: 'Em $[0,1]^2$, as quatro ReLUs valem $0$ e $\hat{y} = +0{,}5$. Fora: $\hat{y}(-1, 0{,}5) = -0{,}5$, $\hat{y}(0{,}5, 2) = -0{,}5$ e $\hat{y}(2, 2) = -1{,}5$.'
-      sanity_check: 'O platô máximo $+0{,}5$ coincide exatamente com $[0, 1]^2$ e cai linearmente com a distância $L_1$ fora dele.'
-      insight: 'Quatro neurônios ReLU já isolam uma região convexa fechada em $\mathbb{R}^2$, antecipando o Capítulo 06.'
+          text: 'Lendo os coeficientes pela Equação [(5.2)](#cap05-eq-diferencial-frobenius), obtemos $\nabla_{\mathbf{X}}\mathcal{L} = \mathbf{G}\mathbf{W} \in \mathbb{R}^{B \times d}$, $\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{G}^\top\mathbf{X} \in \mathbb{R}^{m \times d}$ e $\nabla_{\mathbf{b}}\mathcal{L} = \mathbf{G}^\top\mathbf{1}_B = \sum_{b=1}^B \mathbf{G}_{b,:}^\top \in \mathbb{R}^m$.'
+        - type: paragraph
+          text: 'Para os dados numéricos, temos $\mathbf{Z} = \begin{bmatrix} 1{,}7 & -1{,}0 \\ 0{,}7 & 3{,}5 \\ -3{,}3 & 4{,}0 \end{bmatrix}$, $\mathbf{G} = \mathbf{Z} - \mathbf{Y} = \begin{bmatrix} 0{,}7 & -1{,}0 \\ 0{,}2 & 1{,}5 \\ -1{,}3 & 3{,}0 \end{bmatrix}$, $\mathcal{L} = 7{,}235$ e:'
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{W}}\mathcal{L} = \begin{bmatrix} 2{,}4 & -4{,}5 \\ -1{,}0 & 10{,}75 \end{bmatrix},
+            \qquad
+            \nabla_{\mathbf{X}}\mathcal{L} = \begin{bmatrix} -1{,}15 & -2{,}7 \\ 2{,}35 & 2{,}8 \\ 3{,}85 & 7{,}3 \end{bmatrix},
+            \qquad
+            \nabla_{\mathbf{b}}\mathcal{L} = \begin{bmatrix} -0{,}4 \\ 3{,}5 \end{bmatrix}.
+      sanity_check: 'Para $B = 1$, $\mathbf{X} = \mathbf{x}^\top$ e $\mathbf{G} = (\nabla_{\mathbf{z}}\mathcal{L})^\top$, de modo que $\mathbf{G}^\top\mathbf{X} = (\nabla_{\mathbf{z}}\mathcal{L})\mathbf{x}^\top$ recupera exatamente a Equação [(5.4)](#cap05-eq-grad-pesos). Todas as três matrizes coincidem com diferenças finitas centradas até $< 10^{-8}$.'
+      insight: 'Essas três equações (`G.T @ X`, `G @ W`, `G.sum(axis=0)`) formam exatamente o passe reverso de uma camada linear vetorizada em NumPy e no motor `micro_mlp` da Parte VI.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_03'
 
   - type: exercise
     id: cap05-ex-04
     number: 4
     level: proof
-    title: 'Colapso afim e limitação de posto em MLPs lineares'
+    title: 'Gradiente da norma de Frobenius quadrática e Jacobiana da *softmax*'
     prompt:
       - type: paragraph
-        text: 'Para um MLP de profundidade $L \ge 1$ com larguras $(m_0, \dots, m_L)$ e $\phi(z) = z$, prove por indução em $L$ que $\mathbf{z}^{(L)}(\mathbf{x}) = \mathbf{W}_{\mathrm{eq}}\mathbf{x} + \mathbf{b}_{\mathrm{eq}}$ com $\mathbf{W}_{\mathrm{eq}} = \mathbf{W}^{(L)}\cdots \mathbf{W}^{(1)}$, e mostre usando o [Capítulo 01](cap01#cap01-thm-svd) que $\operatorname{posto}(\mathbf{W}_{\mathrm{eq}}) \le \min_{0 \le \ell \le L} m_\ell$.'
+        text: 'Demonstre as duas identidades fundamentais a seguir:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para $f(\mathbf{W}) = \frac{1}{2}\|\mathbf{W}\mathbf{X} - \mathbf{Y}\|_F^2$ ($\mathbf{W} \in \mathbb{R}^{m \times d}$, $\mathbf{X} \in \mathbb{R}^{d \times n}$, $\mathbf{Y} \in \mathbb{R}^{m \times n}$), prove pelo método do diferencial que $\nabla_{\mathbf{W}} f(\mathbf{W}) = (\mathbf{W}\mathbf{X} - \mathbf{Y})\mathbf{X}^\top$.'
+          - text: 'Para $\mathbf{p} = \operatorname{softmax}(\mathbf{z}) \in \mathbb{R}^K$, onde $p_i = \frac{e^{z_i}}{\sum_{r=1}^K e^{z_r}}$, prove que sua matriz Jacobiana no *layout* numerador é $\mathbf{J}_{\mathbf{p}}(\mathbf{z}) = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top$.'
     hint:
       - type: paragraph
-        text: 'Substitua a hipótese indutiva em $\mathbf{z}^{(L)} = \mathbf{W}^{(L)}\mathbf{z}^{(L-1)} + \mathbf{b}^{(L)}$ e use $\operatorname{posto}(\mathbf{A}\mathbf{B}) \le \min(\operatorname{posto}(\mathbf{A}), \operatorname{posto}(\mathbf{B}))$.'
+        text: 'Em (1), escreva $\mathbf{R} = \mathbf{W}\mathbf{X} - \mathbf{Y}$, use $\|\mathbf{R}\|_F^2 = \operatorname{tr}(\mathbf{R}^\top\mathbf{R})$ e derive $\mathrm{d}(\frac{1}{2}\operatorname{tr}(\mathbf{R}^\top\mathbf{R})) = \operatorname{tr}(\mathbf{R}^\top\mathrm{d}\mathbf{R})$. Em (2), calcule $\frac{\partial p_i}{\partial z_j}$ separando $i = j$ e $i \neq j$ pela regra do quociente.'
     solution:
-      strategy: 'Indução finita na profundidade seguida da desigualdade de posto de produtos matriciais.'
-      verified_by: 'verification/cap05_verify.py::verify_ex_04'
+      strategy: 'Usar traço cíclico no item (1) e diferenciação direta das entradas $(i, j)$ com a delta de Kronecker $\delta_{ij}$ no item (2).'
       steps:
         - type: paragraph
-          text: 'Base ($L = 1$): imediata com $\mathbf{W}_{\mathrm{eq}}^{(1)} = \mathbf{W}^{(1)}$ e $\mathbf{b}_{\mathrm{eq}}^{(1)} = \mathbf{b}^{(1)}$. No passo indutivo:'
+          text: '**(1)** Definindo $\mathbf{R} = \mathbf{W}\mathbf{X} - \mathbf{Y}$, temos $\mathrm{d}\mathbf{R} = (\mathrm{d}\mathbf{W})\mathbf{X}$ e:'
         - type: formula
           latex: |
-            \mathbf{z}^{(L)}(\mathbf{x})
-            = \mathbf{W}^{(L)}\!\left(\mathbf{W}_{\mathrm{eq}}^{(L-1)}\mathbf{x} + \mathbf{b}_{\mathrm{eq}}^{(L-1)}\right) + \mathbf{b}^{(L)}
-            = \left(\mathbf{W}^{(L)}\mathbf{W}_{\mathrm{eq}}^{(L-1)}\right)\mathbf{x} + \left(\mathbf{W}^{(L)}\mathbf{b}_{\mathrm{eq}}^{(L-1)} + \mathbf{b}^{(L)}\right).
+            \mathrm{d}f = \frac{1}{2}\operatorname{tr}\!\bigl((\mathrm{d}\mathbf{R})^\top\mathbf{R} + \mathbf{R}^\top\mathrm{d}\mathbf{R}\bigr)
+            = \operatorname{tr}\!\bigl(\mathbf{R}^\top (\mathrm{d}\mathbf{W})\mathbf{X}\bigr)
+            = \operatorname{tr}\!\bigl(\mathbf{X}\mathbf{R}^\top\mathrm{d}\mathbf{W}\bigr)
+            = \operatorname{tr}\!\bigl((\mathbf{R}\mathbf{X}^\top)^\top\mathrm{d}\mathbf{W}\bigr).
+        - type: paragraph
+          text: 'Pela Equação [(5.2)](#cap05-eq-diferencial-frobenius), conclui-se $\nabla_{\mathbf{W}} f(\mathbf{W}) = \mathbf{R}\mathbf{X}^\top = (\mathbf{W}\mathbf{X} - \mathbf{Y})\mathbf{X}^\top$.'
+        - type: paragraph
+          text: '**(2)** Seja $S = \sum_{r=1}^K e^{z_r}$, de modo que $p_i = e^{z_i}/S$ e $\frac{\partial S}{\partial z_j} = e^{z_j}$. Pela regra do quociente:'
         - type: formula
           latex: |
-            \operatorname{posto}(\mathbf{W}_{\mathrm{eq}})
-            \le \min_{1 \le \ell \le L} \operatorname{posto}(\mathbf{W}^{(\ell)})
-            \le \min_{1 \le \ell \le L} \min(m_\ell, m_{\ell-1})
-            = \min_{0 \le \ell \le L} m_\ell.
-      sanity_check: 'Em um MLP linear $(4, 2, 5)$, o gargalo $m_1 = 2$ força $\operatorname{posto}(\mathbf{W}_{\mathrm{eq}}) \le 2$, como na fatoração de posto baixo via SVD.'
-      insight: 'Profundidade sem não linearidade nunca amplia o espaço de funções — apenas reparametriza (ou limita em posto) mapas afins.'
+            \frac{\partial p_i}{\partial z_j}
+            = \frac{\delta_{ij} e^{z_i} S - e^{z_i} e^{z_j}}{S^2}
+            = \delta_{ij} p_i - p_i p_j
+            \;\Longrightarrow\;
+            \mathbf{J}_{\mathbf{p}}(\mathbf{z}) = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top.
+      sanity_check: 'A soma de cada linha de $\mathbf{J}_{\mathbf{p}}(\mathbf{z})$ é $\mathbf{J}_{\mathbf{p}}(\mathbf{z})\mathbf{1} = \mathbf{p} - \mathbf{p}(\mathbf{p}^\top\mathbf{1}) = \mathbf{p} - \mathbf{p} = \mathbf{0}$, refletindo a invariância da *softmax* a translações $\mathbf{z} + c\mathbf{1}$ (e a conservação $\sum_i p_i = 1$).'
+      insight: 'A Jacobiana simétrica $\operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top$ reaparecerá diretamente na entropia cruzada (Parte III) e na atenção escalonada de *Transformers*.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_04'
 
   - type: exercise
     id: cap05-ex-05
     number: 5
     level: interleaved
-    title: 'Ponte com o Capítulo 04: entropia cruzada do MLP versus modelo linear no XOR'
+    title: 'Descida mais íngreme em norma de Frobenius e minimização matricial'
     prompt:
       - type: paragraph
-        text: 'Usando $\mathbf{W}^{(1)}, \mathbf{b}^{(1)}$ do Exemplo 5.1 e entropia cruzada binária ([Capítulo 04](cap04#cap04-eq-tres-perdas)), defina o *logit* $z_\alpha(\mathbf{x}) = \alpha[2,\; -4]\mathbf{h}^{(1)} - \alpha$ ($\alpha > 0$) e $\hat{p} = \sigma(z_\alpha)$:'
-      - type: list
-        style: numbered
-        items:
-          - text: 'Mostre que o risco empírico nos $4$ vértices do XOR é $\hat{\mathcal{R}}_4(\alpha) = \ln(1 + e^{-\alpha})$, avaliando $\alpha = 1$ e $\alpha = 5$.'
-          - text: 'Analise $\hat{\mathcal{R}}_4(\alpha)$ e $\|\mathbf{W}_\alpha^{(2)}\|_2$ quando $\alpha \to +\infty$.'
-          - text: 'Prove que, para regressão logística linear no XOR, $(\mathbf{w}, b) = (\mathbf{0}, 0)$ minimiza o risco convexo com piso $\ln 2 \approx 0{,}6931\text{ nats}$.'
+        text: 'Integrando norma e produto interno de Frobenius ([Capítulo 02](cap02#cap02-def-normas-matriciais)), direção de máxima descida ([Capítulo 04](cap04#cap04-prop-direcao-maior-crescimento)) e o método do diferencial deste capítulo, considere $\mathcal{L}(\mathbf{W}) = \operatorname{tr}(\mathbf{A}^\top\mathbf{W}) + \frac{\lambda}{2}\|\mathbf{W}\|_F^2$ com $\lambda > 0$. (a) Derive $\nabla_{\mathbf{W}}\mathcal{L}(\mathbf{W})$; (b) em $\mathbf{W}_0 = \mathbf{0}$, encontre a matriz de direção unitária $\mathbf{U}$ ($\|\mathbf{U}\|_F = 1$) que minimiza a derivada direcional $\langle \nabla_{\mathbf{W}}\mathcal{L}(\mathbf{0}),\, \mathbf{U}\rangle_F$; (c) encontre o ponto estacionário $\mathbf{W}^\star$ ($\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{0}$) e avalie $\mathbf{U}^\star$, $\mathbf{W}^\star$ e $\mathcal{L}(\mathbf{W}^\star)$ para $\mathbf{A} = \begin{bmatrix} 2 & -4 \\ 0 & 2 \end{bmatrix}$ e $\lambda = 2$.'
     hint:
       - type: paragraph
-        text: 'Em (1), use $1 - \sigma(-\alpha) = \sigma(\alpha)$. Em (3), avalie $\nabla_{\mathbf{w}}\hat{\mathcal{R}}$ e $\partial\hat{\mathcal{R}}/\partial b$ em $(\mathbf{0}, 0)$.'
+        text: 'Use $\mathrm{d}\bigl(\frac{1}{2}\|\mathbf{W}\|_F^2\bigr) = \operatorname{tr}(\mathbf{W}^\top\mathrm{d}\mathbf{W})$ e aplique Cauchy–Schwarz no produto interno de Frobenius $\langle \mathbf{G}, \mathbf{U}\rangle_F$ (equivalente ao produto interno euclidiano das matrizes vetorizadas).'
     solution:
-      strategy: 'Explorar simetria dos *logits* $\pm\alpha$ na sigmoide e convexidade da regressão logística linear.'
-      verified_by: 'verification/cap05_verify.py::verify_ex_05'
+      strategy: 'Extrair $\nabla_{\mathbf{W}}\mathcal{L}$ pelo diferencial, usar Cauchy–Schwarz em Frobenius para a direção ótima e resolver $\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{0}$.'
       steps:
-        - type: paragraph
-          text: '(1) Os *logits* nos quatro vértices são $[-\alpha, +\alpha, +\alpha, -\alpha]$. Como $-\ln\sigma(\alpha) = -\ln(1-\sigma(-\alpha)) = \ln(1 + e^{-\alpha})$:'
         - type: formula
           latex: |
-            \hat{\mathcal{R}}_4(1) = \ln(1 + e^{-1}) \approx 0{,}3133\text{ nats},
-            \qquad
-            \hat{\mathcal{R}}_4(5) = \ln(1 + e^{-5}) \approx 0{,}0067\text{ nats}.
+            \mathrm{d}\mathcal{L} = \operatorname{tr}(\mathbf{A}^\top\mathrm{d}\mathbf{W}) + \lambda\operatorname{tr}(\mathbf{W}^\top\mathrm{d}\mathbf{W})
+            = \operatorname{tr}\!\bigl((\mathbf{A} + \lambda\mathbf{W})^\top\mathrm{d}\mathbf{W}\bigr)
+            \;\Longrightarrow\;
+            \nabla_{\mathbf{W}}\mathcal{L}(\mathbf{W}) = \mathbf{A} + \lambda\mathbf{W}.
         - type: paragraph
-          text: '(2) Quando $\alpha \to +\infty$, $\hat{\mathcal{R}}_4(\alpha) \to 0$, mas $\|\mathbf{W}_\alpha^{(2)}\|_2 = \alpha\sqrt{20} \to +\infty$ (sem regularização, a perda em dados separáveis empurra pesos ao infinito — Capítulo 15).'
+          text: '(b) Em $\mathbf{W}_0 = \mathbf{0}$, temos $\nabla_{\mathbf{W}}\mathcal{L}(\mathbf{0}) = \mathbf{A}$. Por Cauchy–Schwarz no espaço de matrizes com produto interno de Frobenius, $\langle \mathbf{A}, \mathbf{U}\rangle_F \ge -\|\mathbf{A}\|_F\,\|\mathbf{U}\|_F = -\|\mathbf{A}\|_F$, com igualdade em $\mathbf{U}^\star = -\mathbf{A}/\|\mathbf{A}\|_F$. Para o exemplo dado, $\|\mathbf{A}\|_F = \sqrt{4 + 16 + 0 + 4} = \sqrt{24} = 2\sqrt{6} \approx 4{,}8990$, logo $\mathbf{U}^\star = -\frac{1}{2\sqrt{6}}\begin{bmatrix} 2 & -4 \\ 0 & 2 \end{bmatrix}$ com taxa $-\sqrt{24} \approx -4{,}8990$.'
         - type: paragraph
-          text: '(3) Na regressão logística linear em $(\mathbf{0}, 0)$, $\hat{p}_i = 0{,}5$ para todos os pontos, logo:'
+          text: '(c) Igualando $\mathbf{A} + \lambda\mathbf{W}^\star = \mathbf{0}$, resulta $\mathbf{W}^\star = -\mathbf{A}/\lambda$. Para $\lambda = 2$:'
         - type: formula
           latex: |
-            \nabla_{\mathbf{w}}\hat{\mathcal{R}}(\mathbf{0}, 0)
-            = \frac{1}{8}\!\left(\begin{bmatrix}0\\0\end{bmatrix} - \begin{bmatrix}1\\0\end{bmatrix} - \begin{bmatrix}0\\1\end{bmatrix} + \begin{bmatrix}1\\1\end{bmatrix}\right) = \mathbf{0},
+            \mathbf{W}^\star = \begin{bmatrix} -1 & 2 \\ 0 & -1 \end{bmatrix},
             \qquad
-            \frac{\partial\hat{\mathcal{R}}}{\partial b}(\mathbf{0}, 0) = 0.
-        - type: paragraph
-          text: 'Pela convexidade ([Capítulo 04](cap04#cap04-ex-04)), $(\mathbf{0}, 0)$ é mínimo global com risco $-\ln(0{,}5) = \ln 2 \approx 0{,}6931\text{ nats}$.'
-      sanity_check: 'O MLP com $\alpha = 5$ reduz o risco linear ($0{,}6931$) em mais de $100\times$ ($0{,}0067\text{ nats}$).'
-      insight: 'A mudança de representação do MLP derruba o risco estatístico, mas revela que a entropia cruzada em dados separáveis leva a normas divergentes sem regularização.'
-
-  - type: divider
-    label: 'Ponte para o Capítulo 06'
+            \mathcal{L}(\mathbf{W}^\star) = -\frac{1}{2\lambda}\|\mathbf{A}\|_F^2 = -\frac{24}{4} = -6.
+      sanity_check: 'Escrevendo $\mathcal{L}(\mathbf{W}) = \frac{\lambda}{2}\|\mathbf{W} + \frac{1}{\lambda}\mathbf{A}\|_F^2 - \frac{1}{2\lambda}\|\mathbf{A}\|_F^2$ (completando quadrados), vê-se imediatamente que $\mathbf{W}^\star = -\mathbf{A}/\lambda$ é mínimo global único com valor $-6$.'
+      insight: 'Tratar matrizes de pesos como vetores no espaço de Frobenius explica por que o gradiente descendente usual $\mathbf{W}_{t+1} = \mathbf{W}_t - \eta\nabla_{\mathbf{W}}\mathcal{L}$ é a descida mais íngreme em norma de Frobenius — e por que penalizar $\|\mathbf{W}\|_F^2$ equivale à regularização $L_2$ (*weight decay*).'
+      verified_by: 'verification/cap05_verify.py::verify_ex_05'
 
   - type: paragraph
-    text: 'Provamos a barreira geométrica dos modelos lineares no XOR, definimos formalmente o MLP em minilote e analisamos as ativações centrais. No [Capítulo 06](cap06), generalizaremos o dobramento ReLU para $\mathbb{R}^d$, estudando partições por hiperplanos e os limitantes de contagem de regiões lineares.'
+    text: 'Com Jacobianas, diferenciais e diferenças finitas nas mãos, já calculamos e auditamos gradientes de qualquer composição vetorial ou matricial. Mas derivadas de primeira ordem só nos mostram a inclinação local — não dizem se um ponto de gradiente nulo é mínimo, máximo ou sela, nem qual tamanho de passo $\eta$ garante que a perda efetivamente diminua. Para responder a essas duas perguntas, avançamos para derivadas de segunda ordem, convexidade, $L$-suavidade e convergência linear em paisagens não convexas no [Capítulo 06](cap06).'
 
   - type: references
     title: 'Leituras e referências'
     items:
-      - cite: rosenblatt1958perceptron
-        context: 'Proposta original do perceptron linear e de sua regra de atualização.'
-      - cite: minsky1969perceptrons
-        context: 'Análise geométrica rigorosa dos limites de perceptrons de camada única e do XOR.'
-      - cite: nair2010relu
-        context: 'Popularização da ReLU como ativação não saturante em redes neurais.'
-      - cite: hendrycks2016gelu
-        context: 'Proposta formal da ativação suave GELU baseada na acumulada gaussiana.'
-      - cite: shazeer2020glu
-        context: 'Uso de SiLU e variantes com portas multiplicativas (SwiGLU) em *Transformers*.'
+      - cite: deisenroth2020mml
+        context: 'Capítulo 5 desenvolve sistematicamente o cálculo matricial no *layout* numerador, Jacobianas e gradientes em relação a matrizes.'
       - cite: goodfellow2016dl
-        context: 'Resolução explícita do XOR com ReLU, definição de MLPs e ativações (Capítulo 6).'
-      - cite: prince2023udl
-        context: 'Anatomia geométrica e matricial de MLPs profundos (Capítulos 3 e 4).'
+        context: 'Seção 6.5 conecta a regra da cadeia matricial diretamente à retropropagação em redes profundas.'
+      - cite: boyd2004convex
+        context: 'Apêndice A.4 resume diferenciais e gradientes de funções matriciais envolvendo traço e formas quadráticas.'
+      - cite: baydin2018autodiff
+        context: 'Mostra como diferenças finitas se comparam à diferenciação simbólica e à diferenciação automática em precisão finita.'

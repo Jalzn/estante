@@ -1,0 +1,565 @@
+id: cap20
+kind: chapter
+number: "20"
+title: 'Otimizadores adaptativos (AdaGrad, RMSProp, Adam, AdamW) e *schedules*'
+summary: 'Pré-condicionamento diagonal em AdaGrad e RMSProp, prova da correção de viés no Adam, demonstração da não equivalência entre $L_2$ e *weight decay* (AdamW), agendadores *warmup* + cosseno e laboratório interativo 2D.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 19](cap19) aceleramos o SGD com momento mantendo uma única taxa escalar $\eta$. Agora lidamos com camadas e coordenadas de escalas heterogêneas por meio de otimizadores adaptativos e *schedules* de taxa de aprendizado.'
+    prerequisites:
+      - 'SGD, momento de Polyak e estabilidade espectral ([Capítulo 19](cap19#cap19-thm-espectral-polyak)).'
+      - 'Regularização $L_2$ e interpretação MAP gaussiana ([Capítulo 08](cap08#cap08-eq-map-l2)).'
+      - 'Normalização por camada (*LayerNorm* / *RMSNorm*, [Capítulo 17](cap17)) e produto de Hadamard $\odot$.'
+    objectives:
+      - 'Explicar o pré-condicionamento diagonal por gradientes ao quadrado e o estancamento prematuro do AdaGrad.'
+      - 'Provar a correção de viés das médias móveis exponenciais ($\hat{\mathbf{m}}_t$, $\hat{\mathbf{v}}_t$) no Adam e sua invariância aproximada de escala.'
+      - 'Demonstrar que $L_2$ e *weight decay* coincidem no SGD mas divergem no Adam, justificando o AdamW.'
+      - 'Implementar `AdamW` com *warmup* linear e decaimento cosseno em NumPy e explorar trajetórias no laboratório 2D.'
+    key_terms:
+      - term: 'Pré-condicionamento diagonal'
+        role: 'Reescalonamento independente por coordenada para equalizar passos sob curvaturas díspares.'
+      - term: '*Adaptive Gradient Algorithm* (AdaGrad) e *Root Mean Square Propagation* (RMSProp)'
+        role: 'Normalizam cada coordenada do gradiente pela raiz da soma acumulada ou da EMA dos quadrados.'
+      - term: '*Adaptive Moment Estimation* (Adam)'
+        role: 'Combina EMA de 1.ª e 2.ª ordem com fatores exatos de correção de viés.'
+      - term: '*Adam with Decoupled Weight Decay* (AdamW)'
+        role: 'Desacopla o encolhimento multiplicativo $(1 - \eta_t\lambda)$ da divisão por $\sqrt{\hat{\mathbf{v}}_t}$.'
+      - term: '*Schedule* *warmup* + cosseno'
+        role: 'Rampa linear inicial seguida de decaimento suave em cosseno até $\eta_{\min}$.'
+
+  - type: paragraph
+    lead: true
+    text: 'Em um MLP profundo, uma coordenada de peso pode receber gradientes típicos de $10^{-3}$ enquanto outra recebe $10^{1}$. Sob uma única taxa $\eta$, qualquer passo que avance a direção lenta faz a direção íngreme oscilar ou divergir.'
+
+  - type: paragraph
+    text: 'A solução é o **pré-condicionamento diagonal**: escalonar cada coordenada $j$ pelo inverso da magnitude histórica do seu gradiente [@goodfellow2016dl, cap. 8; @prince2023udl, cap. 6]. Neste capítulo avançamos do AdaGrad ao AdamW, provamos as duas identidades centrais do Adam moderno e integramos *schedules*.'
+
+  - type: heading
+    id: cap20-precondicionamento-adagrad-rmsprop
+    level: 2
+    text: 'Pré-condicionamento diagonal: do AdaGrad ao RMSProp'
+
+  - type: paragraph
+    text: 'Imagine uma bicicleta em que cada eixo escolhe sua própria marcha: marcha curta em encostas íngremes (gradientes grandes) e marcha longa em retas planas (gradientes pequenos). Limite da analogia: o pré-condicionamento diagonal atua apenas ao longo dos eixos coordenados e não elimina acoplamento fora da diagonal quando o vale elíptico está rotacionado.'
+
+  - type: paragraph
+    text: 'O *Adaptive Gradient Algorithm* (AdaGrad) [@duchi2011adagrad] acumula os quadrados de cada coordenada do gradiente (com produto de Hadamard $\odot$, raiz e divisão elemento a elemento):'
+
+  - type: formula
+    id: cap20-eq-adagrad
+    label: "(20.1)"
+    latex: |
+      \mathbf{s}_t = \mathbf{s}_{t-1} + \mathbf{g}_t \odot \mathbf{g}_t,
+      \qquad
+      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \frac{\eta}{\sqrt{\mathbf{s}_t} + \varepsilon} \odot \mathbf{g}_t
+    annotations:
+      - symbol: '\mathbf{s}_t \in \mathbb{R}_{\ge 0}^P'
+        meaning: 'Soma cumulativa de gradientes ao quadrado ($\mathbf{s}_0 = \mathbf{0}$).'
+      - symbol: '\varepsilon > 0'
+        meaning: 'Constante de estabilidade numérica ($\sim 10^{-8}$).'
+
+  - type: paragraph
+    text: 'Em problemas convexos esparsos, o AdaGrad preserva passos grandes para atributos raros. Em redes profundas não convexas, porém, o crescimento monotônico de $\mathbf{s}_t$ após regiões íngremes iniciais encolhe $\eta / (\sqrt{\mathbf{s}_t} + \varepsilon)$ irreversivelmente, provocando **estancamento prematuro**.'
+
+  - type: paragraph
+    text: 'O *Root Mean Square Propagation* (RMSProp) substitui a soma cumulativa por uma EMA com fator $\beta_2 \in (0, 1)$, mantendo janela efetiva de $\approx 1/(1 - \beta_2)$ passos:'
+
+  - type: formula
+    id: cap20-eq-rmsprop
+    label: "(20.2)"
+    latex: |
+      \mathbf{v}_t = \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)\, \mathbf{g}_t \odot \mathbf{g}_t,
+      \qquad
+      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \frac{\eta}{\sqrt{\mathbf{v}_t} + \varepsilon} \odot \mathbf{g}_t
+    annotations:
+      - symbol: '\beta_2 \in (0, 1)'
+        meaning: 'Decaimento exponencial do segundo momento (típico $0{,}9$ a $0{,}999$).'
+
+  - type: heading
+    id: cap20-adam-correcao-vies
+    level: 2
+    text: 'Adam, correção de viés e invariância aproximada de escala'
+
+  - type: paragraph
+    text: 'O *Adaptive Moment Estimation* (Adam) [@kingma2015adam] combina a EMA de primeira ordem $\mathbf{m}_t$ com a EMA de segunda ordem $\mathbf{v}_t$ (inicializadas em $\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$) e corrige o viés de inicialização nula:'
+
+  - type: formula
+    id: cap20-eq-adam
+    label: "(20.3)"
+    latex: |
+      \begin{aligned}
+      \mathbf{m}_t &= \beta_1 \mathbf{m}_{t-1} + (1 - \beta_1)\mathbf{g}_t, &
+      \hat{\mathbf{m}}_t &= \frac{\mathbf{m}_t}{1 - \beta_1^t}, \\[4pt]
+      \mathbf{v}_t &= \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)\mathbf{g}_t \odot \mathbf{g}_t, &
+      \hat{\mathbf{v}}_t &= \frac{\mathbf{v}_t}{1 - \beta_2^t}, \\[4pt]
+      \boldsymbol{\theta}_{t+1} &= \boldsymbol{\theta}_t - \eta\,\frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \varepsilon}.
+      \end{aligned}
+    annotations:
+      - symbol: '\beta_1, \beta_2'
+        meaning: 'Padrão clássico: $\beta_1 = 0{,}9$ e $\beta_2 = 0{,}999$.'
+      - symbol: '1 - \beta_1^t,\; 1 - \beta_2^t'
+        meaning: 'Fatores de correção de viés para $\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$.'
+
+  - type: paragraph
+    text: 'Sem essa correção, no passo $t = 1$ com $\beta_2 = 0{,}999$ teríamos $\mathbf{v}_1 = 0{,}001\,\mathbf{g}_1^2$, subestimando $\sqrt{\mathbf{v}_1}$ por $\sqrt{1000} \approx 31{,}6\times$. A proposição abaixo deriva o fator exato.'
+
+  - type: callout
+    variant: proposition
+    id: cap20-prop-correcao-vies-adam
+    title: 'Correção de viés das médias móveis exponenciais no Adam'
+    blocks:
+      - type: paragraph
+        text: 'Sob estacionariedade $\mathbb{E}[\mathbf{g}_k] = \mathbf{g}$ e $\mathbb{E}[\mathbf{g}_k \odot \mathbf{g}_k] = \boldsymbol{\nu}$ ($k = 1, \dots, t$) com $\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$, vale:'
+      - type: formula
+        latex: |
+          \mathbb{E}[\mathbf{m}_t] = (1 - \beta_1^t)\mathbf{g},
+          \qquad
+          \mathbb{E}[\mathbf{v}_t] = (1 - \beta_2^t)\boldsymbol{\nu},
+      - type: paragraph
+        text: 'garantindo $\mathbb{E}[\hat{\mathbf{m}}_t] = \mathbf{g}$ e $\mathbb{E}[\hat{\mathbf{v}}_t] = \boldsymbol{\nu}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Desenrolando $\mathbf{m}_t$ a partir de $\mathbf{m}_0 = \mathbf{0}$ e usando a soma da progressão geométrica finita ($j = t - k$):'
+        - type: formula
+          latex: |
+            \mathbf{m}_t = (1 - \beta_1)\sum_{k=1}^{t} \beta_1^{t - k}\mathbf{g}_k
+            \implies
+            \mathbb{E}[\mathbf{m}_t]
+            = (1 - \beta_1)\!\left(\sum_{j=0}^{t-1}\beta_1^j\right)\!\mathbf{g}
+            = (1 - \beta_1)\frac{1 - \beta_1^t}{1 - \beta_1}\mathbf{g}
+            = (1 - \beta_1^t)\mathbf{g}.
+        - type: paragraph
+          text: 'Dividindo por $1 - \beta_1^t > 0$ obtemos $\mathbb{E}[\hat{\mathbf{m}}_t] = \mathbf{g}$. A prova para $\mathbf{v}_t$ é idêntica trocando $\beta_1 \mapsto \beta_2$ e $\mathbf{g}_k \mapsto \mathbf{g}_k \odot \mathbf{g}_k$.'
+
+  - type: paragraph
+    text: 'Quando o sinal do gradiente é persistente e $\varepsilon \to 0$, temos $|\hat{m}_{t,j}| \approx \sqrt{\hat{v}_{t,j}}$, logo o passo do Adam aproxima-se de $-\eta\operatorname{sign}(\mathbf{g}_t)$: **invariante a reescalonamentos diagonais positivos** e análogo à descida mais íngreme em norma $\ell_\infty$ ([Capítulo 04](cap04)).'
+
+  - type: checkpoint
+    id: cap20-chk-vies-adam
+    title: 'Invariância de escala no primeiro passo do Adam'
+    prompt: 'Em $t = 1$ do Adam ($\eta = 0{,}01$, $\beta_1 = 0{,}9$, $\beta_2 = 0{,}999$, $\varepsilon = 10^{-8}$), compare $|\Delta\theta_1|$ para $g_1^{(a)} = 10$ vs. $g_1^{(b)} = 0{,}01$. E quanto mudaria sem a correção de viés?'
+    answer:
+      - type: paragraph
+        text: '**Com correção**, $\hat{m}_1 = g_1$ e $\hat{v}_1 = g_1^2$, dando $|\Delta\theta_1| \approx 0{,}01$ em **ambas** as coordenadas. **Sem correção**, o passo viraria $\eta \frac{1-\beta_1}{\sqrt{1-\beta_2}} = \sqrt{10}\,\eta \approx 0{,}0316$ ($3{,}16\times$ maior que $\eta$). Critério: mostrou igualdade $\approx 0{,}01$ nos dois gradientes e calculou o fator $\sqrt{10}$ sem correção.'
+
+  - type: heading
+    id: cap20-adamw-desacoplamento
+    level: 2
+    text: 'Por que regularização $L_2$ não é *weight decay* no Adam (AdamW)'
+
+  - type: paragraph
+    text: 'No [Capítulo 08](cap08#cap08-eq-map-l2) ligamos a penalização $\frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$ ao *prior* gaussiano MAP. Loshchilov e Hutter [@loshchilov2019adamw] provaram que, diferentemente do SGD, somar $\lambda\boldsymbol{\theta}_t$ ao gradiente no Adam **não equivale** a *weight decay* multiplicativo.'
+
+  - type: callout
+    variant: proposition
+    id: cap20-prop-l2-vs-weight-decay
+    title: 'Equivalência no SGD e não equivalência entre $L_2$ e *weight decay* no Adam'
+    blocks:
+      - type: paragraph
+        text: 'Para $\tilde{\mathcal{L}}(\boldsymbol{\theta}) = \mathcal{L}(\boldsymbol{\theta}) + \frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$ ($\tilde{\mathbf{g}}_t = \mathbf{g}_t + \lambda\boldsymbol{\theta}_t$): (1) no **SGD**, isso equivale exatamente a $\boldsymbol{\theta}_{t+1} = (1 - \eta\lambda)\boldsymbol{\theta}_t - \eta\mathbf{g}_t$; (2) no **Adam + $L_2$**, o decaimento é dividido por $\sqrt{\hat{\mathbf{v}}_t} + \varepsilon$, penalizando *menos* coordenadas de gradientes históricos grandes; (3) o **AdamW** (*Adam with Decoupled Weight Decay*) [@loshchilov2019adamw] restaura encolhimento isotrópico:'
+      - type: formula
+        id: cap20-eq-adamw
+        label: "(20.4)"
+        latex: |
+          \boldsymbol{\theta}_{t+1}
+          = (1 - \eta_t \lambda)\boldsymbol{\theta}_t
+            - \eta_t\,\frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \varepsilon},
+          \qquad \text{com } \hat{\mathbf{m}}_t, \hat{\mathbf{v}}_t \text{ computados apenas sobre } \mathbf{g}_t.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) SGD:** $\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta(\mathbf{g}_t + \lambda\boldsymbol{\theta}_t) = (1 - \eta\lambda)\boldsymbol{\theta}_t - \eta\mathbf{g}_t$. **(2) Adam + $L_2$:** pela linearidade de $\hat{\mathbf{m}}_t$, $\hat{\mathbf{m}}_t(\mathbf{g} + \lambda\boldsymbol{\theta}) = \hat{\mathbf{m}}_t(\mathbf{g}) + \lambda\hat{\mathbf{m}}_t(\boldsymbol{\theta})$, logo a coordenada $j$ atualiza-se como:'
+        - type: formula
+          latex: |
+            \theta_{t+1, j}
+            = \theta_{t, j}
+              - \eta\,\frac{\hat{m}_{t,j}(\mathbf{g})}{\sqrt{\hat{v}_{t,j}(\tilde{\mathbf{g}})} + \varepsilon}
+              - \frac{\eta\lambda}{\sqrt{\hat{v}_{t,j}(\tilde{\mathbf{g}})} + \varepsilon}\,\hat{m}_{t,j}(\boldsymbol{\theta}).
+        - type: paragraph
+          text: 'Como $\sqrt{\hat{v}_{t,j}(\tilde{\mathbf{g}})}$ difere em ordens de grandeza entre coordenadas, o decaimento efetivo $\frac{\eta\lambda}{\sqrt{\hat{v}_{t,j}} + \varepsilon}$ encolhe menos onde os gradientes são maiores. **(3) AdamW:** mover $(1 - \eta_t\lambda)\boldsymbol{\theta}_t$ para fora da normalização aplica taxa proporcional idêntica $\eta_t\lambda$ a toda coordenada regularizada.'
+
+  - type: worked_example
+    id: cap20-ex-trab-adam-vs-adamw
+    title: 'Exemplo 20.1: Dois passos manuais — Adam + $L_2$ vs. AdamW'
+    setup: 'Exemplo sintético: $\boldsymbol{\theta}_0 = [1{,}0,\; 1{,}0]^\top$, $\eta = 0{,}1$, $\lambda = 0{,}1$, $\beta_1 = 0{,}9$, $\beta_2 = 0{,}999$, $\varepsilon = 10^{-8}$, $\mathbf{g}_1 = [10{,}0,\; 0{,}1]^\top$ e $\mathbf{g}_2 = [0,\; 0]^\top$.'
+    steps:
+      - label: '1. Passo $t = 1$ no AdamW'
+        text: 'Com $\hat{\mathbf{m}}_1 = [10{,}0,\; 0{,}1]^\top$ e $\sqrt{\hat{\mathbf{v}}_1} = [10{,}0,\; 0{,}1]^\top$, a razão normalizada é $[1{,}0,\; 1{,}0]^\top$:'
+        formula: |
+          \boldsymbol{\theta}_1^{\text{AdamW}}
+          = (1 - 0{,}01)\begin{bmatrix}1{,}0 \\ 1{,}0\end{bmatrix} - 0{,}1\begin{bmatrix}1{,}0 \\ 1{,}0\end{bmatrix}
+          = \begin{bmatrix}0{,}8900 \\ 0{,}8900\end{bmatrix}.
+      - label: '2. Passo $t = 1$ no Adam + $L_2$'
+        text: 'Aqui $\tilde{\mathbf{g}}_1 = [10{,}1,\; 0{,}2]^\top$; como $\hat{\mathbf{m}}_1 / \sqrt{\hat{\mathbf{v}}_1} = [1{,}0,\; 1{,}0]^\top$, a normalização absorve integralmente o termo $L_2$:'
+        formula: |
+          \boldsymbol{\theta}_1^{\text{Adam}+L_2} = \begin{bmatrix}0{,}9000 \\ 0{,}9000\end{bmatrix}.
+      - label: '3. Passo $t = 2$ com $\mathbf{g}_2 = \mathbf{0}$'
+        faded: true
+        prompt: 'Calcule $\hat{\mathbf{m}}_2$, $\sqrt{\hat{\mathbf{v}}_2}$ e $\boldsymbol{\theta}_2$ para AdamW e Adam + $L_2$ (onde $\tilde{\mathbf{g}}_2 = [0{,}09,\; 0{,}09]^\top$), e a razão $\sqrt{\hat{v}_{2,1}} / \sqrt{\hat{v}_{2,2}}$ no Adam + $L_2$.'
+        text: 'No **AdamW**, $\hat{\mathbf{m}}_2 = [4{,}7368,\; 0{,}0474]^\top$ e $\sqrt{\hat{\mathbf{v}}_2} = [7{,}0693,\; 0{,}0707]^\top$ geram passo adaptativo igual ($0{,}0670$) e encolhimento igual ($0{,}0089$) nas duas coordenadas. No **Adam + $L_2$**, $\hat{\mathbf{m}}_2 = [4{,}8316,\; 0{,}1421]^\top$ e $\sqrt{\hat{\mathbf{v}}_2} = [7{,}1403,\; 0{,}1551]^\top$ (razão **$46{,}05\times$**), quebrando a simetria:'
+        formula: |
+          \boldsymbol{\theta}_2^{\text{AdamW}} = \begin{bmatrix}0{,}8141 \\ 0{,}8141\end{bmatrix}
+          \qquad \text{vs.} \qquad
+          \boldsymbol{\theta}_2^{\text{Adam}+L_2} = \begin{bmatrix}0{,}8323 \\ 0{,}8084\end{bmatrix}.
+    takeaway: 'No Adam + $L_2$, a coordenada de gradiente pequeno sofre encolhimento muito mais intenso que a de gradiente grande; o AdamW preserva regularização perfeitamente uniforme.'
+    verified_by: 'verification/cap20_verify.py::verify_worked_example_adam_vs_adamw'
+
+  - type: heading
+    id: cap20-schedules-e-laboratorio
+    level: 2
+    text: 'Agendadores (*schedules*) e laboratório comparativo 2D'
+
+  - type: paragraph
+    text: 'Nos primeiros passos, $\hat{\mathbf{v}}_t$ apoia-se em poucas amostras e tem variância alta; na reta final, reduzir $\eta_t$ encolhe o piso de ruído ([Capítulo 19](cap19)). O padrão moderno combina ***warmup* linear** nos primeiros $T_w$ passos com **decaimento cosseno** [@loshchilov2017sgdr]:'
+
+  - type: formula
+    id: cap20-eq-warmup-cosine
+    label: "(20.5)"
+    latex: |
+      \eta_t = \begin{cases}
+        \eta_{\max}\,\dfrac{t}{T_w}, & 1 \le t \le T_w, \\[10pt]
+        \eta_{\min} + \dfrac{1}{2}(\eta_{\max} - \eta_{\min})\!\left(1 + \cos\!\left(\pi\,\dfrac{t - T_w}{T - T_w}\right)\right), & T_w < t \le T.
+      \end{cases}
+    annotations:
+      - symbol: 'T_w, T'
+        meaning: 'Passos de *warmup* ($1\%$–$10\%$ de $T$) e horizonte total.'
+      - symbol: '\eta_{\max}, \eta_{\min}'
+        meaning: 'Taxa de pico e taxa terminal do decaimento cosseno.'
+
+  - type: interactive_lab
+    id: cap20-lab-otimizadores-2d
+    title: 'Trajetórias de otimizadores em vales mal condicionados e pontos de sela'
+    widget: "optimizer-contour-lab"
+    props:
+      surface: "ill_conditioned"
+      kappa: 25
+      lr: 0.06
+      steps: 45
+    predict_prompt: 'Na quadrática $f(x, y) = \frac{1}{2}(x^2 + \kappa y^2)$ com $\eta = 0{,}06$, antes de elevar $\kappa$ de $25$ para $50$, preveja qual otimizador diverge nas paredes (compare $\eta\kappa$ com $2$) e como RMSProp e Adam reagem.'
+    instructions: 'Observe o ziguezague do GD em $\kappa = 25$, eleve $\kappa$ para $50$ acompanhando $\log_{10}(f - f^\star)$ e depois alterne para a superfície de ponto de sela.'
+    fallback_summary: 'Na quadrática 0,5*(x^2 + kappa*y^2) com kappa=25 e taxa de aprendizado 0,06, o GD ziguezagueia no eixo y enquanto momento/Nesterov aceleram em x e RMSProp/Adam equalizam os dois eixos; com kappa=50, eta*kappa=3 ultrapassa 2 e o GD diverge enquanto Adam permanece estável. No ponto de sela, momento e otimizadores adaptativos escapam mais rápido pela direção de curvatura negativa.'
+
+  - type: table
+    id: cap20-tab-comparacao-otimizadores
+    caption: 'Comparação estrutural dos otimizadores da Parte VII ($P$ parâmetros)'
+    columns:
+      - 'Otimizador'
+      - 'Estados / param.'
+      - 'Pré-condicionamento'
+      - '*Weight decay*'
+      - 'Uso típico'
+    align:
+      - left
+      - center
+      - left
+      - left
+      - left
+    rows:
+      - - 'SGD'
+        - '$0$'
+        - 'Nenhum ($\eta$ escalar)'
+        - 'Equivalente a $L_2$'
+        - 'Linhas de base simples'
+      - - 'Polyak'
+        - '$1$ ($\mathbf{v}$)'
+        - 'Inércia linear'
+        - 'Equivalente a $L_2$'
+        - 'Visão e problemas bem escalados'
+      - - 'NAG'
+        - '$1$ ($\mathbf{v}$)'
+        - 'Inércia antecipativa'
+        - 'Equivalente a $L_2$'
+        - 'Alternativa amortecida ao Polyak'
+      - - 'AdaGrad'
+        - '$1$ ($\mathbf{s}$)'
+        - 'Diagonal cumulativo'
+        - 'Acoplado ($L_2$ distorcido)'
+        - 'Atributos esparsos'
+      - - 'RMSProp'
+        - '$1$ ($\mathbf{v}$)'
+        - 'Diagonal via EMA'
+        - 'Acoplado ($L_2$ distorcido)'
+        - 'Problemas não estacionários'
+      - - 'Adam'
+        - '$2$ ($\mathbf{m}, \mathbf{v}$)'
+        - 'EMA + correção de viés'
+        - 'Acoplado ($L_2$ distorcido)'
+        - 'Prototipagem sem $L_2$'
+      - - 'AdamW'
+        - '$2$ ($\mathbf{m}, \mathbf{v}$)'
+        - 'EMA + correção de viés'
+        - 'Desacoplado $(1 - \eta_t\lambda)$'
+        - 'Padrão em MLPs e *Transformers*'
+
+  - type: heading
+    id: cap20-armadilhas-e-codigo
+    level: 2
+    text: 'Armadilhas práticas e `AdamW` com *schedule* em NumPy'
+
+  - type: callout
+    variant: pitfall
+    id: cap20-pitfall-wd-norm-l2
+    title: 'Onde NÃO aplicar *weight decay* — e o engano do $L_2$ acoplado'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Regularizar vieses $\mathbf{b}$ e escalas $\boldsymbol{\gamma}$ de *LayerNorm*:'
+            text: 'Encolher $\boldsymbol{\gamma}$ ([Capítulo 17](cap17)) distorce a amplitude normalizada e encolher $\mathbf{b}$ reduz a flexibilidade de limiares sem limitar a norma de $\mathbf{W}^{(\ell)}$. Aplique `weight_decay > 0` apenas a matrizes 2D+ e mantenha `0` em tensores 1D.'
+          - title: 'Confundir Adam + $L_2$ com AdamW:'
+            text: 'Somar $\lambda\boldsymbol{\theta}_t$ ao gradiente do Adam distorce o decaimento por $1/(\sqrt{\hat{\mathbf{v}}_t} + \varepsilon)$ (Proposição 20.2) e acopla a força de regularização à escala do gradiente.'
+
+  - type: checkpoint
+    id: cap20-chk-schedule-warmup
+    title: 'Fim do decaimento cosseno no AdamW'
+    prompt: 'Com $\eta_{\min} = 0$ na Equação (20.5), qual é o valor de $\boldsymbol{\theta}_{T+1} - \boldsymbol{\theta}_T$ no AdamW no passo final $t = T$? E o que aconteceria se o *weight decay* fosse implementado como $(1 - \lambda)\boldsymbol{\theta}_t$ sem multiplicar por $\eta_t$?'
+    answer:
+      - type: paragraph
+        text: 'Com $\eta_T = 0$, tanto o passo adaptativo quanto $\eta_T\lambda$ zeram, logo $\boldsymbol{\theta}_{T+1} - \boldsymbol{\theta}_T = \mathbf{0}$ em sincronia. Sem multiplicar $\lambda$ por $\eta_t$, os pesos continuariam encolhendo mesmo com taxa de aprendizado nula, degradando a solução. Critério: concluiu $\Delta\boldsymbol{\theta}_T = \mathbf{0}$ e explicou o encolhimento espúrio sem o fator $\eta_t$.'
+
+  - type: codewalk
+    id: cap20-code-adamw-schedule
+    title: 'Implementação de `AdamW` + *warmup* linear e cosseno no estilo `micro_mlp`'
+    language: python
+    executable: true
+    code: |
+      import math
+      import numpy as np
+
+      def warmup_cosine_lr(step, total_steps, warmup_steps, lr_max, lr_min=0.0):
+          if step <= warmup_steps:
+              return lr_max * (step / float(warmup_steps))
+          progress = (step - warmup_steps) / float(total_steps - warmup_steps)
+          return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
+
+      class AdamW:
+          def __init__(self, shapes, weight_decay=0.1, beta1=0.9, beta2=0.999,
+                       eps=1e-8, decoupled=True, decay_mask=None):
+              self.wd = weight_decay
+              self.b1 = beta1
+              self.b2 = beta2
+              self.eps = eps
+              self.decoupled = decoupled
+              self.decay_mask = decay_mask or [len(s) >= 2 for s in shapes]
+              self.m = [np.zeros(s, dtype=float) for s in shapes]
+              self.v = [np.zeros(s, dtype=float) for s in shapes]
+              self.t = 0
+
+          def step(self, params, grads, lr):
+              self.t += 1
+              b1_corr = 1.0 - self.b1 ** self.t
+              b2_corr = 1.0 - self.b2 ** self.t
+              for i, (p, g) in enumerate(zip(params, grads)):
+                  use_wd = self.wd > 0.0 and self.decay_mask[i]
+                  g_eff = g if (self.decoupled or not use_wd) else (g + self.wd * p)
+                  self.m[i] = self.b1 * self.m[i] + (1.0 - self.b1) * g_eff
+                  self.v[i] = self.b2 * self.v[i] + (1.0 - self.b2) * (g_eff * g_eff)
+                  m_hat = self.m[i] / b1_corr
+                  v_hat = self.v[i] / b2_corr
+                  if self.decoupled and use_wd:
+                      p *= (1.0 - lr * self.wd)
+                  p -= lr * m_hat / (np.sqrt(v_hat) + self.eps)
+
+      # Comparacao: Adam+L2 vs. AdamW em quadratica com kappa = 100
+      H = np.diag([1.0, 100.0])
+      target = np.array([2.0, 2.0])
+      for label, decoupled in (("Adam+L2", False), ("AdamW  ", True)):
+          w = np.array([[0.0, 0.0]])  # 2D => recebe weight decay
+          b = np.array([0.0])         # 1D => isento de weight decay
+          opt = AdamW([w.shape, b.shape], weight_decay=0.5, decoupled=decoupled)
+          for step in range(1, 201):
+              lr_t = warmup_cosine_lr(step, 200, 20, lr_max=0.08, lr_min=0.004)
+              gw = (H @ (w[0] - target)).reshape(1, 2)
+              gb = np.array([b[0] - 1.0])
+              opt.step([w, b], [gw, gb], lr_t)
+          print(f"{label} -> w={np.round(w[0], 4)}, b={b[0]:.4f}")
+    annotations:
+      - lines: "4-8"
+        note: 'Agendador *warmup* + cosseno da Equação (20.5).'
+        eq_ref: '#cap20-eq-warmup-cosine'
+      - lines: "18"
+        note: 'Aplica *weight decay* apenas a tensores 2D+ (exclui vieses e escalas 1D).'
+      - lines: "25-36"
+        note: 'Contrasta `g + wd * p` acoplado com o encolhimento desacoplado `p *= (1 - lr * wd)`.'
+        eq_ref: '#cap20-eq-adamw'
+      - lines: "41-50"
+        note: 'AdamW produz `w` simétrico (`[1.3532, 1.3532]`), enquanto Adam + $L_2$ distorce para `[1.3332, 1.9895]`.'
+        shape: 'w: (1, 2), b: (1,)'
+
+  - type: heading
+    id: cap20-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap20-ex-01
+    number: 1
+    level: warmup
+    title: 'Dois passos manuais de AdaGrad vs. RMSProp'
+    prompt:
+      - type: paragraph
+        text: 'Com $\theta_0 = 2{,}0$, $\eta = 0{,}1$, $\varepsilon = 10^{-8}$, $g_1 = 4{,}0$ e $g_2 = 0{,}5$, execute dois passos de AdaGrad (20.1) e RMSProp com $\beta_2 = 0{,}9$ (20.2) e compare as taxas efetivas no passo $t = 2$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule $s_2 = g_1^2 + g_2^2$ e $v_2 = 0{,}9(0{,}1 g_1^2) + 0{,}1 g_2^2$, dividindo $\eta$ pela raiz de cada um.'
+    solution:
+      strategy: 'Aplicamos (20.1) e (20.2) em $t = 1, 2$ e comparamos $\eta/\sqrt{s_2}$ com $\eta/\sqrt{v_2}$.'
+      steps:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{AdaGrad:}\quad & s_1 = 16{,}0,\; \theta_1 = 1{,}9000;\quad s_2 = 16{,}25,\; \eta_{\text{eff},2} \approx 0{,}02481,\; \theta_2 \approx 1{,}8876, \\
+            \text{RMSProp:}\quad & v_1 = 1{,}6,\; \theta_1 \approx 1{,}6838;\quad v_2 = 1{,}465,\; \eta_{\text{eff},2} \approx 0{,}08262,\; \theta_2 \approx 1{,}6425.
+            \end{aligned}
+        - type: paragraph
+          text: 'No passo $2$, a taxa efetiva do RMSProp já é $3{,}33\times$ maior que a do AdaGrad.'
+      verified_by: 'verification/cap20_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap20-ex-02
+    number: 2
+    level: fading
+    title: 'Avaliação analítica do *schedule* *warmup* + cosseno'
+    prompt:
+      - type: paragraph
+        text: 'Na Equação (20.5) com $T = 1000$, $T_w = 100$, $\eta_{\max} = 3 \times 10^{-3}$ e $\eta_{\min} = 3 \times 10^{-4}$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Dado)* $\eta_{50} = 1{,}5 \times 10^{-3}$ e $\eta_{100} = 3{,}0 \times 10^{-3}$.'
+          - text: '*(Complete)* Calcule $\eta_{550}$, $\eta_{775}$ e $\eta_{1000}$, além de $\frac{d\eta_t}{dt}$ em $t = T_w^+$ e $t = T^-$.'
+    hint:
+      - type: paragraph
+        text: 'Os progressos $u = (t - 100)/900$ são $1/2$, $3/4$ e $1$; use $\cos(\pi/2) = 0$ e $\cos(3\pi/4) = -\sqrt{2}/2$.'
+    solution:
+      strategy: 'Substituímos $u \in \{1/2, 3/4, 1\}$ na Equação (20.5) e derivamos o ramo cosseno.'
+      steps:
+        - type: formula
+          latex: |
+            \eta_{550} = 1{,}65 \times 10^{-3},
+            \qquad
+            \eta_{775} = 3 \times 10^{-4} + 1{,}35 \times 10^{-3}\!\left(1 - \frac{\sqrt{2}}{2}\right) \approx 6{,}954 \times 10^{-4},
+            \qquad
+            \eta_{1000} = 3{,}0 \times 10^{-4}.
+        - type: paragraph
+          text: 'Como $\frac{d\eta_t}{dt} = -\frac{\pi(\eta_{\max} - \eta_{\min})}{2(T - T_w)}\sin(\pi u)$, a derivada anula-se em $u = 0$ ($t = T_w^+$) e $u = 1$ ($t = T^-$), garantindo transição suave no pico e no final.'
+      sanity_check: '$\eta_{550} = 1{,}65 \times 10^{-3}$ é exatamente a média $(\eta_{\max} + \eta_{\min})/2$, respeitando a simetria do cosseno.'
+      insight: 'Inclinação nula nos extremos prolonga tanto a exploração próxima a $\eta_{\max}$ quanto o refinamento em torno de $\eta_{\min}$.'
+      verified_by: 'verification/cap20_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap20-ex-03
+    number: 3
+    level: diagnosis
+    title: 'Diagnóstico de picos iniciais e decaimento distorcido no Adam'
+    prompt:
+      - type: paragraph
+        text: 'Em um MLP com *LayerNorm*, diagnostique a causa algébrica e proponha a correção mínima para dois relatos: (A) picos violentos de perda nos primeiros $15$ passos com Adam ($\beta_2 = 0{,}999$) sem *warmup*; (B) queda na validação e encolhimento contínuo de $\boldsymbol{\gamma}$ ao migrar de SGD + $L_2$ para Adam + $L_2$ aplicado a todos os parâmetros.'
+    hint:
+      - type: paragraph
+        text: 'Em (A), avalie o peso $\frac{1 - \beta_2}{1 - \beta_2^t}$ da amostra atual em $\hat{\mathbf{v}}_t$ para $t = 1$ e $t = 5$. Em (B), releia a [Proposição 20.2](#cap20-prop-l2-vs-weight-decay) (Equação [(20.4)](#cap20-eq-adamw)) e o papel de $\boldsymbol{\gamma}$.'
+    solution:
+      strategy: 'Separamos variância inicial de $\hat{\mathbf{v}}_t$ (em A) do acoplamento $L_2$ + regularização indevida de $\boldsymbol{\gamma}$ (em B).'
+      steps:
+        - type: paragraph
+          text: '**(A)** O peso do lote atual em $\hat{\mathbf{v}}_t$ é $w_t = \frac{1-\beta_2}{1-\beta_2^t}$: para $\beta_2 = 0{,}999$, vale $w_1 = 1{,}000$ e $w_5 \approx 0{,}2004$ (vs. $w_{1000} \approx 0{,}00158$). A correção de viés zera o *viés*, mas não elimina a alta **variância** de $1/\sqrt{\hat{\mathbf{v}}_t}$ com poucas amostras. **Correção:** adicionar *warmup* linear.'
+        - type: paragraph
+          text: '**(B)** $L_2$ acoplado divide $\lambda\boldsymbol{\theta}_t$ por $\sqrt{\hat{\mathbf{v}}_t} + \varepsilon$ (penalização assimétrica), e decair $\boldsymbol{\gamma}$ esmaga a escala do *LayerNorm*. **Correção:** usar **AdamW** com `weight_decay = 0` em vieses e parâmetros 1D de normalização.'
+      sanity_check: 'Sua resposta é satisfatória se distinguiu viés de variância amostral inicial em (A) e identificou tanto o acoplamento $L_2$ quanto a regularização indevida de $\boldsymbol{\gamma}$ em (B).'
+      insight: 'Correção de viés não substitui *warmup*, e `weight_decay` no Adam só significa regularização isotrópica quando desacoplado e restrito a pesos matriciais.'
+      verified_by: 'verification/cap20_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap20-ex-04
+    number: 4
+    level: proof
+    title: 'Cota superior do passo do Adam sob gradientes anômalos ($\beta_1 = 0$)'
+    prompt:
+      - type: paragraph
+        text: 'Para o Adam escalar com $\beta_1 = 0$, $\beta_2 \in (0, 1)$, $\eta > 0$ e $\varepsilon > 0$, prove que para qualquer sequência de gradientes $g_1, \dots, g_t$ e todo $t \ge 1$:'
+      - type: formula
+        latex: |
+          |\Delta \theta_t| = \frac{\eta |g_t|}{\sqrt{\hat{v}_t} + \varepsilon}
+          < \eta\sqrt{\frac{1 - \beta_2^t}{1 - \beta_2}}
+          < \frac{\eta}{\sqrt{1 - \beta_2}}.
+      - type: paragraph
+        text: 'Calcule a cota global para $\eta = 0{,}05$, $\beta_2 = 0{,}99$ e explique o efeito sobre um gradiente anômalo $g_t = 10^4$.'
+    hint:
+      - type: paragraph
+        text: 'Use $v_t = \beta_2 v_{t-1} + (1 - \beta_2)g_t^2 \ge (1 - \beta_2)g_t^2$ para limitar inferiormente $\sqrt{\hat{v}_t}$.'
+    solution:
+      strategy: 'Retemos apenas o termo mais recente na soma não negativa de $v_t$ e cancelamos $|g_t|$.'
+      steps:
+        - type: paragraph
+          text: 'O caso $g_t = 0$ é trivial. Para $g_t \neq 0$, como $v_{t-1} \ge 0$, temos $v_t \ge (1 - \beta_2)g_t^2$, donde:'
+        - type: formula
+          latex: |
+            \sqrt{\hat{v}_t} + \varepsilon
+            > \sqrt{\frac{1 - \beta_2}{1 - \beta_2^t}}\,|g_t|
+            \implies
+            |\Delta\theta_t|
+            < \eta\sqrt{\frac{1 - \beta_2^t}{1 - \beta_2}}
+            < \frac{\eta}{\sqrt{1 - \beta_2}}.
+        - type: paragraph
+          text: 'Com $\eta = 0{,}05$ e $\beta_2 = 0{,}99$, a cota é $0{,}05 / \sqrt{0{,}01} = 0{,}50$: mesmo um pico $g_t = 10^4$ produz passo menor que $0{,}50$ (contra $500$ no SGD).'
+      sanity_check: 'Em $t = 1$, a cota reduz-se a $|\Delta\theta_1| < \eta$ (e tende a $\eta$ quando $\varepsilon \to 0$); para $t$ grande com um pico isolado $g_t = 10^4$ após gradientes $O(1)$, $v_t \approx (1 - \beta_2)g_t^2$ faz $|\Delta\theta_t|$ aproximar-se de $0{,}50$ sem nunca exceder a cota.'
+      insight: 'O denominador $\sqrt{\hat{\mathbf{v}}_t}$ funciona como uma região de confiança automática em norma $\ell_\infty$ contra *outliers* de gradiente.'
+      verified_by: 'verification/cap20_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap20-ex-05
+    number: 5
+    level: interleaved
+    title: 'MAP ($L_2$), momento e decaimento desacoplado sob curvaturas díspares'
+    prompt:
+      - type: paragraph
+        text: 'Conectando MAP/$L_2$ ([Capítulo 08](cap08#cap08-eq-map-l2)), momento ([Capítulo 19](cap19#cap19-eq-polyak)) e AdamW: considere $f(\boldsymbol{\theta}) = \frac{1}{2}(h_1(\theta_1 - 2)^2 + h_2(\theta_2 - 2)^2)$ com $h_1 = 1$, $h_2 = 100$ e $\lambda = 1$. (1) Calcule o mínimo MAP de $\tilde{f} = f + \frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$ e explique por que o momento de Polyak mantém taxa proporcional de decaimento igual nos dois eixos; (2) em $\boldsymbol{\theta} = [3, 3]^\top$ com $\sqrt{\hat{v}_j} \approx |g_j + \lambda\theta_j|$ e $\eta = 0{,}01$, compare a razão entre as taxas efetivas de decaimento $d_1 / d_2$ no Adam + $L_2$ e no AdamW.'
+    hint:
+      - type: paragraph
+        text: 'Use $\theta_j^{\text{MAP}} = \frac{2h_j}{h_j + \lambda}$ e avalie $d_j = \frac{\eta\lambda}{|g_j + \lambda\theta_j|}$ para $\mathbf{g} = [1, 100]^\top$.'
+    solution:
+      strategy: 'Contrastamos a linearidade do momento de Polyak com a divisão dependente da curvatura no Adam + $L_2$.'
+      steps:
+        - type: formula
+          latex: |
+            \theta_1^{\text{MAP}} = \frac{2 \cdot 1}{2} = 1{,}0,
+            \qquad
+            \theta_2^{\text{MAP}} = \frac{200}{101} \approx 1{,}9802.
+        - type: paragraph
+          text: 'Em Polyak ([Equação 19.5](cap19#cap19-eq-polyak)), $\mathbf{v}_{t+1}$ é linear em $\mathbf{g}_t + \lambda\boldsymbol{\theta}_t$, aplicando o mesmo fator escalar $\eta\lambda$ nos dois eixos. No **Adam + $L_2$**, em $\boldsymbol{\theta} = [3, 3]^\top$ temos $\mathbf{g} + \lambda\boldsymbol{\theta} = [4, 103]^\top$:'
+        - type: formula
+          latex: |
+            d_1^{\text{Adam}+L_2} = \frac{0{,}01}{4} = 0{,}00250,
+            \qquad
+            d_2^{\text{Adam}+L_2} = \frac{0{,}01}{103} \approx 0{,}0000971,
+            \qquad
+            \frac{d_1^{\text{Adam}+L_2}}{d_2^{\text{Adam}+L_2}} = 25{,}75.
+        - type: paragraph
+          text: 'Já no **AdamW**, $d_1 = d_2 = \eta\lambda = 0{,}01$, com razão exatamente $1{,}00$.'
+      sanity_check: 'A razão $103 / 4 = 25{,}75$ cresce proporcionalmente a $h_2 / h_1$, confirmando o enfraquecimento severo do $L_2$ acoplado em direções íngremes.'
+      insight: 'O AdamW separa duas funções distintas: adaptação à curvatura (via $\hat{\mathbf{m}}_t/\sqrt{\hat{\mathbf{v}}_t}$) e controle uniforme de escala dos pesos (via $1 - \eta_t\lambda$).'
+      verified_by: 'verification/cap20_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a Parte VII capazes de otimizar MLPs profundos até quase zerar a perda de treino — combinando SGD, momento, AdamW e *schedules*. Resta a pergunta central da Parte VIII: o que garante que a solução encontrada generalize para dados inéditos? Essa investigação começa no [Capítulo 21](cap21).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: duchi2011adagrad
+        context: 'Proposta original do AdaGrad e pré-condicionamento diagonal em otimização esparsa.'
+      - cite: kingma2015adam
+        context: 'Artigo original do Adam com derivação da correção de viés e análise em norma $\ell_\infty$.'
+      - cite: loshchilov2019adamw
+        context: 'Prova da não equivalência entre $L_2$ e *weight decay* no Adam, originando o AdamW.'
+      - cite: loshchilov2017sgdr
+        context: 'Formulação do agendador de taxa de aprendizado por decaimento cosseno.'
+      - cite: prince2023udl
+        context: 'Capítulo 6 compara visualmente SGD, momento, RMSProp e Adam.'
+      - cite: goodfellow2016dl
+        context: 'Capítulo 8 revisa otimizadores adaptativos e estratégias de agendamento.'

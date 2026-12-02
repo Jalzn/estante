@@ -1,0 +1,420 @@
+id: cap18
+kind: chapter
+number: "18"
+title: 'Paisagens não convexas, pontos de sela e gradiente descendente'
+summary: 'Simetrias que tornam a perda de MLPs não convexa, análise espectral exata do Gradiente Descendente (GD) em formas quadráticas ($\eta < 2/\lambda_{\max}$, $\rho^\star = (\kappa - 1)/(\kappa + 1)$) e proliferação de pontos de sela em alta dimensão.'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: 'Encerrada a Parte VI no [Capítulo 17](cap17) com gradientes exatos e estáveis em profundidade, abrimos a Parte VII estudando a geometria da paisagem não convexa $\mathcal{L}(\boldsymbol{\theta})$ e a dinâmica espectral do GD.'
+    prerequisites:
+      - 'Decomposição espectral e número de condicionamento $\kappa(\mathbf{A})$ ([Capítulo 03](cap03#cap03-thm-espectral)).'
+      - 'Hessiana ([Capítulo 06](cap06#cap06-def-hessiana)), $L$-suavidade ([Capítulo 06](cap06#cap06-def-l-suavidade)), Lema da Descida ([Capítulo 06](cap06#cap06-thm-lema-descida)) e condição PL ([Capítulo 06](cap06#cap06-def-pl)).'
+      - 'Retropropagação em MLPs ([Capítulo 15](cap15)).'
+    objectives:
+      - 'Provar por que simetrias de permutação e reescala tornam não convexa a perda de qualquer MLP com camadas ocultas.'
+      - 'Demonstrar a dinâmica espectral do GD em quadráticas e derivar $\eta < 2/\lambda_{\max}$, $\eta^\star$ e $\rho^\star = (\kappa - 1)/(\kappa + 1)$.'
+      - 'Explicar a proliferação exponencial de pontos de sela em alta dimensão e seus platôs de otimização.'
+      - 'Simular e diagnosticar em NumPy os regimes do GD e a barreira de perda por permutação.'
+    key_terms:
+      - term: 'Simetria de permutação e reescala'
+        role: 'Transformações nos pesos de um MLP que preservam a função computada e multiplicam mínimos globais.'
+      - term: 'Modos espectrais do GD'
+        role: 'Coordenadas independentes na base da Hessiana evoluindo por $(1 - \eta\lambda_i)^t$.'
+      - term: 'Taxa crítica ($\eta < 2/\lambda_{\max}$)'
+        role: 'Limiar estrito acima do qual o modo mais curvo diverge oscilando exponencialmente.'
+      - term: 'Ponto de sela estrito'
+        role: 'Ponto crítico ($\nabla\mathcal{L} = \mathbf{0}$) cuja Hessiana tem autovalores positivos e pelo menos um negativo.'
+
+  - type: paragraph
+    lead: true
+    text: 'Na otimização convexa, todo ponto estacionário é mínimo global e a média entre duas soluções ótimas permanece ótima [@boyd2004convex, cap. 4]. Em um MLP, basta uma camada oculta de dois neurônios para quebrar ambas as garantias: trocar a ordem desses neurônios gera dois mínimos idênticos cuja média tem erro alto.'
+
+  - type: paragraph
+    text: 'Neste capítulo analisamos essa paisagem em três frentes: a origem estrutural da não convexidade, o teorema espectral exato do GD sobre aproximações quadráticas locais e a dominância de pontos de sela em alta dimensão [@dauphin2014saddle; @goodfellow2016dl, cap. 8].'
+
+  - type: heading
+    id: cap18-nao-convexidade-simetrias
+    level: 2
+    text: 'Simetrias de MLPs e por que a função de perda é não convexa'
+
+  - type: paragraph
+    text: 'Duas simetrias algébricas intrínsecas impedem que $\mathcal{L}(\boldsymbol{\theta})$ seja convexa nos parâmetros:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Simetria de permutação'
+        text: 'Para qualquer matriz de permutação $\mathbf{P}_\ell \in \{0, 1\}^{m_\ell \times m_\ell}$, trocar $(\mathbf{W}^{(\ell)}, \mathbf{b}^{(\ell)}, \mathbf{W}^{(\ell+1)})$ por $(\mathbf{P}_\ell\mathbf{W}^{(\ell)}, \mathbf{P}_\ell\mathbf{b}^{(\ell)}, \mathbf{W}^{(\ell+1)}\mathbf{P}_\ell^\top)$ apenas renumera os neurônios ocultos, preservando a saída e criando até $\prod_{\ell=1}^{L-1} m_\ell!$ cópias equivalentes de cada mínimo.'
+      - title: 'Simetria de reescala positiva (ReLU)'
+        text: 'Como $\operatorname{ReLU}(\alpha z) = \alpha\operatorname{ReLU}(z)$ ($\alpha > 0$), escalar o $j$-ésimo neurônio por $\alpha_j$ na entrada e por $\alpha_j^{-1}$ na saída gera variedades contínuas de perda constante.'
+
+  - type: paragraph
+    text: 'Um contraexemplo mínimo confirma a quebra de convexidade: para $f_{\boldsymbol{\theta}}(x) = v_1\operatorname{ReLU}(w_1 x) + v_2\operatorname{ReLU}(w_2 x)$ ajustado por MSE a $y = |x|$ em $x \in \{-1, 1\}$, as soluções permutadas $\boldsymbol{\theta}_A = (1, 1, -1, 1)$ e $\boldsymbol{\theta}_B = (-1, 1, 1, 1)$ alcançam $\mathcal{L}(\boldsymbol{\theta}_A) = \mathcal{L}(\boldsymbol{\theta}_B) = 0$. Porém, no ponto médio $\bar{\boldsymbol{\theta}} = \frac{1}{2}(\boldsymbol{\theta}_A + \boldsymbol{\theta}_B) = (0, 1, 0, 1)$, temos $f_{\bar{\boldsymbol{\theta}}}(x) = 0$ e $\mathcal{L}(\bar{\boldsymbol{\theta}}) = 1 > 0$.'
+
+  - type: checkpoint
+    id: cap18-chk-permutacao-simetria
+    title: 'Contagem de simetrias e barreira de perda'
+    prompt: 'Quantas configurações equivalentes distintas surgem apenas por permutação em um mínimo genérico de um MLP com camadas ocultas de larguras $m_1 = 4$ e $m_2 = 3$? Por que isso impede a convexidade do conjunto de mínimos?'
+    answer:
+      - type: paragraph
+        text: 'Existem $m_1! \cdot m_2! = 4! \cdot 3! = 144$ cópias equivalentes. Como o segmento linear entre permutações desalinhadas mistura neurônios de papéis distintos (podendo cancelar sinais opostos), o ponto médio atravessa barreiras de perda estritamente maior.'
+      - type: paragraph
+        text: '**Critério:** sua resposta é satisfatória se multiplicou $4! \times 3! = 144$ (não somou) e explicou o cancelamento/desalinhamento na interpolação linear.'
+
+  - type: heading
+    id: cap18-analise-espectral-gd
+    level: 2
+    text: 'Análise espectral exata do GD em formas quadráticas'
+
+  - type: paragraph
+    text: 'Localmente, em torno de um mínimo suave, a expansão de Taylor de 2.ª ordem ([Capítulo 06](cap06#cap06-def-hessiana)) aproxima a perda por uma forma quadrática regida pela Hessiana $\mathbf{H} \succ 0$. Diagonalizar $\mathbf{H}$ revela exatamente como $\eta$ e $\kappa(\mathbf{H})$ governam o GD.'
+
+  - type: callout
+    variant: theorem
+    id: cap18-thm-gd-quadratica
+    title: 'Convergência espectral exata do GD em formas quadráticas'
+    blocks:
+      - type: paragraph
+        text: 'Seja $f(\boldsymbol{\theta}) = \frac{1}{2}(\boldsymbol{\theta} - \boldsymbol{\theta}^\star)^\top\mathbf{H}(\boldsymbol{\theta} - \boldsymbol{\theta}^\star)$ com $\mathbf{H} = \mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top \succ 0$, autovalores $0 < \lambda_{\min} = \lambda_d \le \dots \le \lambda_1 = \lambda_{\max}$ e $\kappa = \lambda_{\max}/\lambda_{\min}$. Para o GD $\boldsymbol{\theta}^{(t+1)} = \boldsymbol{\theta}^{(t)} - \eta\nabla f(\boldsymbol{\theta}^{(t)})$ e $\tilde{\mathbf{e}}^{(t)} = \mathbf{Q}^\top(\boldsymbol{\theta}^{(t)} - \boldsymbol{\theta}^\star)$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Desacoplamento modal:** $\tilde{e}_i^{(t)} = (1 - \eta\lambda_i)^t \tilde{e}_i^{(0)}$ para todo $i \in \{1, \dots, d\}$ e $t \ge 0$.'
+          - text: '**Estabilidade:** $\boldsymbol{\theta}^{(t)} \to \boldsymbol{\theta}^\star$ para todo $\boldsymbol{\theta}^{(0)}$ se, e somente se, $0 < \eta < \frac{2}{\lambda_{\max}}$.'
+          - text: '**Passo ótimo e contração mínima:** $\rho(\eta) = \max_i |1 - \eta\lambda_i|$ é minimizado unicamente em:'
+      - type: formula
+        id: cap18-eq-passo-otimo-gd
+        latex: |
+          \eta^\star = \frac{2}{\lambda_{\max} + \lambda_{\min}},
+          \qquad
+          \rho^\star = \frac{\kappa - 1}{\kappa + 1},
+          \qquad
+          \|\boldsymbol{\theta}^{(t)} - \boldsymbol{\theta}^\star\|_2
+          \le \left(\frac{\kappa - 1}{\kappa + 1}\right)^t \|\boldsymbol{\theta}^{(0)} - \boldsymbol{\theta}^\star\|_2.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Definindo $\mathbf{e}^{(t)} = \boldsymbol{\theta}^{(t)} - \boldsymbol{\theta}^\star$ e usando $\nabla f(\boldsymbol{\theta}) = \mathbf{H}\mathbf{e}^{(t)}$, obtemos $\mathbf{e}^{(t+1)} = (\mathbf{I}_d - \eta\mathbf{H})\mathbf{e}^{(t)}$. Pelo Teorema Espectral ([Capítulo 03](cap03#cap03-thm-espectral)), $\mathbf{H} = \mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top$ com $\mathbf{Q}^\top\mathbf{Q} = \mathbf{I}_d$. Multiplicando à esquerda por $\mathbf{Q}^\top$:'
+        - type: formula
+          latex: |
+            \tilde{\mathbf{e}}^{(t+1)}
+            = \mathbf{Q}^\top(\mathbf{I}_d - \eta\mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top)\mathbf{Q}\tilde{\mathbf{e}}^{(t)}
+            = (\mathbf{I}_d - \eta\boldsymbol{\Lambda})\tilde{\mathbf{e}}^{(t)}
+            \implies \tilde{e}_i^{(t)} = (1 - \eta\lambda_i)^t \tilde{e}_i^{(0)}.
+        - type: paragraph
+          text: 'A convergência global equivale a $|1 - \eta\lambda_i| < 1 \iff 0 < \eta < 2/\lambda_i$ para todo $i$; a condição mais restritiva ocorre em $\lambda_{\max}$, provando $0 < \eta < 2/\lambda_{\max}$.'
+        - type: paragraph
+          text: 'Como $\mathbf{Q}$ é ortogonal, $\|\mathbf{e}^{(t)}\|_2 = \|\tilde{\mathbf{e}}^{(t)}\|_2 \le \rho(\eta)^t \|\mathbf{e}^{(0)}\|_2$. Pela convexidade de $\lambda \mapsto |1 - \eta\lambda|$, o máximo ocorre nos extremos: $\rho(\eta) = \max(|1 - \eta\lambda_{\min}|, |1 - \eta\lambda_{\max}|)$. Em $0 < \eta < 2/\lambda_{\max}$, $1 - \eta\lambda_{\min}$ decresce e $\eta\lambda_{\max} - 1$ cresce com $\eta$; o mínimo ocorre exatamente no cruzamento $1 - \eta^\star\lambda_{\min} = \eta^\star\lambda_{\max} - 1$, dando $\eta^\star = \frac{2}{\lambda_{\max} + \lambda_{\min}}$ e:'
+        - type: formula
+          latex: |
+            \rho^\star
+            = 1 - \frac{2\lambda_{\min}}{\lambda_{\max} + \lambda_{\min}}
+            = \frac{\lambda_{\max} - \lambda_{\min}}{\lambda_{\max} + \lambda_{\min}}
+            = \frac{\kappa - 1}{\kappa + 1}.
+
+  - type: callout
+    variant: intuition
+    id: cap18-int-vale-eliptico
+    title: 'Analogia do vale elíptico estreito e seu limite'
+    blocks:
+      - type: paragraph
+        text: 'Interprete $\kappa(\mathbf{H}) \gg 1$ como a excentricidade de um vale elíptico estreito: o gradiente aponta quase perpendicularmente às paredes íngremes, obrigando $\eta < 2/\lambda_{\max}$ para não ricochetear e explodir, enquanto o progresso ao longo do fundo raso arrasta-se a uma taxa proporcional a $1/\kappa$.'
+      - type: paragraph
+        text: '**Limite da analogia:** em MLPs reais, a curvatura varia ao longo da trajetória, muitos autovalores são quase nulos e existem direções de curvatura estritamente negativa.'
+
+  - type: worked_example
+    id: cap18-ex-gd-modos-kappa25
+    title: 'Exemplo 18.1: Regimes do GD em $\mathbf{H} = \operatorname{diag}(25, 1)$ ($\kappa = 25$)'
+    setup: 'Para $f(\boldsymbol{\theta}) = \frac{1}{2}(25\theta_1^2 + \theta_2^2)$ ($\eta_{\text{crit}} = 2/25 = 0{,}08$) e $\boldsymbol{\theta}^{(0)} = [1, 1]^\top$, compare $\boldsymbol{\theta}^{(10)}$ em três escolhas de $\eta$.'
+    verified_by: 'verification/cap18_verify.py::verify_worked_example_12_1_gd_kappa25'
+    steps:
+      - label: 'Passo 1 — Passo conservador $\eta = 0{,}04 = 1/\lambda_{\max}$'
+        text: 'O modo rápido zera em $1$ passo ($1 - 1 = 0$), mas o lento contrai por $0{,}96$:'
+        formula: |
+          \boldsymbol{\theta}^{(10)} = [0^{10},\; 0{,}96^{10}]^\top \approx [0,\; 0{,}6648]^\top.
+      - label: 'Passo 2 — Passo ótimo $\eta^\star = \frac{2}{26} = \frac{1}{13} \approx 0{,}0769$'
+        text: 'Os fatores tornam-se $-\frac{12}{13}$ e $+\frac{12}{13}$ ($\rho^\star = \frac{12}{13} \approx 0{,}9231$):'
+        formula: |
+          \boldsymbol{\theta}^{(10)} = \left[(-12/13)^{10},\; (12/13)^{10}\right]^\top \approx [0{,}4491,\; 0{,}4491]^\top.
+      - label: 'Passo 3 — Regime instável ($\eta = 0{,}09 > 0{,}08$)'
+        faded: true
+        prompt: 'Calcule os fatores $1 - \eta\lambda_i$ e o vetor $\boldsymbol{\theta}^{(10)}$ para $\eta = 0{,}09$, distinguindo o comportamento de cada coordenada.'
+        text: 'O modo lento ainda contrai ($0{,}91$), mas o modo rápido ($1 - 2{,}25 = -1{,}25$) oscila explodindo:'
+        formula: |
+          \boldsymbol{\theta}^{(10)} = \left[(-1{,}25)^{10},\; 0{,}91^{10}\right]^\top \approx [9{,}3132,\; 0{,}3894]^\top.
+    takeaway: 'O passo ótimo $\eta^\star = 0{,}0769$ fica a menos de $4\%$ do precipício de divergência $0{,}08$, mostrando quão estreita é a margem perto do limite espectral.'
+
+  - type: heading
+    id: cap18-proliferacao-pontos-sela
+    level: 2
+    text: 'Proliferação de pontos de sela em alta dimensão'
+
+  - type: paragraph
+    text: 'Em $1$D ou $2$D, tememos mínimos locais ruins. Em $P \gg 1$ dimensões, Dauphin et al. [@dauphin2014saddle] demonstraram que a geometria inverte esse quadro: em um ponto crítico não degenerado ($\nabla\mathcal{L} = \mathbf{0}$), a classificação depende dos sinais dos $P$ autovalores da Hessiana.'
+
+  - type: paragraph
+    text: 'Se, em pontos críticos de perda alta, cada autovalor for positivo independentemente com probabilidade $p \in (0, 1)$, então mínimos locais (todos positivos) ocorrem com probabilidade $p^P$, máximos locais com $(1 - p)^P$, e **pontos de sela** (curvatura mista) com probabilidade $1 - p^P - (1 - p)^P \to 1$. Mesmo para $P = 100$ e $p = 0{,}5$, a fração de mínimos locais é $2^{-100} \approx 7{,}89 \times 10^{-31}$.'
+
+  - type: diagram
+    id: cap18-diag-ponto-sela
+    title: 'Geometria da Hessiana: mínimo local estrito vs. ponto de sela'
+    engine: svg_asset
+    src: 'assets/diagrams/ponto-de-sela.svg'
+    caption: 'À esquerda ($\lambda_1, \lambda_2 > 0$), todo fluxo $-\nabla f$ converge ao mínimo. À direita ($\lambda_1 > 0, \lambda_2 < 0$), o eixo estável $\mathbf{v}_1$ leva a trajetória ao platô $\nabla f \approx \mathbf{0}$ antes do escape ao longo de $\mathbf{v}_2$.'
+    alt: 'Dois painéis comparando curvas de nível da Hessiana: à esquerda, mínimo local estrito com elipses azuis e setas convergindo ao centro; à direita, ponto de sela com hipérboles azuis convergindo no eixo estável v1, hipérboles laranja tracejadas divergindo no eixo instável v2 e círculo central rotulado platô com gradiente nulo.'
+
+  - type: paragraph
+    text: 'Embora possuam direções de descida ($\lambda_i < 0$), pontos de sela desaceleram fortemente o GD: ao entrar pelo subespaço estável carregando componente minúscula $\varepsilon_0$ na direção instável, o algoritmo estagna no platô $\|\nabla f\| \approx 0$ até que $(1 + \eta|\lambda_i|)^t \varepsilon_0$ alcance ordem $1$, exigindo $t \approx \frac{\ln(1/\varepsilon_0)}{\eta|\lambda_i|}$ passos.'
+
+  - type: callout
+    variant: pitfall
+    id: cap18-pitfall-plato-sela
+    title: 'Armadilhas: confundir platô de sela com mínimo local e operar perto de $2/\lambda_{\max}$'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Diagnosticar $\|\nabla\mathcal{L}\| \approx 0$ como mínimo local ruim'
+            text: 'Perda estagnada com gradiente quase nulo frequentemente indica a vizinhança de um ponto de sela estrito, não um mínimo sem saída [@dauphin2014saddle].'
+          - title: 'Escolher $\eta$ colado em $2/\lambda_{\max}$'
+            text: 'Em redes não convexas, pequenas variações locais da curvatura podem elevar $\lambda_{\max}(\boldsymbol{\theta})$ e disparar divergência explosiva no modo mais curvo.'
+
+  - type: checkpoint
+    id: cap18-chk-escape-sela
+    title: 'Previsão de trajetória na superfície de sela'
+    prompt: 'Na superfície $f(x, y) = \frac{1}{2}(4x^2 - y^2)$ sob GD com $\eta = 0{,}1$, preveja a trajetória partindo de (a) $(1, 0)$ e (b) $(1, 10^{-6})$.'
+    answer:
+      - type: paragraph
+        text: 'Como $\nabla f = [4x, -y]^\top$, temos $x_{t+1} = 0{,}6 x_t$ e $y_{t+1} = 1{,}1 y_t$. Em **(a)**, $y_t \equiv 0$ e o GD fica preso convergindo **para a sela** $(0, 0)$. Em **(b)**, $x_t \to 0$ gera um platô perto de $(0, 0)$, mas $y_t = 1{,}1^t \cdot 10^{-6}$ cresce exponencialmente e escapa ao longo do eixo $y$.'
+      - type: paragraph
+        text: '**Critério:** sua resposta é satisfatória se previu aprisionamento exato na sela em $(1, 0)$ e escape após platô em $(1, 10^{-6})$.'
+
+  - type: heading
+    id: cap18-experimento-numpy
+    level: 2
+    text: 'Verificação em NumPy: modos do GD e barreira de permutação'
+
+  - type: paragraph
+    text: 'O script abaixo valida a coincidência exata entre iterações do GD e $(1 - \eta\lambda_i)^t$ em $\mathbf{H} = \operatorname{diag}(25, 1)$, além de medir a barreira de perda no ponto médio entre duas permutações ótimas do MLP de $2$ neurônios ReLU.'
+
+  - type: codewalk
+    id: cap18-code-gd-espectral-permutacao
+    title: 'Regimes espectrais do GD e não convexidade por permutação em NumPy'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+
+      def run_gd_quadratic(H, theta0, eta, steps):
+          theta = theta0.astype(float).copy()
+          for _ in range(steps):
+              theta = theta - eta * (H @ theta)
+          return theta
+
+
+      def mlp_two_relu(theta, x):
+          w1, v1, w2, v2 = theta
+          return v1 * np.maximum(0.0, w1 * x) + v2 * np.maximum(0.0, w2 * x)
+
+
+      def mse_abs(theta):
+          xs = np.array([-1.0, 1.0])
+          ys = np.abs(xs)
+          return float(np.mean((mlp_two_relu(theta, xs) - ys) ** 2))
+
+
+      if __name__ == "__main__":
+          H = np.diag([25.0, 1.0])
+          eigs = np.array([25.0, 1.0])
+          theta0 = np.array([1.0, 1.0])
+          steps = 10
+
+          eta_star = 2.0 / (25.0 + 1.0)
+          for nome, eta in [("1/L", 0.04), ("eta*", eta_star), ("instavel", 0.09)]:
+              num = run_gd_quadratic(H, theta0, eta, steps)
+              teorico = ((1.0 - eta * eigs) ** steps) * theta0
+              assert np.allclose(num, teorico, atol=1e-12)
+              print("Regime %-8s (eta=%.4f): theta^(10) = [%.4f, %.4f]" % (nome, eta, num[0], num[1]))
+
+          theta_a = np.array([1.0, 1.0, -1.0, 1.0])
+          theta_b = np.array([-1.0, 1.0, 1.0, 1.0])
+          theta_mid = 0.5 * (theta_a + theta_b)
+          loss_a, loss_b, loss_mid = mse_abs(theta_a), mse_abs(theta_b), mse_abs(theta_mid)
+          assert np.isclose(loss_a, 0.0) and np.isclose(loss_b, 0.0) and np.isclose(loss_mid, 1.0)
+          print("Perdas: L(A)=%.1f, L(B)=%.1f, L(medio)=%.1f" % (loss_a, loss_b, loss_mid))
+    annotations:
+      - lines: '4-8'
+        note: 'Iteração do GD em $f(\boldsymbol{\theta}) = \frac{1}{2}\boldsymbol{\theta}^\top\mathbf{H}\boldsymbol{\theta}$.'
+        shape: 'H: (d, d), theta: (d,)'
+      - lines: '28-33'
+        note: 'Confirma correspondência até $10^{-12}$ com a evolução modal do [Teorema](#cap18-thm-gd-quadratica).'
+        eq_ref: '#cap18-eq-passo-otimo-gd'
+      - lines: '35-40'
+        note: 'Demonstra a barreira $\mathcal{L}(\bar{\boldsymbol{\theta}}) = 1 > 0$ no ponto médio entre permutações ótimas.'
+
+  - type: heading
+    id: cap18-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap18-ex-01
+    number: 1
+    level: warmup
+    title: 'Parâmetros espectrais do GD em quadrática $2 \times 2$'
+    prompt:
+      - type: paragraph
+        text: 'Para $f(\boldsymbol{\theta}) = \frac{1}{2}(10\theta_1^2 + 2\theta_2^2)$ e $\boldsymbol{\theta}^{(0)} = [1, 1]^\top$, calcule $\kappa(\mathbf{H})$, $\eta_{\text{crit}}$, $\eta^\star$, $\rho^\star$ e $\boldsymbol{\theta}^{(1)}$ com $\eta = \eta^\star$.'
+    hint:
+      - type: paragraph
+        text: 'Use $\lambda_{\max} = 10$ e $\lambda_{\min} = 2$ na [Equação](#cap18-eq-passo-otimo-gd).'
+    solution:
+      strategy: 'Substituir $\lambda_{\max} = 10$ e $\lambda_{\min} = 2$ nas fórmulas espectrais exatas.'
+      verified_by: 'verification/cap18_verify.py::verify_exercise_1_warmup'
+      steps:
+        - type: formula
+          latex: |
+            \kappa = 5,
+            \quad
+            \eta_{\text{crit}} = \frac{2}{10} = 0{,}2,
+            \quad
+            \eta^\star = \frac{2}{12} = \frac{1}{6},
+            \quad
+            \rho^\star = \frac{5 - 1}{5 + 1} = \frac{2}{3},
+            \quad
+            \boldsymbol{\theta}^{(1)} = \left[-\frac{2}{3},\; \frac{2}{3}\right]^\top.
+
+  - type: exercise
+    id: cap18-ex-02
+    number: 2
+    level: fading
+    title: 'Tempo de escape de um ponto de sela estrito'
+    prompt:
+      - type: paragraph
+        text: 'Na superfície $f(x, y) = \frac{1}{2}(4x^2 - y^2)$ sob GD com $\eta = 0{,}1$ e $(x_0, y_0) = (1, 10^{-6})$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo dado:** $x_t = 0{,}6^t$ e $y_t = 1{,}1^t \cdot 10^{-6}$.'
+          - text: '**Sua tarefa:** encontre o menor inteiro $t$ tal que $y_t \ge 1$, avalie $x_t$ nesse passo e expresse como $t$ depende da perturbação inicial $\varepsilon_0 = y_0$.'
+    hint:
+      - type: paragraph
+        text: 'Isole $t$ aplicando $\ln$ a $1{,}1^t \ge 10^6$ ($\ln(10^6) \approx 13{,}8155$, $\ln(1{,}1) \approx 0{,}09531$).'
+    solution:
+      strategy: 'Inverter o crescimento exponencial da coordenada instável via logaritmo.'
+      verified_by: 'verification/cap18_verify.py::verify_saddle_probability_and_escape'
+      steps:
+        - type: formula
+          latex: |
+            1{,}1^t \ge 10^6
+            \iff
+            t \ge \frac{\ln(10^6)}{\ln(1{,}1)} \approx 144{,}953
+            \implies t = 145.
+        - type: paragraph
+          text: 'Nesse instante, $x_{145} = 0{,}6^{145} \approx 6{,}79 \times 10^{-33}$. Em geral, $t(\varepsilon_0) = \left\lceil \frac{\ln(1/\varepsilon_0)}{\ln(1 + \eta|\lambda_-|)} \right\rceil$ cresce apenas logaritmicamente com $1/\varepsilon_0$.'
+      sanity_check: 'Em $t = 144$, $y_{144} \approx 0{,}913 < 1$; em $t = 145$, $y_{145} \approx 1{,}004 \ge 1$.'
+      insight: 'O crescimento logarítmico explica por que pequenas perturbações (ou ruído do SGD) bastam para escapar de selas estritas.'
+
+  - type: exercise
+    id: cap18-ex-03
+    number: 3
+    level: diagnosis
+    title: 'Diagnóstico espectral de dois *logs* de treinamento'
+    prompt:
+      - type: paragraph
+        text: 'Em uma quadrática com $\lambda_{\max} = 50$ e $\lambda_{\min} = 0{,}5$ (dados sintéticos), o ***Log* A ($\eta = 0{,}045$)** diverge oscilando e o ***Log* B ($\eta = 0{,}02$)** cai no 1.º passo mas mantém $36{,}6\%$ do erro lento após $100$ passos. Diagnostique ambos, calcule $\eta^\star$ e o fator residual em $100$ passos com $\eta^\star$.'
+    hint:
+      - type: paragraph
+        text: 'Compare cada $\eta$ com $\eta_{\text{crit}} = 2/\lambda_{\max} = 0{,}04$ e avalie $1 - \eta\lambda_i$.'
+    solution:
+      strategy: 'Calcular $\kappa$, $\eta_{\text{crit}}$ e os fatores modais extremos em cada regime.'
+      verified_by: 'verification/cap18_verify.py::verify_exercise_3_diagnosis'
+      steps:
+        - type: paragraph
+          text: 'Temos $\kappa = 100$ e $\eta_{\text{crit}} = 0{,}04$. No ***Log* A**, $1 - 0{,}045(50) = -1{,}25$ (explosão oscilatória como $1{,}25^t$). No ***Log* B**, $\eta = 1/\lambda_{\max}$ zera o modo rápido no 1.º passo, mas deixa o modo lento em $1 - 0{,}02(0{,}5) = 0{,}99$, restando $0{,}99^{100} \approx 0{,}3660$.'
+        - type: formula
+          latex: |
+            \eta^\star = \frac{2}{50{,}5} = \frac{4}{101} \approx 0{,}0396,
+            \qquad
+            \rho^\star = \frac{99}{101},
+            \qquad
+            (\rho^\star)^{100} \approx 0{,}1353.
+      sanity_check: 'As aproximações $0{,}99^{100} \approx e^{-1} \approx 0{,}368$ e $(99/101)^{100} \approx e^{-2} \approx 0{,}135$ conferem imediatamente.'
+      insight: 'Usar $\eta = 1/\lambda_{\max}$ desperdiça quase metade da taxa admissível, mas $\eta^\star$ opera rente ao limiar de instabilidade.'
+
+  - type: exercise
+    id: cap18-ex-04
+    number: 4
+    level: proof
+    title: 'Otimização minimax do passo do GD'
+    prompt:
+      - type: paragraph
+        text: 'Dados $0 < \lambda_{\min} < \lambda_{\max}$, prove rigorosamente que $\rho(\eta) = \max_{\lambda \in [\lambda_{\min}, \lambda_{\max}]} |1 - \eta\lambda|$ atinge seu mínimo global único em $\eta^\star = \frac{2}{\lambda_{\max} + \lambda_{\min}}$, com valor $\rho^\star = \frac{\kappa - 1}{\kappa + 1}$.'
+    hint:
+      - type: paragraph
+        text: 'Reduza o máximo aos extremos por convexidade e prove $\rho(\eta) > \rho^\star$ separadamente para $\eta < \eta^\star$ e $\eta > \eta^\star$.'
+    solution:
+      strategy: 'Usar convexidade de $\lambda \mapsto |1 - \eta\lambda|$ para reduzir aos extremos e comparar unilateralmente cada extremo com $\rho^\star$.'
+      verified_by: 'verification/cap18_verify.py::verify_worked_example_12_1_gd_kappa25'
+      steps:
+        - type: paragraph
+          text: 'Como $\lambda \mapsto |1 - \eta\lambda|$ é convexa em $[\lambda_{\min}, \lambda_{\max}]$, seu máximo é atingido nos extremos: $\rho(\eta) = \max(|1 - \eta\lambda_{\min}|, |1 - \eta\lambda_{\max}|)$. Em $\eta^\star = \frac{2}{\lambda_{\max} + \lambda_{\min}}$, temos $1 - \eta^\star\lambda_{\min} = \rho^\star$ e $1 - \eta^\star\lambda_{\max} = -\rho^\star$, logo $\rho(\eta^\star) = \rho^\star = \frac{\kappa - 1}{\kappa + 1}$.'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            0 < \eta < \eta^\star &\implies \rho(\eta) \ge 1 - \eta\lambda_{\min} > 1 - \eta^\star\lambda_{\min} = \rho^\star, \\
+            \eta > \eta^\star &\implies \rho(\eta) \ge \eta\lambda_{\max} - 1 > \eta^\star\lambda_{\max} - 1 = \rho^\star.
+            \end{aligned}
+        - type: paragraph
+          text: 'Logo $\eta^\star$ é o minimizador global único em $(0, +\infty)$.'
+      sanity_check: 'Para $\kappa = 1$ ($\lambda_{\min} = \lambda_{\max} = \lambda$), resulta $\eta^\star = 1/\lambda$ e $\rho^\star = 0$ (convergência em $1$ passo).'
+      insight: 'O GD sem momento resolve um problema minimax com polinômio de grau $1$; métodos de momento (Capítulo 19) quebram a barreira $(\kappa - 1)/(\kappa + 1)$ usando polinômios de grau maior.'
+
+  - type: exercise
+    id: cap18-ex-05
+    number: 5
+    level: interleaved
+    title: 'Lema da Descida + PL versus convergência espectral ótima'
+    prompt:
+      - type: paragraph
+        text: 'Conectando o [Capítulo 03](cap03#cap03-thm-espectral), o [Capítulo 06](cap06#cap06-def-pl) e o [Teorema](#cap18-thm-gd-quadratica) sobre $f(\boldsymbol{\theta}) = \frac{1}{2}(\boldsymbol{\theta} - \boldsymbol{\theta}^\star)^\top\mathbf{H}(\boldsymbol{\theta} - \boldsymbol{\theta}^\star)$ ($\mathbf{H} \succ 0$): (1) prove $L$-suavidade com $L = \lambda_{\max}$ e condição PL com $\mu = \lambda_{\min}$; (2) compare as taxas de contração da perda $r_{\mathrm{PL}} = 1 - 1/\kappa$ ($\eta = 1/L$) e $r_{\mathrm{esp}} = \left(\frac{\kappa - 1}{\kappa + 1}\right)^2$ ($\eta = \eta^\star$) para $\kappa \gg 1$ e para $\kappa = 100$.'
+    hint:
+      - type: paragraph
+        text: 'Escreva $f$ e $\|\nabla f\|_2^2$ na base espectral de $\mathbf{H}$ e compare $\ln r_{\mathrm{esp}} / \ln r_{\mathrm{PL}}$.'
+    solution:
+      strategy: 'Diagonalizar $\mathbf{H}$ para verificar $L$-suavidade e PL, e depois comparar os logaritmos das taxas de contração.'
+      verified_by: 'verification/cap18_verify.py::verify_exercise_5_interleaved_pl_vs_spectral'
+      steps:
+        - type: paragraph
+          text: '**Item 1:** $\|\nabla f(\boldsymbol{\theta}) - \nabla f(\boldsymbol{\theta}'')\|_2 = \|\mathbf{H}(\boldsymbol{\theta} - \boldsymbol{\theta}'')\|_2 \le \lambda_{\max}\|\boldsymbol{\theta} - \boldsymbol{\theta}''\|_2$ prova $L = \lambda_{\max}$. Na base espectral $\tilde{\mathbf{e}} = \mathbf{Q}^\top(\boldsymbol{\theta} - \boldsymbol{\theta}^\star)$:'
+        - type: formula
+          latex: |
+            \frac{1}{2}\|\nabla f(\boldsymbol{\theta})\|_2^2
+            = \frac{1}{2}\sum_{i=1}^d \lambda_i^2 \tilde{e}_i^2
+            \ge \lambda_{\min}\left(\frac{1}{2}\sum_{i=1}^d \lambda_i \tilde{e}_i^2\right)
+            = \lambda_{\min}\left(f(\boldsymbol{\theta}) - f(\boldsymbol{\theta}^\star)\right),
+        - type: paragraph
+          text: 'provando PL com $\mu = \lambda_{\min}$.'
+        - type: paragraph
+          text: '**Item 2:** pelo Lema da Descida ([Capítulo 06](cap06#cap06-thm-lema-descida)) + PL, $f(\boldsymbol{\theta}^{(t)}) \le (1 - 1/\kappa)^t f(\boldsymbol{\theta}^{(0)})$, enquanto em $\eta^\star$ temos $f(\boldsymbol{\theta}^{(t)}) \le (\rho^\star)^{2t} f(\boldsymbol{\theta}^{(0)})$. Para $\kappa \gg 1$, $\ln r_{\mathrm{PL}} \approx -1/\kappa$ e $\ln r_{\mathrm{esp}} \approx -4/\kappa$, dando ganho de **$4\times$** em iterações (para $\kappa = 100$: $\frac{\ln((99/101)^2)}{\ln(0{,}99)} \approx 3{,}980$).'
+      sanity_check: 'Para reduzir a perda por $10^{-4}$ com $\kappa = 100$, a cota PL requer $917$ passos contra $231$ passos em $\eta^\star$ ($917/231 \approx 3{,}97$).'
+      insight: 'A cota genérica $L$-suavidade + PL acerta a escala $O(\kappa\ln(1/\epsilon))$, mas a análise espectral exata reduz a constante em $4\times$ — ainda presa à dependência linear em $\kappa$.'
+
+  - type: paragraph
+    text: 'O GD determinístico esbarra em dois limites centrais: exige o gradiente sobre todo o conjunto de dados a cada passo e permanece preso à contração lenta $\frac{\kappa - 1}{\kappa + 1}$ em vales estreitos. No [Capítulo 19](cap19), superamos ambos com o Gradiente Descendente Estocástico (SGD) — cujo ruído de minilote também acelera a saída de pontos de sela — e os métodos de momento de Polyak e Nesterov, que reduzem a dependência de $\kappa$ para $\sqrt{\kappa}$.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: dauphin2014saddle
+        context: 'Demonstração da proliferação exponencial de pontos de sela e platôs em redes profundas.'
+      - cite: boyd2004convex
+        context: 'Análise rigorosa de convexidade, condicionamento e GD em formas quadráticas (cap. 9).'
+      - cite: goodfellow2016dl
+        context: 'Panorama de otimização não convexa, simetrias e pontos críticos em aprendizado profundo (cap. 8).'
+      - cite: prince2023udl
+        context: 'Exposição geométrica de paisagens de perda e estabilidade de passo (cap. 6).'

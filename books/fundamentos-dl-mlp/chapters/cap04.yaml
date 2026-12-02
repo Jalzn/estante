@@ -1,411 +1,367 @@
 id: cap04
 kind: chapter
 number: "04"
-title: 'Risco estatístico, funções de perda e decomposição viés–variância'
-summary: 'Risco populacional e ERM, derivação unificada de MSE e entropia cruzada via MLE/KL com *log-sum-exp*, e prova da decomposição viés–variância–ruído.'
+title: 'Derivadas, derivadas parciais, gradiente e regra da cadeia'
+summary: 'Derivada univariada como aproximação linear local, regras de derivação, derivadas parciais, curvas de nível, derivada direcional, vetor gradiente e regra da cadeia multivariada.'
 status: revisado
-reading_time_min: 11
+reading_time_min: 13
 blocks:
   - type: chapter_contract
-    context: 'A Parte I consolidou álgebra linear ([Capítulo 01](cap01)), cálculo matricial ([Capítulo 02](cap02)) e inferência informacional ([Capítulo 03](cap03)). Abrimos a Parte II formalizando objetivos estatísticos de aprendizado e funções de perda.'
+    context: 'Na Parte I construímos vetores, normas e matrizes ([Capítulos 01–03](cap01)). Iniciamos a Parte II medindo como uma perda responde a perturbações locais nos parâmetros.'
     prerequisites:
-      - 'Esperança, variância, MLE, MAP e divergência KL ([Capítulo 03](cap03)).'
-      - 'Gradientes, Hessiana e convexidade ([Capítulo 02](cap02)).'
+      - 'Funções elementares (polinômios, exponenciais, logaritmos e trigonometria).'
+      - 'Produto interno, Cauchy–Schwarz e normas $\ell_1, \ell_2, \ell_\infty$ ([Capítulo 01](cap01)).'
+      - 'Vetores básicos em NumPy.'
     objectives:
-      - 'Formular risco populacional, risco empírico e Minimização do Risco Empírico (*Empirical Risk Minimization*, ERM), derivando o preditor de Bayes sob perda quadrática.'
-      - 'Derivar Erro Quadrático Médio (*Mean Squared Error*, MSE) e entropia cruzada (sigmoide/*softmax*) via MLE/KL com *log-sum-exp*.'
-      - 'Demonstrar o Teorema da Decomposição Viés–Variância–Ruído e analisar os limites da curva em U clássica.'
-      - 'Implementar entropia cruzada estável e simular viés–variância em $y = \sin(2\pi x) + \varepsilon$.'
+      - 'Interpretar a derivada 1D como aproximação linear e derivar ativações clássicas pela regra da cadeia.'
+      - 'Calcular derivadas parciais, montar $\nabla f$ e conectá-lo às curvas de nível.'
+      - 'Provar que $\nabla f$ dá a direção de máximo crescimento em $\ell_2$ e é ortogonal às curvas de nível.'
+      - 'Aplicar a regra da cadeia multivariada em composições com múltiplos caminhos.'
     key_terms:
-      - term: 'Risco ($\mathcal{R}$ e $\hat{\mathcal{R}}_n$)'
-        role: 'Erro esperado na distribuição $\mathcal{D}$ versus média na amostra finita.'
-      - term: 'Preditor de Bayes ($f^\star$)'
-        role: 'Função ótima que minimiza $\mathcal{R}(f)$ ponto a ponto.'
-      - term: '*Softmax* e *log-sum-exp*'
-        role: 'Mapa de *logits* para probabilidades e normalização estável.'
-      - term: 'Viés–variância–ruído'
-        role: 'Partição do erro quadrático em erro sistemático, sensibilidade amostral e ruído.'
+      - term: 'Derivada ($f''(x)$)'
+        role: 'Inclinação da melhor aproximação linear local de $f$ em $x$.'
+      - term: 'Derivada parcial ($\partial f / \partial x_i$)'
+        role: 'Taxa de variação ao perturbar só $x_i$, mantendo as demais fixas.'
+      - term: 'Gradiente ($\nabla_{\mathbf{x}} f \in \mathbb{R}^d$)'
+        role: 'Vetor coluna das parciais que aponta a subida mais íngreme em $\ell_2$.'
+      - term: 'Derivada direcional ($D_{\mathbf{u}} f$)'
+        role: 'Taxa de variação de $f$ ao longo de uma direção unitária $\mathbf{u}$.'
+      - term: 'Regra da cadeia multivariada'
+        role: 'Soma das contribuições de todos os ramos que ligam entrada e saída.'
 
   - type: paragraph
     lead: true
-    text: 'Treinar um modelo exige definir *o que significa errar pouco* em dados futuros e *por que escolher cada perda*. Zerar o erro na amostra de treino pode apenas memorizar ruído e falhar fora dela.'
+    text: 'Treinar um modelo com milhões de pesos exige responder a uma pergunta local: ao perturbar levemente cada parâmetro, a perda sobe ou cai, e quão depressa? Partimos da derivada em uma variável e avançamos passo a passo até superfícies em $\mathbb{R}^d$ e composições ramificadas [@deisenroth2020mml, cap. 5; @goodfellow2016dl, § 4.3].'
 
   - type: heading
-    id: cap04-risco-estatistico-erm
+    id: cap04-derivada-aproximacao-linear
     level: 2
-    text: 'Risco populacional, risco empírico e o preditor ótimo de Bayes'
+    text: 'Derivada em uma variável como melhor aproximação linear local'
 
   - type: paragraph
-    text: 'Considere treinar para uma prova sorteada de um banco desconhecido $\mathcal{D}$ dispondo apenas de um simulado finito $\mathcal{S} = \{(\mathbf{x}_i, y_i)\}_{i=1}^n$ amostrado de forma i.i.d. Queremos minimizar o erro médio sobre $\mathcal{D}$, não decorar $\mathcal{S}$. Limite dessa analogia: em aprendizado estatístico, o mesmo $\mathbf{x}$ pode gerar rótulos $y$ estocásticos por ruído observacional.'
+    text: 'Ao ampliar uma curva suave $f: \mathbb{R} \to \mathbb{R}$ em torno de $x$, para deslocamentos minúsculos $h$ a curva confunde-se com uma reta tangente: $f(x + h) - f(x)$ torna-se proporcional a $h$. A derivada é exatamente esse fator local.'
 
   - type: callout
     variant: definition
-    id: cap04-def-risco-erm
-    title: 'Risco populacional, risco empírico e ERM'
+    id: cap04-def-derivada-1d
+    title: 'Derivada univariada e aproximação linear'
     blocks:
       - type: paragraph
-        text: 'Dada uma perda $\ell: \hat{\mathcal{Y}} \times \mathcal{Y} \to \mathbb{R}_{\ge 0}$, o **risco populacional** e o **risco empírico** de um preditor $f \in \mathcal{F}$ são [@goodfellow2016dl, cap. 8; @bishop2024dl, cap. 1]:'
+        text: 'Uma função $f: \mathbb{R} \to \mathbb{R}$ é **diferenciável** em $x$ se existir o limite finito:'
       - type: formula
-        id: cap04-eq-risco-erm
+        id: cap04-eq-derivada-1d
         label: "(4.1)"
         latex: |
-          \mathcal{R}(f) = \mathbb{E}_{(\mathbf{x}, y) \sim \mathcal{D}}\!\left[\ell(f(\mathbf{x}), y)\right],
-          \qquad
-          \hat{\mathcal{R}}_n(f) = \frac{1}{n} \sum_{i=1}^n \ell(f(\mathbf{x}_i), y_i).
-        annotations:
-          - symbol: '\mathcal{R}(f)'
-            meaning: 'Risco esperado sob $\mathcal{D}$ (desconhecida).'
-          - symbol: '\hat{\mathcal{R}}_n(f)'
-            meaning: 'Média empírica na amostra i.i.d. $\mathcal{S}$.'
+          f'(x) = \lim_{h \to 0} \frac{f(x + h) - f(x)}{h}.
       - type: paragraph
-        text: 'A **Minimização do Risco Empírico** (*Empirical Risk Minimization*, ERM) escolhe $\hat{f}_{\mathrm{ERM}} \in \arg\min_{f \in \mathcal{F}} \hat{\mathcal{R}}_n(f)$.'
+        text: 'Equivalentemente, $f(x + h) = f(x) + f''(x)h + o(h)$, com $\lim_{h \to 0} \frac{o(h)}{h} = 0$: o erro da reta tangente encolhe mais rápido que o passo $h$.'
 
   - type: paragraph
-    text: 'Se pudéssemos escolher qualquer função mensurável conhecendo $\mathcal{D}$, qual preditor atingiria o piso absoluto de risco sob perda quadrática?'
-
-  - type: callout
-    variant: proposition
-    id: cap04-prop-bayes-quadratico
-    title: 'Preditor ótimo de Bayes sob perda quadrática'
-    blocks:
-      - type: paragraph
-        text: 'Para $\ell(\hat{y}, y) = (\hat{y} - y)^2$ com $\mathbb{E}[y^2] < \infty$, o minimizador global de $\mathcal{R}(f)$ é $f^\star(\mathbf{x}) = \mathbb{E}[y \mid \mathbf{x}]$, satisfazendo:'
-      - type: formula
-        latex: |
-          \mathcal{R}(f) = \mathbb{E}_{\mathbf{x}}\!\left[(f(\mathbf{x}) - f^\star(\mathbf{x}))^2\right] + \mathbb{E}_{\mathbf{x}}\!\left[\operatorname{Var}(y \mid \mathbf{x})\right].
-    proof:
-      collapsible: false
-      blocks:
-        - type: paragraph
-          text: 'Pela lei da esperança total, condicionamos em $\mathbf{x}$ e somamos e subtraímos $f^\star(\mathbf{x}) = \mathbb{E}[y \mid \mathbf{x}]$:'
-        - type: formula
-          latex: |
-            \begin{aligned}
-            \mathbb{E}\!\left[(f(\mathbf{x}) - y)^2 \mid \mathbf{x}\right]
-            &= \mathbb{E}\!\left[\big((f(\mathbf{x}) - f^\star(\mathbf{x})) + (f^\star(\mathbf{x}) - y)\big)^2 \mid \mathbf{x}\right] \\
-            &= (f(\mathbf{x}) - f^\star(\mathbf{x}))^2
-            + 2(f(\mathbf{x}) - f^\star(\mathbf{x}))\mathbb{E}[f^\star(\mathbf{x}) - y \mid \mathbf{x}]
-            + \operatorname{Var}(y \mid \mathbf{x}).
-            \end{aligned}
-        - type: paragraph
-          text: 'Como $\mathbb{E}[f^\star(\mathbf{x}) - y \mid \mathbf{x}] = 0$, o termo cruzado anula-se. Tomando esperança em $\mathbf{x}$, $\mathcal{R}(f) \ge \mathbb{E}_{\mathbf{x}}[\operatorname{Var}(y \mid \mathbf{x})]$, com igualdade quase certa se e somente se $f(\mathbf{x}) = f^\star(\mathbf{x})$.'
-
-  - type: checkpoint
-    id: cap04-chk-bayes-l1
-    title: 'O preditor de Bayes muda com a perda?'
-    prompt: 'Seja $y \mid \mathbf{x} \in \{0, 1, 10\}$ com probabilidades $(0{,}4,\; 0{,}4,\; 0{,}2)$. Sob perda absoluta $|\hat{y} - y|$, qual previsão gera menor risco esperado: a média ($2{,}4$) ou a mediana ($1$)? Calcule ambos os riscos.'
-    answer:
-      - type: paragraph
-        text: 'Média ($\hat{y} = 2{,}4$): $0{,}4(2{,}4) + 0{,}4(1{,}4) + 0{,}2(7{,}6) = 3{,}04$. Mediana ($\hat{y} = 1$): $0{,}4(1) + 0{,}4(0) + 0{,}2(9) = 2{,}20$.'
-      - type: paragraph
-        text: '**Critério:** correta se obteve $2{,}20 < 3{,}04$, identificou a mediana como ótima em $L_1$ e notou que a perda $L_2$ penaliza fortemente o extremo $y = 10$ ($14{,}64$ vs. $16{,}60$).'
-
-  - type: heading
-    id: cap04-derivacao-perdas-mle-kl
-    level: 2
-    text: 'Derivação unificada de perdas via MLE e divergência KL'
-
-  - type: paragraph
-    text: 'As perdas clássicas emergem da máxima verossimilhança ([Definição 3.2](cap03#cap03-def-mle)) e da divergência KL ([Capítulo 03](cap03#cap03-eq-kl-decomp)) [@goodfellow2016dl, § 5.5; @prince2023udl, cap. 5]. Minimizar a NLL condicional média equivale a minimizar a entropia cruzada (e, portanto, $D_{\mathrm{KL}}$) entre a distribuição verdadeira condicional e $p_{\boldsymbol{\theta}}(y \mid \mathbf{x})$:'
+    text: 'Dessa linearização seguem a **linearidade** $(af + bg)'' = af'' + bg''$, a **regra do produto** $(fg)'' = f''g + fg''$, a **regra do quociente** $(f/g)'' = (f''g - fg'')/g^2$ ($g(x) \neq 0$) e a **regra da cadeia escalar**:'
 
   - type: formula
-    id: cap04-eq-nll-condicional
+    id: cap04-eq-cadeia-escalar
     label: "(4.2)"
     latex: |
-      \hat{\boldsymbol{\theta}}_{\mathrm{MLE}}
-      = \arg\min_{\boldsymbol{\theta}} \left( -\frac{1}{n} \sum_{i=1}^n \ln p_{\boldsymbol{\theta}}(y_i \mid \mathbf{x}_i) \right).
+      \frac{\mathrm{d}}{\mathrm{d}x}\,g\!\bigl(f(x)\bigr) = g'\!\bigl(f(x)\bigr)\,f'(x)
     annotations:
-      - symbol: 'p_{\boldsymbol{\theta}}(y \mid \mathbf{x})'
-        meaning: 'Distribuição condicional parametrizada pela rede $f_{\boldsymbol{\theta}}(\mathbf{x})$.'
-      - symbol: '-\ln p_{\boldsymbol{\theta}}(y_i \mid \mathbf{x}_i)'
-        meaning: 'Perda por exemplo; no limite populacional minimiza $\mathbb{E}_{\mathbf{x}}[D_{\mathrm{KL}}(p_{\mathcal{D}} \| p_{\boldsymbol{\theta}})]$.'
-
-  - type: heading
-    id: cap04-tres-familias-perda
-    level: 3
-    text: 'Gaussiana (MSE), Bernoulli (entropia cruzada binária) e Categórica (*softmax*)'
-
-  - type: list
-    style: numbered
-    items:
-      - title: 'Regressão gaussiana homocedástica $\implies$ MSE'
-        text: 'Se $y \mid \mathbf{x} \sim \mathcal{N}(f_{\boldsymbol{\theta}}(\mathbf{x}), \sigma^2)$ com $\sigma^2 > 0$ fixa, então $-\ln p_{\boldsymbol{\theta}}(y \mid \mathbf{x}) = \frac{1}{2}\ln(2\pi\sigma^2) + \frac{1}{2\sigma^2}(f_{\boldsymbol{\theta}}(\mathbf{x}) - y)^2$. Descartando constantes, obtemos o **Erro Quadrático Médio** (*Mean Squared Error*, MSE).'
-      - title: 'Classificação binária Bernoulli $\implies$ entropia cruzada binária (*Binary Cross-Entropy*, BCE)'
-        text: 'Para $y \in \{0, 1\}$, $p_{\boldsymbol{\theta}}(y=1\mid\mathbf{x}) = \hat{p} = \sigma(z) = (1 + e^{-z})^{-1}$, com *logit* $z = f_{\boldsymbol{\theta}}(\mathbf{x})$. Tomar $-\ln[\hat{p}^y(1-\hat{p})^{1-y}]$ fornece a **entropia cruzada binária** (*Binary Cross-Entropy*, BCE).'
-      - title: 'Classificação multiclasse categórica $\implies$ entropia cruzada com *softmax*'
-        text: 'Para $y \in \{1, \dots, K\}$ e *logits* $\mathbf{z} \in \mathbb{R}^K$, a *softmax* define $p_c = e^{z_c} / \sum_{j=1}^K e^{z_j}$, resultando em $-\ln p_y = -z_y + \ln\sum_{j=1}^K e^{z_j}$.'
-
-  - type: formula
-    id: cap04-eq-tres-perdas
-    label: "(4.3)"
-    latex: |
-      \begin{aligned}
-      \ell_{\mathrm{MSE}}(\hat{y}, y) &= (\hat{y} - y)^2, \\
-      \ell_{\mathrm{BCE}}(\hat{p}, y) &= -\!\left[y \ln \hat{p} + (1 - y)\ln(1 - \hat{p})\right], \\
-      \ell_{\mathrm{CE}}(\mathbf{z}, y) &= -\ln \operatorname{softmax}(\mathbf{z})_y = -z_y + \ln \sum_{j=1}^K e^{z_j}.
-      \end{aligned}
-    annotations:
-      - symbol: '\hat{p} = \sigma(z)'
-        meaning: 'Probabilidade binária garantida em $(0, 1)$.'
-      - symbol: '\operatorname{LSE}(\mathbf{z}) = \ln\sum_{j=1}^K e^{z_j}'
-        meaning: 'Normalizador *Log-Sum-Exp* (LSE) da distribuição categórica.'
+      - symbol: 'f''(x)'
+        meaning: 'Amplificação local de $x$ para a variável intermediária $u = f(x)$.'
+      - symbol: 'g''(f(x))'
+        meaning: 'Amplificação de $u$ para $y = g(u)$, avaliada em $u = f(x)$.'
 
   - type: paragraph
-    text: 'Avaliar $\sum_j e^{z_j}$ diretamente estoura `float64` acima de $z_j \approx 709{,}8$, gerando `NaN`. Como a *softmax* é invariante a somar constantes em $\mathbf{z}$, aplicamos o truque *Log-Sum-Exp* (LSE), subtraindo $m = \max_j z_j$ para manter todos os expoentes em $(-\infty, 0]$ e a soma $\ge 1$:'
-
-  - type: formula
-    id: cap04-eq-lse
-    label: "(4.4)"
-    latex: |
-      \operatorname{LSE}(\mathbf{z}) = m + \ln \sum_{j=1}^K e^{z_j - m},
-      \qquad
-      m = \max_{1 \le j \le K} z_j.
-    annotations:
-      - symbol: 'z_j - m \le 0'
-        meaning: 'Impede *overflow* ($e^{z_j - m} \le 1$) e garante soma $\ge 1$, evitando $\ln(0)$.'
+    text: 'Se $\Delta x$ produz $\Delta u \approx f''(x)\Delta x$ e $\Delta u$ produz $\Delta y \approx g''(u)\Delta u$, a composição multiplica ambos os ganhos: $\Delta y \approx g''(f(x))f''(x)\Delta x$. A tabela abaixo resume derivadas elementares e ativações centrais em IA.'
 
   - type: table
-    id: cap04-tab-perdas
-    caption: 'Funções de perda derivadas via MLE e divergência KL.'
+    id: cap04-tab-derivadas-ia
+    caption: 'Derivadas essenciais e funções canônicas de aprendizado profundo.'
     columns:
-      - 'Tarefa'
-      - 'Modelo $p_{\boldsymbol{\theta}}(y \mid \mathbf{x})$'
-      - 'Saída'
-      - 'Perda $\ell$'
-      - 'Ótimo de Bayes'
+      - 'Função $f(z)$'
+      - 'Derivada $f''(z)$'
+      - 'Uso em IA'
     align:
       - left
       - left
       - left
-      - left
-      - left
     rows:
-      - - 'Regressão'
-        - '$\mathcal{N}(\hat{y}, \sigma^2)$'
-        - '$\hat{y} \in \mathbb{R}$'
-        - '$(\hat{y} - y)^2$'
-        - '$\mathbb{E}[y \mid \mathbf{x}]$'
-      - - 'Binária'
-        - '$\operatorname{Bern}(\sigma(z))$'
-        - '$z \in \mathbb{R}$'
-        - '$-y\ln\hat{p} - (1-y)\ln(1-\hat{p})$'
-        - '$P(y=1 \mid \mathbf{x})$'
-      - - '$K$-classe'
-        - '$\operatorname{Cat}(\operatorname{softmax}(\mathbf{z}))$'
-        - '$\mathbf{z} \in \mathbb{R}^K$'
-        - '$-z_y + \operatorname{LSE}(\mathbf{z})$'
-        - '$[P(y=c\mid\mathbf{x})]_{c=1}^K$'
+      - - '$z^n$ ($n \in \mathbb{R}$)'
+        - '$n\,z^{n-1}$'
+        - 'Perdas quadráticas e $L_2$'
+      - - '$e^z$ e $\ln(z)$ ($z > 0$)'
+        - '$e^z$ e $1/z$'
+        - '*Softmax* e entropia cruzada'
+      - - '$\sin(z)$ e $\cos(z)$'
+        - '$\cos(z)$ e $-\sin(z)$'
+        - 'Sinais periódicos e testes'
+      - - 'Sigmoide $\sigma(z) = (1 + e^{-z})^{-1}$'
+        - '$\sigma(z)\bigl(1 - \sigma(z)\bigr)$'
+        - 'Probabilidade binária'
+      - - '*Softplus* $\ln(1 + e^z)$'
+        - '$\sigma(z)$'
+        - 'Perda logística suave'
+      - - '$\tanh(z)$'
+        - '$1 - \tanh^2(z)$'
+        - 'Ativação centrada em zero'
 
   - type: worked_example
-    id: cap04-ex-trab-lse
-    title: 'Exemplo 4.1: Entropia cruzada estável com *log-sum-exp*'
-    setup: 'Para $K = 3$ classes (caso sintético), sejam $\mathbf{z} = [1000,\; 1002,\; 999]^\top$ e classe verdadeira $y = 2$. Calcule $\operatorname{LSE}(\mathbf{z})$, $\mathbf{p} = \operatorname{softmax}(\mathbf{z})$ e $\ell_{\mathrm{CE}}(\mathbf{z}, 2)$.'
-    verified_by: 'verification/cap04_verify.py::verify_worked_example_1'
+    id: cap04-ex-trab-cadeia-sigmoide
+    title: 'Exemplo 4.1: Regra da cadeia e aproximação linear na perda logística'
+    setup: 'Para $f(w) = \ln(1 + e^{-2w + 1})$ em $w_0 = 0{,}5$, calcule $f''(w_0)$ e estime $f(0{,}55)$.'
     steps:
-      - label: 'Passo 1 — Por que a fórmula ingênua falha'
-        text: 'Em `float64`, $e^{1000}$, $e^{1002}$ e $e^{999}$ estouram para $+\infty$, tornando $e^{z_c}/\sum_j e^{z_j} = \texttt{NaN}$.'
-      - label: 'Passo 2 — Deslocamento pelo máximo $m = 1002$'
-        text: 'Subtraindo $m = 1002$, obtemos $\tilde{\mathbf{z}} = [-2,\; 0,\; -3]^\top$:'
+      - label: 'Passo 1 — Decomposição'
+        text: 'Escrevemos $f(w) = g(u(w))$ com $u(w) = -2w + 1$ e $g(u) = \ln(1 + e^u)$. Em $w_0 = 0{,}5$, $u_0 = 0$ e $f(0{,}5) = \ln 2 \approx 0{,}693147$.'
+      - label: 'Passo 2 — Regra da cadeia'
+        text: 'Com $g''(u) = \sigma(u)$ e $u''(w) = -2$, a Equação [(4.2)](#cap04-eq-cadeia-escalar) fornece:'
         formula: |
-          \sum_{j=1}^3 e^{\tilde{z}_j} = e^{-2} + 1 + e^{-3} \approx 1{,}185122,
-          \qquad
-          \operatorname{LSE}(\mathbf{z}) \approx 1002 + \ln(1{,}185122) \approx 1002{,}169846.
-      - label: 'Passo 3 — Probabilidades e perda final'
+          f'(w) = -2\,\sigma(-2w + 1) \;\Longrightarrow\; f'(0{,}5) = -2\,\sigma(0) = -1.
+      - label: 'Passo 3 — Previsão linear em $w_0 + h = 0{,}55$'
         faded: true
-        prompt: 'Calcule $p_c = e^{\tilde{z}_c} / 1{,}185122$ para $c = 1, 2, 3$ e avalie $\ell_{\mathrm{CE}}(\mathbf{z}, 2) = -z_2 + \operatorname{LSE}(\mathbf{z})$.'
-        text: 'Normalizando as exponenciais deslocadas e subtraindo $z_2 = 1002$:'
+        prompt: 'Com $h = 0{,}05$, calcule $f_{\text{lin}}(0{,}55) = f(0{,}5) + f''(0{,}5)h$ e compare com o valor exato $f(0{,}55) \approx 0{,}644397$.'
+        text: 'Substituindo na aproximação linear:'
         formula: |
-          \mathbf{p} \approx \begin{bmatrix} 0{,}1142 \\ 0{,}8438 \\ 0{,}0420 \end{bmatrix},
+          f_{\text{lin}}(0{,}55) = 0{,}693147 - 0{,}05 = 0{,}643147,
           \qquad
-          \ell_{\mathrm{CE}}(\mathbf{z}, 2) = \ln(1{,}185122) \approx 0{,}1698\text{ nats}.
-    takeaway: 'A perda depende apenas das diferenças $z_j - z_y$; o *log-sum-exp* elimina *overflow* e preserva precisão em escala logarítmica.'
+          \bigl|f(0{,}55) - f_{\text{lin}}(0{,}55)\bigr| \approx 0{,}001249.
+    takeaway: 'O sinal negativo $f''(0{,}5) = -1$ mostra que aumentar $w$ reduz a perda; o erro $1{,}25 \times 10^{-3}$ é de ordem $h^2$, confirmando $o(h)$.'
+    verified_by: 'verification/cap04_verify.py::verify_worked_example_4_1'
 
   - type: heading
-    id: cap04-decomposicao-vies-variancia
+    id: cap04-parciais-gradiente-curvas
     level: 2
-    text: 'Decomposição viés–variância–ruído e limites do regime clássico'
+    text: 'Funções multivariáveis, derivadas parciais, gradiente e curvas de nível'
 
   - type: paragraph
-    text: 'Como $\hat{f}_{\mathcal{S}}$ depende da amostra sorteada $\mathcal{S}$, reamostrar o treino gera funções ajustadas distintas. O erro esperado fora da amostra separa-se em três parcelas ortogonais: **viés** (rigidez da classe $\mathcal{F}$), **variância** (sensibilidade à amostra) e **ruído irreduzível**.'
+    text: 'Para uma perda escalar $f: \mathbb{R}^d \to \mathbb{R}$, como a bacia $f(x, y) = 0{,}5x^2 + 1{,}5y^2$, os conjuntos $\{\mathbf{x} : f(\mathbf{x}) = c\}$ formam **curvas (ou superfícies) de nível** — cortes de altitude constante. Fixando todas as coordenadas exceto $x_i$, obtemos a derivada parcial ao longo do eixo $\mathbf{e}_i$; empilhando as $d$ parciais formamos o **gradiente**.'
 
   - type: callout
-    variant: theorem
-    id: cap04-thm-vies-variancia
-    title: 'Decomposição viés–variância–ruído'
+    variant: definition
+    id: cap04-def-gradiente-parciais
+    title: 'Derivadas parciais, gradiente e diferenciabilidade em $\mathbb{R}^d$'
     blocks:
       - type: paragraph
-        text: 'Seja $y = f^\star(\mathbf{x}) + \varepsilon$ com $\mathbb{E}[\varepsilon \mid \mathbf{x}] = 0$, $\operatorname{Var}(\varepsilon \mid \mathbf{x}) = \sigma_\varepsilon^2$ e $\varepsilon$ independente de $\mathcal{S}$. Denotando $\bar{f}(\mathbf{x}) = \mathbb{E}_{\mathcal{S}}[\hat{f}_{\mathcal{S}}(\mathbf{x})]$, em qualquer $\mathbf{x}$ fixo [@bishop2024dl, cap. 4]:'
+        text: 'Para $f: \mathbb{R}^d \to \mathbb{R}$, a $i$-ésima **derivada parcial** e o **vetor gradiente** $\nabla_{\mathbf{x}} f(\mathbf{x}) \in \mathbb{R}^d$ são:'
       - type: formula
-        id: cap04-eq-vies-variancia
-        label: "(4.5)"
+        id: cap04-eq-gradiente
+        label: "(4.3)"
         latex: |
-          \mathbb{E}_{\mathcal{S}, \varepsilon}\!\left[\left(y - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
-          = \left(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x})\right)^2
-          + \mathbb{E}_{\mathcal{S}}\!\left[\left(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x})\right)^2\right]
-          + \sigma_\varepsilon^2.
-        annotations:
-          - symbol: '(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x}))^2'
-            meaning: '$\text{Viés}^2$: erro sistemático do preditor médio.'
-          - symbol: '\mathbb{E}_{\mathcal{S}}[(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x}))^2]'
-            meaning: '$\operatorname{Var}$: dispersão das previsões entre amostras $\mathcal{S}$.'
-          - symbol: '\sigma_\varepsilon^2'
-            meaning: 'Ruído irreduzível do processo gerador.'
+          \frac{\partial f}{\partial x_i}(\mathbf{x})
+          = \lim_{h \to 0} \frac{f(\mathbf{x} + h\mathbf{e}_i) - f(\mathbf{x})}{h},
+          \qquad
+          \nabla_{\mathbf{x}} f(\mathbf{x})
+          = \begin{bmatrix}
+              \dfrac{\partial f}{\partial x_1}(\mathbf{x}) & \cdots & \dfrac{\partial f}{\partial x_d}(\mathbf{x})
+            \end{bmatrix}^\top.
+      - type: paragraph
+        text: 'Dizemos que $f$ é **diferenciável** em $\mathbf{x}$ quando $f(\mathbf{x} + \boldsymbol{\delta}) = f(\mathbf{x}) + \nabla_{\mathbf{x}} f(\mathbf{x})^\top \boldsymbol{\delta} + o(\|\boldsymbol{\delta}\|_2)$ para $\boldsymbol{\delta} \to \mathbf{0}$.'
+
+  - type: callout
+    variant: intuition
+    id: cap04-int-analogia-topografica
+    title: 'Mapa topográfico e o limite da intuição em 2D'
+    blocks:
+      - type: paragraph
+        text: 'Em $\mathbb{R}^2$, curvas de nível apertadas indicam grande $\|\nabla f\|_2$ (encosta íngreme); curvas espaçadas indicam platô. **Limite da analogia:** em $\mathbb{R}^d$ ($d \gg 1$), superfícies de nível têm dimensão $d - 1$ e pontos de gradiente nulo raramente são vales isolados — costumam ser pontos de sela ([Capítulo 06](cap06)).'
+
+  - type: heading
+    id: cap04-derivada-direcional
+    level: 2
+    text: 'Derivada direcional e por que o gradiente aponta a subida mais íngreme'
+
+  - type: paragraph
+    text: 'Para otimizar uma rede neural, precisamos medir a taxa de variação de $f$ ao longo de *qualquer* direção unitária $\mathbf{u} \in \mathbb{R}^d$ ($\|\mathbf{u}\|_2 = 1$), não apenas nos eixos coordenados.'
+
+  - type: callout
+    variant: definition
+    id: cap04-def-derivada-direcional
+    title: 'Derivada direcional'
+    blocks:
+      - type: paragraph
+        text: 'A **derivada direcional** de $f: \mathbb{R}^d \to \mathbb{R}$ em $\mathbf{x}$ ao longo de $\mathbf{u}$ ($\|\mathbf{u}\|_2 = 1$) é:'
+      - type: formula
+        id: cap04-eq-derivada-direcional
+        label: "(4.4)"
+        latex: |
+          D_{\mathbf{u}} f(\mathbf{x}) = \lim_{t \to 0} \frac{f(\mathbf{x} + t\mathbf{u}) - f(\mathbf{x})}{t}.
+      - type: paragraph
+        text: 'Se $f$ é diferenciável em $\mathbf{x}$, tomar $\boldsymbol{\delta} = t\mathbf{u}$ na [Definição de gradiente](#cap04-def-gradiente-parciais) fornece $D_{\mathbf{u}} f(\mathbf{x}) = \nabla_{\mathbf{x}} f(\mathbf{x})^\top \mathbf{u}$.'
+
+  - type: callout
+    variant: proposition
+    id: cap04-prop-direcao-maior-crescimento
+    title: 'Direção de máximo crescimento, máxima descida e ortogonalidade às curvas de nível'
+    blocks:
+      - type: paragraph
+        text: 'Seja $f: \mathbb{R}^d \to \mathbb{R}$ diferenciável em $\mathbf{x}$ com $\nabla f(\mathbf{x}) \neq \mathbf{0}$. Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Sobre $\|\mathbf{u}\|_2 = 1$, $D_{\mathbf{u}} f(\mathbf{x})$ atinge máximo $+\|\nabla f(\mathbf{x})\|_2$ em $\mathbf{u}^\star = \frac{\nabla f(\mathbf{x})}{\|\nabla f(\mathbf{x})\|_2}$, mínimo $-\|\nabla f(\mathbf{x})\|_2$ em $-\mathbf{u}^\star$ e zero se e somente se $\mathbf{u} \perp \nabla f(\mathbf{x})$.'
+          - text: 'Para toda curva diferenciável $\boldsymbol{\gamma}(t)$ na superfície de nível $f(\boldsymbol{\gamma}(t)) = c$ com $\boldsymbol{\gamma}(0) = \mathbf{x}$, vale $\nabla f(\mathbf{x})^\top \boldsymbol{\gamma}''(0) = 0$: logo $\nabla f(\mathbf{x})$ é **ortogonal** à curva de nível.'
     proof:
       collapsible: false
       blocks:
         - type: paragraph
-          text: 'Substituindo $y = f^\star(\mathbf{x}) + \varepsilon$ e usando independência de $\varepsilon$ e $\mathcal{S}$ com $\mathbb{E}[\varepsilon\mid\mathbf{x}] = 0$:'
+          text: '**Parte 1.** Por [Cauchy–Schwarz](cap01#cap01-thm-cauchy-schwarz) com $\|\mathbf{u}\|_2 = 1$, temos $-\|\nabla f(\mathbf{x})\|_2 \le \nabla f(\mathbf{x})^\top \mathbf{u} \le \|\nabla f(\mathbf{x})\|_2$. Igualdade à direita ocorre se e somente se $\mathbf{u} = \alpha\nabla f(\mathbf{x})$ ($\alpha > 0$), fixando $\mathbf{u}^\star = \nabla f(\mathbf{x})/\|\nabla f(\mathbf{x})\|_2$; analogamente $-\mathbf{u}^\star$ atinge o mínimo, e $D_{\mathbf{u}} f = 0 \iff \nabla f^\top \mathbf{u} = 0$.'
+        - type: paragraph
+          text: '**Parte 2.** Escrevendo $\boldsymbol{\delta}(t) = \boldsymbol{\gamma}(t) - \mathbf{x} = t\boldsymbol{\gamma}''(0) + o(t)$ em $f(\boldsymbol{\gamma}(t)) = c$:'
         - type: formula
           latex: |
-            \begin{aligned}
-            \mathbb{E}_{\mathcal{S}, \varepsilon}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x}) + \varepsilon\right)^2\right]
-            &= \mathbb{E}_{\mathcal{S}}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
-            + 2\,\mathbb{E}_{\mathcal{S}}\!\left[f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right]\underbrace{\mathbb{E}[\varepsilon\mid\mathbf{x}]}_{=\,0}
-            + \sigma_\varepsilon^2.
-            \end{aligned}
+            0 = \lim_{t \to 0} \frac{f(\boldsymbol{\gamma}(t)) - f(\mathbf{x})}{t}
+            = \lim_{t \to 0} \frac{\nabla f(\mathbf{x})^\top\bigl(t\boldsymbol{\gamma}'(0) + o(t)\bigr) + o(\|\boldsymbol{\delta}(t)\|_2)}{t}
+            = \nabla f(\mathbf{x})^\top \boldsymbol{\gamma}'(0),
         - type: paragraph
-          text: 'Agora somamos e subtraímos $\bar{f}(\mathbf{x}) = \mathbb{E}_{\mathcal{S}}[\hat{f}_{\mathcal{S}}(\mathbf{x})]$ no primeiro termo:'
-        - type: formula
-          latex: |
-            \begin{aligned}
-            \mathbb{E}_{\mathcal{S}}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
-            &= \left(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x})\right)^2
-            + 2\left(f^\star(\mathbf{x}) - \bar{f}(\mathbf{x})\right)\underbrace{\mathbb{E}_{\mathcal{S}}\!\left[\bar{f}(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right]}_{=\,0}
-            + \mathbb{E}_{\mathcal{S}}\!\left[\left(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x})\right)^2\right].
-            \end{aligned}
-        - type: paragraph
-          text: 'O termo cruzado anula-se porque $f^\star(\mathbf{x}) - \bar{f}(\mathbf{x})$ é determinístico em $\mathcal{S}$ e $\mathbb{E}_{\mathcal{S}}[\bar{f} - \hat{f}_{\mathcal{S}}] = 0$. Somando $\sigma_\varepsilon^2$, conclui-se a demonstração.'
+          text: 'provando que $\nabla f(\mathbf{x})$ é ortogonal ao vetor tangente $\boldsymbol{\gamma}''(0)$.'
 
-  - type: diagram
-    id: cap04-diag-vies-variancia
-    title: 'Decomposição clássica viés–variância versus capacidade efetiva'
-    engine: svg_asset
-    src: 'assets/diagrams/vies-variancia.svg'
-    caption: 'No regime clássico, ampliar a capacidade reduz $\text{Viés}^2$ mas eleva $\operatorname{Var}$, formando uma curva em U acima de $\sigma_\varepsilon^2$.'
-    alt: 'Gráfico da decomposição clássica viés–variância com erro esperado no eixo vertical e capacidade efetiva no eixo horizontal, exibindo ruído irreduzível constante, viés ao quadrado decrescente, variância crescente e erro total em forma de U entre subajuste e sobreajuste, com nota apontando para double descent no Capítulo 16.'
+  - type: paragraph
+    text: 'Essa Proposição motiva o **Gradiente Descendente (GD)**: $\mathbf{x}_{t+1} = \mathbf{x}_t - \eta\nabla f(\mathbf{x}_t)$ ($\eta > 0$), que segue localmente a direção de queda mais rápida em norma $\ell_2$. Sob outra geometria — como a norma $\ell_\infty$ ([Capítulo 01](cap01#cap01-def-normas-vetoriais)), $\|\mathbf{u}\|_\infty \le 1$ — a direção ótima muda para $-\operatorname{sign}(\nabla f(\mathbf{x}))$ (Exercício 4).'
+
+  - type: animation
+    id: cap04-anim-gradiente-curvas
+    title: 'Geometria do gradiente, derivada direcional e descida ortogonal às curvas de nível'
+    engine: manim_video
+    src: "assets/animations/gradiente-curvas-nivel.mp4"
+    poster: "assets/animations/gradiente-curvas-nivel-poster.png"
+    steps:
+      - time_s: 0.0
+        label: "Curvas de nível e gradiente"
+        note: 'Curvas de nível de $f(x, y) = 0{,}5x^2 + 1{,}5y^2$, ponto $\mathbf{x}_0 = (1{,}6;\, 0{,}8)$ e $\nabla f(\mathbf{x}_0) = (1{,}6;\, 2{,}4)$ ortogonal à curva $f = 2{,}24$.'
+      - time_s: 4.5
+        label: "Rotação de u e Dᵤf"
+        note: 'Vetor unitário $\mathbf{u}$ gira $360^\circ$ com $D_{\mathbf{u}} f = \nabla f^\top \mathbf{u}$ atingindo máximo $+2{,}88$ em $\mathbf{u} \parallel \nabla f$, zero na direção tangente e mínimo $-2{,}88$ em $-\nabla f$.'
+      - time_s: 10.5
+        label: "Descida por −∇f"
+        note: 'Quatro passos de gradiente descendente ($\eta = 0{,}25$) cruzam ortogonalmente as curvas de nível até $f = 0{,}13$ rumo à origem.'
+    caption: 'Visualização da [Proposição 4.1](#cap04-prop-direcao-maior-crescimento) em $f(x, y) = 0{,}5x^2 + 1{,}5y^2$: $D_{\mathbf{u}} f$ zera exatamente quando $\mathbf{u}$ tangencia a elipse.'
+    alt: 'Animação em palco escuro com elipses de nível de f(x, y) = 0,5x² + 1,5y², ponto x0 = (1,6; 0,8) e gradiente (1,6; 2,4) ortogonal à curva f = 2,24, rotação de 360 graus do vetor unitário u com medidor de D_u f variando entre +2,88 e -2,88, e quatro passos de gradiente descendente com taxa 0,25 reduzindo f até 0,13.'
+
+  - type: checkpoint
+    id: cap04-chk-norma-descida
+    title: 'Descida mais íngreme em norma $\ell_2$ vs. norma $\ell_\infty$'
+    prompt: 'Dado $\nabla f(\mathbf{x}) = [3,\, -4]^\top$, determine a direção ótima de descida e o valor mínimo de $\nabla f^\top \mathbf{u}$ sob (a) $\|\mathbf{u}\|_2 = 1$ e (b) $\|\mathbf{u}\|_\infty \le 1$.'
+    answer:
+      - type: paragraph
+        text: '**(a)** Em $\ell_2$, $\|\nabla f\|_2 = 5$, logo $\mathbf{u}_{\ell_2}^\star = [-0{,}6;\, 0{,}8]^\top$ e o mínimo é $-5$. **(b)** Sob $|u_1|, |u_2| \le 1$, minimizamos $3u_1 - 4u_2$ com $\mathbf{u}_{\ell_\infty}^\star = [-1,\, 1]^\top = -\operatorname{sign}(\nabla f)$, obtendo $-7 = -\|\nabla f\|_1$. *Critério de autoavaliação:* distinguiu os dois vetores ótimos e vinculou $-7$ a $-\|\nabla f\|_1$.'
+
+  - type: heading
+    id: cap04-regra-cadeia-multivariada
+    level: 2
+    text: 'Regra da cadeia multivariada e soma sobre múltiplos caminhos'
+
+  - type: paragraph
+    text: 'Quando um parâmetro $t$ afeta a perda $z = f(x_1, \dots, x_d)$ por vários caminhos intermediários $x_1(t), \dots, x_d(t)$, substituir $\Delta\mathbf{x} \approx \mathbf{x}''(t)\Delta t$ na aproximação linear da [Definição de gradiente](#cap04-def-gradiente-parciais) soma a contribuição de cada ramo:'
+
+  - type: formula
+    id: cap04-eq-cadeia-multivariada
+    label: "(4.5)"
+    latex: |
+      \frac{\mathrm{d}z}{\mathrm{d}t}
+      = \sum_{i=1}^{d} \frac{\partial z}{\partial x_i}\,\frac{\mathrm{d}x_i}{\mathrm{d}t}
+      = \nabla_{\mathbf{x}} f\!\bigl(\mathbf{x}(t)\bigr)^\top \mathbf{x}'(t)
+    annotations:
+      - symbol: '\frac{\partial z}{\partial x_i}\frac{\mathrm{d}x_i}{\mathrm{d}t}'
+        meaning: 'Sensibilidade transmitida pelo ramo $t \to x_i \to z$.'
+      - symbol: '\sum_{i=1}^d'
+        meaning: 'Princípio aditivo da retropropagação: caminhos paralelos somam seus gradientes.'
+
+  - type: paragraph
+    text: 'Para múltiplos parâmetros $\mathbf{s}$, aplica-se a mesma soma a cada coordenada: $\frac{\partial z}{\partial s_j} = \sum_{i=1}^d \frac{\partial z}{\partial x_i}\frac{\partial x_i}{\partial s_j}$ — base escalar da regra da cadeia matricial ([Capítulo 05](cap05)).'
 
   - type: worked_example
-    id: cap04-ex-trab-vies-variancia-ridge
-    title: 'Exemplo 4.2: Aceitar um pequeno viés para reduzir a variância'
-    setup: 'Para estimar $\mu = 2$ a partir de $n = 4$ amostras i.i.d. $y_i = \mu + \varepsilon_i$ com $\sigma_\varepsilon^2 = 4$ (caso sintético), avalie o estimador encolhido $\hat{\mu}_\alpha = \alpha \bar{y}$ ($\alpha \in [0, 1]$).'
-    verified_by: 'verification/cap04_verify.py::verify_worked_example_2'
+    id: cap04-ex-trab-multiplos-caminhos
+    title: 'Exemplo 4.2: Soma de caminhos com parâmetro compartilhado'
+    setup: 'Para $z(u, v) = u^2 v + \ln(v)$ com $u(t) = 2t + 1$ e $v(t) = e^t$, calcule $\frac{\mathrm{d}z}{\mathrm{d}t}$ em $t = 0$.'
     steps:
-      - label: 'Passo 1 — Viés e variância analíticos'
-        text: 'Como $\mathbb{E}[\bar{y}] = \mu$ e $\operatorname{Var}(\bar{y}) = \sigma_\varepsilon^2 / n = 1$, o [Teorema 4.1](#cap04-thm-vies-variancia) dá:'
+      - label: 'Passo 1 — Parciais em $t = 0$ ($u = 1,\ v = 1$)'
+        text: 'Avaliamos as derivadas parciais no ponto $(1, 1)$:'
         formula: |
-          E(\alpha) = (1 - \alpha)^2 \mu^2 + \alpha^2 \frac{\sigma_\varepsilon^2}{n} + \sigma_\varepsilon^2
-          = 4(1 - \alpha)^2 + \alpha^2 + 4.
-      - label: 'Passo 2 — Comparação com o MLE sem viés ($\alpha = 1$)'
-        text: 'Em $\alpha = 1$, $\text{Viés}^2 = 0$, $\operatorname{Var} = 1{,}00$ e $E(1) = 5{,}00$ (erro excedente $1{,}00$).'
-      - label: 'Passo 3 — Encolhimento ótimo $\alpha^\star$'
+          \frac{\partial z}{\partial u} = 2uv = 2,
+          \qquad
+          \frac{\partial z}{\partial v} = u^2 + \frac{1}{v} = 2.
+      - label: 'Passo 2 — Soma dos dois ramos'
+        text: 'Com $\frac{\mathrm{d}u}{\mathrm{d}t} = 2$ e $\frac{\mathrm{d}v}{\mathrm{d}t} = e^0 = 1$, a Equação [(4.5)](#cap04-eq-cadeia-multivariada) dá:'
+        formula: |
+          \frac{\mathrm{d}z}{\mathrm{d}t}\Big|_{t=0} = 2 \cdot 2 + 2 \cdot 1 = 6.
+      - label: 'Passo 3 — Conferência por substituição direta'
         faded: true
-        prompt: 'Resolva $E^\prime(\alpha^\star) = 0$ e calcule $\text{Viés}^2$, $\operatorname{Var}$ e $E(\alpha^\star)$.'
-        text: 'De $E^\prime(\alpha) = 10\alpha - 8 = 0$, obtemos $\alpha^\star = 0{,}8$:'
+        prompt: 'Substitua $u(t)$ e $v(t)$ em $z(t)$, derive diretamente e confirme $z''(0) = 6$.'
+        text: 'De $z(t) = (2t + 1)^2 e^t + t$, pela regra do produto:'
         formula: |
-          \text{Viés}^2(0{,}8) = 0{,}16,
-          \qquad
-          \operatorname{Var}(0{,}8) = 0{,}64,
-          \qquad
-          E(0{,}8) = 4{,}80.
-    takeaway: 'Aceitar $\text{Viés}^2 = 0{,}16$ cortou a variância de $1{,}00$ para $0{,}64$, reduzindo em $20\%$ o erro excedente — princípio central da regularização $L_2$.'
+          z'(t) = 4(2t + 1)e^t + (2t + 1)^2 e^t + 1 \;\Longrightarrow\; z'(0) = 4 + 1 + 1 = 6.
+    takeaway: 'Caminhos paralelos somam seus produtos de derivadas — evitando expandir expressões gigantes em redes profundas.'
+    verified_by: 'verification/cap04_verify.py::verify_worked_example_4_2'
 
   - type: callout
     variant: pitfall
-    id: cap04-pitfall-double-descent
-    title: 'A curva em U não é uma lei universal absoluta'
+    id: cap04-pitfall-parcial-vs-total
+    title: 'Confundir derivada parcial com derivada total e esquecer ramos'
     blocks:
       - type: paragraph
-        text: 'A identidade algébrica $\text{MSE} = \text{Viés}^2 + \operatorname{Var} + \sigma_\varepsilon^2$ vale sempre, mas a suposição de que mais parâmetros elevam a variância monotonicamente falha em redes superparametrizadas ($P \gg n$). Além do limiar de interpolação ($P \approx n$), surge o fenômeno de *double descent* [@belkin2019double], em que o erro de teste volta a cair — mecanismo que estudaremos no [Capítulo 16](cap16).'
+        text: 'Em $L(w) = f(w, g(w))$ (como uma conexão residual $h = x + F(x)$), a **derivada parcial** $\frac{\partial f}{\partial w}$ congela o segundo argumento e enxerga apenas o caminho direto, enquanto a **derivada total** $\frac{\mathrm{d}L}{\mathrm{d}w} = \frac{\partial f}{\partial w} + \frac{\partial f}{\partial u}g''(w)$ soma ambos os ramos. Esquecer um ramo gera gradientes silenciosamente errados.'
 
   - type: checkpoint
-    id: cap04-chk-vies-variancia-ruido
-    title: 'Efeito de quadruplicar a amostra sob subajuste'
-    prompt: 'Ajustando uma reta (grau $1$) a $y = \sin(2\pi x) + \varepsilon$ ($\sigma_\varepsilon = 0{,}2$), se quadruplicarmos $n \to 4n$, preveja o que ocorre com $\text{Viés}^2$, $\operatorname{Var}$ e $\sigma_\varepsilon^2$.'
+    id: cap04-chk-ramificacao
+    title: 'Derivada parcial vs. derivada total em $h(t) = f(t, t^2)$'
+    prompt: 'Para $f(x, y) = x^2 y + 3y$ e $h(t) = f(t, t^2)$ em $t = 2$, preveja se $\frac{\partial f}{\partial x}(2, 4)$ e $\frac{\mathrm{d}h}{\mathrm{d}t}(2)$ coincidem e calcule ambos.'
     answer:
       - type: paragraph
-        text: '$\text{Viés}^2$ permanece praticamente constante (nenhuma reta captura a curvatura de $\sin$); $\operatorname{Var}$ cai cerca de $4\times$ ($\mathcal{O}(1/n)$); e $\sigma_\varepsilon^2 = 0{,}04$ é invariante.'
-      - type: paragraph
-        text: '**Critério:** correta se manteve viés e ruído fixos, reduziu apenas a variância em $\sim 1/4$ e concluiu que mais dados não resolvem subajuste estrutural.'
-
-  - type: heading
-    id: cap04-codigo-lse-vies-variancia
-    level: 2
-    text: 'Verificação em NumPy: *log-sum-exp* e simulação em $y = \sin(2\pi x) + \varepsilon$'
-
-  - type: paragraph
-    text: 'Validamos a entropia cruzada numericamente estável e a decomposição viés–variância–ruído em regressão polinomial (graus $1$, $3$ e $9$) sobre o nosso problema sintético canônico $y = \sin(2\pi x) + \varepsilon$.'
+        text: 'Não coincidem: $\frac{\partial f}{\partial x}(2, 4) = 2xy = 16$ (com $y = 4$ fixo), enquanto $\frac{\mathrm{d}h}{\mathrm{d}t}(2) = \frac{\partial f}{\partial x}\cdot 1 + \frac{\partial f}{\partial y}\cdot 2t = 16 + 7 \cdot 4 = 44$ (conferido por $h(t) = t^4 + 3t^2 \implies h''(2) = 44$). *Critério de autoavaliação:* obteve $16$ e $44$, atribuindo os $+28$ ao ramo $y = t^2$.'
 
   - type: codewalk
-    id: cap04-cw-lse-bv
-    title: 'Entropia cruzada estável e simulação Monte Carlo de viés–variância'
+    id: cap04-code-gradiente-direcional
+    title: 'Verificação numérica de $D_{\mathbf{u}} f = \nabla f^\top\mathbf{u}$ e quatro passos de GD'
     language: python
     executable: true
     code: |
       import numpy as np
 
+      def f(x):
+          return 0.5 * x[0] ** 2 + 1.5 * x[1] ** 2
 
-      def log_sum_exp(logits: np.ndarray, axis: int = -1) -> np.ndarray:
-          m = np.max(logits, axis=axis, keepdims=True)
-          lse = m + np.log(np.sum(np.exp(logits - m), axis=axis, keepdims=True))
-          return np.squeeze(lse, axis=axis)
+      def grad_f(x):
+          return np.array([x[0], 3.0 * x[1]], dtype=float)
 
+      x0 = np.array([1.6, 0.8])
+      g0 = grad_f(x0)
 
-      def cross_entropy_from_logits(logits: np.ndarray, targets: np.ndarray) -> float:
-          lse = log_sum_exp(logits, axis=-1)
-          chosen = logits[np.arange(logits.shape[0]), targets]
-          return float(np.mean(lse - chosen))
+      # 1) Confere D_u f = grad_f^T u em 360 direcoes unitarias
+      eps = 1e-6
+      angles = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
+      rates_ana = []
+      rates_num = []
+      for theta in angles:
+          u = np.array([np.cos(theta), np.sin(theta)])
+          rates_ana.append(float(g0 @ u))
+          rates_num.append((f(x0 + eps * u) - f(x0 - eps * u)) / (2.0 * eps))
 
+      max_err = np.max(np.abs(np.array(rates_ana) - np.array(rates_num)))
+      assert max_err < 1e-8
 
-      # 1) Teste de estabilidade com logits grandes (Exemplo 4.1)
-      logits_extremos = np.array([[1000.0, 1002.0, 999.0]])
-      ce = cross_entropy_from_logits(logits_extremos, np.array([1]))
-      assert np.isclose(ce, 0.169846, atol=1e-5)
+      # 2) Ortogonalidade na direcao tangente (-2.4, 1.6)
+      t_tan = np.array([-g0[1], g0[0]])
+      t_tan = t_tan / np.linalg.norm(t_tan)
+      assert abs(float(g0 @ t_tan)) < 1e-12
 
-      # 2) Simulacao vies-variancia em y = sin(2*pi*x) + eps (desenho fixo)
-      rng = np.random.default_rng(42)
-      sigma_eps = 0.2
-      x_tr = np.linspace(0.0, 1.0, 15)
-      x_ev = np.linspace(0.05, 0.95, 50)
-      f_tr, f_ev = np.sin(2.0 * np.pi * x_tr), np.sin(2.0 * np.pi * x_ev)
+      # 3) Quatro passos de GD com eta = 0.25 (igual a animacao)
+      x = x0.copy()
+      eta = 0.25
+      for _ in range(4):
+          x = x - eta * grad_f(x)
 
-      n_trials = 400
-      resumo = {}
-      for deg in (1, 3, 9):
-          phi_tr = np.vander(x_tr, N=deg + 1, increasing=True)
-          phi_ev = np.vander(x_ev, N=deg + 1, increasing=True)
-          preds = np.empty((n_trials, x_ev.size))
-          y_tests = np.empty((n_trials, x_ev.size))
-          for t in range(n_trials):
-              y_tr = f_tr + rng.normal(0.0, sigma_eps, size=x_tr.size)
-              w, _, _, _ = np.linalg.lstsq(phi_tr, y_tr, rcond=None)
-              preds[t] = phi_ev @ w
-              y_tests[t] = f_ev + rng.normal(0.0, sigma_eps, size=x_ev.size)
-
-          bias2 = float(np.mean((preds.mean(axis=0) - f_ev) ** 2))
-          var = float(np.mean(preds.var(axis=0)))
-          emp_mse = float(np.mean((y_tests - preds) ** 2))
-          soma = bias2 + var + sigma_eps ** 2
-          assert abs(emp_mse - soma) / emp_mse < 0.03
-          resumo[deg] = (bias2, var, emp_mse)
-
-      assert resumo[1][0] > resumo[3][0] > resumo[9][0]
-      assert resumo[9][1] > resumo[3][1] > resumo[1][1]
-      assert resumo[3][2] < resumo[1][2] and resumo[3][2] < resumo[9][2]
+      print(f"||grad(x0)|| = {np.linalg.norm(g0):.4f} | max_err = {max_err:.2e}")
+      print(f"Apos 4 passos: x4 = {np.round(x, 5)} | f(x4) = {f(x):.5f}")
     annotations:
-      - lines: '4-7'
-        note: 'Truque *log-sum-exp* vetorizado subtraindo o máximo por linha.'
-        shape: '(B, K) -> (B,)'
-        eq_ref: '#cap04-eq-lse'
-      - lines: '10-13'
-        note: 'Entropia cruzada diretamente em *logits*, evitando `log(0)`.'
-        shape: '(B, K), (B,) -> float'
-        eq_ref: '#cap04-eq-tres-perdas'
-      - lines: '30-39'
-        note: '$400$ ajustes polinomiais (graus $1, 3, 9$) em $y = \sin(2\pi x) + \varepsilon$.'
-        shape: 'phi_tr: (15, deg+1), preds: (400, 50)'
-      - lines: '41-46'
-        note: 'Confirma $\text{MSE} \approx \text{Viés}^2 + \operatorname{Var} + 0{,}04$: grau $1$ ($0{,}1939 + 0{,}0044$), grau $3$ ($0{,}0056 + 0{,}0082$) e grau $9$ ($0{,}0001 + 0{,}0242$).'
-        eq_ref: '#cap04-eq-vies-variancia'
+      - lines: "3-7"
+        note: 'Bacia elíptica $f(x, y) = 0{,}5x^2 + 1{,}5y^2$ e seu gradiente $[x, 3y]^\top$.'
+        shape: "x: (2,) -> grad: (2,)"
+        eq_ref: "#cap04-eq-gradiente"
+      - lines: "12-23"
+        note: 'Audita $D_{\mathbf{u}} f = \nabla f^\top\mathbf{u}$ em $360$ direções unitárias.'
+        eq_ref: "#cap04-eq-derivada-direcional"
+      - lines: "25-28"
+        note: 'Tangente ortogonal ao gradiente sobre a curva de nível.'
+      - lines: "30-34"
+        note: 'Reproduz os $4$ passos de GD da animação ($\eta = 0{,}25$), levando $f$ de $2{,}24$ a $0{,}12816$.'
 
   - type: heading
     id: cap04-exercicios
@@ -416,186 +372,146 @@ blocks:
     id: cap04-ex-01
     number: 1
     level: warmup
-    title: 'Risco empírico em MSE e entropia cruzada binária'
+    title: 'Derivadas da sigmoide e *softplus* e aproximação linear'
     prompt:
       - type: paragraph
-        text: 'Calcule o risco empírico médio para estes dois casos sintéticos ($n = 3$):'
-      - type: list
-        style: numbered
-        items:
-          - text: '**MSE:** $\mathbf{y} = [1,\; 2,\; 4]^\top$, $\hat{\mathbf{y}} = [1{,}5,\; 1{,}5,\; 3{,}0]^\top$.'
-          - text: '**BCE (*nats*):** $\mathbf{y} = [1,\; 0,\; 1]^\top$, $\hat{\mathbf{p}} = [0{,}8,\; 0{,}2,\; 0{,}5]^\top$.'
+        text: 'Usando a regra da cadeia: (a) prove $\sigma''(z) = \sigma(z)(1 - \sigma(z))$ para $\sigma(z) = (1 + e^{-z})^{-1}$; (b) prove $\frac{\mathrm{d}}{\mathrm{d}z}\ln(1 + e^z) = \sigma(z)$; (c) estime $\sigma(0{,}2)$ pela aproximação linear em $z_0 = 0$ e compare com $\sigma(0{,}2) \approx 0{,}549834$.'
     hint:
       - type: paragraph
-        text: 'Use a [Equação (4.3)](#cap04-eq-tres-perdas); em (2), o 1.º e o 2.º exemplos contribuem ambos com $-\ln(0{,}8)$.'
+        text: 'Em (a), note $1 - \sigma(z) = \frac{e^{-z}}{1 + e^{-z}}$; em (b), divida numerador e denominador de $\frac{e^z}{1 + e^z}$ por $e^z$.'
     solution:
-      strategy: 'Avaliar diretamente a média das perdas individuais.'
-      verified_by: 'verification/cap04_verify.py::verify_ex_01'
+      strategy: 'Aplicar a regra da cadeia escalar e reescrever o fator exponencial em termos de $\sigma(z)$.'
       steps:
         - type: formula
           latex: |
-            \hat{\mathcal{R}}_{\mathrm{MSE}} = \frac{0{,}5^2 + (-0{,}5)^2 + (-1)^2}{3} = 0{,}5,
+            \sigma'(z) = \frac{e^{-z}}{(1 + e^{-z})^2} = \sigma(z)\bigl(1 - \sigma(z)\bigr),
             \qquad
-            \hat{\mathcal{R}}_{\mathrm{BCE}} = \frac{-2\ln(0{,}8) - \ln(0{,}5)}{3} \approx 0{,}3798\text{ nats}.
-      sanity_check: 'Parcelas não negativas; o exemplo com $\hat{p}_3 = 0{,}5$ contribui com $\ln 2 \approx 0{,}6931\text{ nats}$.'
+            \frac{\mathrm{d}}{\mathrm{d}z}\ln(1 + e^z) = \frac{e^z}{1 + e^z} = \frac{1}{1 + e^{-z}} = \sigma(z).
+        - type: paragraph
+          text: '(c) Em $z_0 = 0$, $\sigma(0) = 0{,}5$ e $\sigma''(0) = 0{,}25$, dando $\sigma_{\text{lin}}(0{,}2) = 0{,}5 + 0{,}25(0{,}2) = 0{,}55$ (erro absoluto $1{,}66 \times 10^{-4}$).'
+      sanity_check: '$\sigma''(z)$ é par, atinge máximo $0{,}25$ em $z = 0$ e tende a $0$ para $|z| \to \infty$.'
+      insight: 'Reescrever $\sigma''(z)$ em termos da própria saída $\sigma(z)$ economiza exponenciais na retropropagação, enquanto o teto $\sigma''(z) \le 0{,}25$ antecipa por que camadas sigmoides atenuam gradientes.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_01'
 
   - type: exercise
     id: cap04-ex-02
     number: 2
     level: fading
-    title: 'Gradiente da entropia cruzada com *softmax*'
+    title: 'Gradiente, derivada direcional e tangente à curva de nível'
     prompt:
       - type: paragraph
-        text: 'Dada $\ell_{\mathrm{CE}}(\mathbf{z}, y) = -z_y + \ln \sum_{j=1}^K e^{z_j}$:'
-      - type: list
-        style: numbered
-        items:
-          - text: '*(Passo inicial dado)* $\frac{\partial}{\partial z_k}\ln\sum_{j=1}^K e^{z_j} = p_k$. Conclua $\nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, y)$ usando o vetor indicador $\mathbf{e}_y$.'
-          - text: 'Avalie $\mathbf{p}$ e $\nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, 1)$ para $\mathbf{z} = [1,\; 2,\; 0]^\top$ e $y = 1$.'
+        text: 'Para $f(x, y) = x^2 y - y^3$ em $(2, 1)$, dadas $\frac{\partial f}{\partial x} = 2xy$ e $\frac{\partial f}{\partial y} = x^2 - 3y^2$: (a) avalie $\nabla f(2, 1)$ e $D_{\mathbf{u}} f(2, 1)$ em $\mathbf{u} = [0{,}6;\, 0{,}8]^\top$; (b) ache a direção unitária de máxima descida e sua taxa; (c) exiba um vetor tangente à curva de nível em $(2, 1)$.'
     hint:
       - type: paragraph
-        text: 'Combine $\frac{\partial(-z_y)}{\partial z_k} = -\mathbb{I}[k = y]$ com $p_k$.'
+        text: 'Verifique $\|\mathbf{u}\|_2 = 1$, use $D_{\mathbf{u}} f = \nabla f^\top \mathbf{u}$ e imponha $\nabla f(2, 1)^\top \mathbf{t} = 0$ para a tangente.'
     solution:
-      strategy: 'Somar as derivadas do termo linear e do *log-sum-exp* e substituir os valores numéricos.'
-      verified_by: 'verification/cap04_verify.py::verify_ex_02'
+      strategy: 'Avaliar $\nabla f$ em $(2, 1)$ e aplicar a [Proposição 4.1](#cap04-prop-direcao-maior-crescimento).'
       steps:
         - type: formula
           latex: |
-            \nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, y) = \mathbf{p} - \mathbf{e}_y.
-        - type: paragraph
-          text: 'Com $e^1 + e^2 + e^0 \approx 11{,}1073$:'
-        - type: formula
-          latex: |
-            \mathbf{p} \approx \begin{bmatrix} 0{,}2447 \\ 0{,}6652 \\ 0{,}0900 \end{bmatrix},
+            \nabla f(2, 1) = \begin{bmatrix} 4 \\ 1 \end{bmatrix},
             \qquad
-            \nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, 1) \approx \begin{bmatrix} -0{,}7553 \\ 0{,}6652 \\ 0{,}0900 \end{bmatrix}.
-      sanity_check: 'A soma das entradas do gradiente é $\sum_k p_k - 1 = 0$, refletindo invariância a translações.'
-      insight: 'O gradiente $\mathbf{p} - \mathbf{e}_y$ é linear no erro probabilístico e evita a saturação observada ao usar MSE sobre *softmax*.'
+            D_{\mathbf{u}} f(2, 1) = 4(0{,}6) + 1(0{,}8) = 3{,}2,
+            \qquad
+            \mathbf{u}_{\text{desc}} = -\frac{1}{\sqrt{17}}\begin{bmatrix} 4 \\ 1 \end{bmatrix}.
+        - type: paragraph
+          text: 'A taxa mínima é $-\sqrt{17} \approx -4{,}1231$. Para (c), $\mathbf{t} = [-1,\, 4]^\top$ satisfaz $\nabla f(2, 1)^\top\mathbf{t} = 0$, tangenciando a curva $f = 3$.'
+      sanity_check: '$3{,}2 < \sqrt{17} \approx 4{,}1231$, respeitando $|D_{\mathbf{u}} f| \le \|\nabla f\|_2$.'
+      insight: 'Em $\mathbb{R}^2$, girar $\nabla f$ em $90^\circ$ dá imediatamente a tangente à curva de nível sem isolar $y(x)$.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_02'
 
   - type: exercise
     id: cap04-ex-03
     number: 3
     level: application
-    title: 'Estimador constante versus média local'
+    title: 'Regra da cadeia multivariada em um bloco residual escalar'
     prompt:
       - type: paragraph
-        text: 'Seja $x \in \{0, 1\}$ equiprovável com $y = 2x + \varepsilon$ ($\operatorname{Var}(\varepsilon) = \sigma_\varepsilon^2$). Coletamos $n$ dados em $x = 0$ e $n$ em $x = 1$. Compare o **modelo constante** $\hat{f}_{\mathrm{const}}(x) = \bar{y}_{\mathrm{global}}$ ($2n$ dados) e o **modelo local** $\hat{f}_{\mathrm{loc}}(x)$ (média dos $n$ dados em $x$). Obtenha $\text{Viés}^2$, $\operatorname{Var}$ e o risco esperado de cada um, determine quando $R_{\mathrm{const}} < R_{\mathrm{loc}}$ e avalie $(n=1, \sigma_\varepsilon^2=1)$ e $(n=1, \sigma_\varepsilon^2=4)$.'
+        text: 'Para $h(x, w) = x + \tanh(wx)$ e $\ell(x, w) = \frac{1}{2}(h - y)^2$: (a) derive $\frac{\partial \ell}{\partial w}$ e $\frac{\partial \ell}{\partial x}$ evidenciando os dois caminhos a partir de $x$; (b) avalie ambas em $x = 1$, $w = 0$, $y = 2$; (c) explique o papel do atalho quando $\tanh(wx)$ satura.'
     hint:
       - type: paragraph
-        text: 'Note $\mathbb{E}[\bar{y}_{\mathrm{global}}] = 1$, $f^\star(0) = 0$ e $f^\star(1) = 2$; compare $1 + \sigma_\varepsilon^2/(2n)$ com $\sigma_\varepsilon^2/n$.'
+        text: 'Some o ramo direto $x$ ao ramo $\tanh(wx)$ usando $\frac{\mathrm{d}}{\mathrm{d}z}\tanh(z) = 1 - \tanh^2(z)$.'
     solution:
-      strategy: 'Aplicar o Teorema 4.1 em cada $x \in \{0, 1\}$, tirar a média sobre $x$ e resolver a desigualdade.'
-      verified_by: 'verification/cap04_verify.py::verify_ex_03'
+      strategy: 'Aplicar a Equação [(4.5)](#cap04-eq-cadeia-multivariada) separando atalho direto e ramo não linear.'
       steps:
-        - type: paragraph
-          text: 'No modelo constante, $\text{Viés}^2 = \frac{1}{2}[(1-0)^2 + (1-2)^2] = 1$ e $\operatorname{Var} = \frac{\sigma_\varepsilon^2}{2n}$. No modelo local, $\text{Viés}^2 = 0$ e $\operatorname{Var} = \frac{\sigma_\varepsilon^2}{n}$.'
         - type: formula
           latex: |
-            R_{\mathrm{const}} = 1 + \frac{\sigma_\varepsilon^2}{2n} + \sigma_\varepsilon^2,
+            \frac{\partial \ell}{\partial w} = (h - y)\bigl(1 - \tanh^2(wx)\bigr)x,
             \qquad
-            R_{\mathrm{loc}} = \frac{\sigma_\varepsilon^2}{n} + \sigma_\varepsilon^2.
+            \frac{\partial \ell}{\partial x} = (h - y)\Bigl(1 + w\bigl(1 - \tanh^2(wx)\bigr)\Bigr).
         - type: paragraph
-          text: 'Logo $R_{\mathrm{const}} < R_{\mathrm{loc}} \iff n < \sigma_\varepsilon^2 / 2$. Em $(1, 1)$, o local vence ($2{,}0 < 2{,}5$); em $(1, 4)$, o constante vence ($7{,}0 < 8{,}0$).'
-      sanity_check: 'Para $n \to \infty$, $R_{\mathrm{loc}} \to \sigma_\varepsilon^2$, enquanto $R_{\mathrm{const}} \to 1 + \sigma_\varepsilon^2$.'
-      insight: 'Com poucos dados e muito ruído, um modelo viesado pode superar um estimador sem viés por reduzir a variância pela metade.'
+          text: '(b) Em $(x, w, y) = (1, 0, 2)$: $h = 1$, $h - y = -1$, donde $\frac{\partial \ell}{\partial w} = -1$ e $\frac{\partial \ell}{\partial x} = -1$. (c) Na saturação ($1 - \tanh^2(wx) \to 0$), o termo $+1$ do atalho mantém $\frac{\partial \ell}{\partial x} \approx h - y \neq 0$.'
+      sanity_check: 'Para $w = 0$, $\ell(x, 0) = \frac{1}{2}(x - y)^2$ tem derivada $x - y = -1$, conferindo (b).'
+      insight: 'O termo $+1$ na soma de caminhos é a essência das conexões residuais em redes profundas ([Capítulo 17](cap17)).'
+      verified_by: 'verification/cap04_verify.py::verify_ex_03'
 
   - type: exercise
     id: cap04-ex-04
     number: 4
     level: proof
-    title: 'Invariância da *softmax* e convexidade da entropia cruzada'
+    title: 'Descida mais íngreme sob as normas $\ell_\infty$ e $\ell_1$'
     prompt:
       - type: paragraph
-        text: 'Para $\mathbf{z} \in \mathbb{R}^K$, prove que:'
-      - type: list
-        style: numbered
-        items:
-          - text: '$\operatorname{softmax}(\mathbf{z} + c\mathbf{1}) = \operatorname{softmax}(\mathbf{z})$ e $\operatorname{LSE}(\mathbf{z} + c\mathbf{1}) = \operatorname{LSE}(\mathbf{z}) + c$, $\forall c \in \mathbb{R}$.'
-          - text: 'A Hessiana de $\ell_{\mathrm{CE}}(\mathbf{z}, y)$ é $\mathbf{H} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top$.'
-          - text: 'Pelo critério de segunda ordem ([Capítulo 02](cap02#cap02-def-convexidade)), prove que $\ell_{\mathrm{CE}}$ é convexa em $\mathbf{z}$ mostrando $\mathbf{v}^\top \mathbf{H}\mathbf{v} \ge 0$, $\forall \mathbf{v} \in \mathbb{R}^K$.'
+        text: 'Para $\mathbf{g} = \nabla f(\mathbf{x}) \neq \mathbf{0}$, prove: (1) $\min_{\|\mathbf{u}\|_\infty \le 1} \mathbf{g}^\top \mathbf{u} = -\|\mathbf{g}\|_1$, atingido em $u_i = -\operatorname{sign}(g_i)$ ($g_i \neq 0$); (2) $\min_{\|\mathbf{u}\|_1 \le 1} \mathbf{g}^\top \mathbf{u} = -\|\mathbf{g}\|_\infty$, atingido em $-\operatorname{sign}(g_k)\mathbf{e}_k$ com $k \in \arg\max_i |g_i|$.'
     hint:
       - type: paragraph
-        text: 'Em (3), interprete $\mathbf{v}^\top \mathbf{H}\mathbf{v}$ como a variância de uma variável discreta $V$ sob a distribuição $\mathbf{p}$.'
+        text: 'Limite $\mathbf{g}^\top\mathbf{u} \ge -\sum_i |g_i|\,|u_i|$, aplique $|u_i| \le 1$ em (1) e $|g_i| \le \|\mathbf{g}\|_\infty$ em (2), e verifique a igualdade nos candidatos.'
     solution:
-      strategy: 'Fatorar $e^c$, diferenciar $\mathbf{p} - \mathbf{e}_y$ e identificar $\mathbf{v}^\top\mathbf{H}\mathbf{v}$ com $\operatorname{Var}_{\mathbf{p}}(V)$.'
-      verified_by: 'verification/cap04_verify.py::verify_ex_04'
+      strategy: 'Estabelecer a cota inferior via desigualdade triangular e exibir um vetor factível que a atinge.'
       steps:
         - type: formula
           latex: |
-            \operatorname{softmax}(\mathbf{z} + c\mathbf{1})_k = \frac{e^c e^{z_k}}{e^c \sum_j e^{z_j}} = p_k,
+            \|\mathbf{u}\|_\infty \le 1 \implies \mathbf{g}^\top\mathbf{u} \ge -\sum_{i=1}^d |g_i|\,|u_i| \ge -\|\mathbf{g}\|_1,
             \qquad
-            \operatorname{LSE}(\mathbf{z} + c\mathbf{1}) = \ln\!\left(e^c\sum_j e^{z_j}\right) = c + \operatorname{LSE}(\mathbf{z}).
+            \|\mathbf{u}\|_1 \le 1 \implies \mathbf{g}^\top\mathbf{u} \ge -\|\mathbf{g}\|_\infty \sum_{i=1}^d |u_i| \ge -\|\mathbf{g}\|_\infty.
         - type: paragraph
-          text: '(2) Diferenciando $p_i = e^{z_i}/S$ em relação a $z_k$ pela regra do quociente:'
-        - type: formula
-          latex: |
-            H_{ik} = \frac{\partial p_i}{\partial z_k} = p_i\mathbb{I}[i=k] - p_i p_k
-            \quad \Longrightarrow \quad
-            \mathbf{H} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top.
-        - type: paragraph
-          text: '(3) Seja $V$ assumindo $v_k$ com probabilidade $p_k$. Então:'
-        - type: formula
-          latex: |
-            \mathbf{v}^\top \mathbf{H}\mathbf{v} = \sum_{k=1}^K p_k v_k^2 - \left(\sum_{k=1}^K p_k v_k\right)^2 = \operatorname{Var}_{\mathbf{p}}(V) \ge 0.
-        - type: paragraph
-          text: 'Logo $\mathbf{H} \succeq \mathbf{0}$ em todo $\mathbb{R}^K$, provando convexidade.'
-      sanity_check: 'Para $\mathbf{v} = \mathbf{1}$, $\mathbf{1}^\top \mathbf{H}\mathbf{1} = \operatorname{Var}_{\mathbf{p}}(1) = 0$ ($\mathbf{H}\mathbf{1} = \mathbf{0}$), coerente com (1).'
-      insight: 'A perda é convexa nos *logits*; a não convexidade de MLPs nasce da composição das camadas ocultas.'
+          text: 'Em (1), $u_i^\star = -\operatorname{sign}(g_i)$ ($0$ se $g_i = 0$) satisfaz $\|\mathbf{u}^\star\|_\infty \le 1$ e $\mathbf{g}^\top\mathbf{u}^\star = -\|\mathbf{g}\|_1$. Em (2), $\mathbf{u}^\star = -\operatorname{sign}(g_k)\mathbf{e}_k$ satisfaz $\|\mathbf{u}^\star\|_1 = 1$ e $\mathbf{g}^\top\mathbf{u}^\star = -|g_k| = -\|\mathbf{g}\|_\infty$.'
+      sanity_check: 'Para $\mathbf{g} = [2{,}5;\, -4;\, 1{,}5;\, -0{,}5]^\top$, os mínimos são $-8{,}5 = -\|\mathbf{g}\|_1$ e $-4 = -\|\mathbf{g}\|_\infty$.'
+      insight: 'Mudar a norma altera a direção ótima: $\ell_\infty$ dá passos de sinal uniforme; $\ell_1$ gera descida por coordenada.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_04'
 
   - type: exercise
     id: cap04-ex-05
     number: 5
     level: interleaved
-    title: 'Ponte com o Capítulo 03: MAP ($L_2$) na decomposição viés–variância'
+    title: 'Gradiente projetado sobre um subespaço linear'
     prompt:
       - type: paragraph
-        text: 'Conecte o estimador MAP ([Capítulo 03](cap03#cap03-eq-map-l2)) a este capítulo:'
-      - type: list
-        style: numbered
-        items:
-          - text: 'Na classificação binária com *prior* $\mathbf{w} \sim \mathcal{N}(\mathbf{0}, \tau^2 \mathbf{I}_d)$, mostre que o MAP minimiza $\hat{\mathcal{R}}_{\mathrm{BCE}}(\mathbf{w}) + \frac{\lambda}{2}\|\mathbf{w}\|_2^2$ com $\lambda = 1/(n\tau^2)$.'
-          - text: 'Em $y = w^\star x + \varepsilon$ ($x = 1$, $w^\star = 3$, $\sigma_\varepsilon^2 = 4$, $n = 4$), o estimador MAP é $\hat{w}_\lambda = \frac{n}{n+\lambda}\bar{y}$. Calcule $\text{Viés}^2$, $\operatorname{Var}$ e $E(\lambda)$ para $\lambda \in \{0,\; 0{,}5,\; 1\}$, e ache o ótimo $\lambda^\star$.'
+        text: 'Conectando projeção ortogonal e [Cauchy–Schwarz](cap01#cap01-thm-cauchy-schwarz) à derivada direcional: queremos maximizar $\mathbf{g}^\top \mathbf{u}$ sujeito a $\|\mathbf{u}\|_2 = 1$ e $\mathbf{a}^\top \mathbf{u} = 0$ ($\mathbf{a} \neq \mathbf{0}$). (a) Decompondo $\mathbf{g} = \mathbf{g}_\parallel + \mathbf{g}_\perp$ com $\mathbf{g}_\parallel = \frac{\mathbf{a}^\top\mathbf{g}}{\|\mathbf{a}\|_2^2}\mathbf{a}$, prove que a direção ótima ($\mathbf{g}_\perp \neq \mathbf{0}$) é $\mathbf{u}^\star = \mathbf{g}_\perp / \|\mathbf{g}_\perp\|_2$ com taxa $\|\mathbf{g}_\perp\|_2$; (b) calcule $\mathbf{g}_\perp$, $\mathbf{u}^\star$ e a taxa para $\mathbf{g} = [3, 4, 0]^\top$ e $\mathbf{a} = [1, 1, 0]^\top$.'
     hint:
       - type: paragraph
-        text: 'Em (1), divida $-\ln p(\mathbf{w}\mid\mathcal{S})$ por $n$. Em (2), use $\alpha = \frac{4}{4+\lambda}$ como no Exemplo 4.2.'
+        text: 'Use $\mathbf{a}^\top \mathbf{u} = 0$ para anular $\mathbf{g}_\parallel^\top\mathbf{u}$ em $\mathbf{g}^\top\mathbf{u}$ e aplique Cauchy–Schwarz a $\mathbf{g}_\perp^\top\mathbf{u}$.'
     solution:
-      strategy: 'Escalar a log-posteriori por $1/n$ e reparametrizar o encolhimento ótimo em termos de $\lambda$.'
-      verified_by: 'verification/cap04_verify.py::verify_ex_05'
+      strategy: 'Projetar $\mathbf{g}$ em $\mathbf{a}^\perp$ e reduzir o caso restrito à Proposição 4.1.'
       steps:
         - type: formula
           latex: |
-            -\frac{1}{n}\ln p(\mathbf{w}\mid\mathcal{S})
-            = \frac{1}{n}\sum_{i=1}^n \ell_{\mathrm{BCE}}(\hat{p}_i, y_i) + \frac{1}{2n\tau^2}\|\mathbf{w}\|_2^2 + \text{const.}
-            \implies \lambda = \frac{1}{n\tau^2}.
+            \mathbf{a}^\top\mathbf{u} = 0 \implies \mathbf{g}_\parallel^\top\mathbf{u} = 0
+            \implies \mathbf{g}^\top\mathbf{u} = \mathbf{g}_\perp^\top\mathbf{u} \le \|\mathbf{g}_\perp\|_2.
         - type: paragraph
-          text: '(2) Com $\alpha(\lambda) = \frac{4}{4+\lambda}$, temos $E(\lambda) = 9(1-\alpha)^2 + \alpha^2 + 4$:'
-        - type: list
-          style: bullet
-          items:
-            - text: '$\lambda = 0$ ($\alpha = 1$): $\text{Viés}^2 = 0$, $\operatorname{Var} = 1{,}00$, $E = 5{,}00$.'
-            - text: '$\lambda = 0{,}5$ ($\alpha = 8/9$): $\text{Viés}^2 = 1/9 \approx 0{,}1111$, $\operatorname{Var} = 64/81 \approx 0{,}7901$, $E \approx 4{,}9012$.'
-            - text: '$\lambda = 1$ ($\alpha = 4/5$): $\text{Viés}^2 = 0{,}36$, $\operatorname{Var} = 0{,}64$, $E = 5{,}00$.'
-        - type: paragraph
-          text: 'O ótimo $\alpha^\star = \frac{9}{9+1} = 0{,}9$ implica $\lambda^\star = \frac{4}{9} \approx 0{,}4444$, onde $\text{Viés}^2 = 0{,}09$, $\operatorname{Var} = 0{,}81$ e $E(\lambda^\star) = 4{,}90$.'
-      sanity_check: 'Em $\lambda = 0$ recuperamos o MLE; para $\lambda \to \infty$, $\operatorname{Var} \to 0$ e $\text{Viés}^2 \to 9$. Note que $\lambda = 1$ já encolhe em excesso.'
-      insight: 'O *prior* gaussiano regula continuamente o equilíbrio viés–variância: $\lambda$ muito baixo deixa variância alta; $\lambda$ alto demais gera subajuste.'
-
-  - type: divider
-    label: 'Ponte para o Capítulo 05'
+          text: 'Como $\mathbf{a}^\top\mathbf{g}_\perp = 0$, o vetor $\mathbf{u}^\star = \mathbf{g}_\perp / \|\mathbf{g}_\perp\|_2$ é factível, unitário e atinge a igualdade. Para $\mathbf{g} = [3, 4, 0]^\top$ e $\mathbf{a} = [1, 1, 0]^\top$, $\mathbf{g}_\parallel = [3{,}5;\, 3{,}5;\, 0]^\top$:'
+        - type: formula
+          latex: |
+            \mathbf{g}_\perp = \begin{bmatrix} -0{,}5 \\ 0{,}5 \\ 0 \end{bmatrix},
+            \qquad
+            \|\mathbf{g}_\perp\|_2 = \frac{1}{\sqrt{2}} \approx 0{,}7071,
+            \qquad
+            \mathbf{u}^\star = \begin{bmatrix} -1/\sqrt{2} \\ 1/\sqrt{2} \\ 0 \end{bmatrix}.
+      sanity_check: '$\mathbf{a}^\top\mathbf{u}^\star = 0$, $\|\mathbf{u}^\star\|_2 = 1$ e $\mathbf{g}^\top\mathbf{u}^\star = 1/\sqrt{2} < \|\mathbf{g}\|_2 = 5$.'
+      insight: 'O gradiente projetado sustenta otimização com restrições e explica a ortogonalidade dos gradientes em camadas normalizadas.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_05'
 
   - type: paragraph
-    text: 'Definimos o risco estatístico, derivamos MSE e entropia cruzada via MLE/KL e provamos a decomposição viés–variância–ruído. Falta agora escolher a classe de hipóteses $\mathcal{F}$: no [Capítulo 05](cap05), demonstraremos o limite geométrico dos modelos lineares no problema XOR e construiremos a anatomia formal dos MLPs.'
+    text: 'Dominamos derivadas escalares, gradiente, geometria das curvas de nível e regra da cadeia para saídas escalares $f: \mathbb{R}^d \to \mathbb{R}$. Como camadas neurais compõem mapas vetoriais $\mathbb{R}^d \to \mathbb{R}^m$ e dependem de matrizes de pesos $\mathbf{W}$, avançamos no [Capítulo 05](cap05) para a matriz Jacobiana e o cálculo matricial.'
 
   - type: references
     title: 'Leituras e referências'
     items:
-      - cite: bishop2024dl
-        context: 'Derivação probabilística de perdas e decomposição viés–variância (Capítulos 1, 4 e 5).'
+      - cite: deisenroth2020mml
+        context: 'Capítulo 5 cobre derivadas parciais, gradiente, derivada direcional e regra da cadeia.'
       - cite: goodfellow2016dl
-        context: 'ERM, MLE/KL e estabilidade numérica de *softmax*/*log-sum-exp* (Capítulos 4, 5 e 8).'
+        context: 'Seção 4.3 apresenta gradiente e otimização baseada em derivada direcional.'
+      - cite: boyd2004convex
+        context: 'Seção 9.4 analisa a descida mais íngreme sob diferentes normas ($\ell_2, \ell_1, \ell_\infty$).'
       - cite: prince2023udl
-        context: 'Unificação de funções de perda a partir de modelos probabilísticos (Capítulo 5).'
-      - cite: cover2006info
-        context: 'Base formal de entropia cruzada e divergência KL em *nats* (Capítulo 2).'
-      - cite: belkin2019double
-        context: 'Reconciliação entre curva clássica viés–variância e *double descent* moderno.'
+        context: 'Constrói intuição visual de superfícies de perda e derivadas em modelos parametrizados.'

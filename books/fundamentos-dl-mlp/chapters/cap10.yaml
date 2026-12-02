@@ -1,440 +1,411 @@
 id: cap10
 kind: chapter
 number: "10"
-title: 'Dinâmica de gradientes e teoria da inicialização (Glorot e He)'
-summary: 'Explosão e desvanecimento em produtos de Jacobianos profundos, propagação de variâncias no *forward* e *backward*, derivação das inicializações de Glorot e He e noção de isometria dinâmica.'
+title: 'Risco estatístico, funções de perda e decomposição viés–variância'
+summary: 'Risco populacional e ERM, derivação unificada de MSE e entropia cruzada via MLE/KL com *log-sum-exp*, e prova da decomposição viés–variância–ruído.'
 status: revisado
-reading_time_min: 13
+reading_time_min: 11
 blocks:
   - type: chapter_contract
-    context: >-
-      No [Capítulo 09](cap09) derivamos a retropropagação exata em custo proporcional ao passo
-      *forward*. Agora analisamos por que a escala inicial dos pesos decide se ativações e
-      gradientes sobrevivem em redes profundas ou colapsam exponencialmente.
+    context: 'As Partes I a III consolidaram álgebra linear ([Capítulos 01](cap01)–[03](cap03)), cálculo matricial ([Capítulos 04](cap04)–[06](cap06)) e probabilidade e teoria da informação ([Capítulos 07](cap07)–[09](cap09)). Abrimos a Parte IV formalizando objetivos estatísticos de aprendizado e funções de perda.'
     prerequisites:
-      - 'Valores singulares, norma espectral e matrizes ortogonais ([Capítulo 01](cap01#cap01-def-normas-matriciais)).'
-      - 'Variância de somas independentes e covariância afim ([Capítulo 03](cap03#cap03-prop-covariancia-afim)).'
-      - 'Retropropagação matricial em minilote ([Capítulo 09](cap09#cap09-thm-backprop-minilote)).'
+      - 'Esperança, variância, MLE, MAP ([Capítulo 08](cap08)) e divergência KL ([Capítulo 09](cap09)).'
+      - 'Gradientes, Hessiana e convexidade ([Capítulo 06](cap06)).'
     objectives:
-      - 'Explicar desvanecimento e explosão exponenciais a partir do produto de $L$ matrizes Jacobianas.'
-      - 'Derivar a propagação de variâncias no *forward* e *backward* e obter Glorot e He.'
-      - 'Diagnosticar a simetria inquebrável da inicialização constante e o decaimento $2^{-L}$ de Glorot em ReLU.'
-      - 'Relacionar preservação da variância média, espectro singular e isometria dinâmica.'
+      - 'Formular risco populacional, risco empírico e Minimização do Risco Empírico (*Empirical Risk Minimization*, ERM), derivando o preditor de Bayes sob perda quadrática.'
+      - 'Derivar Erro Quadrático Médio (*Mean Squared Error*, MSE) e entropia cruzada (sigmoide/*softmax*) via MLE/KL com *log-sum-exp*.'
+      - 'Demonstrar o Teorema da Decomposição Viés–Variância–Ruído e analisar os limites da curva em U clássica.'
+      - 'Implementar entropia cruzada estável e simular viés–variância em $y = \sin(2\pi x) + \varepsilon$.'
     key_terms:
-      - term: 'Desvanecimento / explosão de gradientes'
-        role: 'Atenuação ou amplificação exponencial ($\propto c^L$) de sinais e gradientes com a profundidade $L$.'
-      - term: '*Fan-in* ($m_{\ell-1}$) e *fan-out* ($m_\ell$)'
-        role: 'Larguras de entrada e saída que escalam a variância no *forward* e no *backward*.'
-      - term: 'Quebra de simetria'
-        role: 'Inicialização aleatória necessária para impedir que neurônios evoluam identicamente.'
-      - term: 'Isometria dinâmica'
-        role: 'Regime em que todos os valores singulares do Jacobiano permanecem próximos de $1$.'
+      - term: 'Risco ($\mathcal{R}$ e $\hat{\mathcal{R}}_n$)'
+        role: 'Erro esperado na distribuição $\mathcal{D}$ versus média na amostra finita.'
+      - term: 'Preditor de Bayes ($f^\star$)'
+        role: 'Função ótima que minimiza $\mathcal{R}(f)$ ponto a ponto.'
+      - term: '*Softmax* e *log-sum-exp*'
+        role: 'Mapa de *logits* para probabilidades e normalização estável.'
+      - term: 'Viés–variância–ruído'
+        role: 'Partição do erro quadrático em erro sistemático, sensibilidade amostral e ruído.'
 
   - type: paragraph
     lead: true
-    text: >-
-      Em um MLP ReLU de $L = 20$ camadas e largura $m = 48$, sortear pesos de
-      $\mathcal{N}(0, 0{,}25^2)$ multiplica a energia das ativações por $1{,}5$ a cada camada,
-      explodindo para $1{,}5^{20} \approx 3{,}33 \times 10^3$. Já com $\sigma^2 = 1/48$ (Glorot),
-      a variância cai por $2^{-20} \approx 9{,}54 \times 10^{-7}$.
+    text: 'Treinar um modelo exige definir *o que significa errar pouco* em dados futuros e *por que escolher cada perda*. Zerar o erro na amostra de treino pode apenas memorizar ruído e falhar fora dela.'
 
   - type: heading
-    id: cap10-produtos-jacobianos
+    id: cap10-risco-estatistico-erm
     level: 2
-    text: 'Produtos de Jacobianos: por que sinais escalam como $c^L$'
+    text: 'Risco populacional, risco empírico e o preditor ótimo de Bayes'
 
   - type: paragraph
-    text: >-
-      Em um MLP de profundidade $L$, a Jacobiana local da camada $k$ é
-      $\mathbf{J}_k = \frac{\partial \mathbf{h}^{(k)}}{\partial \mathbf{h}^{(k-1)}} = \mathbf{D}^{(k)}\mathbf{W}^{(k)}$,
-      com $\mathbf{D}^{(k)} = \operatorname{diag}\!\big(\phi'(\mathbf{z}^{(k)})\big)$. Encadeando
-      o [Teorema 9.1](cap09#cap09-thm-backprop-minilote) do topo $L$ até a camada $\ell$:
-
-  - type: formula
-    id: cap10-eq-produto-jacobianos
-    latex: |
-      \mathbf{g}_{\mathbf{h}}^{(\ell)}
-      = \left(\mathbf{J}_L \mathbf{J}_{L-1} \cdots \mathbf{J}_{\ell+1}\right)^\top \mathbf{g}_{\mathbf{h}}^{(L)}
-      = \left(\mathbf{W}^{(\ell+1)}\right)^\top \mathbf{D}^{(\ell+1)} \cdots \left(\mathbf{W}^{(L)}\right)^\top \mathbf{D}^{(L)} \mathbf{g}_{\mathbf{h}}^{(L)}
-    annotations:
-      - symbol: '\mathbf{J}_k = \mathbf{D}^{(k)}\mathbf{W}^{(k)}'
-        meaning: 'Jacobiana local da camada $k$ ($m_k \times m_{k-1}$).'
-      - symbol: '\mathbf{g}_{\mathbf{h}}^{(\ell)}'
-        meaning: 'Sensibilidade que gera $\nabla_{\mathbf{W}^{(\ell)}}\mathcal{L} = (\mathbf{D}^{(\ell)}\mathbf{g}_{\mathbf{h}}^{(\ell)})(\mathbf{h}^{(\ell-1)})^\top$.'
-
-  - type: paragraph
-    text: >-
-      Pela submultiplicatividade da norma espectral ([Capítulo 01](cap01#cap01-def-normas-matriciais)),
-      se $\|\mathbf{J}_k\|_2 \le \gamma < 1$, então $\|\mathbf{g}_{\mathbf{h}}^{(\ell)}\|_2 \le \gamma^{L-\ell}\|\mathbf{g}_{\mathbf{h}}^{(L)}\|_2 \to 0$
-      (**desvanecimento**): na sigmoide, $\max_z \sigma'(z) = 1/4$ atenua o gradiente em no mínimo
-      $4^{-20} \approx 9{,}09 \times 10^{-13}$ em $20$ camadas, mesmo com $\|\mathbf{W}^{(k)}\|_2 = 1$.
-      Inversamente, ganho médio $c > 1$ causa **explosão** como $c^L$ e *overflow* numérico.
+    text: 'Considere treinar para uma prova sorteada de um banco desconhecido $\mathcal{D}$ dispondo apenas de um simulado finito $\mathcal{S} = \{(\mathbf{x}_i, y_i)\}_{i=1}^n$ amostrado de forma i.i.d. Queremos minimizar o erro médio sobre $\mathcal{D}$, não decorar $\mathcal{S}$. Limite dessa analogia: em aprendizado estatístico, o mesmo $\mathbf{x}$ pode gerar rótulos $y$ estocásticos por ruído observacional.'
 
   - type: callout
-    variant: pitfall
-    id: cap10-pitfall-init-zero
-    title: 'Armadilha: pesos zerados ou constantes criam simetria inquebrável'
+    variant: definition
+    id: cap10-def-risco-erm
+    title: 'Risco populacional, risco empírico e ERM'
     blocks:
       - type: paragraph
-        text: >-
-          Se $\mathbf{W}^{(\ell)} = \mathbf{0}$ (ou qualquer constante idêntica $c$) e
-          $\mathbf{b}^{(\ell)} = \mathbf{0}$, todos os neurônios da camada produzem a mesma saída
-          no *forward* e recebem gradientes idênticos no *backward*. Por indução, todas as linhas de
-          $\mathbf{W}^{(\ell)}$ permanecem iguais em toda iteração $t \ge 0$, colapsando uma camada
-          de largura $m_\ell$ em **um único neurônio**. Quebrar a simetria exige inicialização
-          **aleatória** (enquanto vieses podem iniciar em $\mathbf{0}$).
-
-  - type: heading
-    id: cap10-propagacao-variancias
-    level: 2
-    text: 'Propagação de variâncias: teoria de Glorot e He'
-
-  - type: paragraph
-    text: >-
-      Glorot e Bengio [@glorot2010init] e He et al. [@he2015delving] determinaram qual variância
-      $\sigma_\ell^2$ mantém constante a escala estatística das pré-ativações no *forward* e dos
-      gradientes no *backward*.
-
-  - type: callout
-    variant: theorem
-    id: cap10-thm-propagacao-variancia
-    title: 'Propagação de variâncias no *forward* e no *backward*'
-    blocks:
-      - type: paragraph
-        text: >-
-          Com $\mathbf{b}^{(\ell)} = \mathbf{0}$, suponha pesos $W_{ij}^{(\ell)}$ i.i.d. de média
-          $0$ e variância $\sigma_\ell^2$, independentes de $h_j^{(\ell-1)}$ (segundo momento comum
-          $\mathbb{E}[(h_j^{(\ell-1)})^2]$), e gradientes $g_{z,i}^{(\ell)}$ de média $0$
-          aproximadamente independentes de $\mathbf{W}^{(\ell)}$ e $\phi'(z_j^{(\ell-1)})$
-          [@glorot2010init; @he2015delving]. Então:
+        text: 'Dada uma perda $\ell: \hat{\mathcal{Y}} \times \mathcal{Y} \to \mathbb{R}_{\ge 0}$, o **risco populacional** e o **risco empírico** de um preditor $f \in \mathcal{F}$ são [@goodfellow2016dl, cap. 8; @bishop2024dl, cap. 1]:'
       - type: formula
-        id: cap10-eq-prop-variancias
+        id: cap10-eq-risco-erm
+        label: "(10.1)"
         latex: |
-          \operatorname{Var}\!\left(z_i^{(\ell)}\right)
-            = m_{\ell-1}\,\sigma_\ell^2\,\mathbb{E}\!\left[\left(h_j^{(\ell-1)}\right)^2\right],
+          \mathcal{R}(f) = \mathbb{E}_{(\mathbf{x}, y) \sim \mathcal{D}}\!\left[\ell(f(\mathbf{x}), y)\right],
           \qquad
-          \operatorname{Var}\!\left(g_{z,j}^{(\ell-1)}\right)
-            = m_\ell\,\sigma_\ell^2\,\mathbb{E}\!\left[\phi'\!\left(z_j^{(\ell-1)}\right)^2\right]\operatorname{Var}\!\left(g_{z,i}^{(\ell)}\right).
+          \hat{\mathcal{R}}_n(f) = \frac{1}{n} \sum_{i=1}^n \ell(f(\mathbf{x}_i), y_i).
         annotations:
-          - symbol: 'm_{\ell-1}, m_\ell'
-            meaning: '*Fan-in* e *fan-out* da camada $\ell$.'
-          - symbol: '\mathbb{E}[(h_j^{(\ell-1)})^2]'
-            meaning: 'Segundo momento (difere de $\operatorname{Var}(h_j)$ quando $\mathbb{E}[h_j] \ne 0$, caso da ReLU).'
-    proof:
-      collapsible: false
-      blocks:
-        - type: paragraph
-          text: >-
-            ***Forward*:** em $z_i^{(\ell)} = \sum_{j=1}^{m_{\ell-1}} W_{ij}^{(\ell)} h_j^{(\ell-1)}$,
-            a independência e $\mathbb{E}[W_{ij}^{(\ell)}] = 0$ dão $\mathbb{E}[z_i^{(\ell)}] = 0$ e
-            anulam termos cruzados $j \ne k$:
-        - type: formula
-          latex: |
-            \operatorname{Var}\!\left(z_i^{(\ell)}\right)
-            = \sum_{j=1}^{m_{\ell-1}} \mathbb{E}\!\left[\left(W_{ij}^{(\ell)}\right)^2\right]\mathbb{E}\!\left[\left(h_j^{(\ell-1)}\right)^2\right]
-            = m_{\ell-1}\,\sigma_\ell^2\,\mathbb{E}\!\left[\left(h_j^{(\ell-1)}\right)^2\right].
-        - type: paragraph
-          text: >-
-            ***Backward*:** analogamente, em $g_{h,j}^{(\ell-1)} = \sum_{i=1}^{m_\ell} W_{ij}^{(\ell)} g_{z,i}^{(\ell)}$,
-            obtemos $\operatorname{Var}(g_{h,j}^{(\ell-1)}) = m_\ell\sigma_\ell^2\operatorname{Var}(g_{z,i}^{(\ell)})$.
-            Multiplicando por $\phi'(z_j^{(\ell-1)})$ sob a aproximação de independência de campo
-            médio (exata no limite de largura grande em $t = 0$) resulta
-            $\operatorname{Var}(g_{z,j}^{(\ell-1)}) = m_\ell\sigma_\ell^2\,\mathbb{E}[\phi'(z_j^{(\ell-1)})^2]\operatorname{Var}(g_{z,i}^{(\ell)})$.
+          - symbol: '\mathcal{R}(f)'
+            meaning: 'Risco esperado sob $\mathcal{D}$ (desconhecida).'
+          - symbol: '\hat{\mathcal{R}}_n(f)'
+            meaning: 'Média empírica na amostra i.i.d. $\mathcal{S}$.'
+      - type: paragraph
+        text: 'A **Minimização do Risco Empírico** (*Empirical Risk Minimization*, ERM) escolhe $\hat{f}_{\mathrm{ERM}} \in \arg\min_{f \in \mathcal{F}} \hat{\mathcal{R}}_n(f)$.'
 
   - type: paragraph
-    text: >-
-      **Inicialização de Glorot / Xavier** [@glorot2010init]. Para ativações suaves no regime linear
-      perto de zero ($\phi(z) \approx z$, $\phi'(0) = 1$, como linear ou $\tanh$), impomos
-      $m_{\ell-1}\sigma_\ell^2 = 1$ (*forward*) e $m_\ell\sigma_\ell^2 = 1$ (*backward*). Quando
-      $m_{\ell-1} \ne m_\ell$, Glorot e Bengio adotam a média harmônica (e a variante uniforme
-      $\mathcal{U}[-a_\ell, a_\ell]$, já que $\operatorname{Var}(\mathcal{U}[-a,a]) = a^2/3$):
-
-  - type: formula
-    id: cap10-eq-glorot
-    latex: |
-      \sigma_{\ell,\text{Glorot}}^2 = \frac{2}{m_{\ell-1} + m_\ell},
-      \qquad
-      W_{ij}^{(\ell)} \sim \mathcal{U}\!\left[-a_\ell,\, a_\ell\right],\;\;
-      a_\ell = \sqrt{\frac{6}{m_{\ell-1} + m_\ell}}.
-
-  - type: paragraph
-    text: >-
-      Na ReLU, porém, a metade negativa é zerada, cortando metade da energia a cada camada. He et al.
-      [@he2015delving] provaram que corrigir esse corte exige dobrar a variância dos pesos.
+    text: 'Se pudéssemos escolher qualquer função mensurável conhecendo $\mathcal{D}$, qual preditor atingiria o piso absoluto de risco sob perda quadrática?'
 
   - type: callout
     variant: proposition
-    id: cap10-prop-he-relu
-    title: 'Fator $1/2$ da ReLU e inicialização de Kaiming / He'
+    id: cap10-prop-bayes-quadratico
+    title: 'Preditor ótimo de Bayes sob perda quadrática'
     blocks:
       - type: paragraph
-        text: >-
-          Se $z$ tem distribuição contínua simétrica em torno de $0$ com variância $v$ e
-          $h = \operatorname{ReLU}(z)$, então $\mathbb{E}[h^2] = \frac{1}{2}v$ e
-          $\mathbb{E}[\operatorname{ReLU}'(z)^2] = \frac{1}{2}$. Pelo
-          [Teorema 10.1](#cap10-thm-propagacao-variancia), preservar a variância exige
-          [@he2015delving]:
+        text: 'Para $\ell(\hat{y}, y) = (\hat{y} - y)^2$ com $\mathbb{E}[y^2] < \infty$, o minimizador global de $\mathcal{R}(f)$ é $f^\star(\mathbf{x}) = \mathbb{E}[y \mid \mathbf{x}]$, satisfazendo:'
       - type: formula
-        id: cap10-eq-he
         latex: |
-          \sigma_{\ell,\text{He}}^2 = \frac{2}{m_{\ell-1}} \; (\text{\textit{fan-in}})
-          \qquad \text{ou} \qquad
-          \sigma_{\ell,\text{He}}^2 = \frac{2}{m_\ell} \; (\text{\textit{fan-out}}),
-      - type: paragraph
-        text: 'com variante uniforme $a_\ell = \sqrt{6/m_{\ell-1}}$ ou $\sqrt{6/m_\ell}$.'
+          \mathcal{R}(f) = \mathbb{E}_{\mathbf{x}}\!\left[(f(\mathbf{x}) - f^\star(\mathbf{x}))^2\right] + \mathbb{E}_{\mathbf{x}}\!\left[\operatorname{Var}(y \mid \mathbf{x})\right].
     proof:
       collapsible: false
       blocks:
         - type: paragraph
-          text: >-
-            Escreva $z^2 = \max(0, z)^2 + \max(0, -z)^2$. Pela simetria $z \stackrel{d}{=} -z$,
-            ambos os termos têm mesma esperança:
+          text: 'Pela lei da esperança total, condicionamos em $\mathbf{x}$ e somamos e subtraímos $f^\star(\mathbf{x}) = \mathbb{E}[y \mid \mathbf{x}]$:'
         - type: formula
           latex: |
-            v = \mathbb{E}[z^2] = 2\,\mathbb{E}\!\left[\operatorname{ReLU}(z)^2\right]
-            \implies \mathbb{E}[h^2] = \frac{1}{2}v.
+            \begin{aligned}
+            \mathbb{E}\!\left[(f(\mathbf{x}) - y)^2 \mid \mathbf{x}\right]
+            &= \mathbb{E}\!\left[\big((f(\mathbf{x}) - f^\star(\mathbf{x})) + (f^\star(\mathbf{x}) - y)\big)^2 \mid \mathbf{x}\right] \\
+            &= (f(\mathbf{x}) - f^\star(\mathbf{x}))^2
+            + 2(f(\mathbf{x}) - f^\star(\mathbf{x}))\mathbb{E}[f^\star(\mathbf{x}) - y \mid \mathbf{x}]
+            + \operatorname{Var}(y \mid \mathbf{x}).
+            \end{aligned}
         - type: paragraph
-          text: >-
-            Como $z$ é contínua e simétrica, $\mathbb{P}(z > 0) = 1/2$, logo
-            $\mathbb{E}[\operatorname{ReLU}'(z)^2] = \frac{1}{2}$. Substituindo no
-            [Teorema 10.1](#cap10-thm-propagacao-variancia), impor ganho $1$ dá
-            $\frac{1}{2}m_{\ell-1}\sigma_\ell^2 = 1 \implies \sigma_\ell^2 = 2/m_{\ell-1}$ (e
-            $\sigma_\ell^2 = 2/m_\ell$ no *backward*). Note que a prova vale para qualquer
-            distribuição simétrica.
+          text: 'Como $\mathbb{E}[f^\star(\mathbf{x}) - y \mid \mathbf{x}] = 0$, o termo cruzado anula-se. Tomando esperança em $\mathbf{x}$, $\mathcal{R}(f) \ge \mathbb{E}_{\mathbf{x}}[\operatorname{Var}(y \mid \mathbf{x})]$, com igualdade quase certa se e somente se $f(\mathbf{x}) = f^\star(\mathbf{x})$.'
+
+  - type: checkpoint
+    id: cap10-chk-bayes-l1
+    title: 'O preditor de Bayes muda com a perda?'
+    prompt: 'Seja $y \mid \mathbf{x} \in \{0, 1, 10\}$ com probabilidades $(0{,}4,\; 0{,}4,\; 0{,}2)$. Sob perda absoluta $|\hat{y} - y|$, qual previsão gera menor risco esperado: a média ($2{,}4$) ou a mediana ($1$)? Calcule ambos os riscos.'
+    answer:
+      - type: paragraph
+        text: 'Média ($\hat{y} = 2{,}4$): $0{,}4(2{,}4) + 0{,}4(1{,}4) + 0{,}2(7{,}6) = 3{,}04$. Mediana ($\hat{y} = 1$): $0{,}4(1) + 0{,}4(0) + 0{,}2(9) = 2{,}20$.'
+      - type: paragraph
+        text: '**Critério:** correta se obteve $2{,}20 < 3{,}04$, identificou a mediana como ótima em $L_1$ e notou que a perda $L_2$ penaliza fortemente o extremo $y = 10$ ($14{,}64$ vs. $16{,}60$).'
+
+  - type: heading
+    id: cap10-derivacao-perdas-mle-kl
+    level: 2
+    text: 'Derivação unificada de perdas via MLE e divergência KL'
+
+  - type: paragraph
+    text: 'As perdas clássicas emergem da máxima verossimilhança ([Definição 8.2](cap08#cap08-def-mle)) e da divergência KL ([Capítulo 09](cap09#cap09-eq-kl-decomp)) [@goodfellow2016dl, § 5.5; @prince2023udl, cap. 5]. Minimizar a NLL condicional média equivale a minimizar a entropia cruzada (e, portanto, $D_{\mathrm{KL}}$) entre a distribuição verdadeira condicional e $p_{\boldsymbol{\theta}}(y \mid \mathbf{x})$:'
+
+  - type: formula
+    id: cap10-eq-nll-condicional
+    label: "(10.2)"
+    latex: |
+      \hat{\boldsymbol{\theta}}_{\mathrm{MLE}}
+      = \arg\min_{\boldsymbol{\theta}} \left( -\frac{1}{n} \sum_{i=1}^n \ln p_{\boldsymbol{\theta}}(y_i \mid \mathbf{x}_i) \right).
+    annotations:
+      - symbol: 'p_{\boldsymbol{\theta}}(y \mid \mathbf{x})'
+        meaning: 'Distribuição condicional parametrizada pela rede $f_{\boldsymbol{\theta}}(\mathbf{x})$.'
+      - symbol: '-\ln p_{\boldsymbol{\theta}}(y_i \mid \mathbf{x}_i)'
+        meaning: 'Perda por exemplo; no limite populacional minimiza $\mathbb{E}_{\mathbf{x}}[D_{\mathrm{KL}}(p_{\mathcal{D}} \| p_{\boldsymbol{\theta}})]$.'
+
+  - type: heading
+    id: cap10-tres-familias-perda
+    level: 3
+    text: 'Gaussiana (MSE), Bernoulli (entropia cruzada binária) e Categórica (*softmax*)'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Regressão gaussiana homocedástica $\implies$ MSE'
+        text: 'Se $y \mid \mathbf{x} \sim \mathcal{N}(f_{\boldsymbol{\theta}}(\mathbf{x}), \sigma^2)$ com $\sigma^2 > 0$ fixa, então $-\ln p_{\boldsymbol{\theta}}(y \mid \mathbf{x}) = \frac{1}{2}\ln(2\pi\sigma^2) + \frac{1}{2\sigma^2}(f_{\boldsymbol{\theta}}(\mathbf{x}) - y)^2$. Descartando constantes, obtemos o **Erro Quadrático Médio** (*Mean Squared Error*, MSE).'
+      - title: 'Classificação binária Bernoulli $\implies$ entropia cruzada binária (*Binary Cross-Entropy*, BCE)'
+        text: 'Para $y \in \{0, 1\}$, $p_{\boldsymbol{\theta}}(y=1\mid\mathbf{x}) = \hat{p} = \sigma(z) = (1 + e^{-z})^{-1}$, com *logit* $z = f_{\boldsymbol{\theta}}(\mathbf{x})$. Tomar $-\ln[\hat{p}^y(1-\hat{p})^{1-y}]$ fornece a **entropia cruzada binária** (*Binary Cross-Entropy*, BCE).'
+      - title: 'Classificação multiclasse categórica $\implies$ entropia cruzada com *softmax*'
+        text: 'Para $y \in \{1, \dots, K\}$ e *logits* $\mathbf{z} \in \mathbb{R}^K$, a *softmax* define $p_c = e^{z_c} / \sum_{j=1}^K e^{z_j}$, resultando em $-\ln p_y = -z_y + \ln\sum_{j=1}^K e^{z_j}$.'
+
+  - type: formula
+    id: cap10-eq-tres-perdas
+    label: "(10.3)"
+    latex: |
+      \begin{aligned}
+      \ell_{\mathrm{MSE}}(\hat{y}, y) &= (\hat{y} - y)^2, \\
+      \ell_{\mathrm{BCE}}(\hat{p}, y) &= -\!\left[y \ln \hat{p} + (1 - y)\ln(1 - \hat{p})\right], \\
+      \ell_{\mathrm{CE}}(\mathbf{z}, y) &= -\ln \operatorname{softmax}(\mathbf{z})_y = -z_y + \ln \sum_{j=1}^K e^{z_j}.
+      \end{aligned}
+    annotations:
+      - symbol: '\hat{p} = \sigma(z)'
+        meaning: 'Probabilidade binária garantida em $(0, 1)$.'
+      - symbol: '\operatorname{LSE}(\mathbf{z}) = \ln\sum_{j=1}^K e^{z_j}'
+        meaning: 'Normalizador *Log-Sum-Exp* (LSE) da distribuição categórica.'
+
+  - type: paragraph
+    text: 'Avaliar $\sum_j e^{z_j}$ diretamente estoura `float64` acima de $z_j \approx 709{,}8$, gerando `NaN`. Como a *softmax* é invariante a somar constantes em $\mathbf{z}$, aplicamos o truque *Log-Sum-Exp* (LSE), subtraindo $m = \max_j z_j$ para manter todos os expoentes em $(-\infty, 0]$ e a soma $\ge 1$:'
+
+  - type: formula
+    id: cap10-eq-lse
+    label: "(10.4)"
+    latex: |
+      \operatorname{LSE}(\mathbf{z}) = m + \ln \sum_{j=1}^K e^{z_j - m},
+      \qquad
+      m = \max_{1 \le j \le K} z_j.
+    annotations:
+      - symbol: 'z_j - m \le 0'
+        meaning: 'Impede *overflow* ($e^{z_j - m} \le 1$) e garante soma $\ge 1$, evitando $\ln(0)$.'
 
   - type: table
-    id: cap10-tab-init-esquemas
-    caption: 'Esquemas de inicialização para $\mathbf{W}^{(\ell)} \in \mathbb{R}^{m_\ell \times m_{\ell-1}}$'
+    id: cap10-tab-perdas
+    caption: 'Funções de perda derivadas via MLE e divergência KL.'
     columns:
-      - 'Esquema'
-      - '$\sigma_\ell^2$ (Normal)'
-      - 'Ativação alvo'
-      - 'Ganho em ReLU ($m_\ell=m$)'
-      - 'Observação'
+      - 'Tarefa'
+      - 'Modelo $p_{\boldsymbol{\theta}}(y \mid \mathbf{x})$'
+      - 'Saída'
+      - 'Perda $\ell$'
+      - 'Ótimo de Bayes'
     align:
       - left
       - left
       - left
-      - center
+      - left
       - left
     rows:
-      - - 'Fixa ($\sigma$)'
-        - '$\sigma^2$'
-        - 'Nenhuma'
-        - '$\frac{1}{2}m\sigma^2$'
-        - 'Quebra ao mudar $m$ ou $L$'
-      - - 'Glorot [@glorot2010init]'
-        - '$\frac{2}{m_{\ell-1}+m_\ell}$'
-        - 'Linear, $\tanh$'
-        - '$1/2$'
-        - 'Variância cai como $2^{-L}$ em ReLU'
-      - - 'He [@he2015delving]'
-        - '$\frac{2}{m_{\ell-1}}$ ou $\frac{2}{m_\ell}$'
-        - 'ReLU'
-        - '$1$'
-        - 'Compensa o corte de $50\%$ da ReLU'
-      - - 'Ortogonal ($g\mathbf{Q}$)'
-        - '$\sigma_i = g$ exatos'
-        - 'Linear ($g=1$), ReLU ($g=\sqrt{2}$)'
-        - '$1$ ($g=\sqrt{2}$)'
-        - 'Evita dispersão singular'
+      - - 'Regressão'
+        - '$\mathcal{N}(\hat{y}, \sigma^2)$'
+        - '$\hat{y} \in \mathbb{R}$'
+        - '$(\hat{y} - y)^2$'
+        - '$\mathbb{E}[y \mid \mathbf{x}]$'
+      - - 'Binária'
+        - '$\operatorname{Bern}(\sigma(z))$'
+        - '$z \in \mathbb{R}$'
+        - '$-y\ln\hat{p} - (1-y)\ln(1-\hat{p})$'
+        - '$P(y=1 \mid \mathbf{x})$'
+      - - '$K$-classe'
+        - '$\operatorname{Cat}(\operatorname{softmax}(\mathbf{z}))$'
+        - '$\mathbf{z} \in \mathbb{R}^K$'
+        - '$-z_y + \operatorname{LSE}(\mathbf{z})$'
+        - '$[P(y=c\mid\mathbf{x})]_{c=1}^K$'
 
   - type: worked_example
-    id: cap10-we-glorot-vs-he-20
-    title: 'Exemplo 10.1: Glorot vs. He vs. escala fixa em $L = 20$ camadas ReLU'
-    setup: >-
-      MLP ReLU de $L = 20$ camadas e largura $m = 48$ com $\mathbb{E}[x_j^2] = 1$. Usando
-      $\mathbb{E}[(h^{(\ell)})^2] = (\frac{1}{2}m\sigma^2)^\ell$, compare Glorot ($\sigma^2 = 1/48$),
-      He ($\sigma^2 = 2/48$) e fixa ($\sigma = 0{,}25$).
-    verified_by: 'verification/cap10_verify.py::verify_worked_example_10_1'
+    id: cap10-ex-trab-lse
+    title: 'Exemplo 10.1: Entropia cruzada estável com *log-sum-exp*'
+    setup: 'Para $K = 3$ classes (caso sintético), sejam $\mathbf{z} = [1000,\; 1002,\; 999]^\top$ e classe verdadeira $y = 2$. Calcule $\operatorname{LSE}(\mathbf{z})$, $\mathbf{p} = \operatorname{softmax}(\mathbf{z})$ e $\ell_{\mathrm{CE}}(\mathbf{z}, 2)$.'
+    verified_by: 'verification/cap10_verify.py::verify_worked_example_1'
     steps:
-      - label: 'Passo 1 — Glorot e He em $L = 20$'
-        text: 'O ganho por camada é $1/2$ sob Glorot e $1$ sob He:'
+      - label: 'Passo 1 — Por que a fórmula ingênua falha'
+        text: 'Em `float64`, $e^{1000}$, $e^{1002}$ e $e^{999}$ estouram para $+\infty$, tornando $e^{z_c}/\sum_j e^{z_j} = \texttt{NaN}$.'
+      - label: 'Passo 2 — Deslocamento pelo máximo $m = 1002$'
+        text: 'Subtraindo $m = 1002$, obtemos $\tilde{\mathbf{z}} = [-2,\; 0,\; -3]^\top$:'
         formula: |
-          \text{Glorot:}\; 2^{-20} \approx 9{,}54 \times 10^{-7}\;(\log_{10}\approx -6{,}02),
+          \sum_{j=1}^3 e^{\tilde{z}_j} = e^{-2} + 1 + e^{-3} \approx 1{,}185122,
           \qquad
-          \text{He:}\; 1^{20} = 1\;(\log_{10} = 0).
-      - label: 'Passo 2 — Sua vez: fixa $\sigma = 0{,}25$ em $m = 48$ e $m = 256$'
+          \operatorname{LSE}(\mathbf{z}) \approx 1002 + \ln(1{,}185122) \approx 1002{,}169846.
+      - label: 'Passo 3 — Probabilidades e perda final'
         faded: true
-        prompt: 'Calcule $c = \frac{1}{2}m\sigma^2$ e $c^{20}$ para $\sigma = 0{,}25$ em $m = 48$ e $m = 256$.'
-        text: 'Com $\sigma^2 = 0{,}0625$, temos $c_{48} = 1{,}5$ e $c_{256} = 8$:'
+        prompt: 'Calcule $p_c = e^{\tilde{z}_c} / 1{,}185122$ para $c = 1, 2, 3$ e avalie $\ell_{\mathrm{CE}}(\mathbf{z}, 2) = -z_2 + \operatorname{LSE}(\mathbf{z})$.'
+        text: 'Normalizando as exponenciais deslocadas e subtraindo $z_2 = 1002$:'
         formula: |
-          m = 48:\; 1{,}5^{20} \approx 3\,325{,}26\;(\log_{10}\approx 3{,}52),
+          \mathbf{p} \approx \begin{bmatrix} 0{,}1142 \\ 0{,}8438 \\ 0{,}0420 \end{bmatrix},
           \qquad
-          m = 256:\; 8^{20} \approx 1{,}15 \times 10^{18}\;(\log_{10}\approx 18{,}06).
-    takeaway: 'Pequenos desvios do ganho unitário amplificam-se exponencialmente com $L$, e qualquer $\sigma$ fixo falha ao alterar $m$.'
+          \ell_{\mathrm{CE}}(\mathbf{z}, 2) = \ln(1{,}185122) \approx 0{,}1698\text{ nats}.
+    takeaway: 'A perda depende apenas das diferenças $z_j - z_y$; o *log-sum-exp* elimina *overflow* e preserva precisão em escala logarítmica.'
 
   - type: heading
-    id: cap10-lab-e-isometria
+    id: cap10-decomposicao-vies-variancia
     level: 2
-    text: 'Experimento interativo e isometria dinâmica'
+    text: 'Decomposição viés–variância–ruído e limites do regime clássico'
 
-  - type: interactive_lab
-    id: cap10-lab-variancia-init
-    title: 'Propagação de variâncias de ativações e gradientes em profundidade'
-    widget: 'init-variance-lab'
-    props:
-      initScheme: 'glorot'
-      activation: 'relu'
-      depth: 20
-      sigmaScale: 1.0
-      residual: false
-    predict_prompt: >-
-      Antes de mexer nos controles (`Glorot`, `ReLU`, $L = 20$, $m = 48$): (1) quantas ordens de
-      grandeza ($\log_{10}$) caem ativações e gradientes? (2) O que muda ao selecionar `He`?
-      (3) Em `tanh` com `sigmaScale = 2,0`, qual curva satura perto de $10^0$ e qual despenca?
-    instructions: >-
-      Compare os *presets* `Glorot + ReLU`, `He + ReLU` e `Fixa σ = 0,25`; teste `tanh` com
-      `sigmaScale = 2,0` e antecipe o efeito de `Residual` (tema do Capítulo 11).
-    fallback_summary: >-
-      Gráfico em escala log10 da variância de ativações e gradientes em um MLP de largura 48 e
-      profundidade de 2 a 30 camadas. Sob Glorot+ReLU em 20 camadas ambas caem cerca de 6 ordens
-      de grandeza; sob He+ReLU ambas permanecem perto de 10^0; sob Fixa 0,25 ambas explodem acima
-      de 10^3; sob tanh com sigmaScale 2,0 ativações saturam perto de 1 enquanto gradientes
-      desvanecem; ativar conexões residuais estabiliza ambas as curvas.
+  - type: paragraph
+    text: 'Como $\hat{f}_{\mathcal{S}}$ depende da amostra sorteada $\mathcal{S}$, reamostrar o treino gera funções ajustadas distintas. O erro esperado fora da amostra separa-se em três parcelas ortogonais: **viés** (rigidez da classe $\mathcal{F}$), **variância** (sensibilidade à amostra) e **ruído irreduzível**.'
+
+  - type: callout
+    variant: theorem
+    id: cap10-thm-vies-variancia
+    title: 'Decomposição viés–variância–ruído'
+    blocks:
+      - type: paragraph
+        text: 'Seja $y = f^\star(\mathbf{x}) + \varepsilon$ com $\mathbb{E}[\varepsilon \mid \mathbf{x}] = 0$, $\operatorname{Var}(\varepsilon \mid \mathbf{x}) = \sigma_\varepsilon^2$ e $\varepsilon$ independente de $\mathcal{S}$. Denotando $\bar{f}(\mathbf{x}) = \mathbb{E}_{\mathcal{S}}[\hat{f}_{\mathcal{S}}(\mathbf{x})]$, em qualquer $\mathbf{x}$ fixo [@bishop2024dl, cap. 4]:'
+      - type: formula
+        id: cap10-eq-vies-variancia
+        label: "(10.5)"
+        latex: |
+          \mathbb{E}_{\mathcal{S}, \varepsilon}\!\left[\left(y - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
+          = \left(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x})\right)^2
+          + \mathbb{E}_{\mathcal{S}}\!\left[\left(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x})\right)^2\right]
+          + \sigma_\varepsilon^2.
+        annotations:
+          - symbol: '(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x}))^2'
+            meaning: '$\text{Viés}^2$: erro sistemático do preditor médio.'
+          - symbol: '\mathbb{E}_{\mathcal{S}}[(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x}))^2]'
+            meaning: '$\operatorname{Var}$: dispersão das previsões entre amostras $\mathcal{S}$.'
+          - symbol: '\sigma_\varepsilon^2'
+            meaning: 'Ruído irreduzível do processo gerador.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Substituindo $y = f^\star(\mathbf{x}) + \varepsilon$ e usando independência de $\varepsilon$ e $\mathcal{S}$ com $\mathbb{E}[\varepsilon\mid\mathbf{x}] = 0$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}_{\mathcal{S}, \varepsilon}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x}) + \varepsilon\right)^2\right]
+            &= \mathbb{E}_{\mathcal{S}}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
+            + 2\,\mathbb{E}_{\mathcal{S}}\!\left[f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right]\underbrace{\mathbb{E}[\varepsilon\mid\mathbf{x}]}_{=\,0}
+            + \sigma_\varepsilon^2.
+            \end{aligned}
+        - type: paragraph
+          text: 'Agora somamos e subtraímos $\bar{f}(\mathbf{x}) = \mathbb{E}_{\mathcal{S}}[\hat{f}_{\mathcal{S}}(\mathbf{x})]$ no primeiro termo:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}_{\mathcal{S}}\!\left[\left(f^\star(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right)^2\right]
+            &= \left(\bar{f}(\mathbf{x}) - f^\star(\mathbf{x})\right)^2
+            + 2\left(f^\star(\mathbf{x}) - \bar{f}(\mathbf{x})\right)\underbrace{\mathbb{E}_{\mathcal{S}}\!\left[\bar{f}(\mathbf{x}) - \hat{f}_{\mathcal{S}}(\mathbf{x})\right]}_{=\,0}
+            + \mathbb{E}_{\mathcal{S}}\!\left[\left(\hat{f}_{\mathcal{S}}(\mathbf{x}) - \bar{f}(\mathbf{x})\right)^2\right].
+            \end{aligned}
+        - type: paragraph
+          text: 'O termo cruzado anula-se porque $f^\star(\mathbf{x}) - \bar{f}(\mathbf{x})$ é determinístico em $\mathcal{S}$ e $\mathbb{E}_{\mathcal{S}}[\bar{f} - \hat{f}_{\mathcal{S}}] = 0$. Somando $\sigma_\varepsilon^2$, conclui-se a demonstração.'
+
+  - type: diagram
+    id: cap10-diag-vies-variancia
+    title: 'Decomposição clássica viés–variância versus capacidade efetiva'
+    engine: svg_asset
+    src: 'assets/diagrams/vies-variancia.svg'
+    caption: 'No regime clássico, ampliar a capacidade reduz $\text{Viés}^2$ mas eleva $\operatorname{Var}$, formando uma curva em U acima de $\sigma_\varepsilon^2$.'
+    alt: 'Gráfico da decomposição clássica viés–variância com erro esperado no eixo vertical e capacidade efetiva no eixo horizontal, exibindo ruído irreduzível constante, viés ao quadrado decrescente, variância crescente e erro total em forma de U entre subajuste e sobreajuste, com nota apontando para double descent no Capítulo 22.'
+
+  - type: worked_example
+    id: cap10-ex-trab-vies-variancia-ridge
+    title: 'Exemplo 10.2: Aceitar um pequeno viés para reduzir a variância'
+    setup: 'Para estimar $\mu = 2$ a partir de $n = 4$ amostras i.i.d. $y_i = \mu + \varepsilon_i$ com $\sigma_\varepsilon^2 = 4$ (caso sintético), avalie o estimador encolhido $\hat{\mu}_\alpha = \alpha \bar{y}$ ($\alpha \in [0, 1]$).'
+    verified_by: 'verification/cap10_verify.py::verify_worked_example_2'
+    steps:
+      - label: 'Passo 1 — Viés e variância analíticos'
+        text: 'Como $\mathbb{E}[\bar{y}] = \mu$ e $\operatorname{Var}(\bar{y}) = \sigma_\varepsilon^2 / n = 1$, o [Teorema 10.1](#cap10-thm-vies-variancia) dá:'
+        formula: |
+          E(\alpha) = (1 - \alpha)^2 \mu^2 + \alpha^2 \frac{\sigma_\varepsilon^2}{n} + \sigma_\varepsilon^2
+          = 4(1 - \alpha)^2 + \alpha^2 + 4.
+      - label: 'Passo 2 — Comparação com o MLE sem viés ($\alpha = 1$)'
+        text: 'Em $\alpha = 1$, $\text{Viés}^2 = 0$, $\operatorname{Var} = 1{,}00$ e $E(1) = 5{,}00$ (erro excedente $1{,}00$).'
+      - label: 'Passo 3 — Encolhimento ótimo $\alpha^\star$'
+        faded: true
+        prompt: 'Resolva $E^\prime(\alpha^\star) = 0$ e calcule $\text{Viés}^2$, $\operatorname{Var}$ e $E(\alpha^\star)$.'
+        text: 'De $E^\prime(\alpha) = 10\alpha - 8 = 0$, obtemos $\alpha^\star = 0{,}8$:'
+        formula: |
+          \text{Viés}^2(0{,}8) = 0{,}16,
+          \qquad
+          \operatorname{Var}(0{,}8) = 0{,}64,
+          \qquad
+          E(0{,}8) = 4{,}80.
+    takeaway: 'Aceitar $\text{Viés}^2 = 0{,}16$ cortou a variância de $1{,}00$ para $0{,}64$, reduzindo em $20\%$ o erro excedente — princípio central da regularização $L_2$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap10-pitfall-double-descent
+    title: 'A curva em U não é uma lei universal absoluta'
+    blocks:
+      - type: paragraph
+        text: 'A identidade algébrica $\text{MSE} = \text{Viés}^2 + \operatorname{Var} + \sigma_\varepsilon^2$ vale sempre, mas a suposição de que mais parâmetros elevam a variância monotonicamente falha em redes superparametrizadas ($P \gg n$). Além do limiar de interpolação ($P \approx n$), surge o fenômeno de *double descent* [@belkin2019double], em que o erro de teste volta a cair — mecanismo que estudaremos no [Capítulo 22](cap22).'
 
   - type: checkpoint
-    id: cap10-chk-tanh-vs-relu-explosao
-    title: 'Por que $\tanh$ com pesos grandes limita ativações mas mata gradientes?'
-    prompt: >-
-      Em `tanh` com `sigmaScale = 2,0` e $L = 20$, as ativações ficam perto de $10^0$ enquanto os
-      gradientes despencam. Explique esse contraste usando $\tanh'(z) = 1 - \tanh^2(z)$.
+    id: cap10-chk-vies-variancia-ruido
+    title: 'Efeito de quadruplicar a amostra sob subajuste'
+    prompt: 'Ajustando uma reta (grau $1$) a $y = \sin(2\pi x) + \varepsilon$ ($\sigma_\varepsilon = 0{,}2$), se quadruplicarmos $n \to 4n$, preveja o que ocorre com $\text{Viés}^2$, $\operatorname{Var}$ e $\sigma_\varepsilon^2$.'
     answer:
       - type: paragraph
-        text: >-
-          Como $|\tanh(z)| < 1$, pesos grandes saturam as ativações perto de $\pm 1$
-          ($\mathbb{E}[h^2] \to 1$), mas derrubam $\tanh'(z) = 1 - \tanh^2(z) \approx 0$, tornando
-          $\mathbb{E}[\phi'(z)^2] \ll 1$ no [Teorema 10.1](#cap10-thm-propagacao-variancia) e
-          causando desvanecimento exponencial. *Critério:* correta se ligou a imagem limitada de
-          $\tanh$ à limitação das ativações e $\tanh'(z) \to 0$ ao colapso dos gradientes.
+        text: '$\text{Viés}^2$ permanece praticamente constante (nenhuma reta captura a curvatura de $\sin$); $\operatorname{Var}$ cai cerca de $4\times$ ($\mathcal{O}(1/n)$); e $\sigma_\varepsilon^2 = 0{,}04$ é invariante.'
+      - type: paragraph
+        text: '**Critério:** correta se manteve viés e ruído fixos, reduziu apenas a variância em $\sim 1/4$ e concluiu que mais dados não resolvem subajuste estrutural.'
 
   - type: heading
-    id: cap10-isometria-dinamica
-    level: 3
-    text: 'Além da variância média: dispersão espectral e isometria dinâmica'
+    id: cap10-codigo-lse-vies-variancia
+    level: 2
+    text: 'Verificação em NumPy: *log-sum-exp* e simulação em $y = \sin(2\pi x) + \varepsilon$'
 
   - type: paragraph
-    text: >-
-      Preservar $\mathbb{E}[\|\mathbf{h}^{(\ell)}\|_2^2]$ controla apenas a **média** dos valores
-      singulares ao quadrado [@goodfellow2016dl; @prince2023udl]. Em matrizes gaussianas $m\times m$
-      com $\sigma^2 = 1/m$, os valores singulares espalham-se em $[0, 2]$; o produto de $L$ fatores
-      alarga esse espectro exponencialmente, elevando $\kappa(\mathbf{J}) = \sigma_{\max}/\sigma_{\min}$
-      ([Capítulo 01](cap01#cap01-def-normas-matriciais)).
-
-  - type: paragraph
-    text: >-
-      Na **inicialização ortogonal**, fatoramos uma matriz gaussiana $\mathbf{G} = \mathbf{Q}\mathbf{R}$
-      (ou via SVD) e tomamos $\mathbf{W}^{(\ell)} = g\,\mathbf{Q}$ com $\mathbf{Q}^\top\mathbf{Q} = \mathbf{I}$
-      ($g = 1$ linear; $g = \sqrt{2}$ em ReLU). Em redes lineares, o produto $\mathbf{Q}_L \cdots \mathbf{Q}_1$
-      mantém todos os valores singulares exatamente em $1$ ($\kappa = 1$ — **isometria dinâmica**).
-      Em redes ReLU, a máscara $\mathbf{D}^{(\ell)}$ quebra a isometria perfeita, mas pesos
-      ortogonais reduzem a dispersão finita de amplitudes entre camadas.
-
-  - type: checkpoint
-    id: cap10-chk-ortogonal-vs-gaussiana
-    title: 'Mesma variância esperada, destinos espectrais opostos'
-    prompt: >-
-      Tanto $\mathbf{W} \sim \mathcal{N}(0, 1/m)$ quanto uma ortogonal $\mathbf{Q}$ preservam
-      $\mathbb{E}[\|\mathbf{h}\|_2^2]$ em uma camada linear. Em $L = 50$ camadas lineares, por que
-      $\kappa(\mathbf{J})$ diverge entre as duas?
-    answer:
-      - type: paragraph
-        text: >-
-          O produto de $50$ matrizes ortogonais segue ortogonal ($\sigma_i = 1$, $\kappa = 1$),
-          enquanto o produto de $50$ gaussianas amplifica os maiores valores singulares e esmaga os
-          menores, fazendo $\kappa(\mathbf{J})$ explodir. *Critério:* correta se distinguiu
-          preservação da variância média de preservação de todos os valores singulares e citou
-          $\kappa = 1$ invariante em $L$ para ortogonais.
+    text: 'Validamos a entropia cruzada numericamente estável e a decomposição viés–variância–ruído em regressão polinomial (graus $1$, $3$ e $9$) sobre o nosso problema sintético canônico $y = \sin(2\pi x) + \varepsilon$.'
 
   - type: codewalk
-    id: cap10-cw-sim-init-20
-    title: 'Simulação em NumPy: MLP ReLU de 20 camadas sob Fixa, Glorot, He e Ortogonal'
+    id: cap10-cw-lse-bv
+    title: 'Entropia cruzada estável e simulação Monte Carlo de viés–variância'
     language: python
     executable: true
     code: |
-      import math
-      from typing import List, Tuple
       import numpy as np
 
 
-      def sample_weights(
-          scheme: str, L: int, m: int, rng: np.random.Generator
-      ) -> List[np.ndarray]:
-          weights: List[np.ndarray] = []
-          for _ in range(L):
-              if scheme == "fixed":
-                  W = rng.normal(0.0, 0.25, size=(m, m))
-              elif scheme == "glorot":
-                  W = rng.normal(0.0, math.sqrt(1.0 / m), size=(m, m))
-              elif scheme == "he":
-                  W = rng.normal(0.0, math.sqrt(2.0 / m), size=(m, m))
-              elif scheme == "orthogonal_he":
-                  G = rng.normal(0.0, 1.0, size=(m, m))
-                  Q, R = np.linalg.qr(G)
-                  Q *= np.sign(np.diag(R))
-                  W = math.sqrt(2.0) * Q
-              else:
-                  raise ValueError(f"Esquema desconhecido: {scheme}")
-              weights.append(W)
-          return weights
+      def log_sum_exp(logits: np.ndarray, axis: int = -1) -> np.ndarray:
+          m = np.max(logits, axis=axis, keepdims=True)
+          lse = m + np.log(np.sum(np.exp(logits - m), axis=axis, keepdims=True))
+          return np.squeeze(lse, axis=axis)
 
 
-      def propagate_relu_mlp(
-          weights: List[np.ndarray], X: np.ndarray, G_top: np.ndarray
-      ) -> Tuple[List[float], List[float]]:
-          H = X.copy()
-          masks: List[np.ndarray] = []
-          act_m2 = [float(np.mean(H ** 2))]
-          for W in weights:
-              Z = np.einsum("bi,oi->bo", H, W)                  # (B, m)
-              masks.append((Z > 0.0).astype(float))
-              H = np.maximum(0.0, Z)
-              act_m2.append(float(np.mean(H ** 2)))
-
-          G_h = G_top.copy()
-          grad_m2 = [float(np.mean(G_h ** 2))]
-          for W, mask in zip(reversed(weights), reversed(masks)):
-              G_z = G_h * mask                                  # (B, m)
-              G_h = np.einsum("bo,oi->bi", G_z, W)              # (B, m)
-              grad_m2.append(float(np.mean(G_h ** 2)))
-          grad_m2.reverse()
-          return act_m2, grad_m2
+      def cross_entropy_from_logits(logits: np.ndarray, targets: np.ndarray) -> float:
+          lse = log_sum_exp(logits, axis=-1)
+          chosen = logits[np.arange(logits.shape[0]), targets]
+          return float(np.mean(lse - chosen))
 
 
-      L, m, B = 20, 128, 64
-      base_rng = np.random.default_rng(10)
-      X = base_rng.normal(0.0, 1.0, size=(B, m))
-      G_top = base_rng.normal(0.0, 1.0, size=(B, m))
+      # 1) Teste de estabilidade com logits grandes (Exemplo 10.1)
+      logits_extremos = np.array([[1000.0, 1002.0, 999.0]])
+      ce = cross_entropy_from_logits(logits_extremos, np.array([1]))
+      assert np.isclose(ce, 0.169846, atol=1e-5)
 
-      results = {}
-      for scheme in ("fixed", "glorot", "he", "orthogonal_he"):
-          ws = sample_weights(scheme, L, m, np.random.default_rng(10))
-          act_m2, grad_m2 = propagate_relu_mlp(ws, X, G_top)
-          results[scheme] = (act_m2[-1], grad_m2[0])
-          print(
-              f"{scheme:14s} | E[h^(20)^2] = {act_m2[-1]:9.2e} | E[g^(0)^2] = {grad_m2[0]:9.2e}"
-          )
+      # 2) Simulacao vies-variancia em y = sin(2*pi*x) + eps (desenho fixo)
+      rng = np.random.default_rng(42)
+      sigma_eps = 0.2
+      x_tr = np.linspace(0.0, 1.0, 15)
+      x_ev = np.linspace(0.05, 0.95, 50)
+      f_tr, f_ev = np.sin(2.0 * np.pi * x_tr), np.sin(2.0 * np.pi * x_ev)
 
-      assert results["fixed"][0] > 1e9 and results["fixed"][1] > 1e9
-      assert 1e-8 < results["glorot"][0] < 1e-4 and 1e-8 < results["glorot"][1] < 1e-4
-      assert 0.1 < results["he"][0] < 10.0 and 0.1 < results["he"][1] < 10.0
-      assert 0.1 < results["orthogonal_he"][0] < 10.0 and 0.1 < results["orthogonal_he"][1] < 10.0
+      n_trials = 400
+      resumo = {}
+      for deg in (1, 3, 9):
+          phi_tr = np.vander(x_tr, N=deg + 1, increasing=True)
+          phi_ev = np.vander(x_ev, N=deg + 1, increasing=True)
+          preds = np.empty((n_trials, x_ev.size))
+          y_tests = np.empty((n_trials, x_ev.size))
+          for t in range(n_trials):
+              y_tr = f_tr + rng.normal(0.0, sigma_eps, size=x_tr.size)
+              w, _, _, _ = np.linalg.lstsq(phi_tr, y_tr, rcond=None)
+              preds[t] = phi_ev @ w
+              y_tests[t] = f_ev + rng.normal(0.0, sigma_eps, size=x_ev.size)
+
+          bias2 = float(np.mean((preds.mean(axis=0) - f_ev) ** 2))
+          var = float(np.mean(preds.var(axis=0)))
+          emp_mse = float(np.mean((y_tests - preds) ** 2))
+          soma = bias2 + var + sigma_eps ** 2
+          assert abs(emp_mse - soma) / emp_mse < 0.03
+          resumo[deg] = (bias2, var, emp_mse)
+
+      assert resumo[1][0] > resumo[3][0] > resumo[9][0]
+      assert resumo[9][1] > resumo[3][1] > resumo[1][1]
+      assert resumo[3][2] < resumo[1][2] and resumo[3][2] < resumo[9][2]
     annotations:
-      - lines: '11-21'
-        note: 'Inicialização fixa, Glorot ($\sqrt{1/m}$), He ($\sqrt{2/m}$) e ortogonal $\sqrt{2}\mathbf{Q}$.'
-        shape: 'L matrizes (m, m)'
-        eq_ref: '#cap10-eq-he'
-      - lines: '20'
-        note: 'Corrige a ambiguidade de sinais da decomposição QR (impondo diagonal positiva em $\mathbf{R}$), garantindo distribuição uniforme sobre o grupo ortogonal (medida de Haar).'
-      - lines: '34-38'
-        note: '*Forward* ReLU registrando máscaras e $\mathbb{E}[(h^{(\ell)})^2]$.'
-        shape: '(B, m) -> (B, m)'
-        eq_ref: '#cap10-eq-prop-variancias'
-      - lines: '40-46'
-        note: '*Backward* pelo VJP matricial medindo $\mathbb{E}[(g^{(\ell)})^2]$ por camada.'
-        eq_ref: 'cap09#cap09-eq-backprop-minilote'
-      - lines: '64-67'
-        note: 'Confirma explosão da fixa ($>10^9$), colapso de Glorot ($\sim 10^{-6}$) e estabilidade $O(1)$ de He/Ortogonal.'
+      - lines: '4-7'
+        note: 'Truque *log-sum-exp* vetorizado subtraindo o máximo por linha.'
+        shape: '(B, K) -> (B,)'
+        eq_ref: '#cap10-eq-lse'
+      - lines: '10-13'
+        note: 'Entropia cruzada diretamente em *logits*, evitando `log(0)`.'
+        shape: '(B, K), (B,) -> float'
+        eq_ref: '#cap10-eq-tres-perdas'
+      - lines: '30-39'
+        note: '$400$ ajustes polinomiais (graus $1, 3, 9$) em $y = \sin(2\pi x) + \varepsilon$.'
+        shape: 'phi_tr: (15, deg+1), preds: (400, 50)'
+      - lines: '41-46'
+        note: 'Confirma $\text{MSE} \approx \text{Viés}^2 + \operatorname{Var} + 0{,}04$: grau $1$ ($0{,}1939 + 0{,}0044$), grau $3$ ($0{,}0056 + 0{,}0082$) e grau $9$ ($0{,}0001 + 0{,}0242$).'
+        eq_ref: '#cap10-eq-vies-variancia'
 
   - type: heading
     id: cap10-exercicios
@@ -445,199 +416,186 @@ blocks:
     id: cap10-ex-01
     number: 1
     level: warmup
-    title: 'Escalas de Glorot e He em uma camada $(512 \to 128)$'
+    title: 'Risco empírico em MSE e entropia cruzada binária'
     prompt:
       - type: paragraph
-        text: >-
-          Para $\mathbf{W} \in \mathbb{R}^{128 \times 512}$, calcule $\sigma$ (Normal) e $a$
-          (Uniforme $[-a, a]$) para Glorot, He *fan-in* e He *fan-out*. Em ReLU sob Glorot, quais
-          são os ganhos de variância no *forward* e no *backward*?
+        text: 'Calcule o risco empírico médio para estes dois casos sintéticos ($n = 3$):'
+      - type: list
+        style: numbered
+        items:
+          - text: '**MSE:** $\mathbf{y} = [1,\; 2,\; 4]^\top$, $\hat{\mathbf{y}} = [1{,}5,\; 1{,}5,\; 3{,}0]^\top$.'
+          - text: '**BCE (*nats*):** $\mathbf{y} = [1,\; 0,\; 1]^\top$, $\hat{\mathbf{p}} = [0{,}8,\; 0{,}2,\; 0{,}5]^\top$.'
     hint:
       - type: paragraph
-        text: 'Use $a = \sqrt{3}\,\sigma$ e o fator $1/2$ da ReLU no [Teorema 10.1](#cap10-thm-propagacao-variancia).'
+        text: 'Use a [Equação (10.3)](#cap10-eq-tres-perdas); em (2), o 1.º e o 2.º exemplos contribuem ambos com $-\ln(0{,}8)$.'
     solution:
-      strategy: 'Substituir $m_{\ell-1} = 512$ e $m_\ell = 128$ nas equações de Glorot e He.'
+      strategy: 'Avaliar diretamente a média das perdas individuais.'
       verified_by: 'verification/cap10_verify.py::verify_ex_01'
       steps:
-        - type: list
-          style: bullet
-          items:
-            - text: '**Glorot:** $\sigma^2 = 1/320$, $\sigma \approx 0{,}0559$, $a = \sqrt{6/640} \approx 0{,}0968$.'
-            - text: '**He *fan-in*:** $\sigma^2 = 1/256$, $\sigma = 0{,}0625$, $a = \sqrt{6/512} \approx 0{,}1083$.'
-            - text: '**He *fan-out*:** $\sigma^2 = 1/64$, $\sigma = 0{,}1250$, $a = \sqrt{6/128} \approx 0{,}2165$.'
-        - type: paragraph
-          text: 'Sob Glorot em ReLU: ganho *forward* $= \frac{1}{2}\cdot 512/320 = 0{,}80$; *backward* $= \frac{1}{2}\cdot 128/320 = 0{,}20$.'
-      sanity_check: 'A média dos dois ganhos sob Glorot em ReLU é $(0{,}80 + 0{,}20)/2 = 0{,}50$, confirmando o fator $1/2$ omitido.'
+        - type: formula
+          latex: |
+            \hat{\mathcal{R}}_{\mathrm{MSE}} = \frac{0{,}5^2 + (-0{,}5)^2 + (-1)^2}{3} = 0{,}5,
+            \qquad
+            \hat{\mathcal{R}}_{\mathrm{BCE}} = \frac{-2\ln(0{,}8) - \ln(0{,}5)}{3} \approx 0{,}3798\text{ nats}.
+      sanity_check: 'Parcelas não negativas; o exemplo com $\hat{p}_3 = 0{,}5$ contribui com $\ln 2 \approx 0{,}6931\text{ nats}$.'
 
   - type: exercise
     id: cap10-ex-02
     number: 2
     level: fading
-    title: 'Produto telescópico em rede gargalo $(1024 \to 64 \to 1024)$'
+    title: 'Gradiente da entropia cruzada com *softmax*'
     prompt:
       - type: paragraph
-        text: >-
-          Duas camadas ocultas ReLU $(m_0, m_1, m_2) = (1024, 64, 1024)$ usam He *fan-in*
-          ($\sigma_1^2 = 2/m_0$, $\sigma_2^2 = 2/m_1$), com $\operatorname{Var}(g_{h,i}^{(2)}) = 1$.
+        text: 'Dada $\ell_{\mathrm{CE}}(\mathbf{z}, y) = -z_y + \ln \sum_{j=1}^K e^{z_j}$:'
       - type: list
         style: numbered
         items:
-          - text: >-
-              *(Dado)* No *backward*, $\operatorname{Var}(g_{z,i}^{(2)}) = 1/2$ e
-              $\operatorname{Var}(g_{h,j}^{(1)}) = m_2\sigma_2^2 \cdot \frac{1}{2} = m_2/m_1 = 16$.
-          - text: >-
-              Calcule $\operatorname{Var}(g_{z,j}^{(1)})$ e $\operatorname{Var}(g_{h,k}^{(0)})$ e
-              mostre o cancelamento telescópico $m_2 / m_0 = 1$.
+          - text: '*(Passo inicial dado)* $\frac{\partial}{\partial z_k}\ln\sum_{j=1}^K e^{z_j} = p_k$. Conclua $\nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, y)$ usando o vetor indicador $\mathbf{e}_y$.'
+          - text: 'Avalie $\mathbf{p}$ e $\nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, 1)$ para $\mathbf{z} = [1,\; 2,\; 0]^\top$ e $y = 1$.'
     hint:
       - type: paragraph
-        text: 'Multiplique $16$ por $1/2$ ($\operatorname{ReLU}^{(1)}$) e depois por $m_1\sigma_1^2 = 2m_1/m_0$.'
+        text: 'Combine $\frac{\partial(-z_y)}{\partial z_k} = -\mathbb{I}[k = y]$ com $p_k$.'
     solution:
-      strategy: 'Encadear o fator *backward* nas duas camadas sob He *fan-in*.'
+      strategy: 'Somar as derivadas do termo linear e do *log-sum-exp* e substituir os valores numéricos.'
       verified_by: 'verification/cap10_verify.py::verify_ex_02'
       steps:
         - type: formula
           latex: |
-            \operatorname{Var}\!\left(g_{z,j}^{(1)}\right) = \frac{1}{2}\cdot 16 = 8,
+            \nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, y) = \mathbf{p} - \mathbf{e}_y.
+        - type: paragraph
+          text: 'Com $e^1 + e^2 + e^0 \approx 11{,}1073$:'
+        - type: formula
+          latex: |
+            \mathbf{p} \approx \begin{bmatrix} 0{,}2447 \\ 0{,}6652 \\ 0{,}0900 \end{bmatrix},
             \qquad
-            \operatorname{Var}\!\left(g_{h,k}^{(0)}\right) = \left(m_1\frac{2}{m_0}\right)\cdot 8
-            = \frac{m_2}{m_0} = 1.
-      sanity_check: 'No caso limite $m_1 = m_0 = m_2$, os ganhos intermediários igualam $1$ em todas as camadas; na rede gargalo, o salto de $16\times$ ($m_2/m_1 = 1024/64$) cancela-se exatamente pelo fator $m_1/m_0 = 64/1024 = 1/16$ na camada anterior.'
-      insight: 'Em $L$ camadas sob He *fan-in*, o ganho *backward* reduz-se telescopicamente a $m_L/m_0$ — sem fator exponencial em $L$ [@he2015delving].'
+            \nabla_{\mathbf{z}} \ell_{\mathrm{CE}}(\mathbf{z}, 1) \approx \begin{bmatrix} -0{,}7553 \\ 0{,}6652 \\ 0{,}0900 \end{bmatrix}.
+      sanity_check: 'A soma das entradas do gradiente é $\sum_k p_k - 1 = 0$, refletindo invariância a translações.'
+      insight: 'O gradiente $\mathbf{p} - \mathbf{e}_y$ é linear no erro probabilístico e evita a saturação observada ao usar MSE sobre *softmax*.'
 
   - type: exercise
     id: cap10-ex-03
     number: 3
-    level: diagnosis
-    title: 'Diagnóstico de duas falhas de inicialização em $L = 16$ camadas ReLU'
+    level: application
+    title: 'Estimador constante versus média local'
     prompt:
       - type: paragraph
-        text: 'Diagnostique a causa matemática e prescreva a correção em dois MLPs ReLU ($L = 16$, $m = 64$):'
-      - type: list
-        style: bullet
-        items:
-          - title: 'Caso A:'
-            text: 'Pesos $W_{ij}^{(\ell)} = 0{,}1$ e $b_i^{(\ell)} = 0$; após $500$ épocas todas as colunas de $\mathbf{H}^{(\ell)}$ são idênticas.'
-          - title: 'Caso B:'
-            text: 'Glorot uniforme; no passo $t = 0$, $\mathbb{E}[(h^{(16)})^2] \approx 1{,}5 \times 10^{-5}$ e gradientes iniciais quase nulos.'
+        text: 'Seja $x \in \{0, 1\}$ equiprovável com $y = 2x + \varepsilon$ ($\operatorname{Var}(\varepsilon) = \sigma_\varepsilon^2$). Coletamos $n$ dados em $x = 0$ e $n$ em $x = 1$. Compare o **modelo constante** $\hat{f}_{\mathrm{const}}(x) = \bar{y}_{\mathrm{global}}$ ($2n$ dados) e o **modelo local** $\hat{f}_{\mathrm{loc}}(x)$ (média dos $n$ dados em $x$). Obtenha $\text{Viés}^2$, $\operatorname{Var}$ e o risco esperado de cada um, determine quando $R_{\mathrm{const}} < R_{\mathrm{loc}}$ e avalie $(n=1, \sigma_\varepsilon^2=1)$ e $(n=1, \sigma_\varepsilon^2=4)$.'
     hint:
       - type: paragraph
-        text: 'No Caso A, inspecione as linhas de $\nabla_{\mathbf{W}^{(\ell)}}\mathcal{L}$; no Caso B, avalie $2^{-16}$.'
+        text: 'Note $\mathbb{E}[\bar{y}_{\mathrm{global}}] = 1$, $f^\star(0) = 0$ e $f^\star(1) = 2$; compare $1 + \sigma_\varepsilon^2/(2n)$ com $\sigma_\varepsilon^2/n$.'
     solution:
-      strategy: 'Separar quebra de simetria ausente (A) de decaimento exponencial $2^{-L}$ (B).'
+      strategy: 'Aplicar o Teorema 10.1 em cada $x \in \{0, 1\}$, tirar a média sobre $x$ e resolver a desigualdade.'
       verified_by: 'verification/cap10_verify.py::verify_ex_03'
       steps:
         - type: paragraph
-          text: >-
-            **(A) Simetria inquebrável:** com todas as linhas de $\mathbf{W}^{(\ell)}$ iguais a
-            $0{,}1$, todo neurônio produz a mesma pré-ativação e recebe o mesmo gradiente, reduzindo
-            cada camada de largura $64$ a posto $1$. **Correção:** inicialização aleatória centrada
-            em zero.
+          text: 'No modelo constante, $\text{Viés}^2 = \frac{1}{2}[(1-0)^2 + (1-2)^2] = 1$ e $\operatorname{Var} = \frac{\sigma_\varepsilon^2}{2n}$. No modelo local, $\text{Viés}^2 = 0$ e $\operatorname{Var} = \frac{\sigma_\varepsilon^2}{n}$.'
+        - type: formula
+          latex: |
+            R_{\mathrm{const}} = 1 + \frac{\sigma_\varepsilon^2}{2n} + \sigma_\varepsilon^2,
+            \qquad
+            R_{\mathrm{loc}} = \frac{\sigma_\varepsilon^2}{n} + \sigma_\varepsilon^2.
         - type: paragraph
-          text: >-
-            **(B) Glorot em ReLU:** omitir o fator $2$ atenua a energia por
-            $2^{-16} = 1/65\,536 \approx 1{,}53 \times 10^{-5}$. **Correção:** usar He
-            ($\sigma^2 = 2/64 = 1/32$, $\sigma \approx 0{,}1768$, ou $a = \sqrt{6/64} \approx 0{,}3062$).
-      sanity_check: 'No Caso A, linhas idênticas em $\mathbf{W}^{(\ell)}$ geram linhas idênticas em $\nabla_{\mathbf{W}^{(\ell)}}\mathcal{L}$, mantendo $\operatorname{posto}(\mathbf{H}^{(\ell)}) \le 1$; no Caso B, $2^{10} = 1024 \approx 10^3$ implica $2^{-16} = 2^{-6}\cdot 2^{-10} \approx \frac{1}{64}\times 10^{-3} \approx 1{,}5\times 10^{-5}$, conferindo a ordem de grandeza observada.'
-      insight: 'Medir posto das ativações e variância por camada em $t = 0$ detecta falhas de inicialização antes do treino.'
+          text: 'Logo $R_{\mathrm{const}} < R_{\mathrm{loc}} \iff n < \sigma_\varepsilon^2 / 2$. Em $(1, 1)$, o local vence ($2{,}0 < 2{,}5$); em $(1, 4)$, o constante vence ($7{,}0 < 8{,}0$).'
+      sanity_check: 'Para $n \to \infty$, $R_{\mathrm{loc}} \to \sigma_\varepsilon^2$, enquanto $R_{\mathrm{const}} \to 1 + \sigma_\varepsilon^2$.'
+      insight: 'Com poucos dados e muito ruído, um modelo viesado pode superar um estimador sem viés por reduzir a variância pela metade.'
 
   - type: exercise
     id: cap10-ex-04
     number: 4
     level: proof
-    title: 'Inicialização de He generalizada para *Leaky ReLU*'
+    title: 'Invariância da *softmax* e convexidade da entropia cruzada'
     prompt:
       - type: paragraph
-        text: >-
-          Para ***Leaky ReLU*** $\phi_\alpha(z) = \max(z, \alpha z)$ ($\alpha \in [0, 1]$) e $z$
-          contínua simétrica em torno de $0$ com variância $v$: (1) prove
-          $\mathbb{E}[\phi_\alpha(z)^2] = \frac{1+\alpha^2}{2}v$ e
-          $\mathbb{E}[\phi_\alpha'(z)^2] = \frac{1+\alpha^2}{2}$; (2) deduza
-          $\sigma_\ell^2 = \frac{2}{(1+\alpha^2)m_{\ell-1}}$, cheque $\alpha = 0$ e $\alpha = 1$, e
-          avalie $\sigma_\ell$ em $\alpha = 0{,}2$, $m_{\ell-1} = 256$.
+        text: 'Para $\mathbf{z} \in \mathbb{R}^K$, prove que:'
+      - type: list
+        style: numbered
+        items:
+          - text: '$\operatorname{softmax}(\mathbf{z} + c\mathbf{1}) = \operatorname{softmax}(\mathbf{z})$ e $\operatorname{LSE}(\mathbf{z} + c\mathbf{1}) = \operatorname{LSE}(\mathbf{z}) + c$, $\forall c \in \mathbb{R}$.'
+          - text: 'A Hessiana de $\ell_{\mathrm{CE}}(\mathbf{z}, y)$ é $\mathbf{H} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top$.'
+          - text: 'Pelo critério de segunda ordem ([Capítulo 06](cap06#cap06-def-convexidade)), prove que $\ell_{\mathrm{CE}}$ é convexa em $\mathbf{z}$ mostrando $\mathbf{v}^\top \mathbf{H}\mathbf{v} \ge 0$, $\forall \mathbf{v} \in \mathbb{R}^K$.'
     hint:
       - type: paragraph
-        text: 'Escreva $\phi_\alpha(z)^2 = \max(0, z)^2 + \alpha^2\max(0, -z)^2$ e use $z \stackrel{d}{=} -z$.'
+        text: 'Em (3), interprete $\mathbf{v}^\top \mathbf{H}\mathbf{v}$ como a variância de uma variável discreta $V$ sob a distribuição $\mathbf{p}$.'
     solution:
-      strategy: 'Estender a decomposição simétrica da Proposição 10.1 para incluir o ganho $\alpha^2$ em $z < 0$.'
+      strategy: 'Fatorar $e^c$, diferenciar $\mathbf{p} - \mathbf{e}_y$ e identificar $\mathbf{v}^\top\mathbf{H}\mathbf{v}$ com $\operatorname{Var}_{\mathbf{p}}(V)$.'
       verified_by: 'verification/cap10_verify.py::verify_ex_04'
       steps:
         - type: formula
           latex: |
-            \mathbb{E}\!\left[\phi_\alpha(z)^2\right]
-            = \mathbb{E}\!\left[\max(0,z)^2\right] + \alpha^2\,\mathbb{E}\!\left[\max(0,-z)^2\right]
-            = \frac{1 + \alpha^2}{2}\,v,
+            \operatorname{softmax}(\mathbf{z} + c\mathbf{1})_k = \frac{e^c e^{z_k}}{e^c \sum_j e^{z_j}} = p_k,
             \qquad
-            \mathbb{E}\!\left[\phi_\alpha'(z)^2\right] = \frac{1}{2}\cdot 1^2 + \frac{1}{2}\cdot \alpha^2 = \frac{1 + \alpha^2}{2}.
+            \operatorname{LSE}(\mathbf{z} + c\mathbf{1}) = \ln\!\left(e^c\sum_j e^{z_j}\right) = c + \operatorname{LSE}(\mathbf{z}).
         - type: paragraph
-          text: >-
-            Pelo [Teorema 10.1](#cap10-thm-propagacao-variancia), $m_{\ell-1}\sigma_\ell^2\frac{1+\alpha^2}{2} = 1$
-            dá $\sigma_\ell^2 = \frac{2}{(1+\alpha^2)m_{\ell-1}}$. Em $\alpha = 0$ recuperamos
-            $2/m_{\ell-1}$ (ReLU); em $\alpha = 1$, $1/m_{\ell-1}$ (linear/Glorot). Para
-            $\alpha = 0{,}2$ e $m_{\ell-1} = 256$: $\sigma_\ell = \sqrt{2/(1{,}04\cdot 256)} \approx 0{,}0867$.
-      sanity_check: 'Como $0 < \alpha = 0{,}2 < 1$, a escala ótima fica estritamente entre os extremos $\alpha = 1$ (Glorot, $\sigma = \sqrt{1/256} = 0{,}0625$) e $\alpha = 0$ (He/ReLU, $\sigma = \sqrt{2/256} \approx 0{,}0884$): de fato, $0{,}0625 < 0{,}0867 < 0{,}0884$.'
-      insight: 'Esta fórmula fundamenta a inicialização `kaiming_normal_` parametrizada por inclinação negativa em bibliotecas modernas [@he2015delving].'
+          text: '(2) Diferenciando $p_i = e^{z_i}/S$ em relação a $z_k$ pela regra do quociente:'
+        - type: formula
+          latex: |
+            H_{ik} = \frac{\partial p_i}{\partial z_k} = p_i\mathbb{I}[i=k] - p_i p_k
+            \quad \Longrightarrow \quad
+            \mathbf{H} = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top.
+        - type: paragraph
+          text: '(3) Seja $V$ assumindo $v_k$ com probabilidade $p_k$. Então:'
+        - type: formula
+          latex: |
+            \mathbf{v}^\top \mathbf{H}\mathbf{v} = \sum_{k=1}^K p_k v_k^2 - \left(\sum_{k=1}^K p_k v_k\right)^2 = \operatorname{Var}_{\mathbf{p}}(V) \ge 0.
+        - type: paragraph
+          text: 'Logo $\mathbf{H} \succeq \mathbf{0}$ em todo $\mathbb{R}^K$, provando convexidade.'
+      sanity_check: 'Para $\mathbf{v} = \mathbf{1}$, $\mathbf{1}^\top \mathbf{H}\mathbf{1} = \operatorname{Var}_{\mathbf{p}}(1) = 0$ ($\mathbf{H}\mathbf{1} = \mathbf{0}$), coerente com (1).'
+      insight: 'A perda é convexa nos *logits*; a não convexidade de MLPs nasce da composição das camadas ocultas.'
 
   - type: exercise
     id: cap10-ex-05
     number: 5
     level: interleaved
-    title: 'Intercalado: covariância afim, Frobenius e isometria dinâmica'
+    title: 'Ponte com o Capítulo 08: MAP ($L_2$) na decomposição viés–variância'
     prompt:
       - type: paragraph
-        text: >-
-          Integrando [Capítulo 01](cap01#cap01-def-normas-matriciais) e
-          [Capítulo 03](cap03#cap03-prop-covariancia-afim), seja $\mathbf{z} = \mathbf{W}\mathbf{x}$
-          com $\mathbf{W} \in \mathbb{R}^{m\times m}$, $\mathbb{E}[\mathbf{x}] = \mathbf{0}$ e
-          $\operatorname{Cov}(\mathbf{x}) = \mathbf{I}_m$:
+        text: 'Conecte o estimador MAP ([Capítulo 08](cap08#cap08-eq-map-l2)) a este capítulo:'
       - type: list
         style: numbered
         items:
-          - text: 'Prove que $\operatorname{Cov}(\mathbf{z}) = \mathbf{W}\mathbf{W}^\top$ e $\mathbb{E}[\|\mathbf{z}\|_2^2] = \|\mathbf{W}\|_F^2 = \sum_{i=1}^m \sigma_i(\mathbf{W})^2$.'
-          - text: >-
-              Para $\mathbf{W} = \operatorname{diag}(1{,}4;\; 0{,}2)$, verifique
-              $\mathbb{E}[\|\mathbf{z}\|_2^2] = 2$, calcule $\kappa(\mathbf{W})$ e $\kappa(\mathbf{W}^{10})$,
-              e mostre que $\sigma_1 = \dots = \sigma_m = 1 \iff \mathbf{W}^\top\mathbf{W} = \mathbf{I}_m$.
+          - text: 'Na classificação binária com *prior* $\mathbf{w} \sim \mathcal{N}(\mathbf{0}, \tau^2 \mathbf{I}_d)$, mostre que o MAP minimiza $\hat{\mathcal{R}}_{\mathrm{BCE}}(\mathbf{w}) + \frac{\lambda}{2}\|\mathbf{w}\|_2^2$ com $\lambda = 1/(n\tau^2)$.'
+          - text: 'Em $y = w^\star x + \varepsilon$ ($x = 1$, $w^\star = 3$, $\sigma_\varepsilon^2 = 4$, $n = 4$), o estimador MAP é $\hat{w}_\lambda = \frac{n}{n+\lambda}\bar{y}$. Calcule $\text{Viés}^2$, $\operatorname{Var}$ e $E(\lambda)$ para $\lambda \in \{0,\; 0{,}5,\; 1\}$, e ache o ótimo $\lambda^\star$.'
     hint:
       - type: paragraph
-        text: 'Use $\mathbb{E}[\|\mathbf{z}\|_2^2] = \operatorname{tr}(\operatorname{Cov}(\mathbf{z}))$ e a SVD $\mathbf{W} = \mathbf{U}\mathbf{\Sigma}\mathbf{V}^\top$.'
+        text: 'Em (1), divida $-\ln p(\mathbf{w}\mid\mathcal{S})$ por $n$. Em (2), use $\alpha = \frac{4}{4+\lambda}$ como no Exemplo 10.2.'
     solution:
-      strategy: 'Unir covariância afim, traço em termos dos valores singulares e definição de matriz ortogonal.'
+      strategy: 'Escalar a log-posteriori por $1/n$ e reparametrizar o encolhimento ótimo em termos de $\lambda$.'
       verified_by: 'verification/cap10_verify.py::verify_ex_05'
       steps:
         - type: formula
           latex: |
-            \operatorname{Cov}(\mathbf{z}) = \mathbf{W}\mathbf{I}_m\mathbf{W}^\top = \mathbf{W}\mathbf{W}^\top,
-            \qquad
-            \mathbb{E}\!\left[\|\mathbf{z}\|_2^2\right]
-            = \operatorname{tr}(\mathbf{W}\mathbf{W}^\top)
-            = \|\mathbf{W}\|_F^2
-            = \sum_{i=1}^m \sigma_i(\mathbf{W})^2.
+            -\frac{1}{n}\ln p(\mathbf{w}\mid\mathcal{S})
+            = \frac{1}{n}\sum_{i=1}^n \ell_{\mathrm{BCE}}(\hat{p}_i, y_i) + \frac{1}{2n\tau^2}\|\mathbf{w}\|_2^2 + \text{const.}
+            \implies \lambda = \frac{1}{n\tau^2}.
         - type: paragraph
-          text: >-
-            Para $\mathbf{W} = \operatorname{diag}(1{,}4;\; 0{,}2)$, $\|\mathbf{W}\|_F^2 = 1{,}96 + 0{,}04 = 2 = m$,
-            mas $\kappa(\mathbf{W}) = 7$ e $\kappa(\mathbf{W}^{10}) = 7^{10} = 282\,475\,249 \approx 2{,}82 \times 10^8$.
-            Já exigir $\sigma_i = 1$ para todo $i$ implica $\mathbf{\Sigma} = \mathbf{I}_m$, logo
-            $\mathbf{W}^\top\mathbf{W} = \mathbf{V}\mathbf{I}_m\mathbf{V}^\top = \mathbf{I}_m$
-            (ortogonalidade), com $\kappa(\mathbf{W}^L) = 1$.
-      sanity_check: 'Dimensionalmente, $\operatorname{Cov}(\mathbf{z}) = \mathbf{W}\mathbf{W}^\top \in \mathbb{R}^{m\times m}$ é simétrica semidefinida positiva; para $\mathbf{W} = \operatorname{diag}(1{,}4;\; 0{,}2)$, $\operatorname{Cov}(\mathbf{z}) = \operatorname{diag}(1{,}96;\; 0{,}04)$ tem traço $2{,}00$, enquanto $\sigma_{\max}(\mathbf{W}^{10}) = 1{,}4^{10} \approx 28{,}93$ e $\sigma_{\min}(\mathbf{W}^{10}) = 0{,}2^{10} = 1{,}024\times 10^{-7}$ confirmam $\kappa(\mathbf{W}^{10}) = 7^{10} \approx 2{,}82\times 10^8$.'
-      insight: 'Preservar variância média controla a *soma* dos $\sigma_i^2$; isometria dinâmica controla a *razão* $\sigma_{\max}/\sigma_{\min}$.'
+          text: '(2) Com $\alpha(\lambda) = \frac{4}{4+\lambda}$, temos $E(\lambda) = 9(1-\alpha)^2 + \alpha^2 + 4$:'
+        - type: list
+          style: bullet
+          items:
+            - text: '$\lambda = 0$ ($\alpha = 1$): $\text{Viés}^2 = 0$, $\operatorname{Var} = 1{,}00$, $E = 5{,}00$.'
+            - text: '$\lambda = 0{,}5$ ($\alpha = 8/9$): $\text{Viés}^2 = 1/9 \approx 0{,}1111$, $\operatorname{Var} = 64/81 \approx 0{,}7901$, $E \approx 4{,}9012$.'
+            - text: '$\lambda = 1$ ($\alpha = 4/5$): $\text{Viés}^2 = 0{,}36$, $\operatorname{Var} = 0{,}64$, $E = 5{,}00$.'
+        - type: paragraph
+          text: 'O ótimo $\alpha^\star = \frac{9}{9+1} = 0{,}9$ implica $\lambda^\star = \frac{4}{9} \approx 0{,}4444$, onde $\text{Viés}^2 = 0{,}09$, $\operatorname{Var} = 0{,}81$ e $E(\lambda^\star) = 4{,}90$.'
+      sanity_check: 'Em $\lambda = 0$ recuperamos o MLE; para $\lambda \to \infty$, $\operatorname{Var} \to 0$ e $\text{Viés}^2 \to 9$. Note que $\lambda = 1$ já encolhe em excesso.'
+      insight: 'O *prior* gaussiano regula continuamente o equilíbrio viés–variância: $\lambda$ muito baixo deixa variância alta; $\lambda$ alto demais gera subajuste.'
+
+  - type: divider
+    label: 'Ponte para o Capítulo 11'
 
   - type: paragraph
-    text: >-
-      Com Glorot, He e inicialização ortogonal, estabilizamos ativações e gradientes **no passo
-      $t = 0$**. Porém, assim que a otimização atualiza os pesos, as distribuições se deslocam
-      camada a camada e a independência inicial se perde. Como preservar escalas saudáveis e fluxo
-      direto de gradientes *ao longo de todo o treinamento*? Esse é o papel da normalização e das
-      conexões residuais no [Capítulo 11](cap11).
+    text: 'Definimos o risco estatístico, derivamos MSE e entropia cruzada via MLE/KL e provamos a decomposição viés–variância–ruído. Falta agora escolher a classe de hipóteses $\mathcal{F}$: no [Capítulo 11](cap11), demonstraremos o limite geométrico dos modelos lineares no problema XOR e construiremos a anatomia formal dos MLPs.'
 
   - type: references
     title: 'Leituras e referências'
     items:
-      - cite: glorot2010init
-        context: 'Derivação original da propagação de variâncias e da inicialização Glorot/Xavier.'
-      - cite: he2015delving
-        context: 'Fator $1/2$ da ReLU, inicialização de Kaiming/He e análise telescópica de larguras.'
+      - cite: bishop2024dl
+        context: 'Derivação probabilística de perdas e decomposição viés–variância (Capítulos 1, 4 e 5).'
       - cite: goodfellow2016dl
-        context: 'Quebra de simetria, inicialização aleatória e estabilidade de gradientes (Capítulo 8, § 8.4).'
+        context: 'ERM, MLE/KL e estabilidade numérica de *softmax*/*log-sum-exp* (Capítulos 4, 5 e 8).'
       - cite: prince2023udl
-        context: 'Dinâmica de variâncias em MLPs profundos e ponte para conexões residuais (Capítulo 7).'
+        context: 'Unificação de funções de perda a partir de modelos probabilísticos (Capítulo 5).'
+      - cite: cover2006info
+        context: 'Base formal de entropia cruzada e divergência KL em *nats* (Capítulo 2).'
+      - cite: belkin2019double
+        context: 'Reconciliação entre curva clássica viés–variância e *double descent* moderno.'

@@ -1,418 +1,246 @@
-"""Verificacao computacional do Capitulo 09.
+"""Verificacao computacional completa do Capitulo 09
+(Teoria da informacao: entropia, entropia cruzada e divergencia KL).
 
-Valida todos os calculos numericos dos exemplos trabalhados, do codewalk
-executavel (retropropagacao matricial em minilote + diferencas finitas)
-e das solucoes dos exercicios do cap09.yaml.
+Executa assercoes sobre:
+- Conversao nats <-> bits (1 / ln 2)
+- Exemplo 9.1 (entropia binaria em P1, P2, P3 e concavidade estrita)
+- Checkpoint 1 (diagnostico via Desigualdade de Gibbs)
+- Exemplo 9.2 (informacao mutua para X em {-1, 0, 1}, Y = X^2)
+- Laboratorio interativo kl-divergence-lab (props padrao)
+- Armadilha (KL nao e metrica: assimetria e violacao triangular por fator 2)
+- Codewalk executavel (cap09-code-teoria-info)
+- Exercicios 1 a 5
 """
 
 import math
 import numpy as np
 
 
-def sigmoid(z: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-z))
+def entropy(p: np.ndarray) -> float:
+    p = np.asarray(p, dtype=float)
+    mask = p > 0.0
+    return float(-np.sum(p[mask] * np.log(p[mask])))
 
 
-def silu(z: np.ndarray) -> np.ndarray:
-    return z * sigmoid(z)
+def cross_entropy(p: np.ndarray, q: np.ndarray) -> float:
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    if np.any((p > 0.0) & (q <= 0.0)):
+        return float(np.inf)
+    mask = p > 0.0
+    return float(-np.sum(p[mask] * np.log(q[mask])))
 
 
-def silu_grad(z: np.ndarray) -> np.ndarray:
-    s = sigmoid(z)
-    return s * (1.0 + z * (1.0 - s))
+def kl_divergence(p: np.ndarray, q: np.ndarray) -> float:
+    p = np.asarray(p, dtype=float)
+    q = np.asarray(q, dtype=float)
+    if np.any((p > 0.0) & (q <= 0.0)):
+        return float(np.inf)
+    mask = p > 0.0
+    return float(np.sum(p[mask] * np.log(p[mask] / q[mask])))
 
 
-def relu(z: np.ndarray) -> np.ndarray:
-    return np.maximum(0.0, z)
+def mutual_information(p_xy: np.ndarray) -> float:
+    p_xy = np.asarray(p_xy, dtype=float)
+    p_x = np.sum(p_xy, axis=1, keepdims=True)
+    p_y = np.sum(p_xy, axis=0, keepdims=True)
+    p_prod = p_x @ p_y
+    return kl_divergence(p_xy.ravel(), p_prod.ravel())
 
 
-def softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits, axis=1, keepdims=True)
-    exps = np.exp(shifted)
-    return exps / np.sum(exps, axis=1, keepdims=True)
+def verify_nats_bits() -> None:
+    bits_per_nat = 1.0 / math.log(2.0)
+    assert math.isclose(bits_per_nat, 1.4426950408889634, rel_tol=1e-12)
+    print(f"[OK] Conversao: 1 nat = {bits_per_nat:.4f} bits")
 
 
-def softmax_cross_entropy(logits: np.ndarray, targets_onehot: np.ndarray):
-    B = logits.shape[0]
-    probs = softmax(logits)
-    loss = -float(np.sum(targets_onehot * np.log(probs + 1e-15)) / B)
-    grad_logits = (probs - targets_onehot) / B
-    return loss, probs, grad_logits
+def verify_worked_example_1() -> None:
+    """Exemplo 9.1: Entropia binaria para P1=[0.5,0.5], P2=[0.9,0.1], P3=[1,0]."""
+    h1 = entropy(np.array([0.5, 0.5]))
+    h2 = entropy(np.array([0.9, 0.1]))
+    h3 = entropy(np.array([1.0, 0.0]))
+
+    assert math.isclose(h1, math.log(2.0), rel_tol=1e-12)
+    assert math.isclose(h1, 0.6931471805599453, rel_tol=1e-12)
+    assert math.isclose(h2, 0.3250829733914482, rel_tol=1e-12)
+    assert math.isclose(h3, 0.0, abs_tol=1e-15)
+    # Segunda derivada de h(p) = -p ln p - (1-p) ln(1-p): h''(p) = -1/(p(1-p))
+    p_test = 0.5
+    h_d2 = -1.0 / (p_test * (1.0 - p_test))
+    assert math.isclose(h_d2, -4.0, rel_tol=1e-12)
+    print(f"[OK] Exemplo 9.1: H(P1)={h1:.4f}, H(P2)={h2:.4f}, H(P3)={h3:.4f}")
 
 
-def verify_worked_example_9_1() -> None:
-    """Exemplo 9.1: f(x1, x2) = ln(x1) + x1 * x2 - sin(x2) em (2, 5)."""
-    x1, x2 = 2.0, 5.0
-    v1 = x1
-    v2 = x2
-    v3 = math.log(v1)
-    v4 = v1 * v2
-    v5 = math.sin(v2)
-    v6 = v3 + v4
-    v7 = v6 - v5
-
-    # Modo reverso (VJP)
-    v7_bar = 1.0
-    v6_bar = v7_bar * 1.0
-    v5_bar = v7_bar * (-1.0)
-    v3_bar = v6_bar * 1.0
-    v4_bar = v6_bar * 1.0
-
-    # Ramificacao (fan-out) em v1 e v2 -> soma de adjuntos
-    v1_bar = v3_bar * (1.0 / v1) + v4_bar * v2
-    v2_bar = v4_bar * v1 + v5_bar * math.cos(v2)
-
-    # Conferencia por diferencas finitas centradas
-    def f(a: float, b: float) -> float:
-        return math.log(a) + a * b - math.sin(b)
-
-    eps = 1e-6
-    df_dx1_num = (f(x1 + eps, x2) - f(x1 - eps, x2)) / (2.0 * eps)
-    df_dx2_num = (f(x1, x2 + eps) - f(x1, x2 - eps)) / (2.0 * eps)
-
-    assert abs(v7 - 11.652071455223084) < 1e-12
-    assert abs(v1_bar - 5.5) < 1e-12
-    assert abs(v2_bar - (2.0 - math.cos(5.0))) < 1e-12
-    assert abs(v2_bar - 1.7163378145367738) < 1e-12
-    assert abs(v1_bar - df_dx1_num) < 1e-9
-    assert abs(v2_bar - df_dx2_num) < 1e-9
-
-    # Conferencia por modo direto (JVP) nas duas direcoes canonicas
-    # Direcao e1 = (1, 0)
-    dv1, dv2 = 1.0, 0.0
-    dv3 = (1.0 / v1) * dv1
-    dv4 = v2 * dv1 + v1 * dv2
-    dv5 = math.cos(v2) * dv2
-    dv7_e1 = dv3 + dv4 - dv5
-    assert abs(dv7_e1 - v1_bar) < 1e-12
-
-    # Direcao e2 = (0, 1)
-    dv1, dv2 = 0.0, 1.0
-    dv3 = (1.0 / v1) * dv1
-    dv4 = v2 * dv1 + v1 * dv2
-    dv5 = math.cos(v2) * dv2
-    dv7_e2 = dv3 + dv4 - dv5
-    assert abs(dv7_e2 - v2_bar) < 1e-12
-
-    print(
-        f"[OK] Ex 9.1: f(2,5)={v7:.6f}, df/dx1={v1_bar:.6f}, df/dx2={v2_bar:.6f}"
-    )
+def verify_checkpoint_gibbs() -> None:
+    """Checkpoint 1: P=[0.5, 0.5] com relato impossivel H(P, Q) = 0.55."""
+    h_p = entropy(np.array([0.5, 0.5]))
+    implied_kl = 0.55 - h_p
+    assert math.isclose(h_p, 0.6931471805599453, rel_tol=1e-12)
+    assert math.isclose(implied_kl, -0.14314718055994528, rel_tol=1e-12)
+    assert implied_kl < 0.0
+    print(f"[OK] Checkpoint 1: H(P)={h_p:.4f}, KL implicada={implied_kl:.4f} < 0")
 
 
-def verify_worked_example_9_2() -> None:
-    """Exemplo 9.2: forward e backward em minilote (B=2) em MLP (2, 2, 1) ReLU + MSE."""
-    X = np.array([[1.0, 2.0], [2.0, -1.0]])  # (2, 2)
-    Y = np.array([[2.0], [0.0]])  # (2, 1)
+def verify_worked_example_2() -> None:
+    """Exemplo 9.2: Informacao mutua para X in {-1, 0, 1} e Y = X^2."""
+    # Linhas: X = -1, 0, 1; Colunas: Y = 0, 1
+    p_xy = np.array([
+        [0.0, 1.0 / 3.0],
+        [1.0 / 3.0, 0.0],
+        [0.0, 1.0 / 3.0],
+    ])
+    p_x = np.sum(p_xy, axis=1)
+    p_y = np.sum(p_xy, axis=0)
+    h_x = entropy(p_x)
+    h_y = entropy(p_y)
+    mi = mutual_information(p_xy)
+    h_x_given_y = h_x - mi
 
-    W1 = np.array([[1.0, -1.0], [0.5, 1.0]])  # (2, 2)
-    b1 = np.array([0.0, 0.0])  # (2,)
-    W2 = np.array([[2.0, -1.0]])  # (1, 2)
-    b2 = np.array([0.5])  # (1,)
-
-    # Forward
-    Z1 = X @ W1.T + b1  # [[ -1.0, 2.5 ], [ 3.0, 0.0 ]] -> evitar z=0 exatamente!
-    # Vamos ajustar b1 = [0.0, 0.5] para nenhum z cair em 0 (sem ambiguidade de subgradiente!)
-    b1 = np.array([0.0, 0.5])
-    Z1 = X @ W1.T + b1  # [[-1.0, 3.0], [3.0, 0.5]]
-    H1 = relu(Z1)  # [[0.0, 3.0], [3.0, 0.5]]
-    Z2 = H1 @ W2.T + b2  # [[-2.5], [6.0]]
-    B = X.shape[0]
-    loss = 0.5 * float(np.sum((Z2 - Y) ** 2)) / B
-
-    assert np.allclose(Z1, np.array([[-1.0, 3.0], [3.0, 0.5]]))
-    assert np.allclose(H1, np.array([[0.0, 3.0], [3.0, 0.5]]))
-    assert np.allclose(Z2, np.array([[-2.5], [6.0]]))
-    # (Z2 - Y) = [[-4.5], [6.0]] -> sum sq = 20.25 + 36 = 56.25 -> /4 = 14.0625
-    assert abs(loss - 14.0625) < 1e-12
-
-    # Backward
-    G_Z2 = (Z2 - Y) / B  # [[-2.25], [3.0]]
-    grad_W2 = G_Z2.T @ H1  # [[9.0, -5.25]]
-    grad_b2 = G_Z2.T @ np.ones(B)  # [0.75]
-    G_H1 = G_Z2 @ W2  # [[-4.5, 2.25], [6.0, -3.0]]
-
-    G_Z1 = G_H1 * (Z1 > 0.0).astype(float)  # [[0.0, 2.25], [6.0, -3.0]]
-    grad_W1 = G_Z1.T @ X  # [[12.0, -6.0], [-3.75, 7.5]]
-    grad_b1 = G_Z1.T @ np.ones(B)  # [6.0, -0.75]
-
-    assert np.allclose(G_Z2, np.array([[-2.25], [3.0]]))
-    assert np.allclose(grad_W2, np.array([[9.0, -5.25]]))
-    assert np.allclose(grad_b2, np.array([0.75]))
-    assert np.allclose(G_H1, np.array([[-4.5, 2.25], [6.0, -3.0]]))
-    assert np.allclose(G_Z1, np.array([[0.0, 2.25], [6.0, -3.0]]))
-    assert np.allclose(grad_W1, np.array([[12.0, -6.0], [-3.75, 7.5]]))
-    assert np.allclose(grad_b1, np.array([6.0, -0.75]))
-
-    # Verificacao por diferencas finitas centradas
-    def eval_loss(w1, bb1, w2, bb2) -> float:
-        h1 = relu(X @ w1.T + bb1)
-        z2 = h1 @ w2.T + bb2
-        return 0.5 * float(np.sum((z2 - Y) ** 2)) / B
-
-    eps = 1e-6
-    params = [W1, b1, W2, b2]
-    grads = [grad_W1, grad_b1, grad_W2, grad_b2]
-    for idx, (P, G) in enumerate(zip(params, grads)):
-        num_G = np.zeros_like(P)
-        it = np.nditer(P, flags=["multi_index"])
-        while not it.finished:
-            mi = it.multi_index
-            orig = P[mi]
-            P[mi] = orig + eps
-            lp = eval_loss(W1, b1, W2, b2)
-            P[mi] = orig - eps
-            lm = eval_loss(W1, b1, W2, b2)
-            P[mi] = orig
-            num_G[mi] = (lp - lm) / (2.0 * eps)
-            it.iternext()
-        assert np.allclose(G, num_G, atol=1e-9, rtol=1e-9), f"Param {idx} mismatch"
-
-    print(
-        f"[OK] Ex 9.2: loss={loss:.4f}, grad_W1={grad_W1.tolist()}, grad_b1={grad_b1.tolist()}"
-    )
+    assert math.isclose(h_x, math.log(3.0), rel_tol=1e-12)
+    assert math.isclose(h_y, -(1.0 / 3.0) * math.log(1.0 / 3.0) - (2.0 / 3.0) * math.log(2.0 / 3.0), rel_tol=1e-12)
+    assert math.isclose(h_y, 0.6365141682948128, rel_tol=1e-12)
+    assert math.isclose(mi, h_y, rel_tol=1e-12)
+    assert math.isclose(h_x_given_y, (2.0 / 3.0) * math.log(2.0), rel_tol=1e-12)
+    assert math.isclose(h_x_given_y, 0.46209812037329684, rel_tol=1e-12)
+    print(f"[OK] Exemplo 9.2: H(X)={h_x:.4f}, H(Y)=I(X;Y)={mi:.4f}, H(X|Y)={h_x_given_y:.4f}")
 
 
-def verify_codewalk_micro_mlp_backward() -> None:
-    """Verifica o codewalk executavel do cap09 (2 camadas ReLU + softmax CE vs FD)."""
-    rng = np.random.default_rng(9)
-    B, d, m1, K = 4, 3, 5, 3
-    X = rng.normal(size=(B, d))
-    y_idx = np.array([0, 2, 1, 2])
-    Y = np.eye(K)[y_idx]
+def verify_lab_and_pitfall() -> None:
+    """Lab padrao e armadilha da KL nao metrica."""
+    p = np.array([0.6, 0.3, 0.1])
+    q = np.array([0.34, 0.33, 0.33])
+    h_p = entropy(p)
+    h_pq = cross_entropy(p, q)
+    kl_pq = kl_divergence(p, q)
+    kl_qp = kl_divergence(q, p)
 
-    W1 = rng.normal(0.0, 0.7, size=(m1, d))
-    b1 = np.full(m1, 0.1)
-    W2 = rng.normal(0.0, 0.7, size=(K, m1))
-    b2 = np.zeros(K)
+    assert math.isclose(h_p, 0.8979457248567797, rel_tol=1e-12)
+    assert math.isclose(h_pq, 1.0907508466318023, rel_tol=1e-12)
+    assert math.isclose(kl_pq, 0.19280512177502257, rel_tol=1e-12)
+    assert math.isclose(kl_qp, 0.23233220114531133, rel_tol=1e-12)
+    assert math.isclose(kl_pq, h_pq - h_p, abs_tol=1e-12)
 
-    # Garante afastamento da quebra z=0 da ReLU para validacao por FD
-    Z1 = X @ W1.T + b1
-    assert float(np.min(np.abs(Z1))) > 0.01
+    # Contraexemplo da desigualdade triangular
+    p_tri = np.array([0.9, 0.1])
+    m_tri = np.array([0.5, 0.5])
+    q_tri = np.array([0.1, 0.9])
+    kl_pm = kl_divergence(p_tri, m_tri)
+    kl_mq = kl_divergence(m_tri, q_tri)
+    kl_pq_tri = kl_divergence(p_tri, q_tri)
 
-    H1 = relu(Z1)
-    Z2 = H1 @ W2.T + b2
-    loss, probs, G_Z2 = softmax_cross_entropy(Z2, Y)
-
-    grad_W2 = G_Z2.T @ H1
-    grad_b2 = np.sum(G_Z2, axis=0)
-    G_H1 = G_Z2 @ W2
-    G_Z1 = G_H1 * (Z1 > 0.0).astype(float)
-    grad_W1 = G_Z1.T @ X
-    grad_b1 = np.sum(G_Z1, axis=0)
-
-    def eval_loss() -> float:
-        h1 = relu(X @ W1.T + b1)
-        z2 = h1 @ W2.T + b2
-        val, _, _ = softmax_cross_entropy(z2, Y)
-        return val
-
-    eps = 1e-6
-    max_rel_err = 0.0
-    for P, G in [(W1, grad_W1), (b1, grad_b1), (W2, grad_W2), (b2, grad_b2)]:
-        num_G = np.zeros_like(P)
-        it = np.nditer(P, flags=["multi_index"])
-        while not it.finished:
-            mi = it.multi_index
-            orig = P[mi]
-            P[mi] = orig + eps
-            lp = eval_loss()
-            P[mi] = orig - eps
-            lm = eval_loss()
-            P[mi] = orig
-            num_G[mi] = (lp - lm) / (2.0 * eps)
-            it.iternext()
-        rel_err = float(
-            np.linalg.norm(G - num_G)
-            / max(1.0, np.linalg.norm(G) + np.linalg.norm(num_G))
-        )
-        max_rel_err = max(max_rel_err, rel_err)
-
-    assert max_rel_err < 1e-9, f"Erro relativo alto: {max_rel_err}"
-    print(f"[OK] Codewalk cap09: loss={loss:.6f}, max_rel_err={max_rel_err:.2e}")
+    assert math.isclose(kl_pm, 0.3680642071684971, rel_tol=1e-12)
+    assert math.isclose(kl_mq, 0.5108256237659907, rel_tol=1e-12)
+    assert math.isclose(kl_pq_tri, 1.7577796618689758, rel_tol=1e-12)
+    assert math.isclose(kl_pq_tri, 2.0 * (kl_pm + kl_mq), rel_tol=1e-12)
+    print(f"[OK] Lab/Pitfall: KL(P||Q)={kl_pq:.4f} != KL(Q||P)={kl_qp:.4f}, tri={kl_pq_tri:.4f} = 2*{kl_pm+kl_mq:.4f}")
 
 
 def verify_ex_01() -> None:
-    """Exercicio 1: shapes e multiplicacoes-somas (MACs) em MLP (784, 256, 10), B=32."""
-    B, d, m1, K = 32, 784, 256, 10
-    fwd_1 = B * d * m1
-    fwd_2 = B * m1 * K
-    fwd_total = fwd_1 + fwd_2
+    """Exercicio 1: P=[0.5, 0.4, 0.1] e Q=[0.25, 0.25, 0.5]."""
+    p = np.array([0.5, 0.4, 0.1])
+    q = np.array([0.25, 0.25, 0.5])
+    h_p = entropy(p)
+    h_pq = cross_entropy(p, q)
+    kl_pq = kl_divergence(p, q)
+    kl_qp = kl_divergence(q, p)
 
-    # Backward:
-    # Camada 2: grad_W2 (B*m1*K) + G_H1 (B*m1*K)
-    bwd_2 = 2 * B * m1 * K
-    # Camada 1: grad_W1 (B*d*m1); G_X nao precisa para atualizar pesos, mas se computado soma mais B*d*m1
-    bwd_1_weights_only = B * d * m1
-    bwd_1_with_input = 2 * B * d * m1
-
-    ratio_weights_only = (bwd_2 + bwd_1_weights_only) / fwd_total
-    ratio_with_input = (bwd_2 + bwd_1_with_input) / fwd_total
-
-    assert fwd_1 == 6_422_528
-    assert fwd_2 == 81_920
-    assert fwd_total == 6_504_448
-    assert bwd_2 == 163_840
-    assert bwd_1_weights_only == 6_422_528
-    assert bwd_2 + bwd_1_weights_only == 6_586_368
-    assert bwd_2 + bwd_1_with_input == 13_008_896
-    assert abs(ratio_with_input - 2.0) < 1e-12
-    assert abs(ratio_weights_only - 1.0125944584382872) < 1e-9
-
-    print(
-        f"[OK] Ex 1: fwd={fwd_total}, bwd(so pesos)={bwd_2 + bwd_1_weights_only} "
-        f"(razao {ratio_weights_only:.4f}), bwd(com G_X)={bwd_2 + bwd_1_with_input} (razao {ratio_with_input:.1f})"
-    )
+    assert math.isclose(h_p, 0.9433483923290391, rel_tol=1e-12)
+    assert math.isclose(h_pq, 1.316979643063896, rel_tol=1e-12)
+    assert math.isclose(kl_pq, 0.3736312507348568, rel_tol=1e-12)
+    assert math.isclose(kl_qp, 0.51393125376563, rel_tol=1e-12)
+    assert math.isclose(kl_pq, h_pq - h_p, abs_tol=1e-12)
+    print(f"[OK] Ex 01: H(P)={h_p:.4f}, H(P,Q)={h_pq:.4f}, KL(P||Q)={kl_pq:.4f}, KL(Q||P)={kl_qp:.4f}")
 
 
 def verify_ex_02() -> None:
-    """Exercicio 2 (fading): peso compartilhado f(w, x) = sigma(w * sigma(w * x)) em w=1, x=0.5."""
-    w, x = 1.0, 0.5
-    s1 = float(sigmoid(np.array(w * x)))
-    z2 = w * s1
-    s2 = float(sigmoid(np.array(z2)))
+    """Exercicio 2: KL entre duas gaussianas univariadas P=N(0,1), Q=N(1,4)."""
+    mu1, s1 = 0.0, 1.0
+    mu2, s2 = 1.0, 2.0  # sigma2^2 = 4 => sigma2 = 2
+    kl_analytic = math.log(s2 / s1) + (s1 ** 2 + (mu1 - mu2) ** 2) / (2.0 * s2 ** 2) - 0.5
+    assert math.isclose(kl_analytic, math.log(2.0) - 0.25, rel_tol=1e-12)
+    assert math.isclose(kl_analytic, 0.4431471805599453, rel_tol=1e-12)
 
-    # Ramo 1 (uso de w em z2 = w * s1): df/dz2 * s1
-    # Ramo 2 (uso de w em z1 = w * x): df/dz2 * w * s1*(1 - s1) * x
-    df_dz2 = s2 * (1.0 - s2)
-    ramo_externo = df_dz2 * s1
-    ramo_interno = df_dz2 * w * (s1 * (1.0 - s1)) * x
-    df_dw = ramo_externo + ramo_interno
-
-    eps = 1e-6
-    def f(ww: float) -> float:
-        a = 1.0 / (1.0 + math.exp(-ww * x))
-        return 1.0 / (1.0 + math.exp(-ww * a))
-
-    num_df_dw = (f(w + eps) - f(w - eps)) / (2.0 * eps)
-    assert abs(df_dw - num_df_dw) < 1e-9
-
-    print(
-        f"[OK] Ex 2: s1={s1:.6f}, s2={s2:.6f}, df/dz2={df_dz2:.6f}, "
-        f"ramo_ext={ramo_externo:.6f}, ramo_int={ramo_interno:.6f}, df/dw={df_dw:.6f}"
-    )
+    # Integracao numerica por regra do trapezio em [-12, 12]
+    xs = np.linspace(-12.0, 12.0, 24001)
+    p_pdf = (1.0 / (math.sqrt(2.0 * math.pi) * s1)) * np.exp(-0.5 * ((xs - mu1) / s1) ** 2)
+    q_pdf = (1.0 / (math.sqrt(2.0 * math.pi) * s2)) * np.exp(-0.5 * ((xs - mu2) / s2) ** 2)
+    mask = p_pdf > 1e-300
+    kl_num = float(np.trapezoid(p_pdf[mask] * np.log(p_pdf[mask] / q_pdf[mask]), xs[mask]))
+    assert math.isclose(kl_analytic, kl_num, rel_tol=1e-6)
+    print(f"[OK] Ex 02: KL(N(0,1)||N(1,4)) = {kl_analytic:.4f} (num={kl_num:.4f})")
 
 
 def verify_ex_03() -> None:
-    """Exercicio 3 (engineering): camada SiLU + MSE + regularizacao L2."""
-    rng = np.random.default_rng(42)
-    B, d, m = 5, 4, 3
-    lam = 0.2
-    X = rng.normal(size=(B, d))
-    Y = rng.normal(size=(B, m))
-    W = rng.normal(0.0, 0.5, size=(m, d))
-    b = rng.normal(0.0, 0.1, size=(m,))
-
-    def forward_loss(W_cur, b_cur):
-        Z = X @ W_cur.T + b_cur
-        H = silu(Z)
-        mse = 0.5 * float(np.sum((H - Y) ** 2)) / B
-        reg = 0.5 * lam * float(np.sum(W_cur ** 2))
-        return mse + reg, Z, H
-
-    loss, Z, H = forward_loss(W, b)
-    G_H = (H - Y) / B
-    G_Z = G_H * silu_grad(Z)
-    grad_W = G_Z.T @ X + lam * W
-    grad_b = np.sum(G_Z, axis=0)
-
-    eps = 1e-6
-    for P, G in [(W, grad_W), (b, grad_b)]:
-        num_G = np.zeros_like(P)
-        it = np.nditer(P, flags=["multi_index"])
-        while not it.finished:
-            mi = it.multi_index
-            orig = P[mi]
-            P[mi] = orig + eps
-            lp, _, _ = forward_loss(W, b)
-            P[mi] = orig - eps
-            lm, _, _ = forward_loss(W, b)
-            P[mi] = orig
-            num_G[mi] = (lp - lm) / (2.0 * eps)
-            it.iternext()
-        err = float(np.max(np.abs(G - num_G)))
-        assert err < 1e-9, f"Erro maximo FD excedido: {err}"
-
-    print(f"[OK] Ex 3: SiLU + MSE + L2 verificado (loss={loss:.6f})")
+    """Exercicio 3: Canal binario simetrico com X ~ Bernoulli(0.5)."""
+    for eps, expected_mi in [
+        (0.0, math.log(2.0)),
+        (0.1, math.log(2.0) - entropy(np.array([0.1, 0.9]))),
+        (0.5, 0.0),
+    ]:
+        p_xy = 0.5 * np.array([[1.0 - eps, eps], [eps, 1.0 - eps]])
+        mi = mutual_information(p_xy)
+        assert math.isclose(mi, expected_mi, abs_tol=1e-12)
+    mi_01 = math.log(2.0) - entropy(np.array([0.1, 0.9]))
+    assert math.isclose(mi_01, 0.3680642071684971, rel_tol=1e-12)
+    print(f"[OK] Ex 03: I(X;Y) para eps=0.1 vale {mi_01:.4f} nats")
 
 
 def verify_ex_04() -> None:
-    """Exercicio 4 (proof): Jacobiana da softmax, invariancia a deslocamento e VJP com CE."""
-    z = np.array([1.2, -0.4, 0.7, -1.1])
-    y = np.array([0.0, 0.0, 1.0, 0.0])
+    """Exercicio 4: Contraexemplo pontual onde H(Y|X=x) > H(Y), embora H(Y|X) <= H(Y)."""
+    # P(X=0)=0.8, P(X=1)=0.2; se X=0 => Y=0 (certo); se X=1 => Y ~ Bernoulli(0.5)
+    p_xy = np.array([
+        [0.8, 0.0],
+        [0.1, 0.1],
+    ])
+    p_x = np.sum(p_xy, axis=1)
+    p_y = np.sum(p_xy, axis=0)  # [0.9, 0.1]
+    h_y = entropy(p_y)
+    h_y_given_x0 = entropy(p_xy[0] / p_x[0])
+    h_y_given_x1 = entropy(p_xy[1] / p_x[1])
+    h_y_given_x = p_x[0] * h_y_given_x0 + p_x[1] * h_y_given_x1
+    mi = mutual_information(p_xy)
 
-    def sm(v: np.ndarray) -> np.ndarray:
-        e = np.exp(v - np.max(v))
-        return e / np.sum(e)
-
-    p = sm(z)
-    J = np.diag(p) - np.outer(p, p)
-
-    # Invariancia a deslocamento: J @ 1 = 0 e softmax(z + c) == softmax(z)
-    assert np.allclose(J @ np.ones_like(z), 0.0, atol=1e-14)
-    assert np.allclose(sm(z + 7.5), p, atol=1e-14)
-
-    # VJP com entropia cruzada: grad_p = -y / p
-    grad_p = -y / p
-    grad_z_vjp = J.T @ grad_p
-    assert np.allclose(grad_z_vjp, p - y, atol=1e-14)
-
-    # Conferencia por diferencas finitas
-    eps = 1e-7
-    num_grad = np.zeros_like(z)
-    for i in range(len(z)):
-        zp = z.copy()
-        zm = z.copy()
-        zp[i] += eps
-        zm[i] -= eps
-        lp = -float(np.sum(y * np.log(sm(zp))))
-        lm = -float(np.sum(y * np.log(sm(zm))))
-        num_grad[i] = (lp - lm) / (2.0 * eps)
-    assert np.allclose(grad_z_vjp, num_grad, atol=1e-9)
-
-    print("[OK] Ex 4: Jacobiana da softmax, invariancia e VJP p - y verificados")
+    assert math.isclose(h_y, 0.3250829733914482, rel_tol=1e-12)
+    assert math.isclose(h_y_given_x0, 0.0, abs_tol=1e-15)
+    assert math.isclose(h_y_given_x1, math.log(2.0), rel_tol=1e-12)
+    assert h_y_given_x1 > h_y  # pontualmente maior!
+    assert math.isclose(h_y_given_x, 0.2 * math.log(2.0), rel_tol=1e-12)
+    assert math.isclose(h_y_given_x, 0.13862943611198905, rel_tol=1e-12)
+    assert h_y_given_x < h_y   # em media menor!
+    assert math.isclose(mi, h_y - h_y_given_x, abs_tol=1e-12)
+    print(f"[OK] Ex 04: H(Y)={h_y:.4f}, H(Y|X=1)={h_y_given_x1:.4f} > H(Y), H(Y|X)={h_y_given_x:.4f} < H(Y)")
 
 
 def verify_ex_05() -> None:
-    """Exercicio 5 (interleaved): posto do gradiente em minilote e produto de Jacobianas."""
-    rng = np.random.default_rng(2026)
-    m_in, m_out = 8, 6
-    for B in [1, 3, 10]:
-        H = rng.normal(size=(B, m_in))
-        G_Z = rng.normal(size=(B, m_out))
-        grad_W = G_Z.T @ H
-        rank = int(np.linalg.matrix_rank(grad_W))
-        expected_max_rank = min(B, m_in, m_out)
-        assert rank == expected_max_rank
+    """Exercicio 5 (interleaved cap08): Equivalencia MLE <-> min D_KL(P_hat || Q_theta)."""
+    counts = np.array([5.0, 3.0, 2.0])
+    n = float(np.sum(counts))
+    p_hat = counts / n  # [0.5, 0.3, 0.2]
 
-    # Verifica que grad_x = J_f(x)^T g_y para MLP 2 camadas
-    d, m1, K = 3, 4, 2
-    x = rng.normal(size=(d,))
-    W1 = rng.normal(size=(m1, d))
-    b1 = np.full(m1, 0.2)
-    W2 = rng.normal(size=(K, m1))
-    b2 = np.zeros(K)
-    g_y = rng.normal(size=(K,))
+    # Teste para um Q arbitrario
+    q_test = np.array([0.4, 0.4, 0.2])
+    nll_avg = float(-np.sum(counts * np.log(q_test)) / n)
+    ce_val = cross_entropy(p_hat, q_test)
+    h_hat = entropy(p_hat)
+    kl_val = kl_divergence(p_hat, q_test)
 
-    z1 = W1 @ x + b1
-    D1 = np.diag((z1 > 0.0).astype(float))
-    J_f = W2 @ D1 @ W1  # (K, d)
-
-    # Via backprop
-    g_h1 = W2.T @ g_y
-    g_z1 = D1 @ g_h1
-    g_x = W1.T @ g_z1
-    assert np.allclose(g_x, J_f.T @ g_y, atol=1e-14)
-
-    print("[OK] Ex 5: cota de posto min(B, m_{l-1}, m_l) e grad_x = J_f^T g_y verificados")
+    assert math.isclose(nll_avg, ce_val, rel_tol=1e-12)
+    assert math.isclose(ce_val, h_hat + kl_val, rel_tol=1e-12)
+    assert math.isclose(ce_val, 1.0549201679861442, rel_tol=1e-12)
+    assert math.isclose(h_hat, 1.0296530140645737, rel_tol=1e-12)
+    assert math.isclose(kl_divergence(p_hat, p_hat), 0.0, abs_tol=1e-15)
+    print(f"[OK] Ex 05: p_hat={p_hat}, H(P_hat)={h_hat:.4f}, NLL==H(P_hat)+KL verificado")
 
 
 if __name__ == "__main__":
-    verify_worked_example_9_1()
-    verify_worked_example_9_2()
-    verify_codewalk_micro_mlp_backward()
+    verify_nats_bits()
+    verify_worked_example_1()
+    verify_checkpoint_gibbs()
+    verify_worked_example_2()
+    verify_lab_and_pitfall()
     verify_ex_01()
     verify_ex_02()
     verify_ex_03()
     verify_ex_04()
     verify_ex_05()
-    print("Todas as verificacoes do cap09 passaram com sucesso!")
+    print("Todas as verificacoes do Capitulo 09 passaram com sucesso.")

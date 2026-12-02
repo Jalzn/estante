@@ -1,302 +1,240 @@
-"""Script de verificacao computacional do Capitulo 05 (cap05.yaml).
+"""Verificacao computacional completa do Capitulo 05
+(Calculo matricial: matriz Jacobiana, diferenciais e gradientes).
 
-Valida 100% dos calculos numericos de exemplos trabalhados, checkpoints,
-tabela de ativacoes, codewalk do micro_mlp e solucoes de exercicios usando
-Python 3.9+ e NumPy.
+Executa assercoes sobre:
+- Exemplo 5.1 (Jacobiana composta y = tanh(Ax) e previsao linear)
+- Exemplo 5.2 (Gradientes exatos de camada afim com perda quadratica)
+- Checkpoint cap05-chk-posto-gradiente-w (posto 1 vs. minilote)
+- Comparacao O(h) vs. O(h^2) em diferencas finitas e erro de cancelamento
+- Codewalk cap05-code-gradcheck
+- Exercicios 1 a 5
 """
 
 import math
-from typing import Dict, List, Tuple
 import numpy as np
 
 
-def sigmoid(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    return 1.0 / (1.0 + np.exp(-z_arr))
+def grad_check_matrix(fn, A: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    num_grad = np.zeros_like(A, dtype=float)
+    it = np.nditer(A, flags=["multi_index"], op_flags=["readwrite"])
+    while not it.finished:
+        idx = it.multi_index
+        orig = A[idx]
+        A[idx] = orig + eps
+        f_plus = fn(A)
+        A[idx] = orig - eps
+        f_minus = fn(A)
+        A[idx] = orig
+        num_grad[idx] = (f_plus - f_minus) / (2.0 * eps)
+        it.iternext()
+    return num_grad
 
 
-def sigmoid_prime(z: np.ndarray) -> np.ndarray:
-    s = sigmoid(z)
-    return s * (1.0 - s)
+def jacobian_num(fn, x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    y0 = fn(x)
+    J = np.zeros((y0.size, x.size), dtype=float)
+    for j in range(x.size):
+        e_j = np.zeros_like(x, dtype=float)
+        e_j[j] = eps
+        J[:, j] = (fn(x + e_j) - fn(x - e_j)) / (2.0 * eps)
+    return J
 
 
-def tanh_fn(z: np.ndarray) -> np.ndarray:
-    return np.tanh(np.asarray(z, dtype=float))
+def verify_worked_example_5_1() -> None:
+    """Exemplo 5.1: Jacobiana de y = tanh(Ax) em x = [1, 1]^T."""
+    A = np.array([[1.0, -1.0], [0.5, 1.0]])
+    x = np.array([1.0, 1.0])
+    u = A @ x  # [0.0, 1.5]
+    assert np.allclose(u, np.array([0.0, 1.5]), atol=1e-12)
+
+    sech2 = 1.0 - np.tanh(u) ** 2
+    assert math.isclose(float(sech2[0]), 1.0, rel_tol=1e-12)
+    assert math.isclose(float(sech2[1]), 0.18070663892364855, rel_tol=1e-12)
+
+    J_g = np.diag(sech2)
+    J_f = A
+    J_comp = J_g @ J_f
+    J_num = jacobian_num(lambda v: np.tanh(A @ v), x)
+    assert np.max(np.abs(J_comp - J_num)) < 1e-9
+
+    dx = np.array([0.02, -0.01])
+    dy_lin = J_comp @ dx
+    dy_exact = np.tanh(A @ (x + dx)) - np.tanh(u)
+    err = float(np.linalg.norm(dy_exact - dy_lin))
+    assert np.allclose(dy_lin, np.array([0.03, 0.0]), atol=1e-12)
+    assert math.isclose(err, 9.000e-6, rel_tol=5e-3)
+    print(
+        f"[OK] Exemplo 5.1: sech2(1.5)={sech2[1]:.6f}, "
+        f"J_comp[1,:]={J_comp[1]}, dy_lin={dy_lin}, err={err:.2e}"
+    )
 
 
-def tanh_prime(z: np.ndarray) -> np.ndarray:
-    t = tanh_fn(z)
-    return 1.0 - t ** 2
+def verify_worked_example_5_2() -> None:
+    """Exemplo 5.2: Gradientes exatos de camada afim com perda quadratica."""
+    W = np.array([[1.0, -2.0], [0.5, 1.0]])
+    x = np.array([2.0, -1.0])
+    b = np.array([-1.0, 0.5])
+    y = np.array([1.0, 1.5])
+
+    z = W @ x + b
+    res = z - y
+    loss = 0.5 * float(np.sum(res ** 2))
+    assert np.allclose(z, np.array([3.0, 0.5]), atol=1e-12)
+    assert np.allclose(res, np.array([2.0, -1.0]), atol=1e-12)
+    assert math.isclose(loss, 2.5, rel_tol=1e-12)
+
+    grad_W = np.outer(res, x)
+    grad_b = res.copy()
+    grad_x = W.T @ res
+    assert np.allclose(grad_W, np.array([[4.0, -2.0], [-2.0, 1.0]]), atol=1e-12)
+    assert np.allclose(grad_b, np.array([2.0, -1.0]), atol=1e-12)
+    assert np.allclose(grad_x, np.array([1.5, -5.0]), atol=1e-12)
+
+    dx = np.array([0.01, 0.0])
+    dL_lin = float(grad_x @ dx)
+    loss_pert = 0.5 * float(np.sum((W @ (x + dx) + b - y) ** 2))
+    dL_exact = loss_pert - loss
+    assert math.isclose(dL_lin, 0.015, rel_tol=1e-12)
+    assert math.isclose(dL_exact, 0.0150625, rel_tol=1e-12)
+    assert math.isclose(dL_exact - dL_lin, 6.25e-5, rel_tol=1e-10)
+    print(f"[OK] Exemplo 5.2: dL_lin={dL_lin}, dL_exact={dL_exact:.7f}")
 
 
-def relu(z: np.ndarray) -> np.ndarray:
-    return np.maximum(0.0, np.asarray(z, dtype=float))
-
-
-def erf_array(x: np.ndarray) -> np.ndarray:
-    x_arr = np.asarray(x, dtype=float)
-    flat = [math.erf(float(val)) for val in x_arr.ravel()]
-    return np.array(flat, dtype=float).reshape(x_arr.shape)
-
-
-def normal_cdf(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    return 0.5 * (1.0 + erf_array(z_arr / math.sqrt(2.0)))
-
-
-def normal_pdf(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    return np.exp(-0.5 * z_arr ** 2) / math.sqrt(2.0 * math.pi)
-
-
-def gelu(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    return z_arr * normal_cdf(z_arr)
-
-
-def gelu_prime(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    return normal_cdf(z_arr) + z_arr * normal_pdf(z_arr)
-
-
-def silu(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    return z_arr * sigmoid(z_arr)
-
-
-def silu_prime(z: np.ndarray) -> np.ndarray:
-    z_arr = np.asarray(z, dtype=float)
-    s = sigmoid(z_arr)
-    return s * (1.0 + z_arr * (1.0 - s))
-
-
-def verify_worked_example_1() -> None:
-    """Valida Exemplo 5.1 (cap05-ex-trab-xor-relu): solucao exata do XOR com ReLU."""
-    x_xor = np.array([
-        [0.0, 0.0],
-        [1.0, 0.0],
-        [0.0, 1.0],
-        [1.0, 1.0],
-    ])
-    y_xor = np.array([[0.0], [1.0], [1.0], [0.0]])
-
-    w1 = np.array([[1.0, 1.0], [1.0, 1.0]])
-    b1 = np.array([0.0, -1.0])
-    w2 = np.array([[1.0, -2.0]])
-    b2 = np.array([0.0])
-
-    z1 = x_xor @ w1.T + b1
-    h1 = relu(z1)
-    y_hat = h1 @ w2.T + b2
-
-    expected_z1 = np.array([
-        [0.0, -1.0],
-        [1.0, 0.0],
-        [1.0, 0.0],
-        [2.0, 1.0],
-    ])
-    expected_h1 = np.array([
-        [0.0, 0.0],
-        [1.0, 0.0],
-        [1.0, 0.0],
-        [2.0, 1.0],
-    ])
-
-    assert np.allclose(z1, expected_z1, atol=1e-12)
-    assert np.allclose(h1, expected_h1, atol=1e-12)
-    assert np.allclose(y_hat, y_xor, atol=1e-12)
-
-
-def verify_worked_example_2() -> None:
-    """Valida Exemplo 5.2 (cap05-ex-trab-ativacoes): valores e derivadas em z=0 e z=-1."""
-    z0 = np.array([0.0])
-    zm1 = np.array([-1.0])
-
-    # Em z = 0
-    assert np.isclose(sigmoid(z0)[0], 0.5, atol=1e-12)
-    assert np.isclose(sigmoid_prime(z0)[0], 0.25, atol=1e-12)
-    assert np.isclose(tanh_fn(z0)[0], 0.0, atol=1e-12)
-    assert np.isclose(tanh_prime(z0)[0], 1.0, atol=1e-12)
-    assert np.isclose(relu(z0)[0], 0.0, atol=1e-12)
-    assert np.isclose(gelu(z0)[0], 0.0, atol=1e-12)
-    assert np.isclose(gelu_prime(z0)[0], 0.5, atol=1e-12)
-    assert np.isclose(silu(z0)[0], 0.0, atol=1e-12)
-    assert np.isclose(silu_prime(z0)[0], 0.5, atol=1e-12)
-
-    # Em z = -1
-    assert np.isclose(sigmoid(zm1)[0], 0.2689414213699951, atol=1e-12)
-    assert np.isclose(sigmoid_prime(zm1)[0], 0.19661193324148185, atol=1e-12)
-    assert np.isclose(tanh_fn(zm1)[0], -0.7615941559557649, atol=1e-12)
-    assert np.isclose(tanh_prime(zm1)[0], 0.41997434161402614, atol=1e-12)
-
-    phi_m1 = float(normal_cdf(zm1)[0])
-    pdf_m1 = float(normal_pdf(zm1)[0])
-    assert np.isclose(phi_m1, 0.15865525393145707, atol=1e-12)
-    assert np.isclose(pdf_m1, 0.24197072451914337, atol=1e-12)
-
-    assert np.isclose(gelu(zm1)[0], -0.1587, atol=1e-4)
-    assert np.isclose(gelu_prime(zm1)[0], -0.0833, atol=1e-4)
-    assert np.isclose(silu(zm1)[0], -0.2689, atol=1e-4)
-    assert np.isclose(silu_prime(zm1)[0], 0.0723, atol=1e-4)
-
-    # Checagem por diferencas finitas de gelu_prime e silu_prime em z = -1
-    eps = 1e-6
-    gp_num = (gelu(zm1 + eps)[0] - gelu(zm1 - eps)[0]) / (2.0 * eps)
-    sp_num = (silu(zm1 + eps)[0] - silu(zm1 - eps)[0]) / (2.0 * eps)
-    assert np.isclose(gelu_prime(zm1)[0], gp_num, atol=1e-7)
-    assert np.isclose(silu_prime(zm1)[0], sp_num, atol=1e-7)
-
-    # Checagem dos minimos aproximados de GELU e SiLU
-    z_grid = np.linspace(-2.0, 0.0, 20001)
-    z_min_gelu = float(z_grid[np.argmin(gelu(z_grid))])
-    z_min_silu = float(z_grid[np.argmin(silu(z_grid))])
-    assert np.isclose(z_min_gelu, -0.7518, atol=1e-3)
-    assert np.isclose(z_min_silu, -1.2785, atol=1e-3)
-
-
-def verify_checkpoint_2() -> None:
-    """Valida Checkpoint 2 (cap05-chk-ativacao-saturacao): 0.25^10."""
-    prod_sig = 0.25 ** 10
-    assert np.isclose(prod_sig, 2.0 ** (-20), atol=1e-15)
-    assert np.isclose(prod_sig, 9.5367431640625e-7, atol=1e-12)
+def verify_finite_differences_orders() -> None:
+    """Verifica erro O(h) unilateral vs. O(h^2) centrado em exp(x) no ponto x = 1."""
+    x0 = 1.0
+    exact = math.exp(x0)
+    h = 1e-4
+    err_fwd = abs((math.exp(x0 + h) - math.exp(x0)) / h - exact)
+    err_cen = abs((math.exp(x0 + h) - math.exp(x0 - h)) / (2.0 * h) - exact)
+    assert err_fwd > 1e-4
+    assert err_cen < 1e-8
+    # Cancelamento com h = 1e-16 em float64
+    h_tiny = 1e-16
+    diff_tiny = (math.exp(x0 + h_tiny) - math.exp(x0 - h_tiny)) / (2.0 * h_tiny)
+    assert abs(diff_tiny - exact) > 0.5
+    print(f"[OK] Diferencas finitas: err_fwd={err_fwd:.2e}, err_cen={err_cen:.2e}, tiny={diff_tiny:.2f}")
 
 
 def verify_ex_01() -> None:
-    """Valida Exercicio 1 (cap05-ex-01): contagem de parametros e shapes."""
-    dims = [784, 256, 128, 10]
-    layer_params = [dims[i] * dims[i - 1] + dims[i] for i in range(1, len(dims))]
-    assert layer_params == [200960, 32896, 1290]
-    total_params = sum(layer_params)
-    assert total_params == 235146
+    """Exercicio 1 (warmup): f(x) = x^T A x com A nao simetrica [[2, 1], [0, 3]]."""
+    A = np.array([[2.0, 1.0], [0.0, 3.0]])
+    x = np.array([1.0, -2.0])
+    grad_ana = (A + A.T) @ x  # [[4, 1], [1, 6]] @ [1, -2] = [2, -11]
+    grad_wrong = 2.0 * (A @ x)  # [0, -12]
+    grad_num = grad_check_matrix(lambda v: float(v @ A @ v), x.copy())
+    assert np.allclose(grad_ana, np.array([2.0, -11.0]), atol=1e-12)
+    assert np.allclose(grad_wrong, np.array([0.0, -12.0]), atol=1e-12)
+    assert np.max(np.abs(grad_ana - grad_num)) < 1e-8
+    print(f"[OK] Exercicio 1: grad_ana={grad_ana}, grad_wrong={grad_wrong}")
 
 
 def verify_ex_02() -> None:
-    """Valida Exercicio 2 (cap05-ex-02): derivadas de tanh e SiLU em z = 1."""
-    z = np.array([1.0])
-    # Identidade tanh(z) = 2*sigmoid(2z) - 1
-    assert np.isclose(tanh_fn(z)[0], 2.0 * sigmoid(2.0 * z)[0] - 1.0, atol=1e-12)
-    assert np.isclose(tanh_prime(z)[0], 0.4200, atol=1e-4)
+    """Exercicio 2 (fading): h(x) = v^T phi(W x) com phi(u) = [u1^2, u2^2]^T."""
+    W = np.array([[1.0, 2.0], [-1.0, 1.0]])
+    x = np.array([1.0, 1.0])
+    v = np.array([2.0, -1.0])
+    u = W @ x  # [3, 0]
+    J_phi = np.diag(2.0 * u)  # diag(6, 0)
+    J_h_u = v.reshape(1, 2) @ J_phi  # [[12, 0]]
+    grad_u = J_h_u.ravel()
+    J_h_x = J_h_u @ W  # [[12, 24]]
+    grad_x = J_h_x.ravel()
+    grad_W = np.outer(grad_u, x)
 
-    s1 = float(sigmoid(z)[0])
-    sp1 = float(silu_prime(z)[0])
-    assert np.isclose(s1, 0.7311, atol=1e-4)
-    assert np.isclose(sp1, 0.9277, atol=1e-4)
-    # Checagem numerica
-    eps = 1e-6
-    assert np.isclose(sp1, (silu(z + eps)[0] - silu(z - eps)[0]) / (2.0 * eps), atol=1e-7)
-    assert np.isclose(tanh_prime(z)[0], (tanh_fn(z + eps)[0] - tanh_fn(z - eps)[0]) / (2.0 * eps), atol=1e-7)
+    assert np.allclose(u, np.array([3.0, 0.0]), atol=1e-12)
+    assert np.allclose(grad_u, np.array([12.0, 0.0]), atol=1e-12)
+    assert np.allclose(grad_x, np.array([12.0, 24.0]), atol=1e-12)
+    assert np.allclose(grad_W, np.array([[12.0, 12.0], [0.0, 0.0]]), atol=1e-12)
+
+    fn_x = lambda vec: float(v @ ((W @ vec) ** 2))
+    fn_W = lambda mat: float(v @ ((mat @ x) ** 2))
+    assert np.max(np.abs(grad_x - grad_check_matrix(fn_x, x.copy()))) < 1e-8
+    assert np.max(np.abs(grad_W - grad_check_matrix(fn_W, W.copy()))) < 1e-8
+    print(f"[OK] Exercicio 2: grad_x={grad_x}, grad_W=\n{grad_W}")
 
 
 def verify_ex_03() -> None:
-    """Valida Exercicio 3 (cap05-ex-03): XNOR e classificador de faixa em R^2."""
-    # Parte 1: XNOR com 1 camada oculta ReLU de 2 neuronios
-    x_tbl = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-    y_xnor = np.array([[1.0], [0.0], [0.0], [1.0]])
+    """Exercicio 3 (engineering): camada linear em minilote Z = X W^T + 1 b^T."""
+    X = np.array([[1.0, -1.0], [2.0, 0.5], [-1.0, 3.0]])  # (3, 2)
+    W = np.array([[0.5, -1.0], [1.5, 2.0]])              # (2, 2)
+    b = np.array([0.2, -0.5])                             # (2,)
+    Y = np.array([[1.0, 0.0], [0.5, 2.0], [-2.0, 1.0]])   # (3, 2)
 
-    w1 = np.array([[1.0, 1.0], [1.0, 1.0]])
-    b1 = np.array([0.0, -1.0])
-    w2 = np.array([[-1.0, 2.0]])
-    b2 = np.array([1.0])
+    Z = X @ W.T + b  # (3, 2)
+    loss = 0.5 * float(np.sum((Z - Y) ** 2))
+    grad_Z = Z - Y  # (3, 2)
+    grad_W = grad_Z.T @ X
+    grad_X = grad_Z @ W
+    grad_b = np.sum(grad_Z, axis=0)
 
-    y_hat = relu(x_tbl @ w1.T + b1) @ w2.T + b2
-    assert np.allclose(y_hat, y_xnor, atol=1e-12)
+    grad_W_num = grad_check_matrix(lambda M: 0.5 * float(np.sum((X @ M.T + b - Y) ** 2)), W.copy())
+    grad_X_num = grad_check_matrix(lambda M: 0.5 * float(np.sum((M @ W.T + b - Y) ** 2)), X.copy())
+    grad_b_num = grad_check_matrix(lambda v: 0.5 * float(np.sum((X @ W.T + v - Y) ** 2)), b.copy())
 
-    # Parte 2: detector da regiao central x1 in (0, 1), x2 in (0, 1) usando 4 neuronios ReLU
-    # g(x) = 1 - ReLU(-x1) - ReLU(x1 - 1) - ReLU(-x2) - ReLU(x2 - 1) -> 1 no interior/borda [0,1]^2, < 1 fora
-    # Com deslocamento + margem para separar o centro [0.2, 0.8]^2 de pontos fora de [0, 1]^2:
-    # Vamos usar margem c = 0.5: h_bar = 0.5 - ReLU(-x1) - ReLU(x1-1) - ReLU(-x2) - ReLU(x2-1)
-    # Em [0, 1]^2: todas as ReLUs sao 0 -> saida = +0.5 > 0.
-    # Em (-1, 0.5): ReLU(1) = 1 -> saida = -0.5 < 0.
-    # Em (0.5, 2): ReLU(1) = 1 -> saida = -0.5 < 0.
-    # Em (2, 2): ReLU(1) + ReLU(1) = 2 -> saida = -1.5 < 0.
-    w1_box = np.array([
-        [-1.0, 0.0],
-        [1.0, 0.0],
-        [0.0, -1.0],
-        [0.0, 1.0],
-    ])
-    b1_box = np.array([0.0, -1.0, 0.0, -1.0])
-    w2_box = np.array([[-1.0, -1.0, -1.0, -1.0]])
-    b2_box = np.array([0.5])
-
-    pts_in = np.array([[0.5, 0.5], [0.0, 0.0], [1.0, 1.0]])
-    pts_out = np.array([[-1.0, 0.5], [0.5, 2.0], [2.0, 2.0]])
-    out_in = relu(pts_in @ w1_box.T + b1_box) @ w2_box.T + b2_box
-    out_out = relu(pts_out @ w1_box.T + b1_box) @ w2_box.T + b2_box
-    assert np.allclose(out_in, np.array([[0.5], [0.5], [0.5]]), atol=1e-12)
-    assert np.allclose(out_out, np.array([[-0.5], [-0.5], [-1.5]]), atol=1e-12)
-    assert np.all(out_in > 0.0)
-    assert np.all(out_out < 0.0)
+    assert np.max(np.abs(grad_W - grad_W_num)) < 1e-8
+    assert np.max(np.abs(grad_X - grad_X_num)) < 1e-8
+    assert np.max(np.abs(grad_b - grad_b_num)) < 1e-8
+    assert np.allclose(Z, np.array([[1.7, -1.0], [0.7, 3.5], [-3.3, 4.0]]), atol=1e-12)
+    assert math.isclose(loss, 7.235, rel_tol=1e-12)
+    assert np.allclose(grad_W, np.array([[2.4, -4.5], [-1.0, 10.75]]), atol=1e-12)
+    assert np.allclose(grad_X, np.array([[-1.15, -2.7], [2.35, 2.8], [3.85, 7.3]]), atol=1e-12)
+    assert np.allclose(grad_b, np.array([-0.4, 3.5]), atol=1e-12)
+    print(f"[OK] Exercicio 3: loss={loss:.3f}, grad_W=\n{grad_W}\ngrad_b={grad_b}")
 
 
 def verify_ex_04() -> None:
-    """Valida Exercicio 4 (cap05-ex-04): colapso afim e limitante de posto."""
-    rng = np.random.default_rng(11)
-    # MLP linear 4 -> 2 -> 5 (gargalo de dimensao 2)
-    w1 = rng.normal(size=(2, 4))
-    b1 = rng.normal(size=(2,))
-    w2 = rng.normal(size=(5, 2))
-    b2 = rng.normal(size=(5,))
+    """Exercicio 4 (proof): gradiente de 0.5||W X - Y||_F^2 e Jacobiana da softmax."""
+    rng = np.random.default_rng(123)
+    W = rng.normal(size=(3, 2))
+    X = rng.normal(size=(2, 4))
+    Y = rng.normal(size=(3, 4))
+    grad_W_ana = (W @ X - Y) @ X.T
+    grad_W_num = grad_check_matrix(lambda M: 0.5 * float(np.sum((M @ X - Y) ** 2)), W.copy())
+    assert np.max(np.abs(grad_W_ana - grad_W_num)) < 1e-8
 
-    x = rng.normal(size=(10, 4))
-    y_seq = (x @ w1.T + b1) @ w2.T + b2
+    def softmax(z: np.ndarray) -> np.ndarray:
+        z_shift = z - np.max(z)
+        e = np.exp(z_shift)
+        return e / np.sum(e)
 
-    w_eq = w2 @ w1
-    b_eq = w2 @ b1 + b2
-    y_eq = x @ w_eq.T + b_eq
-
-    assert np.allclose(y_seq, y_eq, atol=1e-12)
-    rank = int(np.linalg.matrix_rank(w_eq))
-    assert rank <= 2
-    assert rank == 2
+    z = np.array([1.2, -0.4, 0.8])
+    p = softmax(z)
+    J_ana = np.diag(p) - np.outer(p, p)
+    J_num = jacobian_num(softmax, z)
+    assert np.max(np.abs(J_ana - J_num)) < 1e-9
+    # Soma das linhas e colunas da Jacobiana da softmax e zero
+    assert np.allclose(J_ana @ np.ones(3), np.zeros(3), atol=1e-12)
+    print("[OK] Exercicio 4: gradiente Frobenius e Jacobiana da softmax verificados")
 
 
 def verify_ex_05() -> None:
-    """Valida Exercicio 5 (cap05-ex-05, interleaved com cap04): BCE no XOR."""
-    x_xor = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
-    y_xor = np.array([0.0, 1.0, 1.0, 0.0])
+    """Exercicio 5 (interleaved com cap02 e cap04): tr(A^T W) + (lambda/2)||W||_F^2."""
+    A = np.array([[2.0, -4.0], [0.0, 2.0]])
+    lam = 2.0
+    W_star = -A / lam  # [[-1, 2], [0, -1]]
+    grad_at_star = A + lam * W_star
+    assert np.allclose(W_star, np.array([[-1.0, 2.0], [0.0, -1.0]]), atol=1e-12)
+    assert np.allclose(grad_at_star, np.zeros((2, 2)), atol=1e-12)
 
-    w1 = np.array([[1.0, 1.0], [1.0, 1.0]])
-    b1 = np.array([0.0, -1.0])
-    h1 = relu(x_xor @ w1.T + b1)
-
-    for alpha, expected_loss in [(1.0, math.log(1.0 + math.exp(-1.0))), (5.0, math.log(1.0 + math.exp(-5.0)))]:
-        w2 = alpha * np.array([[2.0, -4.0]])
-        b2 = np.array([-alpha])
-        logits = (h1 @ w2.T + b2).ravel()
-        assert np.allclose(logits, np.array([-alpha, alpha, alpha, -alpha]), atol=1e-12)
-        probs = sigmoid(logits)
-        bce = float(np.mean(-(y_xor * np.log(probs) + (1.0 - y_xor) * np.log(1.0 - probs))))
-        assert np.isclose(bce, expected_loss, atol=1e-12)
-
-    assert np.isclose(math.log(1.0 + math.exp(-1.0)), 0.3133, atol=1e-4)
-    assert np.isclose(math.log(1.0 + math.exp(-5.0)), 0.0067, atol=1e-4)
-
-    # Melhor regressao logistica linear no XOR: por convexidade e simetria, w=0, b=0 -> p=0.5 -> BCE = ln(2)
-    # Conferencia por gradiente nulo em w=0, b=0:
-    # grad_w = (1/4) sum (p_i - y_i) x_i = (1/4) [0.5*(0,0) - 0.5*(1,0) - 0.5*(0,1) + 0.5*(1,1)] = (0, 0)
-    # grad_b = (1/4) sum (p_i - y_i) = 0
-    p0 = np.full(4, 0.5)
-    grad_w = np.mean((p0 - y_xor)[:, None] * x_xor, axis=0)
-    grad_b = float(np.mean(p0 - y_xor))
-    assert np.allclose(grad_w, np.zeros(2), atol=1e-12)
-    assert np.isclose(grad_b, 0.0, atol=1e-12)
-    bce_linear_min = float(np.mean(-(y_xor * np.log(p0) + (1.0 - y_xor) * np.log(1.0 - p0))))
-    assert np.isclose(bce_linear_min, math.log(2.0), atol=1e-12)
-    assert np.isclose(bce_linear_min, 0.6931, atol=1e-4)
+    # Em W0 = 0, grad = A, direcao otima de descida em Frobenius e U = -A / ||A||_F
+    norm_A = float(np.linalg.norm(A, ord="fro"))  # sqrt(4 + 16 + 0 + 4) = sqrt(24) = 2*sqrt(6)
+    U_star = -A / norm_A
+    rate = float(np.sum(A * U_star))
+    assert math.isclose(norm_A, math.sqrt(24.0), rel_tol=1e-12)
+    assert math.isclose(rate, -math.sqrt(24.0), rel_tol=1e-12)
+    loss_star = float(np.sum(A * W_star)) + 0.5 * lam * float(np.sum(W_star ** 2))
+    assert math.isclose(loss_star, -6.0, rel_tol=1e-12)
+    print(f"[OK] Exercicio 5: ||A||_F={norm_A:.4f}, W_star=\n{W_star}, L(W*)={loss_star}")
 
 
-def main() -> None:
-    verify_worked_example_1()
-    verify_worked_example_2()
-    verify_checkpoint_2()
+if __name__ == "__main__":
+    verify_worked_example_5_1()
+    verify_worked_example_5_2()
+    verify_finite_differences_orders()
     verify_ex_01()
     verify_ex_02()
     verify_ex_03()
     verify_ex_04()
     verify_ex_05()
-    print("cap05_verify.py: todas as verificacoes passaram com sucesso.")
-
-
-if __name__ == "__main__":
-    main()
+    print("\nTodas as verificacoes do Capitulo 05 passaram com sucesso!")

@@ -1,376 +1,311 @@
-"""Script de verificacao computacional do Capitulo 04 (cap04.yaml).
+"""Verificacao computacional completa do Capitulo 04
+(Derivadas, derivadas parciais, gradiente e regra da cadeia).
 
-Valida 100% dos calculos numericos de exemplos trabalhados, checkpoints,
-codewalk (log-sum-exp e simulacao Monte Carlo de vies-variancia) e
-solucoes de exercicios usando Python 3.9+ e NumPy.
+Executa assercoes sobre:
+- Tabela de derivadas elementares e funcoes canonicas de IA (sigmoide, softplus, tanh)
+- Exemplo 4.1 (regra da cadeia na perda logistica univariada)
+- Animacao Manim cap04-anim-gradiente-curvas (curvas de nivel, gradiente, D_u f e 4 passos de GD)
+- Checkpoint cap04-chk-norma-descida (norma l2 vs. l_infinito)
+- Exemplo 4.2 (regra da cadeia multivariada com multiplos caminhos)
+- Checkpoint cap04-chk-ramificacao (derivada parcial vs. derivada total)
+- Codewalk cap04-code-gradiente-direcional
+- Exercicios 1 a 5
 """
 
-from typing import Tuple
+import math
 import numpy as np
 
 
-def sigmoid(z: np.ndarray) -> np.ndarray:
-    """Funcao sigmoide numericamente estavel."""
-    z_arr = np.asarray(z, dtype=float)
-    pos = z_arr >= 0.0
-    out = np.empty_like(z_arr, dtype=float)
-    out[pos] = 1.0 / (1.0 + np.exp(-z_arr[pos]))
-    exp_z = np.exp(z_arr[~pos])
-    out[~pos] = exp_z / (1.0 + exp_z)
-    return out
+def sigmoid(z: float) -> float:
+    return 1.0 / (1.0 + math.exp(-z))
 
 
-def log_sum_exp(logits: np.ndarray, axis: int = -1) -> np.ndarray:
-    """Calcula log(sum(exp(logits))) com invariancia a translacao."""
-    z = np.asarray(logits, dtype=float)
-    m = np.max(z, axis=axis, keepdims=True)
-    lse = m + np.log(np.sum(np.exp(z - m), axis=axis, keepdims=True))
-    return np.squeeze(lse, axis=axis)
-
-
-def softmax(logits: np.ndarray, axis: int = -1) -> np.ndarray:
-    """Softmax numericamente estavel via deslocamento pelo maximo."""
-    z = np.asarray(logits, dtype=float)
-    shifted = z - np.max(z, axis=axis, keepdims=True)
-    exp_z = np.exp(shifted)
-    return exp_z / np.sum(exp_z, axis=axis, keepdims=True)
-
-
-def cross_entropy_from_logits(logits: np.ndarray, targets: np.ndarray) -> float:
-    """Entropia cruzada media em nats a partir de logits (B, K) e rotulos (B,)."""
-    z = np.asarray(logits, dtype=float)
-    y = np.asarray(targets, dtype=int)
-    lse = log_sum_exp(z, axis=-1)
-    chosen = z[np.arange(z.shape[0]), y]
-    return float(np.mean(lse - chosen))
-
-
-def verify_checkpoint_1() -> None:
-    """Valida Checkpoint 1 (cap04-chk-bayes-l1): media vs mediana sob L1."""
-    vals = np.array([0.0, 1.0, 10.0])
-    probs = np.array([0.4, 0.4, 0.2])
-
-    mean_y = float(np.sum(probs * vals))
-    median_y = 1.0
-
-    risk_l1_mean = float(np.sum(probs * np.abs(vals - mean_y)))
-    risk_l1_median = float(np.sum(probs * np.abs(vals - median_y)))
-
-    assert np.isclose(mean_y, 2.4, atol=1e-12)
-    assert np.isclose(risk_l1_mean, 3.04, atol=1e-12)
-    assert np.isclose(risk_l1_median, 2.20, atol=1e-12)
-    assert risk_l1_median < risk_l1_mean
-
-    # Confere que a media minimiza L2 (risco quadratico)
-    risk_l2_mean = float(np.sum(probs * (vals - mean_y) ** 2))
-    risk_l2_median = float(np.sum(probs * (vals - median_y) ** 2))
-    assert np.isclose(risk_l2_mean, 14.64, atol=1e-12)
-    assert np.isclose(risk_l2_median, 16.60, atol=1e-12)
-    assert risk_l2_mean < risk_l2_median
-
-
-def verify_worked_example_1() -> None:
-    """Valida Exemplo 4.1 (cap04-ex-trab-lse): entropia cruzada e log-sum-exp."""
-    z = np.array([1000.0, 1002.0, 999.0])
-    # Indice 0-based 1 corresponde a classe y = 2 (1-based na matematica)
-    y_idx = 1
-
-    # Confirma overflow ingenuo em float64
-    with np.errstate(over="ignore", invalid="ignore"):
-        naive_exp = np.exp(z)
-        assert np.all(np.isinf(naive_exp))
-        naive_softmax = naive_exp / np.sum(naive_exp)
-        assert np.all(np.isnan(naive_softmax))
-
-    m = float(np.max(z))
-    assert m == 1002.0
-
-    z_shifted = z - m
-    assert np.allclose(z_shifted, np.array([-2.0, 0.0, -3.0]), atol=1e-12)
-
-    sum_exp = float(np.sum(np.exp(z_shifted)))
-    lse = float(log_sum_exp(z))
-    loss = float(lse - z[y_idx])
-    probs = softmax(z)
-
-    expected_sum = np.exp(-2.0) + 1.0 + np.exp(-3.0)
-    expected_loss = float(np.log(expected_sum))
-
-    assert np.isclose(sum_exp, expected_sum, atol=1e-12)
-    assert np.isclose(sum_exp, 1.1851223522460785, atol=1e-12)
-    assert np.isclose(lse, 1002.0 + expected_loss, atol=1e-12)
-    assert np.isclose(lse, 1002.169846017988, atol=1e-6)
-    assert np.isclose(loss, expected_loss, atol=1e-12)
-    assert np.isclose(loss, 0.1698, atol=1e-4)
-
-    assert np.allclose(probs, np.array([0.1142, 0.8438, 0.0420]), atol=1e-4)
-    assert np.isclose(np.sum(probs), 1.0, atol=1e-12)
-    assert np.isclose(-np.log(probs[y_idx]), loss, atol=1e-12)
-
-    # Gradiente analitico vs diferencas finitas
-    one_hot = np.array([0.0, 1.0, 0.0])
-    grad_analytic = probs - one_hot
+def verify_derivatives_table() -> None:
+    """Verifica numericamente as derivadas de sigmoid, softplus e tanh."""
     eps = 1e-6
-    grad_num = np.zeros_like(z)
-    for j in range(z.size):
-        zp = z.copy()
-        zm = z.copy()
-        zp[j] += eps
-        zm[j] -= eps
-        grad_num[j] = (float(log_sum_exp(zp) - zp[y_idx]) - float(log_sum_exp(zm) - zm[y_idx])) / (2.0 * eps)
-    assert np.allclose(grad_analytic, grad_num, atol=1e-6)
+    for z in (-2.0, -0.5, 0.0, 0.7, 2.5):
+        # sigmoid'(z) = sigmoid(z)*(1 - sigmoid(z))
+        sig_num = (sigmoid(z + eps) - sigmoid(z - eps)) / (2.0 * eps)
+        sig_ana = sigmoid(z) * (1.0 - sigmoid(z))
+        assert math.isclose(sig_num, sig_ana, rel_tol=1e-8, abs_tol=1e-9)
+
+        # softplus'(z) = d/dz ln(1 + e^z) = sigmoid(z)
+        sp_num = (math.log1p(math.exp(z + eps)) - math.log1p(math.exp(z - eps))) / (2.0 * eps)
+        sp_ana = sigmoid(z)
+        assert math.isclose(sp_num, sp_ana, rel_tol=1e-8, abs_tol=1e-9)
+
+        # tanh'(z) = 1 - tanh(z)^2
+        th_num = (math.tanh(z + eps) - math.tanh(z - eps)) / (2.0 * eps)
+        th_ana = 1.0 - math.tanh(z) ** 2
+        assert math.isclose(th_num, th_ana, rel_tol=1e-8, abs_tol=1e-9)
+    print("[OK] Tabela de derivadas (sigmoide, softplus, tanh)")
 
 
-def verify_worked_example_2() -> None:
-    """Valida Exemplo 4.2 (cap04-ex-trab-vies-variancia-ridge): encolhimento escalar."""
-    mu = 2.0
-    sigma2 = 4.0
-    n = 4
+def verify_worked_example_4_1() -> None:
+    """Exemplo 4.1: f(w) = ln(1 + exp(-2w + 1)) em w0 = 0.5 e passo h = 0.05."""
+    def f(w: float) -> float:
+        return math.log1p(math.exp(-2.0 * w + 1.0))
 
-    def risk_components(alpha: float) -> Tuple[float, float, float, float]:
-        bias2 = ((1.0 - alpha) * mu) ** 2
-        var = (alpha ** 2) * (sigma2 / n)
-        noise = sigma2
-        return bias2, var, noise, bias2 + var + noise
+    def f_prime(w: float) -> float:
+        return -2.0 * sigmoid(-2.0 * w + 1.0)
 
-    b1, v1, n1, tot1 = risk_components(1.0)
-    assert np.allclose([b1, v1, n1, tot1], [0.0, 1.0, 4.0, 5.0], atol=1e-12)
+    w0 = 0.5
+    h = 0.05
+    f0 = f(w0)
+    fp0 = f_prime(w0)
+    assert math.isclose(f0, math.log(2.0), rel_tol=1e-12)
+    assert math.isclose(fp0, -1.0, rel_tol=1e-12)
 
-    alpha_star = (mu ** 2) / (mu ** 2 + sigma2 / n)
-    assert np.isclose(alpha_star, 0.8, atol=1e-12)
-
-    b_opt, v_opt, n_opt, tot_opt = risk_components(alpha_star)
-    assert np.allclose([b_opt, v_opt, n_opt, tot_opt], [0.16, 0.64, 4.0, 4.80], atol=1e-12)
-    assert tot_opt < tot1
-
-    # Reducao no erro excedente (acima do ruido irredutivel)
-    excess_mle = tot1 - sigma2
-    excess_opt = tot_opt - sigma2
-    assert np.isclose(excess_mle, 1.0, atol=1e-12)
-    assert np.isclose(excess_opt, 0.8, atol=1e-12)
-    assert np.isclose((excess_mle - excess_opt) / excess_mle, 0.20, atol=1e-12)
-
-    # Confirmacao Monte Carlo da decomposicao em alpha = 0.8
-    rng = np.random.default_rng(123)
-    trials = 200000
-    samples = rng.normal(loc=mu, scale=np.sqrt(sigma2), size=(trials, n))
-    preds = alpha_star * np.mean(samples, axis=1)
-    y_test = rng.normal(loc=mu, scale=np.sqrt(sigma2), size=trials)
-
-    emp_mse = float(np.mean((y_test - preds) ** 2))
-    emp_bias2 = float((np.mean(preds) - mu) ** 2)
-    emp_var = float(np.var(preds))
-    assert np.isclose(emp_bias2, 0.16, atol=1e-2)
-    assert np.isclose(emp_var, 0.64, atol=2e-2)
-    assert np.isclose(emp_mse, 4.80, atol=5e-2)
+    f_lin = f0 + fp0 * h
+    f_exact = f(w0 + h)
+    err = abs(f_exact - f_lin)
+    assert math.isclose(f0, 0.6931471805599453, rel_tol=1e-12)
+    assert math.isclose(f_lin, 0.6431471805599453, rel_tol=1e-12)
+    assert math.isclose(f_exact, 0.6443966600735709, rel_tol=1e-12)
+    assert math.isclose(err, 0.0012494795136256, rel_tol=1e-9)
+    print(f"[OK] Exemplo 4.1: f0={f0:.6f}, f_lin={f_lin:.6f}, f_exact={f_exact:.6f}, err={err:.6f}")
 
 
-def verify_codewalk_bv_simulation() -> None:
-    """Valida a simulacao Monte Carlo de vies-variancia em y = sin(2*pi*x) + eps."""
-    rng = np.random.default_rng(42)
-    sigma_eps = 0.2
-    n_train = 15
-    n_trials = 400
-    x_tr = np.linspace(0.0, 1.0, n_train)
-    x_eval = np.linspace(0.05, 0.95, 50)
-    f_tr = np.sin(2.0 * np.pi * x_tr)
-    f_true = np.sin(2.0 * np.pi * x_eval)
+def verify_manim_animation_numbers() -> None:
+    """Verifica todos os numeros dos 3 marcos da animacao cap04-anim-gradiente-curvas."""
+    def f(p: np.ndarray) -> float:
+        return float(0.5 * p[0] ** 2 + 1.5 * p[1] ** 2)
 
-    results = {}
-    for deg in (1, 3, 9):
-        phi_tr = np.vander(x_tr, N=deg + 1, increasing=True)
-        phi_ev = np.vander(x_eval, N=deg + 1, increasing=True)
-        preds = np.empty((n_trials, x_eval.size), dtype=float)
-        y_tests = np.empty((n_trials, x_eval.size), dtype=float)
-        for t in range(n_trials):
-            y_tr = f_tr + rng.normal(0.0, sigma_eps, size=n_train)
-            w, _, _, _ = np.linalg.lstsq(phi_tr, y_tr, rcond=None)
-            preds[t] = phi_ev @ w
-            y_tests[t] = f_true + rng.normal(0.0, sigma_eps, size=x_eval.size)
+    def grad_f(p: np.ndarray) -> np.ndarray:
+        return np.array([p[0], 3.0 * p[1]], dtype=float)
 
-        mean_pred = np.mean(preds, axis=0)
-        bias2 = float(np.mean((mean_pred - f_true) ** 2))
-        var = float(np.mean(np.var(preds, axis=0)))
-        emp_mse = float(np.mean((y_tests - preds) ** 2))
-        theory_sum = bias2 + var + sigma_eps ** 2
-        results[deg] = (bias2, var, emp_mse, theory_sum)
+    x0 = np.array([1.6, 0.8])
+    f0 = f(x0)
+    g0 = grad_f(x0)
+    g0_norm = float(np.linalg.norm(g0))
+    assert math.isclose(f0, 2.24, rel_tol=1e-12)
+    assert np.allclose(g0, np.array([1.6, 2.4]), atol=1e-12)
+    assert math.isclose(g0_norm, math.sqrt(8.32), rel_tol=1e-12)
+    assert round(g0_norm, 2) == 2.88
 
-        # Identidade vies^2 + var + sigma^2 ~= MSE empirico
-        assert abs(emp_mse - theory_sum) / emp_mse < 0.03
+    # Direcao tangente ortogonal ao gradiente
+    t_vec = np.array([-2.4, 1.6])
+    t_unit = t_vec / np.linalg.norm(t_vec)
+    assert math.isclose(float(g0 @ t_unit), 0.0, abs_tol=1e-12)
 
-    # Grau 1: alto vies, baixa variancia
-    # Grau 3: vies baixo e variancia controlada (melhor dos tres)
-    # Grau 9: vies ~0, mas variancia cresce e eleva o erro total
-    assert results[1][0] > results[3][0] > results[9][0]
-    assert results[9][1] > results[3][1] > results[1][1]
-    assert results[3][2] < results[1][2]
-    assert results[3][2] < results[9][2]
+    # 4 passos de GD com eta = 0.25
+    eta = 0.25
+    x = x0.copy()
+    for _ in range(4):
+        x = x - eta * grad_f(x)
+    f4 = f(x)
+    assert np.allclose(x, np.array([1.6 * (0.75 ** 4), 0.8 * (0.25 ** 4)]), atol=1e-12)
+    assert math.isclose(f4, 0.1281591796875, rel_tol=1e-12)
+    assert round(f4, 2) == 0.13
+    print(f"[OK] Animacao cap04: f(x0)={f0:.2f}, ||grad||={g0_norm:.4f}, x4={x}, f(x4)={f4:.5f}")
+
+
+def verify_checkpoint_norma_descida() -> None:
+    """Checkpoint 1: direcao de descida para grad = [3, -4] em l2 vs. l_infinito."""
+    g = np.array([3.0, -4.0])
+    # l2
+    u_l2 = -g / np.linalg.norm(g)
+    rate_l2 = float(g @ u_l2)
+    assert np.allclose(u_l2, np.array([-0.6, 0.8]), atol=1e-12)
+    assert math.isclose(rate_l2, -5.0, rel_tol=1e-12)
+    # l_infinito
+    u_linf = -np.sign(g)
+    rate_linf = float(g @ u_linf)
+    assert np.allclose(u_linf, np.array([-1.0, 1.0]), atol=1e-12)
+    assert math.isclose(rate_linf, -7.0, rel_tol=1e-12)
+    print(f"[OK] Checkpoint norma: l2 rate={rate_l2}, l_inf rate={rate_linf}")
+
+
+def verify_worked_example_4_2() -> None:
+    """Exemplo 4.2: z(u, v) = u^2 * v + ln(v), u(t) = 2t + 1, v(t) = e^t em t = 0."""
+    def z_of_t(t: float) -> float:
+        u = 2.0 * t + 1.0
+        v = math.exp(t)
+        return u ** 2 * v + math.log(v)
+
+    t0 = 0.0
+    u0 = 1.0
+    v0 = 1.0
+    dz_du = 2.0 * u0 * v0  # 2
+    dz_dv = u0 ** 2 + 1.0 / v0  # 2
+    du_dt = 2.0
+    dv_dt = math.exp(t0)  # 1
+    dz_dt_chain = dz_du * du_dt + dz_dv * dv_dt  # 4 + 2 = 6
+
+    # Conferencia por substituicao direta: z(t) = (2t + 1)^2 * e^t + t
+    # z'(t) = 4(2t+1)e^t + (2t+1)^2 e^t + 1 => z'(0) = 4 + 1 + 1 = 6
+    eps = 1e-6
+    dz_dt_num = (z_of_t(t0 + eps) - z_of_t(t0 - eps)) / (2.0 * eps)
+    assert math.isclose(dz_dt_chain, 6.0, rel_tol=1e-12)
+    assert math.isclose(dz_dt_num, 6.0, rel_tol=1e-8)
+    print(f"[OK] Exemplo 4.2: dz/dt(0) = {dz_dt_chain}")
+
+
+def verify_checkpoint_ramificacao() -> None:
+    """Checkpoint 2: f(x, y) = x^2*y + 3y, h(t) = f(t, t^2) em t = 2."""
+    x, y = 2.0, 4.0
+    df_dx = 2.0 * x * y  # 16
+    df_dy = x ** 2 + 3.0  # 7
+    dx_dt = 1.0
+    dy_dt = 2.0 * x  # 4
+    dh_dt = df_dx * dx_dt + df_dy * dy_dt  # 16 + 28 = 44
+    # Direto: h(t) = t^4 + 3t^2 => h'(t) = 4t^3 + 6t => h'(2) = 32 + 12 = 44
+    assert math.isclose(df_dx, 16.0, rel_tol=1e-12)
+    assert math.isclose(dh_dt, 44.0, rel_tol=1e-12)
+    print(f"[OK] Checkpoint ramificacao: df/dx={df_dx}, dh/dt={dh_dt}")
+
+
+def verify_codewalk_cap04() -> None:
+    """Valida a logica do codewalk cap04-code-gradiente-direcional."""
+    def f(x: np.ndarray) -> float:
+        return float(0.5 * x[0] ** 2 + 1.5 * x[1] ** 2)
+
+    def grad_f(x: np.ndarray) -> np.ndarray:
+        return np.array([x[0], 3.0 * x[1]], dtype=float)
+
+    x0 = np.array([1.6, 0.8])
+    g0 = grad_f(x0)
+    angles = np.linspace(0.0, 2.0 * np.pi, 360, endpoint=False)
+    eps = 1e-6
+    rates_ana = []
+    rates_num = []
+    for theta in angles:
+        u = np.array([np.cos(theta), np.sin(theta)])
+        rates_ana.append(float(g0 @ u))
+        rates_num.append((f(x0 + eps * u) - f(x0 - eps * u)) / (2.0 * eps))
+    assert np.max(np.abs(np.array(rates_ana) - np.array(rates_num))) < 1e-8
+    assert math.isclose(max(rates_ana), float(np.linalg.norm(g0)), rel_tol=1e-3)
+    print("[OK] Codewalk cap04 verificado")
 
 
 def verify_ex_01() -> None:
-    """Valida Exercicio 1 (cap04-ex-01): MSE e entropia cruzada binaria."""
-    # Regressao (3 amostras sinteticas)
-    y_reg = np.array([1.0, 2.0, 4.0])
-    y_hat = np.array([1.5, 1.5, 3.0])
-    mse = float(np.mean((y_hat - y_reg) ** 2))
-    assert np.isclose(mse, 0.5, atol=1e-12)
-
-    # Classificacao binaria (3 amostras sinteticas)
-    y_cls = np.array([1.0, 0.0, 1.0])
-    p_hat = np.array([0.8, 0.2, 0.5])
-    bce_each = -(y_cls * np.log(p_hat) + (1.0 - y_cls) * np.log(1.0 - p_hat))
-    bce = float(np.mean(bce_each))
-
-    expected_bce = float((-2.0 * np.log(0.8) - np.log(0.5)) / 3.0)
-    assert np.isclose(bce, expected_bce, atol=1e-12)
-    assert np.isclose(bce, 0.3798, atol=1e-4)
+    """Exercicio 1 (warmup): derivada da sigmoide, softplus e aprox linear de sigma(0.2)."""
+    z0 = 0.0
+    h = 0.2
+    sig0 = sigmoid(z0)
+    sig_p0 = sig0 * (1.0 - sig0)
+    assert math.isclose(sig0, 0.5, rel_tol=1e-12)
+    assert math.isclose(sig_p0, 0.25, rel_tol=1e-12)
+    lin = sig0 + sig_p0 * h
+    exact = sigmoid(h)
+    err = abs(exact - lin)
+    assert math.isclose(lin, 0.55, rel_tol=1e-12)
+    assert math.isclose(exact, 0.549833997312478, rel_tol=1e-12)
+    assert math.isclose(err, 0.000166002687522, rel_tol=1e-8)
+    print(f"[OK] Exercicio 1: sigma_lin(0.2)={lin:.6f}, sigma(0.2)={exact:.6f}, err={err:.6f}")
 
 
 def verify_ex_02() -> None:
-    """Valida Exercicio 2 (cap04-ex-02): gradiente da entropia cruzada com softmax."""
-    z = np.array([1.0, 2.0, 0.0])
-    y_idx = 0  # classe 1 em indexacao 1-based
-
-    probs = softmax(z)
-    one_hot = np.array([1.0, 0.0, 0.0])
-    grad = probs - one_hot
-
-    assert np.allclose(probs, np.array([0.2447, 0.6652, 0.0900]), atol=1e-4)
-    assert np.allclose(grad, np.array([-0.7553, 0.6652, 0.0900]), atol=1e-4)
-    assert np.isclose(np.sum(grad), 0.0, atol=1e-12)
-
-    # Checagem por diferencas finitas
-    eps = 1e-6
-    grad_num = np.zeros_like(z)
-    for k in range(z.size):
-        zp = z.copy()
-        zm = z.copy()
-        zp[k] += eps
-        zm[k] -= eps
-        lp = float(log_sum_exp(zp) - zp[y_idx])
-        lm = float(log_sum_exp(zm) - zm[y_idx])
-        grad_num[k] = (lp - lm) / (2.0 * eps)
-    assert np.allclose(grad, grad_num, atol=1e-6)
+    """Exercicio 2 (fading): f(x, y) = x^2*y - y^3 em (2, 1)."""
+    x, y = 2.0, 1.0
+    g = np.array([2.0 * x * y, x ** 2 - 3.0 * y ** 2])  # [4, 1]
+    u = np.array([0.6, 0.8])
+    du = float(g @ u)  # 2.4 + 0.8 = 3.2
+    u_desc = -g / np.linalg.norm(g)
+    g_norm = float(np.linalg.norm(g))  # sqrt(17)
+    t = np.array([-1.0, 4.0])
+    assert np.allclose(g, np.array([4.0, 1.0]), atol=1e-12)
+    assert math.isclose(du, 3.2, rel_tol=1e-12)
+    assert math.isclose(g_norm, math.sqrt(17.0), rel_tol=1e-12)
+    assert math.isclose(float(g @ t), 0.0, abs_tol=1e-12)
+    assert math.isclose(float(g @ u_desc), -math.sqrt(17.0), rel_tol=1e-12)
+    print(f"[OK] Exercicio 2: grad={g}, D_u={du:.2f}, ||grad||={g_norm:.4f}")
 
 
 def verify_ex_03() -> None:
-    """Valida Exercicio 3 (cap04-ex-03): estimador constante vs media local."""
-    # f*(x) = 2x em x in {0, 1}, P(x=0)=P(x=1)=0.5, ruido sigma^2 = 1
-    # n amostras em x=0 e n amostras em x=1 (total 2n amostras)
-    sigma2 = 1.0
+    """Exercicio 3 (application): h(x) = x + tanh(w*x), ell = 0.5*(h(x) - y)^2 em x=1, w=0, y=2."""
+    def ell(w: float, x: float, y: float) -> float:
+        h = x + math.tanh(w * x)
+        return 0.5 * (h - y) ** 2
 
-    def model_const_risk(n_per_x: int) -> Tuple[float, float, float]:
-        # f_hat(x) = media global dos 2n pontos; E[f_hat] = 1
-        # Bias^2 medio em x in {0, 1}: 0.5*(1 - 0)^2 + 0.5*(1 - 2)^2 = 1
-        bias2 = 1.0
-        var = sigma2 / (2.0 * n_per_x)
-        return bias2, var, bias2 + var + sigma2
+    x, w, y = 1.0, 0.0, 2.0
+    h = x + math.tanh(w * x)  # 1
+    r = h - y  # -1
+    sech2 = 1.0 - math.tanh(w * x) ** 2  # 1
+    dell_dw = r * sech2 * x  # -1
+    dell_dx = r * (1.0 + sech2 * w)  # -1 * (1 + 0) = -1
 
-    def model_local_risk(n_per_x: int) -> Tuple[float, float, float]:
-        # f_hat(x) = media local nos n pontos de x; E[f_hat(x)] = f*(x)
-        bias2 = 0.0
-        var = sigma2 / float(n_per_x)
-        return bias2, var, bias2 + var + sigma2
+    eps = 1e-6
+    dell_dw_num = (ell(w + eps, x, y) - ell(w - eps, x, y)) / (2.0 * eps)
+    dell_dx_num = (ell(w, x + eps, y) - ell(w, x - eps, y)) / (2.0 * eps)
+    assert math.isclose(dell_dw, -1.0, rel_tol=1e-12)
+    assert math.isclose(dell_dx, -1.0, rel_tol=1e-12)
+    assert math.isclose(dell_dw, dell_dw_num, abs_tol=1e-9)
+    assert math.isclose(dell_dx, dell_dx_num, abs_tol=1e-9)
 
-    # Para n = 1 por ponto (2 amostras totais)
-    c1 = model_const_risk(1)
-    l1 = model_local_risk(1)
-    assert np.allclose(c1, [1.0, 0.5, 2.5], atol=1e-12)
-    assert np.allclose(l1, [0.0, 1.0, 2.0], atol=1e-12)
-    assert l1[2] < c1[2]
-
-    # E se sigma2 = 4 e n = 1 por ponto?
-    # Constante: bias2 = 1, var = 4/2 = 2 -> excesso 3 (total 7)
-    # Local: bias2 = 0, var = 4/1 = 4 -> excesso 4 (total 8) -> constante vence!
-    sigma2_high = 4.0
-    const_high = 1.0 + sigma2_high / 2.0 + sigma2_high
-    local_high = 0.0 + sigma2_high / 1.0 + sigma2_high
-    assert np.isclose(const_high, 7.0, atol=1e-12)
-    assert np.isclose(local_high, 8.0, atol=1e-12)
-    assert const_high < local_high
-
-    # Limiar critico: 1 + sigma^2/(2n) = sigma^2/n <=> sigma^2/(2n) = 1 <=> n = sigma^2 / 2
-    assert np.isclose(sigma2_high / 2.0, 2.0, atol=1e-12)
+    # Ponto adicional com w = 1 para confirmar o termo 1 + w*sech^2(w*x)
+    w2 = 1.0
+    h2 = x + math.tanh(w2 * x)
+    r2 = h2 - y
+    sech2_2 = 1.0 - math.tanh(w2 * x) ** 2
+    dell_dx_2 = r2 * (1.0 + sech2_2 * w2)
+    dell_dx_2_num = (ell(w2, x + eps, y) - ell(w2, x - eps, y)) / (2.0 * eps)
+    assert math.isclose(dell_dx_2, dell_dx_2_num, abs_tol=1e-8)
+    print(f"[OK] Exercicio 3: d_ell/dw={dell_dw}, d_ell/dx={dell_dx}, w=1 d_ell/dx={dell_dx_2:.6f}")
 
 
 def verify_ex_04() -> None:
-    """Valida Exercicio 4 (cap04-ex-04): invariancia da softmax e Hessiana PSD."""
-    rng = np.random.default_rng(7)
-    for _ in range(20):
-        z = rng.normal(size=5)
-        c = float(rng.normal(scale=10.0))
-        assert np.allclose(softmax(z + c), softmax(z), atol=1e-12)
-        assert np.isclose(log_sum_exp(z + c), log_sum_exp(z) + c, atol=1e-12)
+    """Exercicio 4 (proof): descida mais ingreme em norma l_inf e norma l_1."""
+    rng = np.random.default_rng(42)
+    g = np.array([2.5, -4.0, 1.5, -0.5])
 
-        p = softmax(z)
-        hess = np.diag(p) - np.outer(p, p)
-        assert np.allclose(hess, hess.T, atol=1e-12)
-        eigvals = np.linalg.eigvalsh(hess)
-        assert np.all(eigvals >= -1e-12)
-        # Vetor de uns pertence ao nucleo (autovalor 0)
-        ones = np.ones_like(z)
-        assert np.allclose(hess @ ones, np.zeros_like(z), atol=1e-12)
+    # l_infinito: min_{||u||_inf <= 1} g^T u = -||g||_1
+    u_inf_opt = -np.sign(g)
+    val_inf = float(g @ u_inf_opt)
+    assert math.isclose(val_inf, -float(np.linalg.norm(g, ord=1)), rel_tol=1e-12)
+    for _ in range(1000):
+        u_rand = rng.uniform(-1.0, 1.0, size=g.shape)
+        assert float(g @ u_rand) >= val_inf - 1e-12
 
-        # Identidade v^T H v = Var_p(v)
-        v = rng.normal(size=5)
-        quad = float(v @ hess @ v)
-        mean_v = float(np.sum(p * v))
-        var_v = float(np.sum(p * (v - mean_v) ** 2))
-        assert np.isclose(quad, var_v, atol=1e-12)
-        assert quad >= -1e-12
+    # l_1: min_{||u||_1 <= 1} g^T u = -||g||_inf
+    k = int(np.argmax(np.abs(g)))
+    u_l1_opt = np.zeros_like(g)
+    u_l1_opt[k] = -np.sign(g[k])
+    val_l1 = float(g @ u_l1_opt)
+    assert math.isclose(val_l1, -float(np.linalg.norm(g, ord=np.inf)), rel_tol=1e-12)
+    for _ in range(1000):
+        u_rand = rng.normal(size=g.shape)
+        u_rand = u_rand / np.linalg.norm(u_rand, ord=1)
+        assert float(g @ u_rand) >= val_l1 - 1e-12
+    print(f"[OK] Exercicio 4: min l_inf={val_inf}, min l_1={val_l1}")
 
 
 def verify_ex_05() -> None:
-    """Valida Exercicio 5 (cap04-ex-05, interleaved com cap03): MAP L2 e vies-variancia."""
-    w_star = 3.0
-    sigma2 = 4.0
-    n = 4
+    """Exercicio 5 (interleaved com cap01): gradiente projetado sobre subespaco a^T u = 0."""
+    g = np.array([3.0, 4.0, 0.0])
+    a = np.array([1.0, 1.0, 0.0])
+    # Projecao ortogonal de g sobre a^perp: g_perp = g - ((a^T g)/(a^T a)) * a
+    g_perp = g - (float(a @ g) / float(a @ a)) * a  # [-0.5, 0.5, 0]
+    assert np.allclose(g_perp, np.array([-0.5, 0.5, 0.0]), atol=1e-12)
+    assert math.isclose(float(a @ g_perp), 0.0, abs_tol=1e-12)
 
-    def map_risk(lam: float) -> Tuple[float, float, float]:
-        # w_hat_lam = (n / (n + lam)) * y_bar, onde y_bar ~ N(w_star, sigma2 / n)
-        shrink = n / (n + lam)
-        bias2 = ((1.0 - shrink) * w_star) ** 2
-        var = (shrink ** 2) * (sigma2 / n)
-        total = bias2 + var + sigma2
-        return bias2, var, total
+    norm_gp = float(np.linalg.norm(g_perp))  # sqrt(0.5) = 1/sqrt(2)
+    u_star = g_perp / norm_gp  # [-1/sqrt(2), 1/sqrt(2), 0]
+    rate_star = float(g @ u_star)
+    assert math.isclose(norm_gp, 1.0 / math.sqrt(2.0), rel_tol=1e-12)
+    assert math.isclose(rate_star, 1.0 / math.sqrt(2.0), rel_tol=1e-12)
 
-    b0, v0, t0 = map_risk(0.0)
-    assert np.allclose([b0, v0, t0], [0.0, 1.0, 5.0], atol=1e-12)
-
-    b1, v1, t1 = map_risk(1.0)
-    # shrink = 4/5 = 0.8; bias2 = (0.2*3)^2 = 0.36; var = 0.64 * 1 = 0.64; total = 5.00!
-    # Para lam = 0.5: shrink = 4/4.5 = 8/9; bias2 = (1/9 * 3)^2 = 1/9; var = 64/81; excesso = 73/81 ~= 0.9012 < 1.0!
-    assert np.allclose([b1, v1, t1], [0.36, 0.64, 5.0], atol=1e-12)
-
-    b_half, v_half, t_half = map_risk(0.5)
-    assert np.isclose(b_half, 1.0 / 9.0, atol=1e-12)
-    assert np.isclose(v_half, 64.0 / 81.0, atol=1e-12)
-    assert np.isclose(t_half, 4.0 + 73.0 / 81.0, atol=1e-12)
-    assert np.isclose(t_half, 4.9012, atol=1e-4)
-
-    # Lambda otimo: d/dlam [ (lam/(n+lam))^2 w*^2 + (n/(n+lam))^2 sigma^2/n ] = 0
-    # => lam* = sigma^2 / w*^2 = 4 / 9 ~= 0.4444
-    lam_star = sigma2 / (w_star ** 2)
-    assert np.isclose(lam_star, 4.0 / 9.0, atol=1e-12)
-    b_opt, v_opt, t_opt = map_risk(lam_star)
-    # excesso otimo = (sigma^2 * w*^2) / (n * w*^2 + sigma^2) = 36 / 40 = 0.9
-    assert np.isclose(t_opt, 4.9, atol=1e-12)
-    assert np.isclose(b_opt, 0.09, atol=1e-12)
-    assert np.isclose(v_opt, 0.81, atol=1e-12)
+    # Verifica otimalidade sobre 1000 direcoes unitarias factiveis
+    rng = np.random.default_rng(7)
+    for _ in range(1000):
+        v = rng.normal(size=3)
+        v = v - (float(a @ v) / float(a @ a)) * a
+        v = v / np.linalg.norm(v)
+        assert float(g @ v) <= rate_star + 1e-12
+    print(f"[OK] Exercicio 5: g_perp={g_perp}, rate_star={rate_star:.6f}")
 
 
-def main() -> None:
-    verify_checkpoint_1()
-    verify_worked_example_1()
-    verify_worked_example_2()
-    verify_codewalk_bv_simulation()
+if __name__ == "__main__":
+    verify_derivatives_table()
+    verify_worked_example_4_1()
+    verify_manim_animation_numbers()
+    verify_checkpoint_norma_descida()
+    verify_worked_example_4_2()
+    verify_checkpoint_ramificacao()
+    verify_codewalk_cap04()
     verify_ex_01()
     verify_ex_02()
     verify_ex_03()
     verify_ex_04()
     verify_ex_05()
-    print("cap04_verify.py: todas as verificacoes passaram com sucesso.")
-
-
-if __name__ == "__main__":
-    main()
+    print("\nTodas as verificacoes do Capitulo 04 passaram com sucesso!")

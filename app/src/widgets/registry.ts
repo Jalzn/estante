@@ -2,9 +2,11 @@ import type { z } from 'zod';
 import { doubleDescentLabWidget } from './fundamentos-dl-mlp/double-descent-lab';
 import { initVarianceLabWidget } from './fundamentos-dl-mlp/init-variance-lab';
 import { klDivergenceLabWidget } from './fundamentos-dl-mlp/kl-divergence-lab';
+import { linearTransformLabWidget } from './fundamentos-dl-mlp/linear-transform-lab';
 import { optimizerContourLabWidget } from './fundamentos-dl-mlp/optimizer-contour-lab';
 import { reluFoldingLabWidget } from './fundamentos-dl-mlp/relu-folding-lab';
 import { svdGeometryLabWidget } from './fundamentos-dl-mlp/svd-geometry-lab';
+import { taylorHessianLabWidget } from './fundamentos-dl-mlp/taylor-hessian-lab';
 import { universalApproxLabWidget } from './fundamentos-dl-mlp/universal-approx-lab';
 import { cadreTournamentLabWidget } from './china-moderna/cadre-tournament-lab';
 import { chinaDemographicPyramidLabWidget } from './china-moderna/china-demographic-pyramid-lab';
@@ -15,7 +17,9 @@ import { geoeconomicChokepointLabWidget } from './china-moderna/geoeconomic-chok
 import type { WidgetDefinition } from './types';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
+  [linearTransformLabWidget.id]: linearTransformLabWidget,
   [svdGeometryLabWidget.id]: svdGeometryLabWidget,
+  [taylorHessianLabWidget.id]: taylorHessianLabWidget,
   [klDivergenceLabWidget.id]: klDivergenceLabWidget,
   [reluFoldingLabWidget.id]: reluFoldingLabWidget,
   [universalApproxLabWidget.id]: universalApproxLabWidget,

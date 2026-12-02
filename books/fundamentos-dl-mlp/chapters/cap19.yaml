@@ -1,0 +1,576 @@
+id: cap19
+kind: chapter
+number: "19"
+title: 'Gradiente descendente estocástico (SGD) e métodos de momento'
+summary: 'Estimador em minilote e sua covariância com e sem reposição, piso de ruído do SGD sob $L$-suavidade, condições de Robbins–Monro, teorema espectral do momento de Polyak e aceleração antecipativa de Nesterov (NAG).'
+status: revisado
+reading_time_min: 13
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 18](cap18) vimos que o GD determinístico é limitado pelo condicionamento $\kappa(\mathbf{H})$. Agora atacamos os dois gargalos do treino em larga escala: o custo de avaliar o gradiente em $n$ amostras e o ziguezague lento em vales estreitos.'
+    prerequisites:
+      - 'Decomposição espectral ([Capítulo 03](cap03#cap03-thm-espectral)) e número de condicionamento $\kappa(\mathbf{H})$.'
+      - '$L$-suavidade ([Capítulo 06](cap06#cap06-def-l-suavidade)), [Lema da Descida](cap06#cap06-thm-lema-descida) e condição PL.'
+      - 'Covariância ([Capítulo 08](cap08#cap08-def-esperanca-covariancia)) e taxa crítica $\eta < 2/L$ do GD ([Capítulo 18](cap18)).'
+    objectives:
+      - 'Provar o não enviesamento e a covariância do gradiente em minilote (com e sem reposição).'
+      - 'Derivar o piso de ruído do SGD sob $L$-suavidade e condição PL, conectando-o a Robbins–Monro e ao escalonamento $\eta / B$.'
+      - 'Provar o ganho quadrático em $\kappa$ do momento de Polyak via análise espectral $2 \times 2$.'
+      - 'Contrastar Polyak e Gradiente Acelerado de Nesterov (*Nesterov Accelerated Gradient*, NAG) em teoria e NumPy.'
+    key_terms:
+      - term: 'Gradiente de minilote ($\tilde{\mathbf{g}}_t$)'
+        role: 'Estimador estocástico obtido pela média dos gradientes de um lote aleatório $\mathcal{B}_t$ de tamanho $B$.'
+      - term: 'Covariância do ruído ($\boldsymbol{\Sigma}(\boldsymbol{\theta})$)'
+        role: 'Variabilidade anisotrópica dos gradientes individuais em torno do gradiente empírico.'
+      - term: 'Piso de ruído (*noise floor*)'
+        role: 'Vizinhança $O(\eta \sigma^2 / \mu)$ em torno do ótimo onde o SGD com $\eta$ fixo oscila.'
+      - term: 'Momento de Polyak (*heavy ball*, $\beta$)'
+        role: 'Inércia linear que cancela oscilações transversais e acelera o avanço em vales estreitos.'
+      - term: 'Gradiente Acelerado de Nesterov (NAG)'
+        role: 'Momento que avalia o gradiente no ponto antecipado $\boldsymbol{\theta}_t - \eta\beta\mathbf{v}_t$ para amortecer *overshoot*.'
+
+  - type: paragraph
+    lead: true
+    text: 'Minimizar $\hat{\mathcal{R}}(\boldsymbol{\theta}) = \frac{1}{n}\sum_{i=1}^n \ell_i(\boldsymbol{\theta})$ com $n = 10^6$ exemplos pelo GD exato exige um milhão de passagens *forward*/*backward* para um único passo. E, com $\kappa = 100$, ainda são necessárias centenas de passos para reduzir o erro em três ordens de grandeza.'
+
+  - type: paragraph
+    text: 'Resolvemos os dois gargalos em sequência [@goodfellow2016dl, cap. 8; @prince2023udl, cap. 6]: substituímos o gradiente exato pelo SGD em minilote [@robbins1951sgd], quantificamos o ruído introduzido e depois aceleramos a geometria com os métodos de momento de Polyak [@polyak1964momentum] e Nesterov [@nesterov1983accelerated].'
+
+  - type: heading
+    id: cap19-estimador-minilote
+    level: 2
+    text: 'O estimador de gradiente em minilote e sua covariância'
+
+  - type: paragraph
+    text: 'Tal como uma pesquisa amostral estima a média de um milhão de pessoas entrevistando $B = 64$ indivíduos, o minilote fornece direção correta em esperança com desvio-padrão $O(1/\sqrt{B})$. Limite da analogia: na otimização iterativa, o ruído não perturba uma leitura estática — ele desloca $\boldsymbol{\theta}_{t+1}$ e interage dinamicamente com a curvatura futura.'
+
+  - type: formula
+    id: cap19-eq-grad-minilote
+    label: "(19.1)"
+    latex: |
+      \tilde{\mathbf{g}}_t
+      = \frac{1}{B} \sum_{i \in \mathcal{B}_t} \nabla \ell_i(\boldsymbol{\theta}_t),
+      \qquad
+      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta_t \tilde{\mathbf{g}}_t
+    annotations:
+      - symbol: '\mathcal{B}_t \subset \{1, \dots, n\}'
+        meaning: 'Minilote aleatório de tamanho $B = |\mathcal{B}_t|$.'
+      - symbol: '\nabla \ell_i(\boldsymbol{\theta}_t) \in \mathbb{R}^P'
+        meaning: 'Gradiente da perda no exemplo $i$.'
+      - symbol: '\eta_t > 0'
+        meaning: 'Taxa de aprendizado na iteração $t$.'
+
+  - type: callout
+    variant: proposition
+    id: cap19-prop-estatisticas-minilote
+    title: 'Não enviesamento e covariância do gradiente de minilote'
+    blocks:
+      - type: paragraph
+        text: 'Fixado $\boldsymbol{\theta}$, denote $\mathbf{g}_i = \nabla \ell_i(\boldsymbol{\theta})$, $\mathbf{g} = \frac{1}{n}\sum_{i=1}^n \mathbf{g}_i$ e $\boldsymbol{\Sigma}(\boldsymbol{\theta}) = \frac{1}{n}\sum_{i=1}^n (\mathbf{g}_i - \mathbf{g})(\mathbf{g}_i - \mathbf{g})^\top$ ([Capítulo 08](cap08#cap08-def-esperanca-covariancia)). Então $\tilde{\mathbf{g}} = \frac{1}{B}\sum_{k=1}^B \mathbf{g}_{I_k}$ satisfaz $\mathbb{E}[\tilde{\mathbf{g}}] = \mathbf{g}$ e:'
+      - type: formula
+        id: cap19-eq-cov-minilote
+        label: "(19.2)"
+        latex: |
+          \operatorname{Cov}(\tilde{\mathbf{g}})
+          = \begin{cases}
+              \dfrac{1}{B}\boldsymbol{\Sigma}(\boldsymbol{\theta}), & \text{com reposição (i.i.d. uniforme)}, \\[10pt]
+              \dfrac{1}{B}\dfrac{n - B}{n - 1}\boldsymbol{\Sigma}(\boldsymbol{\theta}), & \text{sem reposição (subconjunto uniforme)}.
+            \end{cases}
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Em ambos os esquemas, cada índice marginal $I_k$ é uniforme em $\{1, \dots, n\}$, logo $\mathbb{E}[\mathbf{g}_{I_k}] = \mathbf{g}$ e $\mathbb{E}[\tilde{\mathbf{g}}] = \frac{1}{B}\sum_{k=1}^B \mathbf{g} = \mathbf{g}$. Seja $\mathbf{e}_i = \mathbf{g}_i - \mathbf{g}$ (com $\sum_{i=1}^n \mathbf{e}_i = \mathbf{0}$ e $\frac{1}{n}\sum_i \mathbf{e}_i\mathbf{e}_i^\top = \boldsymbol{\Sigma}$):'
+        - type: formula
+          latex: |
+            \operatorname{Cov}(\tilde{\mathbf{g}})
+            = \frac{1}{B^2}\sum_{k=1}^{B}\mathbb{E}[\mathbf{e}_{I_k}\mathbf{e}_{I_k}^\top]
+              + \frac{1}{B^2}\sum_{k \neq l}\mathbb{E}[\mathbf{e}_{I_k}\mathbf{e}_{I_l}^\top].
+        - type: paragraph
+          text: '**Com reposição:** $I_k \perp I_l$ ($k \neq l$) zera os termos cruzados, deixando $\frac{B}{B^2}\boldsymbol{\Sigma} = \frac{1}{B}\boldsymbol{\Sigma}$. **Sem reposição:** os $n(n-1)$ pares ordenados distintos são equiprováveis; usando $\sum_{i \neq j}\mathbf{e}_i\mathbf{e}_j^\top = (\sum_i \mathbf{e}_i)(\sum_j \mathbf{e}_j)^\top - \sum_i \mathbf{e}_i\mathbf{e}_i^\top = -n\boldsymbol{\Sigma}$, obtemos $\mathbb{E}[\mathbf{e}_{I_k}\mathbf{e}_{I_l}^\top] = -\frac{1}{n-1}\boldsymbol{\Sigma}$. Somando $B$ termos diagonais e $B(B-1)$ cruzados:'
+        - type: formula
+          latex: |
+            \operatorname{Cov}(\tilde{\mathbf{g}})
+            = \frac{1}{B^2}\left(B - \frac{B(B-1)}{n-1}\right)\boldsymbol{\Sigma}
+            = \frac{1}{B}\frac{n - B}{n - 1}\boldsymbol{\Sigma}.
+
+  - type: paragraph
+    text: 'Note os extremos: $B = 1$ recupera $\boldsymbol{\Sigma}$ e $B = n$ zera a covariância. Como $\boldsymbol{\Sigma}(\boldsymbol{\theta})$ é anisotrópica, o ruído injeta perturbações nas direções de maior desacordo entre amostras — ajudando a escapar de pontos de sela ([Capítulo 18](cap18)), mas impedindo convergência exata com passo fixo.'
+
+  - type: heading
+    id: cap19-convergencia-sgd-piso-ruido
+    level: 2
+    text: 'Convergência do SGD, piso de ruído e escalonamento de minilote'
+
+  - type: paragraph
+    text: 'Perto do ótimo, $\nabla f(\boldsymbol{\theta}_t) \to \mathbf{0}$, mas o termo quadrático de variância do ruído ($\propto \eta^2 \sigma^2$) continua ativo. O teorema seguinte quantifica exatamente o equilíbrio entre contração e ruído.'
+
+  - type: callout
+    variant: theorem
+    id: cap19-thm-convergencia-sgd-pl
+    title: 'Convergência do SGD sob $L$-suavidade e condição PL'
+    blocks:
+      - type: paragraph
+        text: 'Seja $f$ $L$-suave ([Capítulo 06](cap06#cap06-def-l-suavidade)) com mínimo $f^\star$, satisfazendo a condição PL $\frac{1}{2}\|\nabla f(\boldsymbol{\theta})\|_2^2 \ge \mu(f(\boldsymbol{\theta}) - f^\star)$ ($\mu > 0$). Se $\mathbb{E}[\tilde{\mathbf{g}}_t \mid \boldsymbol{\theta}_t] = \nabla f(\boldsymbol{\theta}_t)$ e $\mathbb{E}[\|\tilde{\mathbf{g}}_t - \nabla f(\boldsymbol{\theta}_t)\|_2^2 \mid \boldsymbol{\theta}_t] \le \sigma^2$, então para $0 < \eta \le \frac{1}{L}$:'
+      - type: formula
+        id: cap19-eq-piso-ruido
+        label: "(19.3)"
+        latex: |
+          \mathbb{E}\!\left[f(\boldsymbol{\theta}_t) - f^\star\right]
+          \le (1 - \mu\eta)^t \big(f(\boldsymbol{\theta}_0) - f^\star\big)
+              + \frac{L \eta \sigma^2}{2\mu}.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Pelo [Lema da Descida](cap06#cap06-thm-lema-descida) em $\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta \tilde{\mathbf{g}}_t$, tomando esperança condicional dado $\boldsymbol{\theta}_t$ e usando $\mathbb{E}[\|\tilde{\mathbf{g}}_t\|_2^2 \mid \boldsymbol{\theta}_t] = \|\nabla f(\boldsymbol{\theta}_t)\|_2^2 + \mathbb{E}[\|\tilde{\mathbf{g}}_t - \nabla f(\boldsymbol{\theta}_t)\|_2^2 \mid \boldsymbol{\theta}_t] \le \|\nabla f(\boldsymbol{\theta}_t)\|_2^2 + \sigma^2$:'
+        - type: formula
+          latex: |
+            \mathbb{E}[f(\boldsymbol{\theta}_{t+1}) \mid \boldsymbol{\theta}_t]
+            \le f(\boldsymbol{\theta}_t)
+                - \eta\!\left(1 - \frac{L\eta}{2}\right)\!\|\nabla f(\boldsymbol{\theta}_t)\|_2^2
+                + \frac{L\eta^2\sigma^2}{2}.
+        - type: paragraph
+          text: 'Como $\eta \le 1/L$ implica $1 - \frac{L\eta}{2} \ge \frac{1}{2}$, aplicamos a condição PL, subtraímos $f^\star$ e tomamos esperança total para $\Delta_t = \mathbb{E}[f(\boldsymbol{\theta}_t) - f^\star]$:'
+        - type: formula
+          latex: |
+            \Delta_{t+1} \le (1 - \mu\eta)\Delta_t + \frac{L\eta^2\sigma^2}{2}
+            \implies
+            \Delta_t \le (1 - \mu\eta)^t \Delta_0 + \frac{L\eta^2\sigma^2}{2}\sum_{k=0}^{t-1}(1 - \mu\eta)^k
+            \le (1 - \mu\eta)^t \Delta_0 + \frac{L\eta\sigma^2}{2\mu}.
+
+  - type: paragraph
+    text: 'A Equação (19.3) revela o **piso de ruído** $\frac{L\eta\sigma^2}{2\mu} = O(\eta\sigma^2/\mu)$: com $\eta$ fixo, o SGD contrai exponencialmente apenas até uma bola em torno do ótimo. Para zerar esse piso assintoticamente, Robbins e Monro [@robbins1951sgd] estabeleceram as condições clássicas sobre passos decrescentes (ex.: $\eta_t = \eta_0 / (t + t_0)$):'
+
+  - type: formula
+    id: cap19-eq-robbins-monro
+    label: "(19.4)"
+    latex: |
+      \sum_{t=0}^{\infty} \eta_t = \infty
+      \qquad \text{e} \qquad
+      \sum_{t=0}^{\infty} \eta_t^2 < \infty
+    annotations:
+      - symbol: '\sum \eta_t = \infty'
+        meaning: 'Alcance infinito: o passo não encolhe antes de atingir o ótimo.'
+      - symbol: '\sum \eta_t^2 < \infty'
+        meaning: 'Variância acumulada finita, colapsando o piso de ruído para zero.'
+
+  - type: paragraph
+    text: 'Como $\sigma^2 = \frac{1}{B}\operatorname{tr}(\boldsymbol{\Sigma})$ com reposição, o piso depende da razão $\eta / B$. Isso fundamenta a **regra de escalonamento linear**: multiplicar $B$ e $\eta$ por $k$ preserva a escala do ruído e acelera o transiente — enquanto $\eta \le 1/L$.'
+
+  - type: checkpoint
+    id: cap19-chk-piso-ruido
+    title: 'Reduzir $\eta$ ou aumentar $B$?'
+    prompt: 'No piso $\frac{L\eta\sigma_1^2}{2\mu B}$, compare: (A) cortar $\eta$ à metade com $B$ fixo; (B) quadruplicar $B$ com $\eta$ fixo. Qual reduz mais o piso e qual preserva a taxa transiente $(1 - \mu\eta)^t$?'
+    answer:
+      - type: paragraph
+        text: '**(B)** corta o piso por **$4\times$** e mantém $(1 - \mu\eta)^t$ intacto (com $4\times$ mais cálculo por passo); **(A)** corta o piso apenas por **$2\times$** e dobra o tempo transiente. Critério: sua resposta é satisfatória se comparou os fatores $4\times$ vs. $2\times$ e o efeito distinto sobre $(1 - \mu\eta)^t$.'
+
+  - type: heading
+    id: cap19-momento-polyak
+    level: 2
+    text: 'Momento clássico de Polyak (*heavy ball*) e o ganho quadrático em $\kappa$'
+
+  - type: paragraph
+    text: 'Mesmo sem ruído, o GD ziguezagueia nas paredes íngremes de vales estreitos e contrai lentamente como $(\kappa - 1)/(\kappa + 1)$ ([Capítulo 18](cap18)). Imagine uma esfera maciça rolando por essa calha com atrito: forças transversais opostas cancelam-se na velocidade, enquanto a inclinação suave do fundo acumula impulso. Limite da analogia: a esfera contínua é sempre dissipativa, mas a discretização em passo finito pode **divergir** se $\eta$ e $\beta$ violarem a estabilidade espectral.'
+
+  - type: formula
+    id: cap19-eq-polyak
+    label: "(19.5)"
+    latex: |
+      \mathbf{v}_{t+1} = \beta \mathbf{v}_t + \mathbf{g}_t,
+      \qquad
+      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta \mathbf{v}_{t+1}
+    annotations:
+      - symbol: '\mathbf{v}_t \in \mathbb{R}^P'
+        meaning: 'Velocidade acumulada ($\mathbf{v}_0 = \mathbf{0}$), igual a $\sum_{k=0}^{t-1}\beta^{t-1-k}\mathbf{g}_k$.'
+      - symbol: '\beta \in [0, 1)'
+        meaning: 'Coeficiente de momento (tipicamente $0{,}8$ a $0{,}99$).'
+
+  - type: paragraph
+    text: 'Essa soma ponderada exponencialmente antecipa a Média Móvel Exponencial (*Exponential Moving Average*, EMA) do próximo capítulo. Eliminando $\mathbf{v}_t$, obtemos a forma de dois passos de Polyak [@polyak1964momentum]: $\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta \mathbf{g}_t + \beta(\boldsymbol{\theta}_t - \boldsymbol{\theta}_{t-1})$.'
+
+  - type: callout
+    variant: theorem
+    id: cap19-thm-espectral-polyak
+    title: 'Análise espectral do momento de Polyak em quadráticas'
+    blocks:
+      - type: paragraph
+        text: 'Para $f(\boldsymbol{\theta}) = \frac{1}{2}\boldsymbol{\theta}^\top\mathbf{H}\boldsymbol{\theta}$ com $\mathbf{H} \succ \mathbf{0}$, autovalores $0 < \lambda_{\min} \le \lambda_i \le \lambda_{\max}$ e $\kappa = \lambda_{\max}/\lambda_{\min}$, cada automodo $i$ de (19.5) tem equação característica'
+      - type: formula
+        id: cap19-eq-char-polyak
+        label: "(19.6)"
+        latex: |
+          r^2 - (1 + \beta - \eta \lambda_i) r + \beta = 0.
+      - type: paragraph
+        text: 'O método converge se, e somente se, $\beta \in [0, 1)$ e $\eta\lambda_{\max} < 2(1 + \beta)$. A escolha ótima'
+      - type: formula
+        id: cap19-eq-polyak-otimo
+        label: "(19.7)"
+        latex: |
+          \beta^\star = \left(\frac{\sqrt{\kappa} - 1}{\sqrt{\kappa} + 1}\right)^{\!2},
+          \qquad
+          \eta^\star = \frac{4}{\left(\sqrt{\lambda_{\max}} + \sqrt{\lambda_{\min}}\right)^2}
+      - type: paragraph
+        text: 'atinge o menor raio espectral uniforme $\rho_{\text{Polyak}}^\star = \sqrt{\beta^\star} = \frac{\sqrt{\kappa} - 1}{\sqrt{\kappa} + 1}$ — **ganho quadrático** em $\kappa$ frente ao GD.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Pelo [Teorema Espectral](cap03#cap03-thm-espectral), $\mathbf{H} = \mathbf{Q}\boldsymbol{\Lambda}\mathbf{Q}^\top$. Nas coordenadas $\mathbf{z}_t = \mathbf{Q}^\top \boldsymbol{\theta}_t$, cada modo $i$ desacopla em $z_{t+1}^{(i)} = (1 + \beta - \eta\lambda_i)z_t^{(i)} - \beta z_{t-1}^{(i)}$, ou seja, $\mathbf{u}_{t+1}^{(i)} = \mathbf{T}_i \mathbf{u}_t^{(i)}$ com $\mathbf{u}_t^{(i)} = [z_t^{(i)}, z_{t-1}^{(i)}]^\top$:'
+        - type: formula
+          latex: |
+            \mathbf{T}_i = \begin{bmatrix} 1 + \beta - \eta\lambda_i & -\beta \\ 1 & 0 \end{bmatrix},
+            \qquad
+            \det(r\mathbf{I} - \mathbf{T}_i) = r^2 - (1 + \beta - \eta\lambda_i)r + \beta = 0.
+        - type: paragraph
+          text: 'Como $r_1 r_2 = \beta$, sempre que o discriminante $\Delta_i = (1 + \beta - \eta\lambda_i)^2 - 4\beta \le 0$, as raízes são complexas conjugadas (ou duplas) com módulo exato $|r_1| = |r_2| = \sqrt{\beta}$; para $\Delta_i > 0$, uma raiz real excede $\sqrt{\beta}$. Para impor $|1 + \beta - \eta\lambda| \le 2\sqrt{\beta}$ em todo $[\lambda_{\min}, \lambda_{\max}]$, saturamos os extremos:'
+        - type: formula
+          latex: |
+            1 + \beta - \eta\lambda_{\min} = 2\sqrt{\beta},
+            \qquad
+            1 + \beta - \eta\lambda_{\max} = -2\sqrt{\beta}.
+        - type: paragraph
+          text: 'Somando e subtraindo obtemos $\eta = \frac{2(1+\beta)}{\lambda_{\max}+\lambda_{\min}}$ e $\eta(\lambda_{\max}-\lambda_{\min}) = 4\sqrt{\beta}$. Com $s = \sqrt{\beta} \in (0, 1)$, a razão resulta em:'
+        - type: formula
+          latex: |
+            \frac{1 + s^2}{2s} = \frac{\kappa + 1}{\kappa - 1}
+            \implies s = \frac{\kappa + 1 - 2\sqrt{\kappa}}{\kappa - 1}
+            = \frac{(\sqrt{\kappa}-1)^2}{(\sqrt{\kappa}-1)(\sqrt{\kappa}+1)}
+            = \frac{\sqrt{\kappa} - 1}{\sqrt{\kappa} + 1}.
+        - type: paragraph
+          text: 'Logo $\beta^\star = s^2$, $\rho^\star = s$ e $\eta^\star = \frac{2(1 + s^2)}{\lambda_{\max}+\lambda_{\min}} = \frac{4}{(\sqrt{\lambda_{\max}} + \sqrt{\lambda_{\min}})^2}$. A condição geral $|r| < 1$ exige $\beta < 1$ (no caso complexo) e $p(1) = \eta\lambda_i > 0$, $p(-1) = 2(1+\beta) - \eta\lambda_i > 0$ (no caso real), isto é, $\eta\lambda_{\max} < 2(1+\beta)$.'
+
+  - type: worked_example
+    id: cap19-ex-trab-polyak-kappa100
+    title: 'Exemplo 19.1: Ganho quadrático do momento de Polyak em $\kappa = 100$'
+    setup: 'Para $\lambda_{\min} = 1$ e $\lambda_{\max} = 100$ ($\kappa = 100$), compare GD ótimo e Polyak ótimo quanto à taxa, contração $\rho$ e iterações $T$ para $\rho^T \le 10^{-3}$.'
+    steps:
+      - label: '1. GD ótimo'
+        text: 'Pelas fórmulas do [Capítulo 18](cap18):'
+        formula: |
+          \eta_{\text{GD}}^\star = \frac{2}{101} \approx 0{,}0198,
+          \qquad
+          \rho_{\text{GD}}^\star = \frac{99}{101} \approx 0{,}9802.
+      - label: '2. Momento de Polyak ótimo (Equação 19.7)'
+        text: 'Com $\sqrt{\kappa} = 10$, $\sqrt{\lambda_{\max}} = 10$ e $\sqrt{\lambda_{\min}} = 1$:'
+        formula: |
+          \beta^\star = \left(\frac{9}{11}\right)^{\!2} = \frac{81}{121} \approx 0{,}6694,
+          \qquad
+          \eta^\star = \frac{4}{121} \approx 0{,}0331,
+          \qquad
+          \rho_{\text{Polyak}}^\star = \frac{9}{11} \approx 0{,}8182.
+      - label: '3. Iterações para contração $10^{-3}$'
+        faded: true
+        prompt: 'Calcule o menor inteiro $T$ satisfazendo $\rho^T \le 10^{-3}$ para GD ($\rho = 99/101$) e Polyak ($\rho = 9/11$), e a aceleração $T_{\text{GD}} / T_{\text{Polyak}}$.'
+        text: 'Usando $T = \lceil \ln(10^{-3}) / \ln \rho \rceil$:'
+        formula: |
+          T_{\text{GD}} = \left\lceil \frac{-6{,}9078}{\ln(99/101)} \right\rceil = 346,
+          \qquad
+          T_{\text{Polyak}} = \left\lceil \frac{-6{,}9078}{\ln(9/11)} \right\rceil = 35.
+    takeaway: 'Polyak reduz $346$ iterações para $35$ ($9{,}89\times \approx \sqrt{\kappa}$), operando com um passo $\eta^\star \approx 0{,}0331$ que faria o GD comum divergir ($> 2/\lambda_{\max} = 0{,}02$).'
+    verified_by: 'verification/cap19_verify.py::verify_worked_example_polyak'
+
+  - type: heading
+    id: cap19-nesterov
+    level: 2
+    text: 'Gradiente Acelerado de Nesterov (NAG): corrigir antes de saltar'
+
+  - type: paragraph
+    text: 'Em funções convexas suaves **não quadráticas**, a inércia cega de Polyak pode causar *overshoot* severo (e até divergir em contraexemplos convexos). O Gradiente Acelerado de Nesterov (NAG) [@nesterov1983accelerated] dá primeiro o salto inercial até o ponto antecipado (*lookahead*) $\tilde{\boldsymbol{\theta}}_t$ e avalia o gradiente **lá adiante** — freando antes de ultrapassar o vale:'
+
+  - type: formula
+    id: cap19-eq-nag
+    label: "(19.8)"
+    latex: |
+      \tilde{\boldsymbol{\theta}}_t = \boldsymbol{\theta}_t - \eta \beta \mathbf{v}_t,
+      \qquad
+      \mathbf{v}_{t+1} = \beta \mathbf{v}_t + \nabla f(\tilde{\boldsymbol{\theta}}_t),
+      \qquad
+      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta \mathbf{v}_{t+1}
+    annotations:
+      - symbol: '\tilde{\boldsymbol{\theta}}_t'
+        meaning: 'Ponto antecipado onde o gradiente corretivo é avaliado.'
+      - symbol: '\nabla f(\tilde{\boldsymbol{\theta}}_t)'
+        meaning: 'Sinal antecipativo que inverte a velocidade caso haja *overshoot* iminente.'
+
+  - type: paragraph
+    text: 'Em quadráticas, o polinômio característico do NAG torna-se $r^2 - (1 + \beta)(1 - \eta\lambda_i) r + \beta(1 - \eta\lambda_i) = 0$: o fator $(1 - \eta\lambda_i)$ amortece automaticamente os modos de alta curvatura, e em convexidade $L$-suave geral o NAG garante taxa ótima $O(1/t^2)$ [@nesterov1983accelerated].'
+
+  - type: checkpoint
+    id: cap19-chk-polyak-vs-nag
+    title: 'Amortecimento de *overshoot* em 1D'
+    prompt: 'Em $f(\theta) = \frac{1}{2}\lambda\theta^2$ ($\lambda = 10$, $\eta = 0{,}08$, $\beta = 0{,}8$), a trajetória acaba de cruzar $0$ e está em $\theta_t = 0{,}1$ com $v_t = -2{,}0$ (empurrando para a direita). Preveja se $|\theta_{t+1}|$ cresce ou encolhe em Polyak vs. NAG e calcule ambos.'
+    answer:
+      - type: paragraph
+        text: '**Polyak:** $\nabla f(0{,}1) = 1{,}0$, $v_{t+1} = -1{,}6 + 1{,}0 = -0{,}6$ e $\theta_{t+1} = 0{,}148$ (*overshoot*, afasta-se de $0$). **NAG:** $\tilde{\theta}_t = 0{,}1 - 0{,}08(0{,}8)(-2{,}0) = 0{,}228$, $\nabla f(\tilde{\theta}_t) = 2{,}28$, $v_{t+1} = +0{,}68$ e $\theta_{t+1} = 0{,}0456$ (freia e retorna). Critério: previu afastamento em Polyak ($0{,}148 > 0{,}1$) e correção no NAG ($0{,}0456 < 0{,}1$).'
+
+  - type: heading
+    id: cap19-armadilhas-e-codigo
+    level: 2
+    text: 'Armadilhas práticas e experimento verificável em NumPy'
+
+  - type: callout
+    variant: pitfall
+    id: cap19-pitfall-beta-batch
+    title: 'Armadilhas: $\beta$ excessivo sem reajustar $\eta$ e saturação de *batch size*'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Elevar $\beta$ sem recalibrar $\eta$:'
+            text: 'Mesmo respeitando $\eta\lambda_{\max} < 2(1+\beta)$, em (19.5) a velocidade estacionária amplifica um gradiente constante por $\frac{1}{1-\beta}$ e a variância estocástica por $\frac{1}{1-\beta^2}$. Subir $\beta$ de $0{,}9$ para $0{,}99$ sem reduzir $\eta$ pode disparar oscilações ruidosas ou violar o teto de estabilidade.'
+          - title: 'Crescer $B$ indefinidamente esperando ganho linear:'
+            text: 'Acima do *batch size* crítico $B_{\text{crit}} \approx \operatorname{tr}(\boldsymbol{\Sigma}) / \|\nabla \hat{\mathcal{R}}\|_2^2$, a razão sinal-ruído satura: dobrar $B$ dobra o custo por iteração sem cortar os passos pela metade.'
+
+  - type: codewalk
+    id: cap19-code-momentum-sgd
+    title: 'GD, Polyak e NAG ($\kappa = 100$) + escala do piso de ruído no SGD'
+    language: python
+    executable: true
+    code: |
+      import math
+      import numpy as np
+
+      # Parte 1: Quadratica mal condicionada H = diag(1, 100) (kappa = 100)
+      H = np.diag([1.0, 100.0])
+      lam_min, lam_max = 1.0, 100.0
+      kappa = lam_max / lam_min
+      theta0 = np.array([2.0, 2.0])
+
+      def run_quadratic(method, steps=80):
+          theta = theta0.copy()
+          v = np.zeros_like(theta)
+          if method == "gd":
+              eta = 2.0 / (lam_max + lam_min)
+              for _ in range(steps):
+                  theta = theta - eta * (H @ theta)
+          elif method == "polyak":
+              eta = 4.0 / ((math.sqrt(lam_max) + math.sqrt(lam_min)) ** 2)
+              beta = ((math.sqrt(kappa) - 1.0) / (math.sqrt(kappa) + 1.0)) ** 2
+              for _ in range(steps):
+                  v = beta * v + (H @ theta)
+                  theta = theta - eta * v
+          elif method == "nag":
+              eta = 1.0 / lam_max
+              beta = (math.sqrt(kappa) - 1.0) / (math.sqrt(kappa) + 1.0)
+              for _ in range(steps):
+                  lookahead = theta - eta * beta * v
+                  v = beta * v + (H @ lookahead)
+                  theta = theta - eta * v
+          return 0.5 * float(theta @ H @ theta)
+
+      for name in ("gd", "polyak", "nag"):
+          print(f"{name:6s} -> perda apos 80 passos: {run_quadratic(name):.3e}")
+
+      # Parte 2: SGD com passo constante e diferentes tamanhos de minilote B
+      rng = np.random.default_rng(42)
+      n, d = 256, 2
+      X = rng.normal(0.0, 1.0, size=(n, d))
+      w_true = np.array([1.5, -1.0])
+      y = X @ w_true + rng.normal(0.0, 0.8, size=n)
+      w_star = np.linalg.lstsq(X, y, rcond=None)[0]
+
+      for B in (4, 16, 64):
+          w = np.zeros(d)
+          eta = 0.05
+          sq_dists = []
+          for t in range(600):
+              idx = rng.choice(n, size=B, replace=True)
+              g = (X[idx].T @ (X[idx] @ w - y[idx])) / B
+              w = w - eta * g
+              if t >= 300:
+                  sq_dists.append(float(np.sum((w - w_star) ** 2)))
+          print(f"SGD B={B:2d} -> E[||w - w*||^2] no piso: {np.mean(sq_dists):.4f}")
+    annotations:
+      - lines: "14-16"
+        note: 'GD ótimo permanece acima de $8{,}0$ após $80$ passos.'
+        shape: 'theta: (2,)'
+      - lines: "18-22"
+        note: 'Polyak ótimo atinge perda $\sim 10^{-8}$ em $80$ passos.'
+        eq_ref: '#cap19-eq-polyak-otimo'
+      - lines: "24-29"
+        note: 'NAG avalia o gradiente em `lookahead` e atinge $\sim 10^{-6}$.'
+        eq_ref: '#cap19-eq-nag'
+      - lines: "43-52"
+        note: 'Quadruplicar $B$ ($4 \to 16 \to 64$) reduz o piso estacionário em cerca de $4\times$ por degrau.'
+        eq_ref: '#cap19-eq-piso-ruido'
+
+  - type: heading
+    id: cap19-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap19-ex-01
+    number: 1
+    level: warmup
+    title: 'Covariância exata de minilote com e sem reposição'
+    prompt:
+      - type: paragraph
+        text: 'Dados $n = 4$ gradientes individuais $\mathbf{g}_1 = [2, 0]^\top$, $\mathbf{g}_2 = [0, 2]^\top$, $\mathbf{g}_3 = [4, 2]^\top$ e $\mathbf{g}_4 = [2, 4]^\top$, calcule $\mathbf{g}$, $\boldsymbol{\Sigma}$ e $\operatorname{Cov}(\tilde{\mathbf{g}})$ para $B = 2$ com reposição e sem reposição.'
+    hint:
+      - type: paragraph
+        text: 'Centre os vetores em $\mathbf{e}_i = \mathbf{g}_i - \mathbf{g}$, calcule $\boldsymbol{\Sigma} = \frac{1}{4}\sum_i \mathbf{e}_i\mathbf{e}_i^\top$ e aplique (19.2).'
+    solution:
+      strategy: 'Calculamos a covariância populacional $\boldsymbol{\Sigma}$ e aplicamos os fatores $1/B$ e $\frac{1}{B}\frac{n-B}{n-1}$.'
+      steps:
+        - type: paragraph
+          text: 'Temos $\mathbf{g} = [2, 2]^\top$ e desvios $\mathbf{e}_1 = [0, -2]^\top$, $\mathbf{e}_2 = [-2, 0]^\top$, $\mathbf{e}_3 = [2, 0]^\top$, $\mathbf{e}_4 = [0, 2]^\top$.'
+        - type: formula
+          latex: |
+            \boldsymbol{\Sigma} = \frac{1}{4}\operatorname{diag}(8, 8) = 2\mathbf{I}_2,
+            \qquad
+            \operatorname{Cov}_{\text{com rep.}}(\tilde{\mathbf{g}}) = \mathbf{I}_2,
+            \qquad
+            \operatorname{Cov}_{\text{sem rep.}}(\tilde{\mathbf{g}}) = \frac{4 - 2}{4 - 1}\mathbf{I}_2 = \frac{2}{3}\mathbf{I}_2.
+      verified_by: 'verification/cap19_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap19-ex-02
+    number: 2
+    level: fading
+    title: 'Piso de ruído e escalonamento linear $\eta / B$'
+    prompt:
+      - type: paragraph
+        text: 'Para uma perda $L$-suave ($L = 10$) e $\mu$-PL ($\mu = 0{,}5$) com $\Delta_0 = 10$, variância individual $\sigma_1^2 = 4$, $B = 16$ e $\eta = 0{,}05$ (com reposição):'
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Dado)* $\sigma_{16}^2 = 4/16 = 0{,}25$ e $1 - \mu\eta = 0{,}975$ (com $\eta \le 1/L = 0{,}10$).'
+          - text: '*(Complete)* Calcule o piso $F = \frac{L\eta\sigma_{16}^2}{2\mu}$ e o menor $t_1$ com $(0{,}975)^{t_1}\Delta_0 \le F$.'
+          - text: '*(Complete)* Dobrando $(B, \eta) \to (32, 0{,}10)$, verifique $\eta \le 1/L$ e recalcule $F_2$ e $t_2$.'
+    hint:
+      - type: paragraph
+        text: 'Resolva $(0{,}975)^t \le F / 10$ via $\ln$; ao dobrar $B$ e $\eta$, a razão $\eta / B$ permanece invariante.'
+    solution:
+      strategy: 'Aplicamos a Equação (19.3) antes e depois do escalonamento linear $(B, \eta) \mapsto (2B, 2\eta)$.'
+      steps:
+        - type: formula
+          latex: |
+            F = \frac{10 \times 0{,}05 \times 0{,}25}{2 \times 0{,}5} = 0{,}125,
+            \qquad
+            t_1 = \left\lceil \frac{\ln(0{,}0125)}{\ln(0{,}975)} \right\rceil = \lceil 173{,}08 \rceil = 174.
+        - type: paragraph
+          text: 'Com $B_2 = 32$ e $\eta_2 = 0{,}10 \le 1/L$, temos $\sigma_{32}^2 = 0{,}125$, mantendo $F_2 = 0{,}125$ inalterado e melhorando a contração para $1 - \mu\eta_2 = 0{,}95$:'
+        - type: formula
+          latex: |
+            t_2 = \left\lceil \frac{\ln(0{,}0125)}{\ln(0{,}95)} \right\rceil = \lceil 85{,}43 \rceil = 86.
+      sanity_check: '$(0{,}975)^{173}\cdot 10 \approx 0{,}1253 > 0{,}125 \ge (0{,}975)^{174}\cdot 10 \approx 0{,}1221$; igualmente $(0{,}95)^{86}\cdot 10 \approx 0{,}1214 \le 0{,}125$.'
+      insight: 'O escalonamento linear troca iterações sequenciais por paralelismo de lote mantendo quase o mesmo orçamento de amostras ($174 \times 16 \approx 86 \times 32$), até o limite $\eta = 1/L$.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap19-ex-03
+    number: 3
+    level: engineering
+    title: 'SGD com momento: passo constante vs. Robbins–Monro em $\kappa = 50$'
+    prompt:
+      - type: paragraph
+        text: 'Construa em NumPy uma regressão linear com espectro $\operatorname{diag}(1, 5, 20, 50)$ ($n = 200$, $d = 4$, ruído $\sigma_\varepsilon = 0{,}5$) e compare SGD com Polyak ($\beta = 0{,}8$, $B = 16$, $1200$ passos) sob (a) $\eta_t = 0{,}015$ constante e (b) $\eta_t = \frac{0{,}015}{1 + 0{,}01 t}$. Meça a lacuna média $\hat{\mathcal{R}}(\mathbf{w}_t) - \hat{\mathcal{R}}(\mathbf{w}^\star)$ nos últimos $100$ passos.'
+    hint:
+      - type: paragraph
+        text: 'Ajuste os valores singulares de $\mathbf{X}$ centrada via SVD para $\sqrt{n \lambda_j}$ e use o sistema normal para obter $\mathbf{w}^\star$.'
+    solution:
+      strategy: 'Usamos a mesma semente de minilotes para isolar o efeito da agenda $\eta_t = \eta_0 / (1 + \gamma t)$ frente ao passo fixo.'
+      steps:
+        - type: codewalk
+          title: 'Loop de comparação: constante vs. Robbins–Monro'
+          language: python
+          executable: false
+          code: |
+            def run_sgd(X, y, w_star, schedule, steps=1200, B=16, eta0=0.015, beta=0.8):
+                n, d = X.shape
+                w, v = np.zeros(d), np.zeros(d)
+                rng = np.random.default_rng(123)
+                f_star = 0.5 * float(np.mean((X @ w_star - y) ** 2))
+                gaps = []
+                for t in range(steps):
+                    idx = rng.choice(n, size=B, replace=False)
+                    eta_t = eta0 if schedule == "const" else eta0 / (1.0 + 0.01 * t)
+                    g = (X[idx].T @ (X[idx] @ w - y[idx])) / B
+                    v = beta * v + g
+                    w = w - eta_t * v
+                    if t >= steps - 100:
+                        gaps.append(0.5 * float(np.mean((X @ w - y) ** 2)) - f_star)
+                return float(np.mean(gaps))
+        - type: paragraph
+          text: 'Como $\sum \frac{1}{1 + 0{,}01t} = \infty$ e $\sum \frac{1}{(1 + 0{,}01t)^2} < \infty$, a agenda satisfaz (19.4) e atinge lacuna média final estritamente menor que o passo constante (abaixo de $0{,}05$ no script verificado).'
+      sanity_check: 'Zerando $\sigma_\varepsilon = 0$ com $B = n$, ambos convergem a $\hat{\mathcal{R}}(\mathbf{w}^\star) = 0$; e os autovalores de $\mathbf{X}^\top\mathbf{X}/n$ batem exatamente com $\{1, 5, 20, 50\}$.'
+      insight: 'Combinar momento (contra $\kappa$) com decaimento de taxa (contra ruído) é a estrutura-base dos agendadores modernos.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap19-ex-04
+    number: 4
+    level: proof
+    title: 'Estabilidade necessária e suficiente do momento de Polyak'
+    prompt:
+      - type: paragraph
+        text: 'Para $p(r) = r^2 - a r + \beta = 0$ com $a = 1 + \beta - \eta\lambda$, $\beta \in [0, 1)$ e $\eta\lambda > 0$: (1) prove que $|r_1|, |r_2| < 1$ se, e somente se, $\eta\lambda < 2(1 + \beta)$; (2) para $\lambda_{\max} = 100$ e $\eta = 0{,}035$, mostre que o GD diverge, mas Polyak com $\beta = 0{,}9$ converge, calculando $\rho(\mathbf{T}_{\max})$.'
+    hint:
+      - type: paragraph
+        text: 'Trate separadamente $\Delta = a^2 - 4\beta \le 0$ e $\Delta > 0$, usando $p(1) = \eta\lambda$ e $p(-1) = 2(1+\beta) - \eta\lambda$.'
+    solution:
+      strategy: 'Caracterizamos as raízes no disco unitário via sinal do discriminante e dos valores de borda $p(\pm 1)$.'
+      steps:
+        - type: paragraph
+          text: '**(1) Prova:** $p(1) = \eta\lambda > 0$ e $p(-1) = 2(1+\beta) - \eta\lambda$. Se $\Delta \le 0$, então $|r_1| = |r_2| = \sqrt{\beta} < 1$ e $|a| \le 2\sqrt{\beta} < 1 + \beta$, implicando $p(-1) > 0$. Se $\Delta > 0$, as raízes reais ficam em $(-1, 1)$ se e somente se $p(1) > 0$, $p(-1) > 0$ e o vértice $|a/2| < 1$; ora, $p(-1) > 0$ e $p(1) > 0$ implicam $|a| < 1 + \beta < 2$, logo $|a/2| < 1$. Assim, $|r_1|, |r_2| < 1 \iff \eta\lambda < 2(1+\beta)$.'
+        - type: formula
+          latex: |
+            \text{GD }(\beta=0):\; |1 - 3{,}5| = 2{,}5 > 1 \text{ (diverge)};
+            \qquad
+            \text{Polyak }(\beta=0{,}9):\; \eta\lambda_{\max} = 3{,}5 < 3{,}8.
+        - type: paragraph
+          text: 'Para $\beta = 0{,}9$, $p(r) = r^2 + 1{,}6r + 0{,}9 = 0$ tem $\Delta = -1{,}04 < 0$, logo $\rho(\mathbf{T}_{\max}) = \sqrt{0{,}9} \approx 0{,}9487 < 1$.'
+      sanity_check: 'Na fronteira $\eta = 0{,}038$, $p(r) = (r + 1)(r + 0{,}9) = 0$ exibe exatamente a raiz crítica $r = -1$.'
+      insight: 'O momento quase dobra o teto determinístico de $\eta$ nas direções íngremes (de $2/\lambda_{\max}$ até $4/\lambda_{\max}$), mas ao custo de oscilações complexas.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap19-ex-05
+    number: 5
+    level: interleaved
+    title: 'Covariância estacionária do SGD perto do limite crítico'
+    prompt:
+      - type: paragraph
+        text: 'Conectando [Capítulo 08](cap08#cap08-def-esperanca-covariancia), [Capítulo 18](cap18) e SGD: minimize $f(\boldsymbol{\theta}) = \frac{1}{2}\boldsymbol{\theta}^\top\mathbf{H}\boldsymbol{\theta}$ com $\mathbf{H} = \operatorname{diag}(1, 25)$ via $\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta(\mathbf{H}\boldsymbol{\theta}_t + \boldsymbol{\xi}_t)$, onde $\boldsymbol{\xi}_t \sim \mathcal{N}(\mathbf{0}, \sigma^2\mathbf{I}_2)$ é independente de $\boldsymbol{\theta}_t$. Derive $p_i = \lim_{t\to\infty}\mathbb{E}[\theta_{t,i}^2]$ para $\eta < 2/\lambda_{\max}$ e calcule $p_1, p_2$ e $\mathbb{E}[f(\boldsymbol{\theta}_\infty)]$ para $\eta = 0{,}04$, $\sigma^2 = 0{,}5$.'
+    hint:
+      - type: paragraph
+        text: 'Use $p_{t+1,i} = (1 - \eta\lambda_i)^2 p_{t,i} + \eta^2 \sigma^2$, imponha ponto fixo e fatore $1 - (1 - \eta\lambda_i)^2$.'
+    solution:
+      strategy: 'Resolvemos o ponto fixo escalar da covariância por coordenada e avaliamos $\frac{1}{2}\operatorname{tr}(\mathbf{H}\mathbf{P}_\infty)$.'
+      steps:
+        - type: paragraph
+          text: 'Como $\mathbb{E}[\theta_{t,i}\xi_{t,i}] = 0$, cada variância segue $p_{t+1,i} = (1 - \eta\lambda_i)^2 p_{t,i} + \eta^2\sigma^2$, convergente se e somente se $\eta < 2/\lambda_i$ ([Capítulo 18](cap18)). No ponto fixo:'
+        - type: formula
+          latex: |
+            p_i = \frac{\eta^2 \sigma^2}{1 - (1 - \eta\lambda_i)^2}
+                = \frac{\eta \sigma^2}{\lambda_i(2 - \eta\lambda_i)}.
+        - type: formula
+          latex: |
+            p_1 = \frac{0{,}02}{1{,}96} = \frac{1}{98} \approx 0{,}01020,
+            \qquad
+            p_2 = \frac{0{,}02}{25 \cdot 1} = 0{,}00080,
+            \qquad
+            \mathbb{E}[f(\boldsymbol{\theta}_\infty)] = \frac{1}{2}\!\left(\frac{1}{98} + 0{,}02\right) \approx 0{,}01510.
+      sanity_check: 'Para $\eta \ll 2/\lambda_i$, $\frac{1}{2}\lambda_i p_i \approx \frac{\eta\sigma^2}{4}$; já quando $\eta \to 0{,}08^-$, $(2 - \eta\lambda_2) \to 0^+$ faz a perda estacionária divergir.'
+      insight: 'Mesmo sob ruído isotrópico, a distribuição estacionária do SGD é anisotrópica: direções planas concentram maior variância de pesos, enquanto direções perto de $2/\lambda_{\max}$ amplificam o piso de perda.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'SGD e momento reduzem custo por iteração e vencem vales mal condicionados, mas ainda dependem de uma única taxa escalar $\eta$. Quando diferentes camadas ou coordenadas de um MLP exibem escalas de gradiente que diferem em ordens de grandeza, precisamos adaptar o passo coordenada a coordenada — o tema do [Capítulo 20](cap20).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: robbins1951sgd
+        context: 'Fundação matemática da aproximação estocástica e das condições de convergência de passos.'
+      - cite: polyak1964momentum
+        context: 'Análise espectral original do método da bola pesada (*heavy ball*) em quadráticas.'
+      - cite: nesterov1983accelerated
+        context: 'Proposta do gradiente acelerado (NAG) com taxa ótima $O(1/t^2)$ em funções convexas suaves.'
+      - cite: goodfellow2016dl
+        context: 'Capítulo 8 discute SGD, momento, Nesterov e desafios práticos em redes profundas.'
+      - cite: prince2023udl
+        context: 'Capítulo 6 apresenta a intuição geométrica de minilotes e métodos de momento.'

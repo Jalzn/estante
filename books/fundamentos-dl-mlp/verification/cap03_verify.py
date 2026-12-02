@@ -1,314 +1,267 @@
-"""Script de verificacao computacional do Capitulo 03 (cap03.yaml).
+"""Verificacao computacional completa do Capitulo 03
+(Autovalores, Teorema Espectral, SVD, pseudoinversa e aproximacao de posto baixo).
 
-Valida 100% dos calculos numericos de exemplos trabalhados, checkpoints,
-armadilhas (pitfalls) e solucoes de exercicios usando Python 3.9+ e NumPy.
+Executa assercoes sobre:
+- Gancho de composicao profunda (amplificacao/compressao em 30 camadas)
+- Falha de diagonalizacao (cisalhamento e rotacao 90 graus)
+- Exemplo 3.1 (SVD completa, condicionamento e pseudoinversa de matriz 2x3)
+- Laboratorio interativo svd-geometry-lab (matriz padrao)
+- Armadilha de autovalores vs. valores singulares (matriz de cisalhamento)
+- Exemplo 3.2 (Teorema de Eckart-Young na matriz 2x3)
+- Trecho de codewalk executavel (cap03-code-svd-pseudoinversa)
+- Exercicios 1 a 5
 """
 
-from typing import Tuple
+import math
 import numpy as np
 
 
-def affine_moments(
-    mu: np.ndarray,
-    sigma: np.ndarray,
-    a_mat: np.ndarray,
-    b_vec: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Calcula E[Ax + b] e Cov(Ax + b) = A Sigma A^T."""
-    return a_mat @ mu + b_vec, a_mat @ sigma @ a_mat.T
+def verify_hook_amplification() -> None:
+    ratio = (1.2 / 0.5) ** 30
+    assert math.isclose(ratio, 2.4 ** 30, rel_tol=1e-12)
+    assert math.isclose(ratio, 2.548808761538e11, rel_tol=1e-9)
+    print(f"[OK] Gancho: (1.2 / 0.5)^30 = {ratio:.6e}")
 
 
-def entropy(p: np.ndarray) -> float:
-    """Entropia de Shannon H(P) em nats (0 ln 0 = 0)."""
-    p = np.asarray(p, dtype=float)
-    mask = p > 0.0
-    return float(-np.sum(p[mask] * np.log(p[mask])))
+def verify_worked_example_3_1() -> None:
+    """Exemplo 3.1: SVD completa, condicionamento e pseudoinversa de A (2x3)."""
+    A = np.array([[3.0, 2.0, 2.0], [2.0, 3.0, -2.0]])
+
+    # A A^T simetrica 2x2
+    AAT = A @ A.T
+    assert np.allclose(AAT, np.array([[17.0, 8.0], [8.0, 17.0]]), atol=1e-12)
+
+    eigvals = np.linalg.eigvalsh(AAT)[::-1]
+    assert np.allclose(eigvals, [25.0, 9.0], atol=1e-12)
+
+    # Vetores singulares analiticos
+    s = np.array([5.0, 3.0])
+    U = np.array([[1.0, 1.0], [1.0, -1.0]]) / np.sqrt(2.0)
+    v1 = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
+    v2 = np.array([1.0, -1.0, 4.0]) / (3.0 * np.sqrt(2.0))
+    v3 = np.array([2.0, -2.0, -1.0]) / 3.0
+    V = np.column_stack([v1, v2, v3])
+    Sigma = np.array([[5.0, 0.0, 0.0], [0.0, 3.0, 0.0]])
+
+    assert np.allclose(U.T @ U, np.eye(2), atol=1e-12)
+    assert np.allclose(V.T @ V, np.eye(3), atol=1e-12)
+    assert np.allclose(U @ Sigma @ V.T, A, atol=1e-12)
+    assert np.allclose(A @ v3, np.zeros(2), atol=1e-12)
+
+    # Normas e condicionamento
+    norm_2 = float(np.linalg.norm(A, ord=2))
+    norm_f = float(np.linalg.norm(A, ord="fro"))
+    kappa = float(s[0] / s[1])
+    assert math.isclose(norm_2, 5.0, rel_tol=1e-12)
+    assert math.isclose(norm_f, math.sqrt(34.0), rel_tol=1e-12)
+    assert math.isclose(kappa, 5.0 / 3.0, rel_tol=1e-12)
+
+    # Pseudoinversa analitica: (1/45) * [[7, 2], [2, 7], [10, -10]]
+    A_pinv_svd = (1.0 / 5.0) * np.outer(v1, U[:, 0]) + (1.0 / 3.0) * np.outer(v2, U[:, 1])
+    A_pinv_exact = np.array([[7.0, 2.0], [2.0, 7.0], [10.0, -10.0]]) / 45.0
+    assert np.allclose(A_pinv_svd, A_pinv_exact, atol=1e-12)
+    assert np.allclose(A_pinv_svd, np.linalg.pinv(A), atol=1e-12)
+    assert np.allclose(A @ A_pinv_svd, np.eye(2), atol=1e-12)
+
+    # Solucao de norma minima para A x = [5, 5]^T
+    y = np.array([5.0, 5.0])
+    x_hat = A_pinv_svd @ y
+    assert np.allclose(x_hat, np.array([1.0, 1.0, 0.0]), atol=1e-12)
+    assert np.allclose(A @ x_hat, y, atol=1e-12)
+    assert math.isclose(float(np.dot(x_hat, v3)), 0.0, abs_tol=1e-12)
+    print(f"[OK] Exemplo 3.1: s={s}, kappa={kappa:.4f}, x_hat={x_hat}")
 
 
-def cross_entropy(p: np.ndarray, q: np.ndarray) -> float:
-    """Entropia cruzada H(P, Q) em nats."""
-    p = np.asarray(p, dtype=float)
-    q = np.asarray(q, dtype=float)
-    if np.any((p > 0.0) & (q <= 0.0)):
-        return float(np.inf)
-    mask = p > 0.0
-    return float(-np.sum(p[mask] * np.log(q[mask])))
+def verify_pitfall_shear() -> None:
+    """Armadilha: matriz de cisalhamento C com autovalores 1 e sigma_1 ~ 10.099."""
+    C = np.array([[1.0, 10.0], [0.0, 1.0]])
+    eigvals = np.linalg.eigvals(C)
+    assert np.allclose(eigvals, [1.0, 1.0], atol=1e-12)
+
+    s = np.linalg.svd(C, compute_uv=False)
+    s1_exact = math.sqrt(51.0 + math.sqrt(2600.0))
+    s2_exact = math.sqrt(51.0 - math.sqrt(2600.0))
+    kappa_exact = s1_exact / s2_exact
+
+    assert np.allclose(s, [s1_exact, s2_exact], atol=1e-12)
+    assert math.isclose(s1_exact, 10.099019513592784, rel_tol=1e-12)
+    assert math.isclose(s2_exact, 0.0990195135927848, rel_tol=1e-11)
+    assert math.isclose(kappa_exact, 101.99019513592785, rel_tol=1e-11)
+    print(f"[OK] Pitfall shear: s1={s1_exact:.4f}, s2={s2_exact:.4f}, kappa={kappa_exact:.2f}")
 
 
-def kl_divergence(p: np.ndarray, q: np.ndarray) -> float:
-    """Divergencia de Kullback-Leibler D_KL(P || Q) em nats."""
-    p = np.asarray(p, dtype=float)
-    q = np.asarray(q, dtype=float)
-    if np.any((p > 0.0) & (q <= 0.0)):
-        return float(np.inf)
-    mask = p > 0.0
-    return float(np.sum(p[mask] * np.log(p[mask] / q[mask])))
+def verify_interactive_lab_default() -> None:
+    """Confere metricas da matriz padrao do interactive_lab svd-geometry-lab."""
+    A = np.array([[1.8, 0.7], [0.4, 0.9]])
+    s = np.linalg.svd(A, compute_uv=False)
+    kappa = float(s[0] / s[1])
+    assert math.isclose(kappa, 3.1944164665548804, rel_tol=1e-9)
+    print(f"[OK] Lab svd-geometry-lab default: s1={s[0]:.4f}, s2={s[1]:.4f}, kappa={kappa:.4f}")
 
 
-def verify_worked_example_1() -> None:
-    """Valida Exemplo 3.1 (cap03-ex-trab-covariancia)."""
-    mu = np.array([1.0, -2.0])
-    sigma = np.array([[4.0, 1.0], [1.0, 2.0]])
-    a_mat = np.array([[1.0, -1.0], [2.0, 1.0]])
-    b_vec = np.array([3.0, 0.0])
+def verify_worked_example_3_2() -> None:
+    """Exemplo 3.2: Aproximacao de posto 1 (Eckart-Young) de A (2x3)."""
+    A = np.array([[3.0, 2.0, 2.0], [2.0, 3.0, -2.0]])
+    u1 = np.array([1.0, 1.0]) / np.sqrt(2.0)
+    v1 = np.array([1.0, 1.0, 0.0]) / np.sqrt(2.0)
+    A1 = 5.0 * np.outer(u1, v1)
+    assert np.allclose(A1, np.array([[2.5, 2.5, 0.0], [2.5, 2.5, 0.0]]), atol=1e-12)
 
-    mu_y, sigma_y = affine_moments(mu, sigma, a_mat, b_vec)
-    a_sigma = a_mat @ sigma
-
-    assert np.allclose(mu_y, np.array([6.0, 0.0]), atol=1e-12)
-    assert np.allclose(a_sigma, np.array([[3.0, -1.0], [9.0, 4.0]]), atol=1e-12)
-    assert np.allclose(sigma_y, np.array([[4.0, 5.0], [5.0, 22.0]]), atol=1e-12)
-    assert np.allclose(sigma_y, sigma_y.T, atol=1e-12)
-
-    det_sigma_y = float(np.linalg.det(sigma_y))
-    assert np.isclose(det_sigma_y, 63.0, atol=1e-12)
-    assert np.isclose(
-        det_sigma_y,
-        (np.linalg.det(a_mat) ** 2) * np.linalg.det(sigma),
-        atol=1e-12,
-    )
-
-    eigvals = np.linalg.eigvalsh(sigma_y)
-    assert np.all(eigvals > 0.0)
-    assert np.allclose(eigvals, np.array([2.7044, 23.2956]), atol=1e-4)
+    residual = A - A1
+    assert np.allclose(residual, np.array([[0.5, -0.5, 2.0], [-0.5, 0.5, -2.0]]), atol=1e-12)
+    assert math.isclose(float(np.linalg.norm(residual, ord="fro")), 3.0, rel_tol=1e-12)
+    assert math.isclose(float(np.linalg.norm(residual, ord=2)), 3.0, rel_tol=1e-12)
+    energy_ratio = 25.0 / 34.0
+    assert math.isclose(energy_ratio, 0.7352941176470589, rel_tol=1e-12)
+    print(f"[OK] Exemplo 3.2: ||A-A1||_F=3.0, energia={100 * energy_ratio:.2f}%")
 
 
-def verify_checkpoint_1() -> None:
-    """Valida Checkpoint 1 (cap03-chk-jensen-log)."""
-    vals = np.array([1.0, 9.0])
-    probs = np.array([0.5, 0.5])
+def verify_codewalk() -> None:
+    """Executa a logica do codewalk cap03-code-svd-pseudoinversa."""
+    A = np.array([[3.0, 2.0, 2.0], [2.0, 3.0, -2.0]])
+    U, s, Vt = np.linalg.svd(A, full_matrices=False)
 
-    e_x = float(np.sum(probs * vals))
-    ln_e_x = float(np.log(e_x))
-    e_ln_x = float(np.sum(probs * np.log(vals)))
+    # Normas, condicionamento e pseudoinversa via SVD
+    assert np.allclose(s[0], np.linalg.norm(A, ord=2))
+    assert np.allclose(np.linalg.norm(s), np.linalg.norm(A, ord="fro"))
+    kappa = s[0] / s[-1]
+    A_pinv = (Vt.T / s) @ U.T
+    assert np.allclose(A_pinv, np.linalg.pinv(A))
+    assert np.allclose(A @ A_pinv, np.eye(2))
 
-    assert np.isclose(e_x, 5.0, atol=1e-12)
-    assert np.isclose(ln_e_x, np.log(5.0), atol=1e-12)
-    assert np.isclose(ln_e_x, 1.6094, atol=1e-4)
-    assert np.isclose(e_ln_x, np.log(3.0), atol=1e-12)
-    assert np.isclose(e_ln_x, 1.0986, atol=1e-4)
-    assert e_ln_x < ln_e_x
-    assert np.isclose(ln_e_x - e_ln_x, np.log(5.0 / 3.0), atol=1e-12)
-    assert np.isclose(ln_e_x - e_ln_x, 0.5108, atol=1e-4)
+    # Solucao interpolante de norma minima para A x = y
+    y = np.array([5.0, 5.0])
+    x_min = A_pinv @ y
+    assert np.allclose(A @ x_min, y)
 
-
-def verify_worked_example_2() -> None:
-    """Valida Exemplo 3.2 (cap03-ex-trab-mle-map-gauss)."""
-    n = 4
-    sigma2 = 2.0
-    tau2 = 1.0
-    # Amostra sintetica de 4 pontos com media exata [3, -1]
-    x_data = np.array([
-        [4.0, 0.0],
-        [2.0, -2.0],
-        [5.0, -1.0],
-        [1.0, -1.0],
-    ])
-    x_bar = np.mean(x_data, axis=0)
-    assert np.allclose(x_bar, np.array([3.0, -1.0]), atol=1e-12)
-
-    theta_mle = x_bar
-    factor = (n / sigma2) / (n / sigma2 + 1.0 / tau2)
-    theta_map = factor * x_bar
-
-    assert np.isclose(factor, 2.0 / 3.0, atol=1e-12)
-    assert np.allclose(theta_mle, np.array([3.0, -1.0]), atol=1e-12)
-    assert np.allclose(theta_map, np.array([2.0, -2.0 / 3.0]), atol=1e-12)
-
-    # Checagem numerica do gradiente de J_MAP em theta_map
-    def j_map(theta: np.ndarray) -> float:
-        data_term = 0.5 / sigma2 * np.sum((x_data - theta) ** 2)
-        prior_term = 0.5 / tau2 * np.sum(theta ** 2)
-        return float(data_term + prior_term)
-
-    eps = 1e-6
-    grad_fd = np.zeros(2)
-    for j in range(2):
-        e_j = np.zeros(2)
-        e_j[j] = eps
-        grad_fd[j] = (j_map(theta_map + e_j) - j_map(theta_map - e_j)) / (2.0 * eps)
-    assert np.allclose(grad_fd, np.zeros(2), atol=1e-7)
-
-    hess = (n / sigma2 + 1.0 / tau2) * np.eye(2)
-    assert np.allclose(hess, 3.0 * np.eye(2), atol=1e-12)
-    assert np.all(np.linalg.eigvalsh(hess) > 0.0)
+    # Aproximacao otima de posto k = 1 (Eckart-Young)
+    k = 1
+    A_k = (U[:, :k] * s[:k]) @ Vt[:k, :]
+    assert np.allclose(np.linalg.norm(A - A_k, ord=2), s[k])
+    assert np.allclose(np.linalg.norm(A - A_k, ord="fro"), np.linalg.norm(s[k:]))
+    print(f"[OK] Codewalk cap03: kappa={kappa:.4f}, x_min={x_min}")
 
 
-def verify_lab_and_pitfall() -> None:
-    """Valida numeros do lab KL e do pitfall (cap03-lab-divergencia-kl, cap03-pitfall-kl-nao-metrica)."""
-    p_lab = np.array([0.6, 0.3, 0.1])
-    q_lab = np.array([0.34, 0.33, 0.33])
+def verify_exercise_1() -> None:
+    """Exercicio 1 (warmup): matriz simetrica positiva definida vs. nao simetrica."""
+    S = np.array([[5.0, 2.0], [2.0, 2.0]])
+    eigvals_S = np.linalg.eigvalsh(S)[::-1]
+    assert np.allclose(eigvals_S, [6.0, 1.0], atol=1e-12)
+    q1 = np.array([2.0, 1.0]) / math.sqrt(5.0)
+    q2 = np.array([-1.0, 2.0]) / math.sqrt(5.0)
+    Q = np.column_stack([q1, q2])
+    assert np.allclose(Q.T @ Q, np.eye(2), atol=1e-12)
+    assert np.allclose(Q @ np.diag([6.0, 1.0]) @ Q.T, S, atol=1e-12)
+    assert np.allclose(np.linalg.svd(S, compute_uv=False), [6.0, 1.0], atol=1e-12)
 
-    h_p = entropy(p_lab)
-    h_pq = cross_entropy(p_lab, q_lab)
-    kl_pq = kl_divergence(p_lab, q_lab)
-    kl_qp = kl_divergence(q_lab, p_lab)
-
-    assert np.isclose(h_p, 0.8979, atol=1e-4)
-    assert np.isclose(h_pq, 1.0908, atol=1e-4)
-    assert np.isclose(kl_pq, h_pq - h_p, atol=1e-12)
-    assert np.isclose(kl_pq, 0.1928, atol=1e-4)
-    assert np.isclose(kl_qp, 0.2323, atol=1e-4)
-    assert not np.isclose(kl_pq, kl_qp)
-
-    # Falha na desigualdade triangular
-    p_t = np.array([0.9, 0.1])
-    m_t = np.array([0.5, 0.5])
-    q_t = np.array([0.1, 0.9])
-
-    d_pq = kl_divergence(p_t, q_t)
-    d_pm = kl_divergence(p_t, m_t)
-    d_mq = kl_divergence(m_t, q_t)
-
-    assert np.isclose(d_pq, 1.7578, atol=1e-4)
-    assert np.isclose(d_pm, 0.3681, atol=1e-4)
-    assert np.isclose(d_mq, 0.5108, atol=1e-4)
-    assert np.isclose(d_pm + d_mq, 0.8789, atol=1e-4)
-    assert np.isclose(d_pq / (d_pm + d_mq), 2.0, atol=1e-12)
-    assert d_pq > d_pm + d_mq
-
-    # Limite de divergencia no predict_prompt do lab
-    p_pred = np.array([0.5, 0.3, 0.2])
-    q_zero = np.array([0.6, 0.4, 0.0])
-    assert np.isinf(kl_divergence(p_pred, q_zero))
-    assert np.isfinite(kl_divergence(q_zero, p_pred))
+    M = np.array([[0.0, 4.0], [3.0, 0.0]])
+    s_M = np.linalg.svd(M, compute_uv=False)
+    assert np.allclose(s_M, [4.0, 3.0], atol=1e-12)
+    eigvals_M = np.sort(np.linalg.eigvals(M).real)
+    assert np.allclose(eigvals_M, [-2.0 * math.sqrt(3.0), 2.0 * math.sqrt(3.0)], atol=1e-12)
+    print("[OK] Exercicio 1 verificado.")
 
 
-def verify_checkpoint_2() -> None:
-    """Valida Checkpoint 2 (cap03-chk-gibbs-impossivel)."""
-    p = np.array([0.5, 0.5])
-    h_p = entropy(p)
-    assert np.isclose(h_p, np.log(2.0), atol=1e-12)
-    assert np.isclose(h_p, 0.6931, atol=1e-4)
-    assert 0.55 - h_p < 0.0
-    assert np.isclose(0.55 - h_p, -0.1431, atol=1e-4)
+def verify_exercise_2() -> None:
+    """Exercicio 2 (fading): SVD, pseudoinversa e posto 1 de B = [[4, 0], [3, -5]]."""
+    B = np.array([[4.0, 0.0], [3.0, -5.0]])
+    assert np.allclose(B.T @ B, np.array([[25.0, -15.0], [-15.0, 25.0]]), atol=1e-12)
+
+    s1 = 2.0 * math.sqrt(10.0)
+    s2 = math.sqrt(10.0)
+    v1 = np.array([1.0, -1.0]) / math.sqrt(2.0)
+    v2 = np.array([1.0, 1.0]) / math.sqrt(2.0)
+    u1 = (B @ v1) / s1
+    u2 = (B @ v2) / s2
+    assert np.allclose(u1, np.array([1.0, 2.0]) / math.sqrt(5.0), atol=1e-12)
+    assert np.allclose(u2, np.array([2.0, -1.0]) / math.sqrt(5.0), atol=1e-12)
+
+    B1 = s1 * np.outer(u1, v1)
+    assert np.allclose(B1, np.array([[2.0, -2.0], [4.0, -4.0]]), atol=1e-12)
+    assert math.isclose(float(np.linalg.norm(B - B1, ord="fro")), math.sqrt(10.0), rel_tol=1e-12)
+
+    # Pseudoinversa = inversa (pois B e 2x2 invertivel com det = -20)
+    B_pinv = (1.0 / s1) * np.outer(v1, u1) + (1.0 / s2) * np.outer(v2, u2)
+    B_inv_exact = np.array([[0.25, 0.0], [0.15, -0.2]])
+    assert np.allclose(B_pinv, B_inv_exact, atol=1e-12)
+    assert np.allclose(B_pinv, np.linalg.inv(B), atol=1e-12)
+    print("[OK] Exercicio 2 verificado (SVD, B1 e B^+ = B^-1).")
 
 
-def verify_ex_01() -> None:
-    """Valida Exercicio 1 (cap03-ex-01)."""
-    p = np.array([0.5, 0.4, 0.1])
-    q = np.array([0.25, 0.25, 0.5])
+def verify_exercise_3() -> None:
+    """Exercicio 3 (application): compressao de posto baixo de W (256 x 128)."""
+    m, d = 256, 128
+    sigmas = np.concatenate([np.full(8, 4.0), np.full(8, 1.0), np.full(112, 0.1)])
+    norm_f_sq = float(np.sum(sigmas ** 2))
+    norm_f = math.sqrt(norm_f_sq)
+    assert math.isclose(norm_f_sq, 137.12, rel_tol=1e-12)
+    assert math.isclose(float(sigmas[0] / sigmas[-1]), 40.0, rel_tol=1e-12)
 
-    h_p = entropy(p)
-    h_pq = cross_entropy(p, q)
-    kl_pq = kl_divergence(p, q)
-    kl_qp = kl_divergence(q, p)
-
-    assert np.isclose(h_p, 0.9433, atol=1e-4)
-    assert np.isclose(h_pq, 1.3170, atol=1e-4)
-    assert np.isclose(kl_pq, 0.3736, atol=1e-4)
-    assert np.isclose(kl_pq, h_pq - h_p, atol=1e-12)
-    assert np.isclose(kl_qp, 0.5139, atol=1e-4)
-    assert h_p < np.log(3.0)
-    assert np.isclose(0.5 * np.log(5.0), 0.8047, atol=1e-4)
-
-
-def verify_ex_02() -> None:
-    """Valida Exercicio 2 (cap03-ex-02)."""
-    def g(theta: float) -> float:
-        return float(4.0 * np.log(theta) + np.log(1.0 - theta) + np.log(6.0))
-
-    theta_map = 4.0 / 5.0
-    assert np.isclose(theta_map, 0.8, atol=1e-12)
-
-    eps = 1e-6
-    g_prime_fd = (g(theta_map + eps) - g(theta_map - eps)) / (2.0 * eps)
-    g_second_fd = (g(theta_map + eps) - 2.0 * g(theta_map) + g(theta_map - eps)) / (eps ** 2)
-    g_second_exact = -4.0 / (theta_map ** 2) - 1.0 / ((1.0 - theta_map) ** 2)
-
-    assert np.isclose(g_prime_fd, 0.0, atol=1e-6)
-    assert np.isclose(g_second_exact, -31.25, atol=1e-12)
-    assert np.isclose(g_second_fd, g_second_exact, atol=1e-3)
+    err_k8 = math.sqrt(float(np.sum(sigmas[8:] ** 2)))
+    err_k16 = math.sqrt(float(np.sum(sigmas[16:] ** 2)))
+    assert math.isclose(err_k8, math.sqrt(9.12), rel_tol=1e-12)
+    assert math.isclose(err_k16, math.sqrt(1.12), rel_tol=1e-12)
+    assert math.isclose(err_k8 / norm_f, math.sqrt(9.12 / 137.12), rel_tol=1e-12)
+    assert math.isclose(err_k16 / norm_f, math.sqrt(1.12 / 137.12), rel_tol=1e-12)
+    assert 8 * (m + d) == 3072 and 16 * (m + d) == 6144 and m * d == 32768
+    print("[OK] Exercicio 3 verificado.")
 
 
-def verify_ex_03() -> None:
-    """Valida Exercicio 3 (cap03-ex-03)."""
-    sigma_x = np.array([[1.0, 0.5], [0.5, 1.0]])
-    w1 = np.array([1.0, -1.0])
-    w2 = np.array([1.0, 1.0])
+def verify_exercise_4() -> None:
+    """Exercicio 4 (diagnosis): amplificacao transiente com autovalores 0.9 < 1."""
+    W = np.array([[0.9, 5.0], [0.0, 0.9]])
+    assert np.allclose(np.linalg.eigvals(W), [0.9, 0.9], atol=1e-12)
+    s1_exact = (math.sqrt(28.24) + 5.0) / 2.0
+    s2_exact = (math.sqrt(28.24) - 5.0) / 2.0
+    assert np.allclose(np.linalg.svd(W, compute_uv=False), [s1_exact, s2_exact], atol=1e-12)
+    assert math.isclose(float(np.linalg.norm(W @ np.array([0.0, 1.0]), ord=2)), math.sqrt(25.81), rel_tol=1e-12)
 
-    var1 = float(w1 @ sigma_x @ w1)
-    var2 = float(w2 @ sigma_x @ w2)
-    eigvals = np.linalg.eigvalsh(sigma_x)
-
-    assert np.isclose(var1, 1.0, atol=1e-12)
-    assert np.isclose(var2, 3.0, atol=1e-12)
-    assert np.allclose(eigvals, np.array([0.5, 1.5]), atol=1e-12)
-    assert np.isclose(var1 / 9.0, 1.0 / 9.0, atol=1e-12)
-    assert np.isclose(var1 / 9.0, 0.1111, atol=1e-4)
-    assert np.isclose(var2 / 9.0, 1.0 / 3.0, atol=1e-12)
-    assert np.isclose(var2 / 9.0, 0.3333, atol=1e-4)
+    norms_t = {t: float(np.linalg.norm(np.linalg.matrix_power(W, t), ord=2)) for t in [1, 2, 5, 10, 100]}
+    assert math.isclose(norms_t[1], 5.157066051117285, rel_tol=1e-12)
+    assert math.isclose(norms_t[2], 9.072318886516992, rel_tol=1e-12)
+    assert math.isclose(norms_t[5], 16.423730161277376, rel_tol=1e-12)
+    assert math.isclose(norms_t[10], 19.377298629745777, rel_tol=1e-12)
+    assert math.isclose(norms_t[100], 0.014756380525689538, rel_tol=1e-12)
+    print(f"[OK] Exercicio 4 verificado: ||W^10||_2={norms_t[10]:.3f}, ||W^100||_2={norms_t[100]:.4f}")
 
 
-def verify_ex_04() -> None:
-    """Valida Exercicio 4 (cap03-ex-04): entropia maxima em alfabeto finito."""
+def verify_exercise_5() -> None:
+    """Exercicio 5 (interleaved cap01+cap02+cap03): equivalencia de normas e otimalidade de A^+."""
     rng = np.random.default_rng(42)
-    for k in [1, 2, 3, 5, 10]:
-        u = np.full(k, 1.0 / k)
-        h_u = entropy(u)
-        assert np.isclose(h_u, np.log(k), atol=1e-12)
-        for _ in range(20):
-            p = rng.dirichlet(np.ones(k))
-            kl_pu = kl_divergence(p, u)
-            h_p = entropy(p)
-            assert np.isclose(kl_pu, np.log(k) - h_p, atol=1e-12)
-            assert h_p <= np.log(k) + 1e-12
+    A = rng.normal(size=(3, 5))
+    r = int(np.linalg.matrix_rank(A))
+    assert r == 3
+    n2 = float(np.linalg.norm(A, ord=2))
+    nf = float(np.linalg.norm(A, ord="fro"))
+    assert n2 <= nf <= math.sqrt(r) * n2
 
+    # Otimalidade de norma minima de x_hat = A^+ y
+    y = rng.normal(size=(3,))
+    x_hat = np.linalg.pinv(A) @ y
+    assert np.allclose(A @ x_hat, y, atol=1e-12)
 
-def verify_ex_05() -> None:
-    """Valida Exercicio 5 (cap03-ex-05): MAP gaussiano em regressao linear."""
-    x_mat = np.array([[1.0, 1.0], [2.0, 2.0]])
-    y_vec = np.array([2.0, 4.0])
-    lam = 1.0
-
-    xtx = x_mat.T @ x_mat
-    xty = x_mat.T @ y_vec
-    hess = xtx + lam * np.eye(2)
-    w_map = np.linalg.solve(hess, xty)
-
-    assert np.allclose(xtx, np.array([[5.0, 5.0], [5.0, 5.0]]), atol=1e-12)
-    assert np.allclose(xty, np.array([10.0, 10.0]), atol=1e-12)
-    assert np.allclose(hess, np.array([[6.0, 5.0], [5.0, 6.0]]), atol=1e-12)
-    assert np.allclose(w_map, np.array([10.0 / 11.0, 10.0 / 11.0]), atol=1e-12)
-    assert np.allclose(w_map, np.array([0.9091, 0.9091]), atol=1e-4)
-    assert np.allclose(hess @ w_map, xty, atol=1e-12)
-    assert np.allclose(x_mat @ w_map, np.array([20.0 / 11.0, 40.0 / 11.0]), atol=1e-12)
-
-    eigs_xtx = np.linalg.eigvalsh(xtx)
-    eigs_hess = np.linalg.eigvalsh(hess)
-    kappa_hess = float(eigs_hess[-1] / eigs_hess[0])
-
-    assert np.allclose(eigs_xtx, np.array([0.0, 10.0]), atol=1e-12)
-    assert np.allclose(eigs_hess, np.array([1.0, 11.0]), atol=1e-12)
-    assert np.isclose(kappa_hess, 11.0, atol=1e-12)
-
-    # Checagem numerica do gradiente de J(w) em w_map
-    def j_obj(w: np.ndarray) -> float:
-        r = x_mat @ w - y_vec
-        return float(0.5 * np.dot(r, r) + 0.5 * lam * np.dot(w, w))
-
-    eps = 1e-6
-    grad_fd = np.zeros(2)
-    for j in range(2):
-        e_j = np.zeros(2)
-        e_j[j] = eps
-        grad_fd[j] = (j_obj(w_map + e_j) - j_obj(w_map - e_j)) / (2.0 * eps)
-    assert np.allclose(grad_fd, np.zeros(2), atol=1e-7)
-
-
-def main() -> None:
-    verify_worked_example_1()
-    verify_checkpoint_1()
-    verify_worked_example_2()
-    verify_lab_and_pitfall()
-    verify_checkpoint_2()
-    verify_ex_01()
-    verify_ex_02()
-    verify_ex_03()
-    verify_ex_04()
-    verify_ex_05()
-    print("cap03_verify.py: TODAS AS VERIFICACOES PASSARAM COM SUCESSO.")
+    # Qualquer perturbacao no nucleo z in ker(A) e ortogonal a x_hat e aumenta ||x||_2^2
+    _, _, Vt = np.linalg.svd(A, full_matrices=True)
+    z = 0.7 * Vt[3] - 1.3 * Vt[4]
+    assert np.allclose(A @ z, np.zeros(3), atol=1e-12)
+    assert math.isclose(float(np.dot(x_hat, z)), 0.0, abs_tol=1e-12)
+    lhs = float(np.linalg.norm(x_hat + z, ord=2) ** 2)
+    rhs = float(np.linalg.norm(x_hat, ord=2) ** 2 + np.linalg.norm(z, ord=2) ** 2)
+    assert math.isclose(lhs, rhs, rel_tol=1e-12)
+    assert lhs > float(np.linalg.norm(x_hat, ord=2) ** 2)
+    print("[OK] Exercicio 5 verificado (invariancia, limitantes e norma minima de A^+ y).")
 
 
 if __name__ == "__main__":
-    main()
+    verify_hook_amplification()
+    verify_worked_example_3_1()
+    verify_pitfall_shear()
+    verify_interactive_lab_default()
+    verify_worked_example_3_2()
+    verify_codewalk()
+    verify_exercise_1()
+    verify_exercise_2()
+    verify_exercise_3()
+    verify_exercise_4()
+    verify_exercise_5()
+    print("Todas as verificacoes do Capitulo 03 passaram com sucesso.")

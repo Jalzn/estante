@@ -1,193 +1,326 @@
-"""Verificacao computacional do Capitulo 12 (Paisagens nao convexas, pontos de sela e GD).
+"""Verificacao computacional do Capitulo 12: Geometria dos MLPs ReLU.
 
-Valida todos os calculos numericos de worked_example, checkpoints, exercicios,
-analise espectral do GD em quadraticas, tempo de escape de sela e nao convexidade
-por permutacao de neuronios em MLP. Compativel com Python 3.9+ e NumPy 2.0.
+Valida numericamente:
+- Exemplo trabalhado 6.1 (particao exata em R^2, colapso afim e padrao impossivel);
+- Teorema de Zaslavsky (recorrencia e contagem exata em 1 camada oculta);
+- Tabela comparativa de orcamento fixo N = 24 neuronios (rasa vs. profunda, Montufar et al.);
+- Bloco codewalk executavel (amostragem em grade 2D comparando profundidade 1 vs. 2);
+- Checkpoint de 10 retas em R^2 e checkpoint de vieses nulos (arranjo central);
+- Exercicios 6.1 a 6.5.
 """
 
+import math
 import numpy as np
 
 
-def verify_permutation_nonconvexity():
-    """Valida o contraexemplo minimo de nao convexidade por permutacao em MLP ReLU."""
-    xs = np.array([-1.0, 1.0])
-    ys = np.abs(xs)  # alvo y = |x| -> [1, 1]
-
-    def mlp_predict(theta, x):
-        w1, v1, w2, v2 = theta
-        return v1 * np.maximum(0.0, w1 * x) + v2 * np.maximum(0.0, w2 * x)
-
-    def mse_loss(theta):
-        pred = mlp_predict(theta, xs)
-        return float(np.mean((pred - ys) ** 2))
-
-    theta_a = np.array([1.0, 1.0, -1.0, 1.0])
-    theta_b = np.array([-1.0, 1.0, 1.0, 1.0])  # permutacao dos 2 neuronios ocultos
-    theta_mid = 0.5 * (theta_a + theta_b)
-
-    loss_a = mse_loss(theta_a)
-    loss_b = mse_loss(theta_b)
-    loss_mid = mse_loss(theta_mid)
-
-    assert np.isclose(loss_a, 0.0, atol=1e-12)
-    assert np.isclose(loss_b, 0.0, atol=1e-12)
-    assert np.isclose(loss_mid, 1.0, atol=1e-12)
-    assert loss_mid > 0.5 * (loss_a + loss_b)
+def zaslavsky(m: int, d: int) -> int:
+    """Numero maximo de regioes de m hiperplanos em posicao geral em R^d."""
+    return sum(math.comb(m, j) for j in range(min(m, d) + 1))
 
 
-def verify_worked_example_12_1_gd_kappa25():
-    """Valida o worked_example do GD em H = diag(25, 1) com kappa = 25."""
-    H = np.diag([25.0, 1.0])
-    lam_max, lam_min = 25.0, 1.0
-    kappa = lam_max / lam_min
-    assert np.isclose(kappa, 25.0)
-
-    eta_crit = 2.0 / lam_max
-    eta_star = 2.0 / (lam_max + lam_min)
-    rho_star = (kappa - 1.0) / (kappa + 1.0)
-    assert np.isclose(eta_crit, 0.08)
-    assert np.isclose(eta_star, 1.0 / 13.0)
-    assert np.isclose(rho_star, 12.0 / 13.0)
-
-    def run_gd(eta, steps):
-        e = np.array([1.0, 1.0])
-        for _ in range(steps):
-            e = e - eta * (H @ e)
-        return e
-
-    # Caso 1: eta = 0.04 = 1/lam_max
-    e10_c1 = run_gd(0.04, 10)
-    assert np.allclose(e10_c1, np.array([0.0, 0.96 ** 10]), atol=1e-12)
-    assert np.isclose(0.96 ** 10, 0.6648326359915008, atol=1e-12)
-
-    # Caso 2: eta = eta_star = 1/13
-    e10_c2 = run_gd(eta_star, 10)
-    expected_c2 = np.array([(-12.0 / 13.0) ** 10, (12.0 / 13.0) ** 10])
-    assert np.allclose(e10_c2, expected_c2, atol=1e-12)
-    assert np.isclose((12.0 / 13.0) ** 10, 0.4491371071418631, atol=1e-12)
-
-    # Caso 3 (faded): eta = 0.09 > 0.08
-    e10_c3 = run_gd(0.09, 10)
-    expected_c3 = np.array([(-1.25) ** 10, 0.91 ** 10])
-    assert np.allclose(e10_c3, expected_c3, atol=1e-12)
-    assert np.isclose((-1.25) ** 10, 9.313225746154785, atol=1e-12)
-    assert np.isclose(0.91 ** 10, 0.38941611811810745, atol=1e-12)
+def central_regions(m: int, d: int) -> int:
+    """Numero maximo de regioes de m hiperplanos pela origem em posicao geral em R^d."""
+    if m == 0:
+        return 1
+    return 2 * sum(math.comb(m - 1, j) for j in range(min(m - 1, d - 1) + 1))
 
 
-def verify_saddle_probability_and_escape():
-    """Valida a raridade exponencial de minimos locais e o checkpoint/Ex2 de escape da sela."""
-    p_min_100 = 0.5 ** 100
-    assert np.isclose(p_min_100, 7.888609052210118e-31, rtol=1e-12)
-
-    # Superficie f(x, y) = 0.5 * (4 x^2 - y^2), grad = [4x, -y], eta = 0.1
-    # x_{t+1} = (1 - 0.4) x_t = 0.6 x_t
-    # y_{t+1} = (1 + 0.1) y_t = 1.1 y_t
-    eta = 0.1
-    # Checkpoint: (1, 0) fica preso em (0, 0)
-    x, y = 1.0, 0.0
-    for _ in range(50):
-        x, y = x - eta * 4.0 * x, y - eta * (-y)
-    assert abs(x) < 1e-10 and y == 0.0
-
-    # Exercicio 2 (fading): partindo de (1, 1e-6), quantos passos para |y_t| >= 1?
-    # 1.1^t * 1e-6 >= 1 <=> t >= ln(1e6) / ln(1.1) = 144.953... -> t = 145
-    t_exact = np.log(1e6) / np.log(1.1)
-    assert np.isclose(t_exact, 144.9531475685807, atol=1e-12)
-    t_ceil = int(np.ceil(t_exact))
-    assert t_ceil == 145
-    assert np.isclose(1e-6 * (1.1 ** 144), 0.9131595444786879, atol=1e-12)
-    assert np.isclose(1e-6 * (1.1 ** 145), 1.0044754989265567, atol=1e-12)
-    assert np.isclose(0.6 ** 145, 6.790962083258175e-33, rtol=1e-12)
-
-    # Simulacao passo a passo
-    x, y = 1.0, 1e-6
-    for _ in range(145):
-        x, y = x - eta * 4.0 * x, y - eta * (-y)
-    assert y >= 1.0 and abs(x) < 1e-30
+def montufar_lower_bound(d: int, widths) -> int:
+    """Limitante inferior de Montufar et al. (2014) para larguras m_l >= d."""
+    prod = 1
+    for m_l in widths[:-1]:
+        assert m_l >= d, "Cada camada oculta deve satisfazer m_l >= d"
+        prod *= (m_l // d) ** d
+    return prod * zaslavsky(widths[-1], d)
 
 
-def verify_exercise_1_warmup():
-    """Valida Exercicio 1: H = diag(10, 2), theta^(0) = [1, 1]."""
-    lam_max, lam_min = 10.0, 2.0
-    kappa = lam_max / lam_min
-    eta_crit = 2.0 / lam_max
-    eta_star = 2.0 / (lam_max + lam_min)
-    rho_star = (kappa - 1.0) / (kappa + 1.0)
+def verify_worked_example_1() -> None:
+    """Exemplo 6.1: MLP ReLU 1 camada (d=2, m=3) com colapso afim e padrao impossivel."""
+    W1 = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+    b1 = np.array([0.0, 0.0, -1.0])
+    W2 = np.array([[2.0, -1.0, 3.0]])
+    b2 = np.array([1.0])
 
-    assert np.isclose(kappa, 5.0)
-    assert np.isclose(eta_crit, 0.2)
-    assert np.isclose(eta_star, 1.0 / 6.0)
-    assert np.isclose(rho_star, 2.0 / 3.0)
+    def mlp(x: np.ndarray) -> float:
+        h = np.maximum(0.0, W1 @ x + b1)
+        return float((W2 @ h + b2)[0])
 
-    theta0 = np.array([1.0, 1.0])
-    H = np.diag([10.0, 2.0])
-    theta1 = theta0 - eta_star * (H @ theta0)
-    assert np.allclose(theta1, np.array([-2.0 / 3.0, 2.0 / 3.0]), atol=1e-12)
+    # Ponto 1: x = [0.4, 0.8] -> padrao (1, 1, 1)
+    x1 = np.array([0.4, 0.8])
+    z1 = W1 @ x1 + b1
+    assert np.allclose(z1, [0.4, 0.8, 0.2])
+    a1 = (z1 > 0.0).astype(float)
+    assert np.array_equal(a1, [1.0, 1.0, 1.0])
+    D1 = np.diag(a1)
+    A1 = W2 @ D1 @ W1
+    c1 = W2 @ D1 @ b1 + b2
+    assert np.allclose(A1, [[5.0, 2.0]])
+    assert np.allclose(c1, [-2.0])
+    y1_direct = mlp(x1)
+    y1_affine = float((A1 @ x1 + c1)[0])
+    assert abs(y1_direct - 1.6) < 1e-12
+    assert abs(y1_direct - y1_affine) < 1e-12
 
+    # Ponto 2 (passo faded): x' = [0.2, 0.3] -> padrao (1, 1, 0)
+    x2 = np.array([0.2, 0.3])
+    z2 = W1 @ x2 + b1
+    assert np.allclose(z2, [0.2, 0.3, -0.5])
+    a2 = (z2 > 0.0).astype(float)
+    assert np.array_equal(a2, [1.0, 1.0, 0.0])
+    D2 = np.diag(a2)
+    A2 = W2 @ D2 @ W1
+    c2 = W2 @ D2 @ b1 + b2
+    assert np.allclose(A2, [[2.0, -1.0]])
+    assert np.allclose(c2, [1.0])
+    y2_direct = mlp(x2)
+    y2_affine = float((A2 @ x2 + c2)[0])
+    assert abs(y2_direct - 1.1) < 1e-12
+    assert abs(y2_direct - y2_affine) < 1e-12
 
-def verify_exercise_3_diagnosis():
-    """Valida Exercicio 3: diagnostico de logs em H com lam_max=50, lam_min=0.5."""
-    lam_max, lam_min = 50.0, 0.5
-    eta_crit = 2.0 / lam_max  # 0.04
-    eta_star = 2.0 / (lam_max + lam_min)  # 2 / 50.5 = 4/101
-    kappa = lam_max / lam_min  # 100
-    rho_star = (kappa - 1.0) / (kappa + 1.0)  # 99/101
-
-    assert np.isclose(eta_crit, 0.04)
-    assert np.isclose(eta_star, 4.0 / 101.0)
-    assert np.isclose(rho_star, 99.0 / 101.0)
-
-    # Log A: eta = 0.045 -> fator no modo rapido = 1 - 0.045 * 50 = -1.25
-    assert np.isclose(1.0 - 0.045 * lam_max, -1.25)
-    # Log B: eta = 0.02 -> fator no modo lento = 1 - 0.02 * 0.5 = 0.99
-    assert np.isclose(1.0 - 0.02 * lam_min, 0.99)
-    # Em 100 passos, Log B reduz o erro do modo lento apenas para 0.99^100 ~ 0.3660
-    assert np.isclose(0.99 ** 100, 0.3660323412732292, atol=1e-12)
-    # Com eta_star, em 100 passos o fator cai para (99/101)^100 ~ 0.1353
-    assert np.isclose((99.0 / 101.0) ** 100, 0.13532626064379136, atol=1e-12)
-
-
-def verify_exercise_5_interleaved_pl_vs_spectral():
-    """Valida Exercicio 5: Lema da Descida + PL vs taxa espectral otima em eta*."""
-    # Para kappa = 100:
-    # PL com eta = 1/L garante f(theta^(t)) <= (1 - 1/kappa)^t f(theta^(0))
-    # Espectral com eta* garante f(theta^(t)) <= ((kappa-1)/(kappa+1))^(2t) f(theta^(0))
-    kappa = 100.0
-    rate_pl = 1.0 - 1.0 / kappa  # 0.99
-    rate_opt_loss = ((kappa - 1.0) / (kappa + 1.0)) ** 2  # (99/101)^2 ~ 0.960788
-    assert np.isclose(rate_pl, 0.99)
-    assert np.isclose(rate_opt_loss, (99.0 / 101.0) ** 2, atol=1e-12)
-
-    # Razao de iteracoes para atingir erro relativo eps: ln(rate_opt_loss) / ln(rate_pl) -> 4
-    speedup = np.log(rate_opt_loss) / np.log(rate_pl)
-    assert np.isclose(speedup, 3.980099172447358, atol=1e-9)
-    assert abs(speedup - 4.0) < 0.03
-    steps_pl = int(np.ceil(np.log(1e-4) / np.log(rate_pl)))
-    steps_esp = int(np.ceil(np.log(1e-4) / np.log(rate_opt_loss)))
-    assert steps_pl == 917 and steps_esp == 231
-
-    # Verifica numericamente a desigualdade PL com mu = lam_min em matriz SPD nao diagonal
-    rng = np.random.default_rng(12)
-    Q, _ = np.linalg.qr(rng.normal(size=(4, 4)))
-    eigs = np.array([100.0, 20.0, 5.0, 1.0])
-    H = Q @ np.diag(eigs) @ Q.T
-    theta = rng.normal(size=(4,))
-    f_val = 0.5 * float(theta @ H @ theta)
-    grad = H @ theta
-    grad_norm_sq = float(grad @ grad)
-    # 0.5 * ||grad||^2 >= lam_min * f_val
-    assert 0.5 * grad_norm_sq >= eigs[-1] * f_val - 1e-12
+    # Verificacao de todas as regioes existentes na grade [-2, 2]^2
+    grid_1d = np.linspace(-2.0, 2.0, 201)
+    gx, gy = np.meshgrid(grid_1d, grid_1d)
+    pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    Z = np.einsum("ij,kj->ik", pts, W1) + b1
+    # Excluir pontos exatamente sobre hiperplanos
+    mask_interior = np.all(np.abs(Z) > 1e-9, axis=1)
+    patterns = (Z[mask_interior] > 0.0).astype(int)
+    unique_patterns = set(map(tuple, patterns))
+    assert len(unique_patterns) == 7 == zaslavsky(3, 2)
+    assert (0, 0, 1) not in unique_patterns
 
 
-def main():
-    verify_permutation_nonconvexity()
-    verify_worked_example_12_1_gd_kappa25()
-    verify_saddle_probability_and_escape()
-    verify_exercise_1_warmup()
-    verify_exercise_3_diagnosis()
-    verify_exercise_5_interleaved_pl_vs_spectral()
-    print("cap12_verify.py: TODAS AS ASSERCOES PASSARAM COM SUCESSO.")
+def verify_zaslavsky_recurrence_and_checkpoints() -> None:
+    """Valida a recorrencia de Zaslavsky e os numeros dos checkpoints."""
+    for d in range(1, 7):
+        assert zaslavsky(0, d) == 1
+        for m in range(1, 12):
+            if d == 1:
+                assert zaslavsky(m, 1) == m + 1
+            else:
+                assert zaslavsky(m, d) == zaslavsky(m - 1, d) + zaslavsky(m - 1, d - 1)
+            if m <= d:
+                assert zaslavsky(m, d) == 2 ** m
+
+    # Checkpoint 1: m=10, d=2
+    assert zaslavsky(10, 2) == 56
+    assert abs(56 / 1024 - 0.0546875) < 1e-12
+
+    # Checkpoint 2: m=6, d=2 sem vieses (central) vs com vieses
+    assert zaslavsky(6, 2) == 22
+    assert central_regions(6, 2) == 12
+
+
+def verify_table_budget_24() -> None:
+    """Tabela comparativa: N = 24 neuronios ocultos em R^2 (d = 2)."""
+    r_shallow = zaslavsky(24, 2)
+    assert r_shallow == 301
+
+    lb_l2 = montufar_lower_bound(2, [12, 12])
+    lb_l3 = montufar_lower_bound(2, [8, 8, 8])
+    lb_l4 = montufar_lower_bound(2, [6, 6, 6, 6])
+    lb_l6 = montufar_lower_bound(2, [4, 4, 4, 4, 4, 4])
+
+    assert lb_l2 == 2844
+    assert lb_l3 == 9472
+    assert lb_l4 == 16038
+    assert lb_l6 == 11264
+
+    assert abs(lb_l2 / r_shallow - 9.448504983388704) < 1e-9
+    assert abs(lb_l3 / r_shallow - 31.46843853820598) < 1e-9
+    assert abs(lb_l4 / r_shallow - 53.282392026578074) < 1e-9
+    assert abs(lb_l6 / r_shallow - 37.421926910299) < 1e-9
+
+
+def verify_codewalk_regions_2d() -> None:
+    """Valida a contagem empirica em grade 2D do bloco codewalk executavel."""
+    rng = np.random.default_rng(7)
+    xs = np.linspace(-2.0, 2.0, 250)
+    gx, gy = np.meshgrid(xs, xs)
+    X = np.stack([gx.ravel(), gy.ravel()], axis=1)
+
+    def count_regions(weights, biases) -> int:
+        H = X
+        patterns = []
+        for W, b in zip(weights, biases):
+            Z = np.einsum("ij,kj->ik", H, W) + b
+            patterns.append((Z > 0.0).astype(np.uint8))
+            H = np.maximum(0.0, Z)
+        full_pattern = np.concatenate(patterns, axis=1)
+        return int(np.unique(full_pattern, axis=0).shape[0])
+
+    # Rede rasa: L=1, m=8 (total 8 neuronios ocultos)
+    W_shallow = [rng.normal(0.0, 1.0, size=(8, 2))]
+    b_shallow = [rng.uniform(-0.8, 0.8, size=(8,))]
+    reg_shallow = count_regions(W_shallow, b_shallow)
+
+    # Rede profunda: L=2, m1=4, m2=4 (total 8 neuronios ocultos)
+    W_deep = [
+        rng.normal(0.0, 1.0, size=(4, 2)),
+        rng.normal(0.0, 1.0, size=(4, 4)),
+    ]
+    b_deep = [
+        rng.uniform(-0.8, 0.8, size=(4,)),
+        rng.uniform(-0.4, 0.4, size=(4,)),
+    ]
+    reg_deep = count_regions(W_deep, b_deep)
+
+    teto_zaslavsky = zaslavsky(8, 2)
+    lb_montufar = montufar_lower_bound(2, [4, 4])
+
+    assert teto_zaslavsky == 37
+    assert lb_montufar == 44
+    assert 1 <= reg_shallow <= teto_zaslavsky
+    assert reg_deep >= 1
+    print(
+        f"[codewalk cap12] seed=7: rasa (1x8) = {reg_shallow} / teto {teto_zaslavsky}; "
+        f"profunda (2x4) = {reg_deep} (LB Montufar = {lb_montufar})"
+    )
+
+
+def verify_ex_01() -> None:
+    """Exercicio 6.1 (warmup): contagem direta de Zaslavsky."""
+    assert zaslavsky(5, 2) == 16
+    assert zaslavsky(5, 3) == 26
+    assert zaslavsky(3, 5) == 8
+
+
+def verify_ex_02() -> None:
+    """Exercicio 6.2 (fading): colapso afim em 2 camadas ocultas (d=1, m1=2, m2=2)."""
+    # Camada 1: z1 = [x - 0.25, -x + 0.75]
+    W1 = np.array([[1.0], [-1.0]])
+    b1 = np.array([-0.25, 0.75])
+    # Camada 2: z2 = [[2, -1], [-1, 2]] h1 + [-0.5, -0.2]
+    W2 = np.array([[2.0, -1.0], [-1.0, 2.0]])
+    b2 = np.array([-0.5, -0.2])
+    # Saida: y = [1.0, -2.0] h2 + 0.5
+    W3 = np.array([[1.0, -2.0]])
+    b3 = np.array([0.5])
+
+    def mlp(x_val: float) -> float:
+        x = np.array([x_val])
+        h1 = np.maximum(0.0, W1 @ x + b1)
+        h2 = np.maximum(0.0, W2 @ h1 + b2)
+        return float((W3 @ h2 + b3)[0])
+
+    # x = 0.2
+    x_a = np.array([0.2])
+    z1_a = W1 @ x_a + b1  # [-0.05, 0.55] -> a1 = (0, 1)
+    assert np.allclose(z1_a, [-0.05, 0.55])
+    h1_a = np.maximum(0.0, z1_a)
+    z2_a = W2 @ h1_a + b2  # [-1.05, 0.90] -> a2 = (0, 1)
+    assert np.allclose(z2_a, [-1.05, 0.90])
+    D1_a = np.diag([0.0, 1.0])
+    D2_a = np.diag([0.0, 1.0])
+    A_a = W3 @ D2_a @ W2 @ D1_a @ W1
+    c_a = W3 @ D2_a @ (W2 @ D1_a @ b1 + b2) + b3
+    assert np.allclose(A_a, [[4.0]])
+    assert np.allclose(c_a, [-2.1])
+    assert abs(mlp(0.2) - (4.0 * 0.2 - 2.1)) < 1e-12
+    assert abs(mlp(0.2) - (-1.3)) < 1e-12
+
+    # x = 0.7 (passo completado pelo leitor)
+    x_b = np.array([0.7])
+    z1_b = W1 @ x_b + b1  # [0.45, 0.05] -> a1 = (1, 1)
+    assert np.allclose(z1_b, [0.45, 0.05])
+    h1_b = np.maximum(0.0, z1_b)
+    z2_b = W2 @ h1_b + b2  # [0.90 - 0.05 - 0.50, -0.45 + 0.10 - 0.20] = [0.35, -0.55] -> a2 = (1, 0)
+    assert np.allclose(z2_b, [0.35, -0.55])
+    D1_b = np.diag([1.0, 1.0])
+    D2_b = np.diag([1.0, 0.0])
+    A_b = W3 @ D2_b @ W2 @ D1_b @ W1
+    c_b = W3 @ D2_b @ (W2 @ D1_b @ b1 + b2) + b3
+    # W2 @ W1 = [[2+1], [-1-2]] = [[3], [-3]] -> W3 D2 W2 W1 = 1*3 = 3
+    # W2 @ b1 + b2 = [[-0.5 - 0.75 - 0.5], [0.25 + 1.5 - 0.2]] = [-1.75, 1.55]
+    # c_b = 1*(-1.75) + 0.5 = -1.25
+    assert np.allclose(A_b, [[3.0]])
+    assert np.allclose(c_b, [-1.25])
+    assert abs(mlp(0.7) - (3.0 * 0.7 - 1.25)) < 1e-12
+    assert abs(mlp(0.7) - 0.85) < 1e-12
+
+    # Continuidade na fronteira x = 0.25 (onde z1_1 = 0, valor exato -1.1)
+    assert abs(mlp(0.25) - (-1.1)) < 1e-12
+    eps = 1e-8
+    assert abs(mlp(0.25 - eps) - mlp(0.25 + eps)) < 1e-6
+
+
+def verify_ex_03() -> None:
+    """Exercicio 6.3 (application): N = 32 neuronios ocultos em R^4 (d = 4)."""
+    r_l1 = zaslavsky(32, 4)
+    lb_l2 = montufar_lower_bound(4, [16, 16])
+    lb_l4 = montufar_lower_bound(4, [8, 8, 8, 8])
+    lb_l8 = montufar_lower_bound(4, [4] * 8)
+
+    assert r_l1 == 41449
+    assert lb_l2 == 644352
+    assert lb_l4 == 667648
+    assert lb_l8 == 16
+    print(f"[ex 6.3] d=4, N=32: L1={r_l1}, L2={lb_l2}, L4={lb_l4}, L8={lb_l8}")
+
+
+def verify_ex_04() -> None:
+    """Exercicio 6.4 (proof): arranjo central C(m, d) = 2 * sum_{j=0}^{d-1} C(m-1, j)."""
+    for d in range(1, 6):
+        assert central_regions(1, d) == 2
+        for m in range(2, 10):
+            if d == 1:
+                assert central_regions(m, 1) == 2
+            else:
+                assert central_regions(m, d) == central_regions(m - 1, d) + central_regions(
+                    m - 1, d - 1
+                )
+
+    assert central_regions(3, 3) == 8
+    assert central_regions(4, 3) == 14
+
+    # Checagem empirica em R^3 com 4 planos pela origem em posicao geral
+    # (os 3 planos coordenados + x1 + x2 + x3 = 0: apenas (+,+,+,-) e (-,-,-,+) sao vazios -> 14)
+    W = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]])
+    rng = np.random.default_rng(42)
+    pts = rng.normal(0.0, 1.0, size=(50000, 3))
+    signs = (np.einsum("ij,kj->ik", pts, W) > 0.0).astype(np.uint8)
+    assert np.unique(signs, axis=0).shape[0] == 14
+
+
+def verify_ex_05() -> None:
+    """Exercicio 6.5 (interleaved): convexidade com w^(2) >= 0 e constante de Lipschitz."""
+    rng = np.random.default_rng(123)
+    W1 = rng.normal(0.0, 1.0, size=(6, 3))
+    b1 = rng.normal(0.0, 0.5, size=(6,))
+    w2_pos = np.abs(rng.normal(0.0, 1.0, size=(6,)))
+
+    def f_hat(x: np.ndarray, w2: np.ndarray) -> float:
+        return float(w2 @ np.maximum(0.0, W1 @ x + b1))
+
+    # 1. Convexidade quando w2 >= 0
+    for _ in range(200):
+        u = rng.normal(0.0, 2.0, size=(3,))
+        v = rng.normal(0.0, 2.0, size=(3,))
+        lam = float(rng.uniform(0.0, 1.0))
+        lhs = f_hat(lam * u + (1.0 - lam) * v, w2_pos)
+        rhs = lam * f_hat(u, w2_pos) + (1.0 - lam) * f_hat(v, w2_pos)
+        assert lhs <= rhs + 1e-12
+
+    # 2. Cota de Lipschitz: ||w2||_2 * ||W1||_2
+    w2_mix = rng.normal(0.0, 1.0, size=(6,))
+    lip_bound = float(np.linalg.norm(w2_mix, 2) * np.linalg.norm(W1, 2))
+    for _ in range(500):
+        u = rng.normal(0.0, 2.0, size=(3,))
+        v = rng.normal(0.0, 2.0, size=(3,))
+        dist = float(np.linalg.norm(u - v, 2))
+        if dist > 1e-12:
+            ratio = abs(f_hat(u, w2_mix) - f_hat(v, w2_mix)) / dist
+            assert ratio <= lip_bound + 1e-12
 
 
 if __name__ == "__main__":
-    main()
+    verify_worked_example_1()
+    verify_zaslavsky_recurrence_and_checkpoints()
+    verify_table_budget_24()
+    verify_codewalk_regions_2d()
+    verify_ex_01()
+    verify_ex_02()
+    verify_ex_03()
+    verify_ex_04()
+    verify_ex_05()
+    print("cap06_verify.py: TODAS AS ASSERCOES PASSARAM COM SUCESSO.")

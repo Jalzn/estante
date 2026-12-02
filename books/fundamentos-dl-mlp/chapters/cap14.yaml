@@ -1,565 +1,703 @@
 id: cap14
 kind: chapter
 number: "14"
-title: 'Otimizadores adaptativos (AdaGrad, RMSProp, Adam, AdamW) e *schedules*'
-summary: 'Pré-condicionamento diagonal em AdaGrad e RMSProp, prova da correção de viés no Adam, demonstração da não equivalência entre $L_2$ e *weight decay* (AdamW), agendadores *warmup* + cosseno e laboratório interativo 2D.'
+title: 'Profundidade vs. largura: separação exponencial e composicionalidade'
+summary: 'Construção dente-de-serra por composição, demonstração do Teorema de Separação de Telgarsky, multiplicação de regiões lineares, composicionalidade e fronteira entre expressividade e aprendibilidade.'
 status: revisado
 reading_time_min: 13
 blocks:
   - type: chapter_contract
-    context: 'No [Capítulo 13](cap13) aceleramos o SGD com momento mantendo uma única taxa escalar $\eta$. Agora lidamos com camadas e coordenadas de escalas heterogêneas por meio de otimizadores adaptativos e *schedules* de taxa de aprendizado.'
+    context: >-
+      No [Capítulo 13](cap13), vimos que uma camada oculta é aproximadora universal, mas pode exigir
+      largura exponencial. Fechamos a Parte V provando a vantagem exponencial da profundidade e
+      seus limites na otimização.
     prerequisites:
-      - 'SGD, momento de Polyak e estabilidade espectral ([Capítulo 13](cap13#cap13-thm-espectral-polyak)).'
-      - 'Regularização $L_2$ e interpretação MAP gaussiana ([Capítulo 03](cap03#cap03-eq-map-l2)).'
-      - 'Normalização por camada (*LayerNorm* / *RMSNorm*, [Capítulo 11](cap11)) e produto de Hadamard $\odot$.'
+      - 'MLPs ReLU e regiões lineares ([Capítulo 12](cap12)); aproximação universal ([Capítulo 13](cap13)).'
+      - 'Norma espectral e SVD ([Capítulo 03](cap03)); cálculo integral elementar.'
     objectives:
-      - 'Explicar o pré-condicionamento diagonal por gradientes ao quadrado e o estancamento prematuro do AdaGrad.'
-      - 'Provar a correção de viés das médias móveis exponenciais ($\hat{\mathbf{m}}_t$, $\hat{\mathbf{v}}_t$) no Adam e sua invariância aproximada de escala.'
-      - 'Demonstrar que $L_2$ e *weight decay* coincidem no SGD mas divergem no Adam, justificando o AdamW.'
-      - 'Implementar `AdamW` com *warmup* linear e decaimento cosseno em NumPy e explorar trajetórias no laboratório 2D.'
+      - 'Construir $g^{(k)}$ como MLP ReLU de $k$ camadas e largura $2$, contando picos, regiões e parâmetros.'
+      - 'Demonstrar o Teorema de Separação Profundidade vs. Largura em norma $L_1$ (Telgarsky).'
+      - 'Conectar multiplicação de regiões em $\mathbb{R}^d$, composicionalidade e limites de aprendibilidade.'
     key_terms:
-      - term: 'Pré-condicionamento diagonal'
-        role: 'Reescalonamento independente por coordenada para equalizar passos sob curvaturas díspares.'
-      - term: '*Adaptive Gradient Algorithm* (AdaGrad) e *Root Mean Square Propagation* (RMSProp)'
-        role: 'Normalizam cada coordenada do gradiente pela raiz da soma acumulada ou da EMA dos quadrados.'
-      - term: '*Adaptive Moment Estimation* (Adam)'
-        role: 'Combina EMA de 1.ª e 2.ª ordem com fatores exatos de correção de viés.'
-      - term: '*Adam with Decoupled Weight Decay* (AdamW)'
-        role: 'Desacopla o encolhimento multiplicativo $(1 - \eta_t\lambda)$ da divisão por $\sqrt{\hat{\mathbf{v}}_t}$.'
-      - term: '*Schedule* *warmup* + cosseno'
-        role: 'Rampa linear inicial seguida de decaimento suave em cosseno até $\eta_{\min}$.'
+      - term: 'Função dente-de-serra ($g^{(k)}$)'
+        role: 'Composição $k$ vezes da função tenda em $[0, 1]$, gerando $2^k$ regiões com $O(k)$ parâmetros.'
+      - term: 'Separação profundidade vs. largura'
+        role: 'Funções de custo polinomial em redes profundas que exigem largura exponencial em redes rasas.'
+      - term: 'Cota de segmentos lineares'
+        role: 'Limitante $(m + 1)^{L''}$ para as peças afins de um MLP ReLU 1D de profundidade $L''$ e largura $m$.'
+      - term: 'Composicionalidade hierárquica'
+        role: 'Estrutura de funções construídas por subfunções empilhadas e reutilizadas em múltiplas regiões.'
 
   - type: paragraph
     lead: true
-    text: 'Em um MLP profundo, uma coordenada de peso pode receber gradientes típicos de $10^{-3}$ enquanto outra recebe $10^{1}$. Sob uma única taxa $\eta$, qualquer passo que avance a direção lenta faz a direção íngreme oscilar ou divergir.'
-
-  - type: paragraph
-    text: 'A solução é o **pré-condicionamento diagonal**: escalonar cada coordenada $j$ pelo inverso da magnitude histórica do seu gradiente [@goodfellow2016dl, cap. 8; @prince2023udl, cap. 6]. Neste capítulo avançamos do AdaGrad ao AdamW, provamos as duas identidades centrais do Adam moderno e integramos *schedules*.'
-
-  - type: heading
-    id: cap14-precondicionamento-adagrad-rmsprop
-    level: 2
-    text: 'Pré-condicionamento diagonal: do AdaGrad ao RMSProp'
-
-  - type: paragraph
-    text: 'Imagine uma bicicleta em que cada eixo escolhe sua própria marcha: marcha curta em encostas íngremes (gradientes grandes) e marcha longa em retas planas (gradientes pequenos). Limite da analogia: o pré-condicionamento diagonal atua apenas ao longo dos eixos coordenados e não elimina acoplamento fora da diagonal quando o vale elíptico está rotacionado.'
-
-  - type: paragraph
-    text: 'O *Adaptive Gradient Algorithm* (AdaGrad) [@duchi2011adagrad] acumula os quadrados de cada coordenada do gradiente (com produto de Hadamard $\odot$, raiz e divisão elemento a elemento):'
-
-  - type: formula
-    id: cap14-eq-adagrad
-    label: "(14.1)"
-    latex: |
-      \mathbf{s}_t = \mathbf{s}_{t-1} + \mathbf{g}_t \odot \mathbf{g}_t,
-      \qquad
-      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \frac{\eta}{\sqrt{\mathbf{s}_t} + \varepsilon} \odot \mathbf{g}_t
-    annotations:
-      - symbol: '\mathbf{s}_t \in \mathbb{R}_{\ge 0}^P'
-        meaning: 'Soma cumulativa de gradientes ao quadrado ($\mathbf{s}_0 = \mathbf{0}$).'
-      - symbol: '\varepsilon > 0'
-        meaning: 'Constante de estabilidade numérica ($\sim 10^{-8}$).'
-
-  - type: paragraph
-    text: 'Em problemas convexos esparsos, o AdaGrad preserva passos grandes para atributos raros. Em redes profundas não convexas, porém, o crescimento monotônico de $\mathbf{s}_t$ após regiões íngremes iniciais encolhe $\eta / (\sqrt{\mathbf{s}_t} + \varepsilon)$ irreversivelmente, provocando **estancamento prematuro**.'
-
-  - type: paragraph
-    text: 'O *Root Mean Square Propagation* (RMSProp) substitui a soma cumulativa por uma EMA com fator $\beta_2 \in (0, 1)$, mantendo janela efetiva de $\approx 1/(1 - \beta_2)$ passos:'
-
-  - type: formula
-    id: cap14-eq-rmsprop
-    label: "(14.2)"
-    latex: |
-      \mathbf{v}_t = \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)\, \mathbf{g}_t \odot \mathbf{g}_t,
-      \qquad
-      \boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \frac{\eta}{\sqrt{\mathbf{v}_t} + \varepsilon} \odot \mathbf{g}_t
-    annotations:
-      - symbol: '\beta_2 \in (0, 1)'
-        meaning: 'Decaimento exponencial do segundo momento (típico $0{,}9$ a $0{,}999$).'
+    text: >-
+      Se uma única camada oculta já aproxima qualquer função contínua em um compacto
+      ([Capítulo 13](cap13)), por que o *Deep Learning* empilha dezenas de camadas? A resposta está
+      no custo paramétrico. Provaremos que existe uma família elementar unidimensional (1D) que um
+      MLP ReLU profundo expressa exatamente com $2k$ neurônios ocultos, enquanto qualquer rede rasa
+      de $1$ camada oculta exige largura $\Omega(2^k)$ mesmo tolerando erro $L_1$ constante
+      [@telgarsky2016depth; @prince2023udl].
 
   - type: heading
-    id: cap14-adam-correcao-vies
+    id: cap14-construcao-dente-de-serra
     level: 2
-    text: 'Adam, correção de viés e invariância aproximada de escala'
+    text: "Dobradura iterada: a construção dente-de-serra"
 
   - type: paragraph
-    text: 'O *Adaptive Moment Estimation* (Adam) [@kingma2015adam] combina a EMA de primeira ordem $\mathbf{m}_t$ com a EMA de segunda ordem $\mathbf{v}_t$ (inicializadas em $\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$) e corrige o viés de inicialização nula:'
+    text: >-
+      Imagine dobrar uma tira $[0, 1]$ ao meio, sobrepondo $[1/2, 1]$ a $[0, 1/2]$, e esticá-la de
+      volta ao comprimento $1$. Qualquer padrão aplicado depois dessa dobra atua simultaneamente
+      sobre as duas metades; repetindo a operação $k$ vezes, uma única marca se replica em $2^k$
+      segmentos simétricos.
 
-  - type: formula
-    id: cap14-eq-adam
-    label: "(14.3)"
-    latex: |
-      \begin{aligned}
-      \mathbf{m}_t &= \beta_1 \mathbf{m}_{t-1} + (1 - \beta_1)\mathbf{g}_t, &
-      \hat{\mathbf{m}}_t &= \frac{\mathbf{m}_t}{1 - \beta_1^t}, \\[4pt]
-      \mathbf{v}_t &= \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)\mathbf{g}_t \odot \mathbf{g}_t, &
-      \hat{\mathbf{v}}_t &= \frac{\mathbf{v}_t}{1 - \beta_2^t}, \\[4pt]
-      \boldsymbol{\theta}_{t+1} &= \boldsymbol{\theta}_t - \eta\,\frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \varepsilon}.
-      \end{aligned}
-    annotations:
-      - symbol: '\beta_1, \beta_2'
-        meaning: 'Padrão clássico: $\beta_1 = 0{,}9$ e $\beta_2 = 0{,}999$.'
-      - symbol: '1 - \beta_1^t,\; 1 - \beta_2^t'
-        meaning: 'Fatores de correção de viés para $\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$.'
+  - type: callout
+    variant: intuition
+    id: cap14-int-origami-afim
+    title: "Dobradura afim — e o limite da analogia do *origami*"
+    blocks:
+      - type: paragraph
+        text: >-
+          A função tenda $g$ materializa em 1D o dobramento ReLU do [Capítulo 12](cap12): ela mapeia
+          $x$ e $1 - x$ no mesmo ponto de $[0, 1]$. **Limite da analogia:** diferente de um
+          *origami* isométrico em papel, que conserva distâncias, cada camada estica as metades por
+          um fator $2$; após $k$ dobras, a inclinação salta para $\pm 2^k$.
 
-  - type: paragraph
-    text: 'Sem essa correção, no passo $t = 1$ com $\beta_2 = 0{,}999$ teríamos $\mathbf{v}_1 = 0{,}001\,\mathbf{g}_1^2$, subestimando $\sqrt{\mathbf{v}_1}$ por $\sqrt{1000} \approx 31{,}6\times$. A proposição abaixo deriva o fator exato.'
+  - type: callout
+    variant: definition
+    id: cap14-def-sawtooth
+    title: 'Função tenda e composição dente-de-serra $g^{(k)}$'
+    blocks:
+      - type: paragraph
+        text: >-
+          A **função tenda** $g: \mathbb{R} \to [0, 1]$ é dada em toda a reta por três unidades
+          ReLU:
+      - type: formula
+        id: cap14-eq-sawtooth
+        latex: |
+          g(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}\!\left(x - \frac{1}{2}\right) + 2\operatorname{ReLU}(x - 1)
+          = \begin{cases}
+            2x, & 0 \le x \le \tfrac{1}{2}, \\
+            2 - 2x, & \tfrac{1}{2} < x \le 1, \\
+            0, & \text{fora de } [0, 1].
+          \end{cases}
+        annotations:
+          - symbol: 'g^{(k)}'
+            meaning: 'Composição iterada $k$ vezes: $g^{(1)} = g$ e $g^{(k)} = g \circ g^{(k-1)}$ para $k \ge 2$.'
+      - type: paragraph
+        text: >-
+          Para $x \in [0, 1]$, o terceiro termo anula-se ($\operatorname{ReLU}(x - 1) = 0$) e bastam
+          dois neurônios: $g(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}(x - 1/2)$. Como
+          $g([0, 1]) = [0, 1]$, essa forma compacta preserva-se sob composição arbitrária.
+
+  - type: diagram
+    id: cap14-diag-sawtooth-depth
+    title: 'Multiplicação exponencial de oscilações em $g$, $g \circ g$ e $g \circ g \circ g$'
+    engine: svg_asset
+    src: "assets/diagrams/sawtooth-depth.svg"
+    caption: >-
+      Cada camada ReLU aplica $g$ sobre a anterior, dobrando picos e regiões lineares: $L = 1$ gera
+      $2$ regiões, $L = 2$ gera $4$ e $L = 3$ gera $8$, mantendo largura constante $O(1)$.
+    alt: >-
+      Diagrama em três painéis da função dente-de-serra em [0, 1]: g(x) com L=1 camada tem 1 pico
+      e 2 regiões lineares; (g composta com g)(x) com L=2 tem 2 picos e 4 regiões; a terceira
+      composição com L=3 tem 4 picos e 8 regiões. A faixa inferior indica que L camadas geram 2^L
+      regiões com largura constante O(1).
+
+  - type: callout
+    variant: note
+    id: cap14-nota-convencao-profundidade
+    title: "Lembrete de convenção de profundidade"
+    blocks:
+      - type: paragraph
+        text: >-
+          Assim como no [Capítulo 12](cap12#cap12-nota-convencao-profundidade), adotamos neste
+          capítulo a convenção local em que a profundidade ($k$, $L$ ou $L'$) conta apenas as
+          **camadas ocultas** ReLU, acrescidas de uma camada de saída linear — diferentemente da
+          contagem geral de camadas parametrizadas totais do [Capítulo 11](cap11#cap11-def-mlp).
 
   - type: callout
     variant: proposition
-    id: cap14-prop-correcao-vies-adam
-    title: 'Correção de viés das médias móveis exponenciais no Adam'
+    id: cap14-prop-mlp-sawtooth
+    title: 'Representação exata de $g^{(k)}$ por um MLP ReLU de largura $2$'
     blocks:
       - type: paragraph
-        text: 'Sob estacionariedade $\mathbb{E}[\mathbf{g}_k] = \mathbf{g}$ e $\mathbb{E}[\mathbf{g}_k \odot \mathbf{g}_k] = \boldsymbol{\nu}$ ($k = 1, \dots, t$) com $\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$, vale:'
-      - type: formula
-        latex: |
-          \mathbb{E}[\mathbf{m}_t] = (1 - \beta_1^t)\mathbf{g},
-          \qquad
-          \mathbb{E}[\mathbf{v}_t] = (1 - \beta_2^t)\boldsymbol{\nu},
-      - type: paragraph
-        text: 'garantindo $\mathbb{E}[\hat{\mathbf{m}}_t] = \mathbf{g}$ e $\mathbb{E}[\hat{\mathbf{v}}_t] = \boldsymbol{\nu}$.'
+        text: >-
+          Para todo inteiro $k \ge 1$, existe um MLP ReLU com $L = k$ camadas ocultas de largura $2$
+          e saída linear que computa $g^{(k)}(x)$ exatamente em $[0, 1]$, usando $2k$ neurônios
+          ocultos e $6k + 1$ parâmetros (com viés na saída). Em $[0, 1]$, $g^{(k)}$ possui
+          $2^{k-1}$ picos de altura $1$ em $(2j - 1)/2^k$ ($j = 1, \dots, 2^{k-1}$), $2^k$ regiões
+          lineares $I_r = [(r - 1)/2^k,\, r/2^k]$ de inclinação alternada $\pm 2^k$ e $2^k$
+          cruzamentos de $y = 1/2$.
     proof:
       collapsible: false
       blocks:
         - type: paragraph
-          text: 'Desenrolando $\mathbf{m}_t$ a partir de $\mathbf{m}_0 = \mathbf{0}$ e usando a soma da progressão geométrica finita ($j = t - k$):'
+          text: >-
+            Definimos $\mathbf{W}^{(1)} \in \mathbb{R}^{2 \times 1}$,
+            $\mathbf{W}^{(\ell)} \in \mathbb{R}^{2 \times 2}$ ($\ell = 2, \dots, k$),
+            $\mathbf{b}^{(\ell)} \in \mathbb{R}^2$ e saída linear $\mathbf{c}^\top \in \mathbb{R}^{1 \times 2}$
+            (viés $b^{(k+1)} = 0$):
         - type: formula
+          id: cap14-eq-mlp-recorrente
           latex: |
-            \mathbf{m}_t = (1 - \beta_1)\sum_{k=1}^{t} \beta_1^{t - k}\mathbf{g}_k
-            \implies
-            \mathbb{E}[\mathbf{m}_t]
-            = (1 - \beta_1)\!\left(\sum_{j=0}^{t-1}\beta_1^j\right)\!\mathbf{g}
-            = (1 - \beta_1)\frac{1 - \beta_1^t}{1 - \beta_1}\mathbf{g}
-            = (1 - \beta_1^t)\mathbf{g}.
+            \mathbf{W}^{(1)} = \begin{bmatrix} 1 \\ 1 \end{bmatrix}, \quad
+            \mathbf{W}^{(\ell)} = \begin{bmatrix} 2 & -4 \\ 2 & -4 \end{bmatrix}, \quad
+            \mathbf{b}^{(\ell)} = \begin{bmatrix} 0 \\ -1/2 \end{bmatrix}, \quad
+            \mathbf{c}^\top = \begin{bmatrix} 2 & -4 \end{bmatrix}
+          annotations:
+            - symbol: '\mathbf{c}^\top \mathbf{h}^{(\ell)}'
+              meaning: 'Recupera exatamente $g^{(\ell)}(x) \in [0, 1]$ a partir de $\mathbf{h}^{(\ell)} = \operatorname{ReLU}(\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)})$.'
         - type: paragraph
-          text: 'Dividindo por $1 - \beta_1^t > 0$ obtemos $\mathbb{E}[\hat{\mathbf{m}}_t] = \mathbf{g}$. A prova para $\mathbf{v}_t$ é idêntica trocando $\beta_1 \mapsto \beta_2$ e $\mathbf{g}_k \mapsto \mathbf{g}_k \odot \mathbf{g}_k$.'
-
-  - type: paragraph
-    text: 'Quando o sinal do gradiente é persistente e $\varepsilon \to 0$, temos $|\hat{m}_{t,j}| \approx \sqrt{\hat{v}_{t,j}}$, logo o passo do Adam aproxima-se de $-\eta\operatorname{sign}(\mathbf{g}_t)$: **invariante a reescalonamentos diagonais positivos** e análogo à descida mais íngreme em norma $\ell_\infty$ ([Capítulo 02](cap02)).'
-
-  - type: checkpoint
-    id: cap14-chk-vies-adam
-    title: 'Invariância de escala no primeiro passo do Adam'
-    prompt: 'Em $t = 1$ do Adam ($\eta = 0{,}01$, $\beta_1 = 0{,}9$, $\beta_2 = 0{,}999$, $\varepsilon = 10^{-8}$), compare $|\Delta\theta_1|$ para $g_1^{(a)} = 10$ vs. $g_1^{(b)} = 0{,}01$. E quanto mudaria sem a correção de viés?'
-    answer:
-      - type: paragraph
-        text: '**Com correção**, $\hat{m}_1 = g_1$ e $\hat{v}_1 = g_1^2$, dando $|\Delta\theta_1| \approx 0{,}01$ em **ambas** as coordenadas. **Sem correção**, o passo viraria $\eta \frac{1-\beta_1}{\sqrt{1-\beta_2}} = \sqrt{10}\,\eta \approx 0{,}0316$ ($3{,}16\times$ maior que $\eta$). Critério: mostrou igualdade $\approx 0{,}01$ nos dois gradientes e calculou o fator $\sqrt{10}$ sem correção.'
-
-  - type: heading
-    id: cap14-adamw-desacoplamento
-    level: 2
-    text: 'Por que regularização $L_2$ não é *weight decay* no Adam (AdamW)'
-
-  - type: paragraph
-    text: 'No [Capítulo 03](cap03#cap03-eq-map-l2) ligamos a penalização $\frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$ ao *prior* gaussiano MAP. Loshchilov e Hutter [@loshchilov2019adamw] provaram que, diferentemente do SGD, somar $\lambda\boldsymbol{\theta}_t$ ao gradiente no Adam **não equivale** a *weight decay* multiplicativo.'
-
-  - type: callout
-    variant: proposition
-    id: cap14-prop-l2-vs-weight-decay
-    title: 'Equivalência no SGD e não equivalência entre $L_2$ e *weight decay* no Adam'
-    blocks:
-      - type: paragraph
-        text: 'Para $\tilde{\mathcal{L}}(\boldsymbol{\theta}) = \mathcal{L}(\boldsymbol{\theta}) + \frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$ ($\tilde{\mathbf{g}}_t = \mathbf{g}_t + \lambda\boldsymbol{\theta}_t$): (1) no **SGD**, isso equivale exatamente a $\boldsymbol{\theta}_{t+1} = (1 - \eta\lambda)\boldsymbol{\theta}_t - \eta\mathbf{g}_t$; (2) no **Adam + $L_2$**, o decaimento é dividido por $\sqrt{\hat{\mathbf{v}}_t} + \varepsilon$, penalizando *menos* coordenadas de gradientes históricos grandes; (3) o **AdamW** (*Adam with Decoupled Weight Decay*) [@loshchilov2019adamw] restaura encolhimento isotrópico:'
-      - type: formula
-        id: cap14-eq-adamw
-        label: "(14.4)"
-        latex: |
-          \boldsymbol{\theta}_{t+1}
-          = (1 - \eta_t \lambda)\boldsymbol{\theta}_t
-            - \eta_t\,\frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \varepsilon},
-          \qquad \text{com } \hat{\mathbf{m}}_t, \hat{\mathbf{v}}_t \text{ computados apenas sobre } \mathbf{g}_t.
-    proof:
-      collapsible: false
-      blocks:
+          text: >-
+            Por indução em $\ell$: para $\ell = 1$, $\mathbf{h}^{(1)}(x) = [\operatorname{ReLU}(x),\,
+            \operatorname{ReLU}(x - 1/2)]^\top$, logo $\mathbf{c}^\top \mathbf{h}^{(1)}(x) = g(x) \in [0, 1]$.
+            Para $\ell \ge 2$, como $\mathbf{W}^{(\ell)} = [1, 1]^\top \mathbf{c}^\top$, temos
+            $\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)}(x) = [g^{(\ell-1)}(x),\, g^{(\ell-1)}(x)]^\top$;
+            somando $\mathbf{b}^{(\ell)}$ e aplicando ReLU e $\mathbf{c}^\top$, segue
+            $\mathbf{c}^\top \mathbf{h}^{(\ell)}(x) = g(g^{(\ell-1)}(x)) = g^{(\ell)}(x)$.
         - type: paragraph
-          text: '**(1) SGD:** $\boldsymbol{\theta}_{t+1} = \boldsymbol{\theta}_t - \eta(\mathbf{g}_t + \lambda\boldsymbol{\theta}_t) = (1 - \eta\lambda)\boldsymbol{\theta}_t - \eta\mathbf{g}_t$. **(2) Adam + $L_2$:** pela linearidade de $\hat{\mathbf{m}}_t$, $\hat{\mathbf{m}}_t(\mathbf{g} + \lambda\boldsymbol{\theta}) = \hat{\mathbf{m}}_t(\mathbf{g}) + \lambda\hat{\mathbf{m}}_t(\boldsymbol{\theta})$, logo a coordenada $j$ atualiza-se como:'
-        - type: formula
-          latex: |
-            \theta_{t+1, j}
-            = \theta_{t, j}
-              - \eta\,\frac{\hat{m}_{t,j}(\mathbf{g})}{\sqrt{\hat{v}_{t,j}(\tilde{\mathbf{g}})} + \varepsilon}
-              - \frac{\eta\lambda}{\sqrt{\hat{v}_{t,j}(\tilde{\mathbf{g}})} + \varepsilon}\,\hat{m}_{t,j}(\boldsymbol{\theta}).
-        - type: paragraph
-          text: 'Como $\sqrt{\hat{v}_{t,j}(\tilde{\mathbf{g}})}$ difere em ordens de grandeza entre coordenadas, o decaimento efetivo $\frac{\eta\lambda}{\sqrt{\hat{v}_{t,j}} + \varepsilon}$ encolhe menos onde os gradientes são maiores. **(3) AdamW:** mover $(1 - \eta_t\lambda)\boldsymbol{\theta}_t$ para fora da normalização aplica taxa proporcional idêntica $\eta_t\lambda$ a toda coordenada regularizada.'
+          text: >-
+            Os parâmetros somam $4 + 6(k - 1) + 3 = 6k + 1$, com $2k$ neurônios ocultos. Indução em
+            $k$: se $g^{(k-1)}$ tem $2^{k-1}$ peças de largura $2^{-(k-1)}$ e inclinação $\pm 2^{k-1}$
+            cobrindo $[0, 1]$, compor $g$ divide cada peça ao meio (onde $g^{(k-1)} = 1/2$) em duas
+            peças de largura $2^{-k}$ e inclinação $\pm 2^k$, alternando $0$ nos vértices pares, $1$
+            nos ímpares e cruzando $y = 1/2$ uma vez por peça.
 
   - type: worked_example
-    id: cap14-ex-trab-adam-vs-adamw
-    title: 'Exemplo 14.1: Dois passos manuais — Adam + $L_2$ vs. AdamW'
-    setup: 'Exemplo sintético: $\boldsymbol{\theta}_0 = [1{,}0,\; 1{,}0]^\top$, $\eta = 0{,}1$, $\lambda = 0{,}1$, $\beta_1 = 0{,}9$, $\beta_2 = 0{,}999$, $\varepsilon = 10^{-8}$, $\mathbf{g}_1 = [10{,}0,\; 0{,}1]^\top$ e $\mathbf{g}_2 = [0,\; 0]^\top$.'
+    id: cap14-we-composicao-g3
+    title: 'Exemplo 14.1: Rastreando $g^{(3)}(x)$ pelas camadas'
+    setup: >-
+      No MLP de $k = 3$ camadas e largura $2$ da Proposição 14.1, propagamos $x = 3/16 = 0{,}1875$ e,
+      no passo final, você rastreia $x = 5/8 = 0{,}625$.
     steps:
-      - label: '1. Passo $t = 1$ no AdamW'
-        text: 'Com $\hat{\mathbf{m}}_1 = [10{,}0,\; 0{,}1]^\top$ e $\sqrt{\hat{\mathbf{v}}_1} = [10{,}0,\; 0{,}1]^\top$, a razão normalizada é $[1{,}0,\; 1{,}0]^\top$:'
+      - label: "Passo 1 — Camadas 1 e 2 em x = 3/16"
+        text: 'Como $3/16 < 1/2$ e $3/8 < 1/2$, apenas o primeiro neurônio ativa nas duas primeiras camadas:'
         formula: |
-          \boldsymbol{\theta}_1^{\text{AdamW}}
-          = (1 - 0{,}01)\begin{bmatrix}1{,}0 \\ 1{,}0\end{bmatrix} - 0{,}1\begin{bmatrix}1{,}0 \\ 1{,}0\end{bmatrix}
-          = \begin{bmatrix}0{,}8900 \\ 0{,}8900\end{bmatrix}.
-      - label: '2. Passo $t = 1$ no Adam + $L_2$'
-        text: 'Aqui $\tilde{\mathbf{g}}_1 = [10{,}1,\; 0{,}2]^\top$; como $\hat{\mathbf{m}}_1 / \sqrt{\hat{\mathbf{v}}_1} = [1{,}0,\; 1{,}0]^\top$, a normalização absorve integralmente o termo $L_2$:'
+          \mathbf{h}^{(1)} = \begin{bmatrix} 3/16 \\ 0 \end{bmatrix} \implies g^{(1)} = \frac{3}{8}, \qquad
+          \mathbf{h}^{(2)} = \begin{bmatrix} 3/8 \\ 0 \end{bmatrix} \implies g^{(2)} = \frac{3}{4}
+      - label: "Passo 2 — Camada 3 e saída em x = 3/16"
+        text: 'Como $3/4 > 1/2$, ambos os neurônios ativam e aplicam a dobra descendente:'
         formula: |
-          \boldsymbol{\theta}_1^{\text{Adam}+L_2} = \begin{bmatrix}0{,}9000 \\ 0{,}9000\end{bmatrix}.
-      - label: '3. Passo $t = 2$ com $\mathbf{g}_2 = \mathbf{0}$'
+          \mathbf{h}^{(3)} = \begin{bmatrix} 3/4 \\ 1/4 \end{bmatrix} \implies
+          g^{(3)}\!\left(\frac{3}{16}\right) = 2\cdot\frac{3}{4} - 4\cdot\frac{1}{4} = \frac{1}{2}
+      - label: "Passo 3 — Sua vez: rastreie x = 5/8 e conte o custo"
         faded: true
-        prompt: 'Calcule $\hat{\mathbf{m}}_2$, $\sqrt{\hat{\mathbf{v}}_2}$ e $\boldsymbol{\theta}_2$ para AdamW e Adam + $L_2$ (onde $\tilde{\mathbf{g}}_2 = [0{,}09,\; 0{,}09]^\top$), e a razão $\sqrt{\hat{v}_{2,1}} / \sqrt{\hat{v}_{2,2}}$ no Adam + $L_2$.'
-        text: 'No **AdamW**, $\hat{\mathbf{m}}_2 = [4{,}7368,\; 0{,}0474]^\top$ e $\sqrt{\hat{\mathbf{v}}_2} = [7{,}0693,\; 0{,}0707]^\top$ geram passo adaptativo igual ($0{,}0670$) e encolhimento igual ($0{,}0089$) nas duas coordenadas. No **Adam + $L_2$**, $\hat{\mathbf{m}}_2 = [4{,}8316,\; 0{,}1421]^\top$ e $\sqrt{\hat{\mathbf{v}}_2} = [7{,}1403,\; 0{,}1551]^\top$ (razão **$46{,}05\times$**), quebrando a simetria:'
+        prompt: >-
+          Calcule $\mathbf{h}^{(1)}, \mathbf{h}^{(2)}, \mathbf{h}^{(3)}$ e $g^{(3)}(5/8)$, indique
+          as derivadas laterais em $x = 5/8$ e conte neurônios e parâmetros para $k = 3$.
+        text: >-
+          Temos $\mathbf{h}^{(1)} = [5/8,\, 1/8]^\top \Rightarrow g^{(1)} = 3/4$;
+          $\mathbf{h}^{(2)} = [3/4,\, 1/4]^\top \Rightarrow g^{(2)} = 1/2$; e
+          $\mathbf{h}^{(3)} = [1/2,\, 0]^\top \Rightarrow g^{(3)}(5/8) = 1$ (um dos $4$ picos). Em
+          $x = 5/8$, as derivadas laterais são $+8$ à esquerda e $-8$ à direita. A rede usa $6$
+          neurônios ocultos e $6(3) + 1 = 19$ parâmetros para gerar $8$ regiões lineares.
         formula: |
-          \boldsymbol{\theta}_2^{\text{AdamW}} = \begin{bmatrix}0{,}8141 \\ 0{,}8141\end{bmatrix}
-          \qquad \text{vs.} \qquad
-          \boldsymbol{\theta}_2^{\text{Adam}+L_2} = \begin{bmatrix}0{,}8323 \\ 0{,}8084\end{bmatrix}.
-    takeaway: 'No Adam + $L_2$, a coordenada de gradiente pequeno sofre encolhimento muito mais intenso que a de gradiente grande; o AdamW preserva regularização perfeitamente uniforme.'
-    verified_by: 'verification/cap14_verify.py::verify_worked_example_adam_vs_adamw'
+          \frac{5}{8} \xrightarrow{\;g\;} \frac{3}{4} \xrightarrow{\;g\;} \frac{1}{2} \xrightarrow{\;g\;} 1
+    takeaway: >-
+      $x = 3/16$ cai exatamente em um cruzamento de $y = 1/2$, enquanto $x = 5/8$ cai em um pico —
+      tudo com apenas $6$ neurônios ocultos.
+    verified_by: "verification/cap14_verify.py::verify_worked_example_8_1"
+
+  - type: checkpoint
+    id: cap14-chk-ativacao-linear
+    title: "Previsão: sem a segunda dobra, quantas regiões restam?"
+    prompt: >-
+      Se removêssemos $-4\operatorname{ReLU}(x - 1/2)$ e compuséssemos $\tilde{g}(x) = 2\operatorname{ReLU}(x)$
+      $k$ vezes em $[0, 1]$, quantas regiões lineares teria $\tilde{g}^{(k)}$? Que propriedade de $g$
+      é indispensável para o crescimento $2^k$?
+    answer:
+      - type: paragraph
+        text: >-
+          Apenas **$1$ região linear** ($\tilde{g}^{(k)}(x) = 2^k x$ em $[0, 1]$). *Critério de
+          autoavaliação:* sua resposta está correta se previu exatamente $1$ região e explicou que
+          a multiplicação $2^k$ exige uma **não linearidade que dobre o contradomínio sobre si mesmo**
+          (colapsando múltiplos subintervalos de volta à mesma região de quebra da camada seguinte).
 
   - type: heading
-    id: cap14-schedules-e-laboratorio
+    id: cap14-teorema-telgarsky
     level: 2
-    text: 'Agendadores (*schedules*) e laboratório comparativo 2D'
+    text: "Teorema de Separação Profundidade vs. Largura (Telgarsky)"
 
   - type: paragraph
-    text: 'Nos primeiros passos, $\hat{\mathbf{v}}_t$ apoia-se em poucas amostras e tem variância alta; na reta final, reduzir $\eta_t$ encolhe o piso de ruído ([Capítulo 13](cap13)). O padrão moderno combina ***warmup* linear** nos primeiros $T_w$ passos com **decaimento cosseno** [@loshchilov2017sgdr]:'
+    text: >-
+      Por que uma rede rasa fracassa ao tentar aproximar $g^{(k)}$? Se uma função aproximadora $f$
+      possui muito menos pontos de quebra do que os $2^{k-1}$ dentes triangulares de $g^{(k)}$,
+      sobram muitos triângulos nos quais $f$ é forçada a ser uma única reta afim — incapaz de
+      acompanhar o pico triangular. Para quantificar isso, limitamos primeiro o número $t$ de
+      segmentos lineares de um MLP ReLU 1D com $L'$ camadas ocultas de larguras $m_1, \dots, m_{L'}$
+      (máximo $m$): na camada $1$, $m_1$ neurônios geram no máximo $m_1 + 1$ intervalos onde
+      $\mathbf{h}^{(1)}$ é afim; na camada $\ell$, dentro de cada intervalo onde $\mathbf{h}^{(\ell-1)}$
+      é afim, cada pré-ativação $z_j^{(\ell)}(x)$ é afim em $x$ e muda de sinal no máximo $1$ vez,
+      dividindo o intervalo em no máximo $m_\ell + 1$ subintervalos. Por indução:
 
   - type: formula
-    id: cap14-eq-warmup-cosine
-    label: "(14.5)"
+    id: cap14-eq-cota-segmentos
     latex: |
-      \eta_t = \begin{cases}
-        \eta_{\max}\,\dfrac{t}{T_w}, & 1 \le t \le T_w, \\[10pt]
-        \eta_{\min} + \dfrac{1}{2}(\eta_{\max} - \eta_{\min})\!\left(1 + \cos\!\left(\pi\,\dfrac{t - T_w}{T - T_w}\right)\right), & T_w < t \le T.
-      \end{cases}
+      t \;\le\; \prod_{\ell=1}^{L'} (m_\ell + 1) \;\le\; (m + 1)^{L'}
     annotations:
-      - symbol: 'T_w, T'
-        meaning: 'Passos de *warmup* ($1\%$–$10\%$ de $T$) e horizonte total.'
-      - symbol: '\eta_{\max}, \eta_{\min}'
-        meaning: 'Taxa de pico e taxa terminal do decaimento cosseno.'
+      - symbol: 't'
+        meaning: 'Número máximo de segmentos lineares em $[0, 1]$ (logo no máximo $t - 1$ quebras internas em $(0, 1)$).'
 
-  - type: interactive_lab
-    id: cap14-lab-otimizadores-2d
-    title: 'Trajetórias de otimizadores em vales mal condicionados e pontos de sela'
-    widget: "optimizer-contour-lab"
-    props:
-      surface: "ill_conditioned"
-      kappa: 25
-      lr: 0.06
-      steps: 45
-    predict_prompt: 'Na quadrática $f(x, y) = \frac{1}{2}(x^2 + \kappa y^2)$ com $\eta = 0{,}06$, antes de elevar $\kappa$ de $25$ para $50$, preveja qual otimizador diverge nas paredes (compare $\eta\kappa$ com $2$) e como RMSProp e Adam reagem.'
-    instructions: 'Observe o ziguezague do GD em $\kappa = 25$, eleve $\kappa$ para $50$ acompanhando $\log_{10}(f - f^\star)$ e depois alterne para a superfície de ponto de sela.'
-    fallback_summary: 'Na quadrática 0,5*(x^2 + kappa*y^2) com kappa=25 e taxa de aprendizado 0,06, o GD ziguezagueia no eixo y enquanto momento/Nesterov aceleram em x e RMSProp/Adam equalizam os dois eixos; com kappa=50, eta*kappa=3 ultrapassa 2 e o GD diverge enquanto Adam permanece estável. No ponto de sela, momento e otimizadores adaptativos escapam mais rápido pela direção de curvatura negativa.'
+  - type: callout
+    variant: theorem
+    id: cap14-thm-telgarsky-1d
+    title: "Separação exponencial profundidade vs. largura em 1D (Telgarsky)"
+    blocks:
+      - type: paragraph
+        text: >-
+          Para $k \ge 2$ e **toda** função contínua linear por partes $f: [0, 1] \to \mathbb{R}$ com
+          no máximo $t$ segmentos lineares ($t - 1$ quebras internas em $(0, 1)$):
+      - type: formula
+        id: cap14-eq-telgarsky-l1
+        latex: |
+          \|g^{(k)} - f\|_{L_1([0,1])}
+          = \int_0^1 \big|g^{(k)}(x) - f(x)\big|\,dx
+          \;\ge\; \frac{1}{4}\left(1 - \frac{t - 1}{2^{k-1}}\right)
+        annotations:
+          - symbol: '\|g^{(k)} - f\|_{L_1([0,1])}'
+            meaning: 'Erro médio absoluto integrado em $[0, 1]$.'
+      - type: paragraph
+        text: >-
+          **Consequências [@telgarsky2016depth]:** (i) Em $L' = 1$ camada oculta com $m \le 2^{k-2}$
+          neurônios ($t - 1 \le m$), vale $\|g^{(k)} - f\|_{L_1} \ge 1/8$; logo, obter erro
+          $< 1/8$ exige largura **exponencial** $m > 2^{k-2} = \Omega(2^k)$. (ii) Em $L'$ camadas
+          de largura máxima $m$, erro $< 1/8$ exige $(m + 1)^{L'} - 1 > 2^{k-2}$, isto é,
+          $m = \Omega\!\left(2^{k / L'}\right)$.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: >-
+            **Etapa 1 — Erro $L_1$ mínimo em um dente unitário.** Para $\ell(u) = \alpha u + \beta$
+            em $[0, 1]$, como $g(1 - u) = g(u)$, a troca $u \mapsto 1 - u$ preserva a integral;
+            tomando a média das duas formas e usando $|A| + |B| \ge |A + B|$:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \int_0^1 |g(u) - (\alpha u + \beta)|\,du
+            &= \frac{1}{2}\int_0^1 \Big(|g(u) - \alpha u - \beta| + |g(u) - \alpha(1 - u) - \beta|\Big)\,du \\
+            &\ge \int_0^1 |g(u) - c|\,du, \qquad c = \frac{\alpha}{2} + \beta
+            \end{aligned}
+        - type: paragraph
+          text: >-
+            Por simetria em $1/2$ e substituição $v = 2u$, $E(c) = \int_0^1 |v - c|\,dv$. Para
+            $c \le 0$ ou $c \ge 1$, $E(c) \ge 1/2$; para $0 \le c \le 1$:
+        - type: formula
+          latex: |
+            E(c) = \int_0^c (c - v)\,dv + \int_c^1 (v - c)\,dv
+            = \left(c - \frac{1}{2}\right)^2 + \frac{1}{4} \ge \frac{1}{4}
+        - type: paragraph
+          text: >-
+            com igualdade apenas em $c = 1/2$.
+        - type: paragraph
+          text: >-
+            **Etapa 2 — Escala nos $2^{k-1}$ triângulos.** Dividimos $[0, 1]$ nos triângulos
+            $T_j = [(j - 1)h,\, jh]$ de largura $h = 2^{-(k-1)}$. Em cada $T_j$ **intacto** (sem
+            quebra interna de $f$), $f$ é afim e $x = (j - 1)h + h u$ leva $g^{(k)}(x) = g(u)$:
+        - type: formula
+          latex: |
+            \int_{T_j} \big|g^{(k)}(x) - f(x)\big|\,dx
+            = h \int_0^1 |g(u) - \tilde{\ell}_j(u)|\,du
+            \ge \frac{h}{4} = \frac{1}{4 \cdot 2^{k-1}}
+        - type: paragraph
+          text: >-
+            **Etapa 3 — Casa dos pombos.** Com interiores disjuntos e no máximo $t - 1$ quebras
+            internas, restam ao menos $\max(0,\, 2^{k-1} - (t - 1))$ triângulos intactos. Somando
+            sobre eles:
+        - type: formula
+          latex: |
+            \int_0^1 \big|g^{(k)}(x) - f(x)\big|\,dx
+            \ge \big(2^{k-1} - (t - 1)\big)\frac{1}{4 \cdot 2^{k-1}}
+            = \frac{1}{4}\left(1 - \frac{t - 1}{2^{k-1}}\right)
+        - type: paragraph
+          text: >-
+            Substituir $t - 1 \le m$ ($L' = 1$) e $t \le (m + 1)^{L'}$ conclui (i) e (ii).
+
+  - type: paragraph
+    text: >-
+      Repare no significado dessa constante: a função constante cega $f \equiv 1/2$ já tem erro
+      $L_1 = 1/4$. Mesmo com $2^{k-2}$ neurônios e escolha *ótima global* de pesos, uma rede rasa
+      não consegue reduzir o erro nem abaixo de metade desse valor trivial ($1/8$).
+
+  - type: worked_example
+    id: cap14-we-separacao-k10
+    title: 'Exemplo 14.2: Quantificando a separação em $k = 10$'
+    setup: >-
+      Compare o MLP profundo exato para $g^{(10)}$ ($1\,024$ regiões, $512$ picos) com redes de
+      $L' = 1$ e $L' = 2$ camadas ocultas buscando erro $L_1 < 1/8 = 0{,}125$.
+    steps:
+      - label: "Passo 1 — Rede profunda (L = 10) vs. rasa (L' = 1)"
+        text: 'A rede profunda usa $2k = 20$ neurônios ocultos e $6k + 1 = 61$ parâmetros com erro zero. Pelo Teorema 14.1, $L'' = 1$ exige $m > 2^{8} = 256$, logo $m \ge 257$ neurônios e $3m + 1 \ge 772$ parâmetros ($\approx 12{,}66\times$ mais parâmetros para erro próximo de $0{,}125$):'
+        formula: |
+          P_{\text{prof}} = 61 \quad\text{vs.}\quad P_{\text{rasa}} \ge 3(257) + 1 = 772
+      - label: "Passo 2 — Sua vez: e com L' = 2 camadas ocultas?"
+        faded: true
+        prompt: >-
+          Usando $t \le (m + 1)^2$, ache o menor inteiro $m$ com $(m + 1)^2 - 1 > 256$ e calcule o
+          total de neurônios $2m$ e parâmetros ($m^2 + 4m + 1$).
+        text: >-
+          Exigimos $(m + 1)^2 \ge 258$. Como $16^2 = 256$ e $17^2 = 289$, temos $m + 1 \ge 17$, logo
+          $m \ge 16$ por camada ($2m = 32$ neurônios ocultos e $16^2 + 4(16) + 1 = 321$ parâmetros).
+          Uma segunda camada já reduz a largura de $257$ para $16$, mas $L = 10$ segue mais de
+          $5\times$ menor em parâmetros com erro nulo.
+        formula: |
+          (m + 1)^2 \ge 258 \implies m \ge 16, \qquad N_{L'=2} = 32, \qquad P_{L'=2} = 321
+    takeaway: >-
+      Em $k = 30$, a rede profunda exige apenas $60$ neurônios ($181$ parâmetros), enquanto uma rede
+      rasa precisaria de mais de $2^{28} \approx 2{,}68 \times 10^8$ neurônios para cruzar $L_1 < 1/8$.
+    verified_by: "verification/cap14_verify.py::verify_worked_example_8_2"
+
+  - type: checkpoint
+    id: cap14-chk-largura-exata-erro
+    title: 'Diagnóstico: $m = 2^{k-1}$ basta para representar $g^{(k)}$ exatamente?'
+    prompt: >-
+      Um colega afirma: “Como $g^{(k)}$ tem $2^{k-1}$ picos e $m = 2^{k-1}$ neurônios rasos geram
+      $2^{k-1} + 1$ segmentos, essa largura representa $g^{(k)}$ exatamente”. Verdadeiro ou falso?
+    answer:
+      - type: paragraph
+        text: >-
+          **Falso.** Além dos $2^{k-1}$ picos, $g^{(k)}$ muda de inclinação nos $2^{k-1} - 1$ vales
+          internos $2j / 2^k$, exigindo $2^k - 1$ quebras internas e $2^k$ segmentos. *Critério de
+          autoavaliação:* resposta correta se marcou falso, somou picos e vales internos obtendo
+          $2^k - 1$ quebras e notou que $2^{k-1} + 1 < 2^k$ para todo $k \ge 2$.
+
+  - type: codewalk
+    id: cap14-cw-sawtooth-mlp
+    title: 'MLP dente-de-serra em NumPy, cruzamentos e erro $L_1$ raso'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+
+      def relu(z):
+          return np.maximum(0.0, z)
+
+
+      def construir_mlp_dente_de_serra(k):
+          camadas = [(np.array([[1.0], [1.0]]), np.array([0.0, -0.5]))]
+          W_oculta = np.array([[2.0, -4.0], [2.0, -4.0]])
+          b_oculta = np.array([0.0, -0.5])
+          for _ in range(2, k + 1):
+              camadas.append((W_oculta.copy(), b_oculta.copy()))
+          return camadas, np.array([2.0, -4.0])
+
+
+      def avaliar_mlp(x, camadas, c_saida):
+          H = x.reshape(-1, 1)                                # (B, 1)
+          for W, b in camadas:
+              H = relu(np.einsum("bi,oi->bo", H, W) + b)      # (B, 2)
+          return np.einsum("bi,i->b", H, c_saida)             # (B,)
+
+
+      grade = np.linspace(0.0, 1.0, 20001)
+      for k in range(1, 6):
+          camadas, c_saida = construir_mlp_dente_de_serra(k)
+          y = avaliar_mlp(grade, camadas, c_saida)
+          cruzamentos = int(np.sum(np.diff((y > 0.5).astype(np.int64)) != 0))
+          assert cruzamentos == 2 ** k
+          print(f"k={k}: neuronios={2*k:2d}, cruzamentos={cruzamentos}")
+
+      k, m = 5, 6
+      camadas, c_saida = construir_mlp_dente_de_serra(k)
+      y_prof = avaliar_mlp(grade, camadas, c_saida)
+
+      nos = np.linspace(1.0 / (m + 1), m / (m + 1), m)
+      Phi = np.column_stack([np.ones_like(grade), grade] + [relu(grade - t) for t in nos])
+      pesos, _, _, _ = np.linalg.lstsq(Phi, y_prof, rcond=None)
+      y_raso = np.einsum("bi,i->b", Phi, pesos)
+
+      erro_l1 = float(np.trapezoid(np.abs(y_prof - y_raso), grade))
+      cota = 0.25 * (1.0 - m / (2 ** (k - 1)))
+      assert erro_l1 >= cota - 1e-4
+      print(f"k={k}, m={m}: erro L1 raso={erro_l1:.5f} >= cota={cota:.5f}")
+    annotations:
+      - lines: "8-14"
+        note: 'Constrói as matrizes $\mathbf{W}^{(\ell)}$, vieses $\mathbf{b}^{(\ell)}$ e saída $\mathbf{c}^\top$.'
+        shape: "(2, 1), (2, 2), (2,)"
+        eq_ref: "#cap14-eq-mlp-recorrente"
+      - lines: "17-21"
+        note: 'Propaga o lote `(B, m_l)` calculando $\mathbf{H}^{(\ell-1)}(\mathbf{W}^{(\ell)})^\top$ via `einsum`.'
+        shape: "(B, 1) -> (B, 2) -> (B,)"
+      - lines: "24-29"
+        note: 'Confirma exatamente $2^k$ cruzamentos em $y = 1/2$ para $k = 1, \dots, 5$.'
+      - lines: "35-43"
+        note: 'Ajusta um aproximador raso ($m = 6$ em $k = 5$) e confirma erro $L_1 \approx 0{,}250 \ge 0{,}15625$.'
+        shape: "Phi: (20001, m + 2)"
+        eq_ref: "#cap14-eq-telgarsky-l1"
+
+  - type: heading
+    id: cap14-regioes-composicionalidade
+    level: 2
+    text: "Multiplicação de regiões em alta dimensão e composicionalidade"
+
+  - type: paragraph
+    text: >-
+      Aplicando dobraduras coordenadas em paralelo ao longo dos $d$ eixos de $\mathbb{R}^d$,
+      Montúfar et al. [@montufar2014regions] generalizaram o mecanismo 1D para MLPs ReLU de $L$
+      camadas ocultas e largura uniforme $m \ge d$, obtendo um limitante inferior de regiões
+      lineares $R(L, m, d)$ exponencial na profundidade ([Capítulo 12](cap12)):
+
+  - type: formula
+    id: cap14-eq-montufar
+    latex: |
+      R(L, m, d) \;\ge\;
+      \left\lfloor \frac{m}{d} \right\rfloor^{(L - 1)d}
+      \sum_{j=0}^{d} \binom{m}{j}
+    annotations:
+      - symbol: '\sum_{j=0}^{d} \binom{m}{j}'
+        meaning: 'Máximo de regiões de $1$ camada oculta em $\mathbb{R}^d$, apenas polinomial $O(m^d)$.'
+      - symbol: '\lfloor m/d \rfloor^{(L-1)d}'
+        meaning: 'Fator multiplicativo exponencial na profundidade $L$ gerado pelas $L - 1$ camadas de dobramento.'
+
+  - type: paragraph
+    text: >-
+      Funções reais raramente lembram uma serra periódica, mas compartilham sua essência estrutural:
+      **composicionalidade hierárquica** [@goodfellow2016dl; @prince2023udl]. Em visão, fala e
+      linguagem, padrões complexos compõem-se de partes reutilizáveis (bordas $\to$ texturas $\to$
+      objetos). Enquanto uma rede rasa tende a memorizar cada região com neurônios dedicados, uma
+      rede profunda dobra variações equivalentes nas camadas iniciais para reutilizar subfunções
+      inteiras nas camadas superiores.
 
   - type: table
-    id: cap14-tab-comparacao-otimizadores
-    caption: 'Comparação estrutural dos otimizadores da Parte V ($P$ parâmetros)'
+    id: cap14-tab-raso-vs-profundo
+    caption: 'Comparação estrutural entre MLPs rasos ($L = 1$) e profundos ($L \gg 1$)'
     columns:
-      - 'Otimizador'
-      - 'Estados / param.'
-      - 'Pré-condicionamento'
-      - '*Weight decay*'
-      - 'Uso típico'
+      - "Aspecto"
+      - 'MLP raso ($L = 1$, largura $m$)'
+      - 'MLP profundo ($L$ camadas, largura $m_\ell$)'
     align:
-      - left
-      - center
       - left
       - left
       - left
     rows:
-      - - 'SGD'
-        - '$0$'
-        - 'Nenhum ($\eta$ escalar)'
-        - 'Equivalente a $L_2$'
-        - 'Linhas de base simples'
-      - - 'Polyak'
-        - '$1$ ($\mathbf{v}$)'
-        - 'Inércia linear'
-        - 'Equivalente a $L_2$'
-        - 'Visão e problemas bem escalados'
-      - - 'NAG'
-        - '$1$ ($\mathbf{v}$)'
-        - 'Inércia antecipativa'
-        - 'Equivalente a $L_2$'
-        - 'Alternativa amortecida ao Polyak'
-      - - 'AdaGrad'
-        - '$1$ ($\mathbf{s}$)'
-        - 'Diagonal cumulativo'
-        - 'Acoplado ($L_2$ distorcido)'
-        - 'Atributos esparsos'
-      - - 'RMSProp'
-        - '$1$ ($\mathbf{v}$)'
-        - 'Diagonal via EMA'
-        - 'Acoplado ($L_2$ distorcido)'
-        - 'Problemas não estacionários'
-      - - 'Adam'
-        - '$2$ ($\mathbf{m}, \mathbf{v}$)'
-        - 'EMA + correção de viés'
-        - 'Acoplado ($L_2$ distorcido)'
-        - 'Prototipagem sem $L_2$'
-      - - 'AdamW'
-        - '$2$ ($\mathbf{m}, \mathbf{v}$)'
-        - 'EMA + correção de viés'
-        - 'Desacoplado $(1 - \eta_t\lambda)$'
-        - 'Padrão em MLPs e *Transformers*'
+      - - "Regiões em 1D"
+        - 'No máximo $m + 1$'
+        - 'Até $\prod_{\ell=1}^L (m_\ell + 1)$ ($2^L$ com $m_\ell = 2$)'
+      - - 'Regiões em $\mathbb{R}^d$ [@montufar2014regions]'
+        - '$O(m^d)$ (polinomial em $m$)'
+        - '$\Omega\!\big(\lfloor m_\ell/d \rfloor^{(L-1)d} m_\ell^d\big)$ (exponencial em $L$)'
+      - - 'Custo para $g^{(k)}$ ($L_1 < 1/8$)'
+        - '$m > 2^{k-2}$ ($\Omega(2^k)$ neurônios)'
+        - '$2k$ neurônios ($6k + 1$ parâmetros), erro $0$'
+      - - "Reutilização de padrões"
+        - "Baixa: cortes independentes na entrada"
+        - "Alta: composição hierárquica de dobras"
+      - - "Dinâmica de gradientes"
+        - "Curta e estável"
+        - 'Produto de $L$ Jacobianos (risco de explosão/desvanecimento)'
 
   - type: heading
-    id: cap14-armadilhas-e-codigo
+    id: cap14-expressividade-vs-aprendibilidade
     level: 2
-    text: 'Armadilhas práticas e `AdamW` com *schedule* em NumPy'
+    text: "A fronteira entre expressividade e aprendibilidade"
 
   - type: callout
     variant: pitfall
-    id: cap14-pitfall-wd-norm-l2
-    title: 'Onde NÃO aplicar *weight decay* — e o engano do $L_2$ acoplado'
+    id: cap14-pitfall-expressividade-otimizacao
+    title: "Expressividade exponencial não garante otimização fácil"
     blocks:
-      - type: list
-        style: bullet
-        items:
-          - title: 'Regularizar vieses $\mathbf{b}$ e escalas $\boldsymbol{\gamma}$ de *LayerNorm*:'
-            text: 'Encolher $\boldsymbol{\gamma}$ ([Capítulo 11](cap11)) distorce a amplitude normalizada e encolher $\mathbf{b}$ reduz a flexibilidade de limiares sem limitar a norma de $\mathbf{W}^{(\ell)}$. Aplique `weight_decay > 0` apenas a matrizes 2D+ e mantenha `0` em tensores 1D.'
-          - title: 'Confundir Adam + $L_2$ com AdamW:'
-            text: 'Somar $\lambda\boldsymbol{\theta}_t$ ao gradiente do Adam distorce o decaimento por $1/(\sqrt{\hat{\mathbf{v}}_t} + \varepsilon)$ (Proposição 14.2) e acopla a força de regularização à escala do gradiente.'
-
-  - type: checkpoint
-    id: cap14-chk-schedule-warmup
-    title: 'Fim do decaimento cosseno no AdamW'
-    prompt: 'Com $\eta_{\min} = 0$ na Equação (14.5), qual é o valor de $\boldsymbol{\theta}_{T+1} - \boldsymbol{\theta}_T$ no AdamW no passo final $t = T$? E o que aconteceria se o *weight decay* fosse implementado como $(1 - \lambda)\boldsymbol{\theta}_t$ sem multiplicar por $\eta_t$?'
-    answer:
       - type: paragraph
-        text: 'Com $\eta_T = 0$, tanto o passo adaptativo quanto $\eta_T\lambda$ zeram, logo $\boldsymbol{\theta}_{T+1} - \boldsymbol{\theta}_T = \mathbf{0}$ em sincronia. Sem multiplicar $\lambda$ por $\eta_t$, os pesos continuariam encolhendo mesmo com taxa de aprendizado nula, degradando a solução. Critério: concluiu $\Delta\boldsymbol{\theta}_T = \mathbf{0}$ e explicou o encolhimento espúrio sem o fator $\eta_t$.'
-
-  - type: codewalk
-    id: cap14-code-adamw-schedule
-    title: 'Implementação de `AdamW` + *warmup* linear e cosseno no estilo `micro_mlp`'
-    language: python
-    executable: true
-    code: |
-      import math
-      import numpy as np
-
-      def warmup_cosine_lr(step, total_steps, warmup_steps, lr_max, lr_min=0.0):
-          if step <= warmup_steps:
-              return lr_max * (step / float(warmup_steps))
-          progress = (step - warmup_steps) / float(total_steps - warmup_steps)
-          return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
-
-      class AdamW:
-          def __init__(self, shapes, weight_decay=0.1, beta1=0.9, beta2=0.999,
-                       eps=1e-8, decoupled=True, decay_mask=None):
-              self.wd = weight_decay
-              self.b1 = beta1
-              self.b2 = beta2
-              self.eps = eps
-              self.decoupled = decoupled
-              self.decay_mask = decay_mask or [len(s) >= 2 for s in shapes]
-              self.m = [np.zeros(s, dtype=float) for s in shapes]
-              self.v = [np.zeros(s, dtype=float) for s in shapes]
-              self.t = 0
-
-          def step(self, params, grads, lr):
-              self.t += 1
-              b1_corr = 1.0 - self.b1 ** self.t
-              b2_corr = 1.0 - self.b2 ** self.t
-              for i, (p, g) in enumerate(zip(params, grads)):
-                  use_wd = self.wd > 0.0 and self.decay_mask[i]
-                  g_eff = g if (self.decoupled or not use_wd) else (g + self.wd * p)
-                  self.m[i] = self.b1 * self.m[i] + (1.0 - self.b1) * g_eff
-                  self.v[i] = self.b2 * self.v[i] + (1.0 - self.b2) * (g_eff * g_eff)
-                  m_hat = self.m[i] / b1_corr
-                  v_hat = self.v[i] / b2_corr
-                  if self.decoupled and use_wd:
-                      p *= (1.0 - lr * self.wd)
-                  p -= lr * m_hat / (np.sqrt(v_hat) + self.eps)
-
-      # Comparacao: Adam+L2 vs. AdamW em quadratica com kappa = 100
-      H = np.diag([1.0, 100.0])
-      target = np.array([2.0, 2.0])
-      for label, decoupled in (("Adam+L2", False), ("AdamW  ", True)):
-          w = np.array([[0.0, 0.0]])  # 2D => recebe weight decay
-          b = np.array([0.0])         # 1D => isento de weight decay
-          opt = AdamW([w.shape, b.shape], weight_decay=0.5, decoupled=decoupled)
-          for step in range(1, 201):
-              lr_t = warmup_cosine_lr(step, 200, 20, lr_max=0.08, lr_min=0.004)
-              gw = (H @ (w[0] - target)).reshape(1, 2)
-              gb = np.array([b[0] - 1.0])
-              opt.step([w, b], [gw, gb], lr_t)
-          print(f"{label} -> w={np.round(w[0], 4)}, b={b[0]:.4f}")
-    annotations:
-      - lines: "4-8"
-        note: 'Agendador *warmup* + cosseno da Equação (14.5).'
-        eq_ref: '#cap14-eq-warmup-cosine'
-      - lines: "18"
-        note: 'Aplica *weight decay* apenas a tensores 2D+ (exclui vieses e escalas 1D).'
-      - lines: "25-36"
-        note: 'Contrasta `g + wd * p` acoplado com o encolhimento desacoplado `p *= (1 - lr * wd)`.'
-        eq_ref: '#cap14-eq-adamw'
-      - lines: "41-50"
-        note: 'AdamW produz `w` simétrico (`[1.3532, 1.3532]`), enquanto Adam + $L_2$ distorce para `[1.3332, 1.9895]`.'
-        shape: 'w: (1, 2), b: (1,)'
+        text: >-
+          A existência de pesos ótimos (aproximação) não garante que o SGD os encontre (otimização)
+          nem que o modelo generalize fora da amostra. Na própria rede $g^{(20)}$ ($40$ neurônios),
+          a derivada local é $\pm 2^{20} = \pm 1\,048\,576$: perturbações minúsculas nos pesos
+          iniciais amplificam-se exponencialmente (**explosão de gradientes**). Se reescalássemos
+          cada camada por $1/2$, sinais e gradientes encolheriam como $2^{-20} \approx 9{,}54 \times
+          10^{-7}$ (**desvanecimento de gradientes**).
 
   - type: heading
     id: cap14-exercicios
     level: 2
-    text: 'Exercícios'
+    text: "Exercícios"
 
   - type: exercise
     id: cap14-ex-01
     number: 1
     level: warmup
-    title: 'Dois passos manuais de AdaGrad vs. RMSProp'
+    title: 'Anatomia de $g^{(4)}$ e contagem de parâmetros'
     prompt:
       - type: paragraph
-        text: 'Com $\theta_0 = 2{,}0$, $\eta = 0{,}1$, $\varepsilon = 10^{-8}$, $g_1 = 4{,}0$ e $g_2 = 0{,}5$, execute dois passos de AdaGrad (14.1) e RMSProp com $\beta_2 = 0{,}9$ (14.2) e compare as taxas efetivas no passo $t = 2$.'
+        text: >-
+          Para $g^{(4)}$ em $[0, 1]$ no MLP de largura $2$ (com viés na saída), determine: (1)
+          número de picos, regiões lineares e módulo da inclinação; (2) coordenadas $x$ dos picos;
+          (3) total de neurônios ocultos e parâmetros.
     hint:
       - type: paragraph
-        text: 'Calcule $s_2 = g_1^2 + g_2^2$ e $v_2 = 0{,}9(0{,}1 g_1^2) + 0{,}1 g_2^2$, dividindo $\eta$ pela raiz de cada um.'
+        text: 'Aplique a Proposição 14.1 com $k = 4$: $2^{k-1}$ picos, $2^k$ regiões, $2k$ neurônios e $6k + 1$ parâmetros.'
     solution:
-      strategy: 'Aplicamos (14.1) e (14.2) em $t = 1, 2$ e comparamos $\eta/\sqrt{s_2}$ com $\eta/\sqrt{v_2}$.'
+      strategy: "Aplicar diretamente a Proposição 14.1 para $k = 4$."
       steps:
-        - type: formula
-          latex: |
-            \begin{aligned}
-            \text{AdaGrad:}\quad & s_1 = 16{,}0,\; \theta_1 = 1{,}9000;\quad s_2 = 16{,}25,\; \eta_{\text{eff},2} \approx 0{,}02481,\; \theta_2 \approx 1{,}8876, \\
-            \text{RMSProp:}\quad & v_1 = 1{,}6,\; \theta_1 \approx 1{,}6838;\quad v_2 = 1{,}465,\; \eta_{\text{eff},2} \approx 0{,}08262,\; \theta_2 \approx 1{,}6425.
-            \end{aligned}
         - type: paragraph
-          text: 'No passo $2$, a taxa efetiva do RMSProp já é $3{,}33\times$ maior que a do AdaGrad.'
-      verified_by: 'verification/cap14_verify.py::verify_ex_01'
+          text: >-
+            **(1)** $8$ picos, $16$ regiões e inclinação $\pm 16$. **(2)**
+            $x \in \{1/16,\, 3/16,\, 5/16,\, 7/16,\, 9/16,\, 11/16,\, 13/16,\, 15/16\}$.
+            **(3)** $8$ neurônios ocultos e $4 + 18 + 3 = 25$ parâmetros.
+      sanity_check: 'Cada pico sustenta $2$ rampas de largura $1/16$ e altura $1$, confirmando $16$ regiões e inclinação $\pm 16$.'
+      insight: 'Com $8$ neurônios ($25$ parâmetros), a rede profunda já supera os $15$ neurônios ($46$ parâmetros) de uma rede rasa equivalente.'
+      verified_by: "verification/cap14_verify.py::verify_exercise_1"
 
   - type: exercise
     id: cap14-ex-02
     number: 2
     level: fading
-    title: 'Avaliação analítica do *schedule* *warmup* + cosseno'
+    title: 'Limitante $L_1$ para $k = 5$ e $m = 12$'
     prompt:
       - type: paragraph
-        text: 'Na Equação (14.5) com $T = 1000$, $T_w = 100$, $\eta_{\max} = 3 \times 10^{-3}$ e $\eta_{\min} = 3 \times 10^{-4}$:'
-      - type: list
-        style: numbered
-        items:
-          - text: '*(Dado)* $\eta_{50} = 1{,}5 \times 10^{-3}$ e $\eta_{100} = 3{,}0 \times 10^{-3}$.'
-          - text: '*(Complete)* Calcule $\eta_{550}$, $\eta_{775}$ e $\eta_{1000}$, além de $\frac{d\eta_t}{dt}$ em $t = T_w^+$ e $t = T^-$.'
+        text: >-
+          Para $g^{(5)}$ aproximada por $1$ camada oculta com $m = 12$ neurônios, já temos: (1)
+          $16$ triângulos de largura $h = 1/16$; (2) erro mínimo $h/4 = 1/64$ por triângulo intacto;
+          (3) no máximo $12$ quebras internas. **Complete:** (a) quantos triângulos ficam intactos?
+          (b) qual a cota inferior em $L_1$? (c) qual o menor inteiro $m$ para o qual o Teorema 14.1
+          deixa de impedir erro $L_1 < 0{,}05$?
     hint:
       - type: paragraph
-        text: 'Os progressos $u = (t - 100)/900$ são $1/2$, $3/4$ e $1$; use $\cos(\pi/2) = 0$ e $\cos(3\pi/4) = -\sqrt{2}/2$.'
+        text: 'Subtraia $12$ de $16$, multiplique por $1/64$ e resolva $\frac{1}{4}(1 - m/16) < 0{,}05$.'
     solution:
-      strategy: 'Substituímos $u \in \{1/2, 3/4, 1\}$ na Equação (14.5) e derivamos o ramo cosseno.'
+      strategy: "Aplicar casa dos pombos nos $16$ triângulos e inverter o Teorema 14.1."
       steps:
-        - type: formula
-          latex: |
-            \eta_{550} = 1{,}65 \times 10^{-3},
-            \qquad
-            \eta_{775} = 3 \times 10^{-4} + 1{,}35 \times 10^{-3}\!\left(1 - \frac{\sqrt{2}}{2}\right) \approx 6{,}954 \times 10^{-4},
-            \qquad
-            \eta_{1000} = 3{,}0 \times 10^{-4}.
         - type: paragraph
-          text: 'Como $\frac{d\eta_t}{dt} = -\frac{\pi(\eta_{\max} - \eta_{\min})}{2(T - T_w)}\sin(\pi u)$, a derivada anula-se em $u = 0$ ($t = T_w^+$) e $u = 1$ ($t = T^-$), garantindo transição suave no pico e no final.'
-      sanity_check: '$\eta_{550} = 1{,}65 \times 10^{-3}$ é exatamente a média $(\eta_{\max} + \eta_{\min})/2$, respeitando a simetria do cosseno.'
-      insight: 'Inclinação nula nos extremos prolonga tanto a exploração próxima a $\eta_{\max}$ quanto o refinamento em torno de $\eta_{\min}$.'
-      verified_by: 'verification/cap14_verify.py::verify_ex_02'
+          text: >-
+            **(a)** Ao menos $16 - 12 = 4$ triângulos intactos. **(b)** $\|g^{(5)} - f\|_{L_1} \ge
+            4/64 = 1/16 = 0{,}0625$. **(c)** $\frac{1}{4}(1 - m/16) < 0{,}05 \iff m > 12{,}8$, logo
+            $m = 13$.
+      sanity_check: 'Em $m = 12$, cota $= 0{,}0625 > 0{,}05$; em $m = 13$, cota $= 3/64 = 0{,}046875 < 0{,}05$.'
+      insight: 'Mesmo com $m = 75\%$ do número de picos, a rede rasa ainda sofre um quarto do erro da constante trivial $1/2$.'
+      verified_by: "verification/cap14_verify.py::verify_exercise_2"
 
   - type: exercise
     id: cap14-ex-03
     number: 3
-    level: diagnosis
-    title: 'Diagnóstico de picos iniciais e decaimento distorcido no Adam'
+    level: application
+    title: "Extensão em toda a reta e eficiência da serra ternária"
     prompt:
-      - type: paragraph
-        text: 'Em um MLP com *LayerNorm*, diagnostique a causa algébrica e proponha a correção mínima para dois relatos: (A) picos violentos de perda nos primeiros $15$ passos com Adam ($\beta_2 = 0{,}999$) sem *warmup*; (B) queda na validação e encolhimento contínuo de $\boldsymbol{\gamma}$ ao migrar de SGD + $L_2$ para Adam + $L_2$ aplicado a todos os parâmetros.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Verifique por casos que $g_{\mathbb{R}}(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}(x - 1/2) + 2\operatorname{ReLU}(x - 1)$ anula-se fora de $[0, 1]$, e conte os parâmetros do MLP de largura $3$ e $k$ camadas ocultas (com viés na saída).'
+          - text: 'Construa em $[0, 1]$ a “serra ternária” $h: [0, 1] \to [0, 1]$ ligando $(0, 0) \to (1/3, 1) \to (2/3, 0) \to (1, 1)$ com $3$ ReLUs. Conte as regiões de $h^{(k)}$ e compare as bases exponenciais **por neurônio** e **por parâmetro** contra $g^{(k)}$.'
     hint:
       - type: paragraph
-        text: 'Em (A), avalie o peso $\frac{1 - \beta_2}{1 - \beta_2^t}$ da amostra atual em $\hat{\mathbf{v}}_t$ para $t = 1$ e $t = 5$. Em (B), releia a [Proposição 14.2](#cap14-prop-l2-vs-weight-decay) (Equação [(14.4)](#cap14-eq-adamw)) e o papel de $\boldsymbol{\gamma}$.'
+        text: 'Em $h$, a inclinação inicia em $+3$ e sofre saltos $-6$ em $1/3$ e $+6$ em $2/3$. Reescreva $2^k$ e $3^k$ em termos de $N$ e $P$.'
     solution:
-      strategy: 'Separamos variância inicial de $\hat{\mathbf{v}}_t$ (em A) do acoplamento $L_2$ + regularização indevida de $\boldsymbol{\gamma}$ (em B).'
+      strategy: 'Avaliar $g_{\mathbb{R}}$ nos quatro intervalos de $\mathbb{R}$, montar $h$ pelos saltos de inclinação e comparar $2^k$ vs. $3^k$ por recurso.'
       steps:
         - type: paragraph
-          text: '**(A)** O peso do lote atual em $\hat{\mathbf{v}}_t$ é $w_t = \frac{1-\beta_2}{1-\beta_2^t}$: para $\beta_2 = 0{,}999$, vale $w_1 = 1{,}000$ e $w_5 \approx 0{,}2004$ (vs. $w_{1000} \approx 0{,}00158$). A correção de viés zera o *viés*, mas não elimina a alta **variância** de $1/\sqrt{\hat{\mathbf{v}}_t}$ com poucas amostras. **Correção:** adicionar *warmup* linear.'
+          text: >-
+            **(1)** $g_{\mathbb{R}}$ vale $0$ em $x \le 0$, $2x$ em $[0, 1/2]$, $2 - 2x$ em
+            $[1/2, 1]$ e $2x - 4(x - 1/2) + 2(x - 1) = 0$ em $x \ge 1$. Em largura $3$:
+            $6 + 12(k - 1) + 4 = 12k - 2$ parâmetros.
         - type: paragraph
-          text: '**(B)** $L_2$ acoplado divide $\lambda\boldsymbol{\theta}_t$ por $\sqrt{\hat{\mathbf{v}}_t} + \varepsilon$ (penalização assimétrica), e decair $\boldsymbol{\gamma}$ esmaga a escala do *LayerNorm*. **Correção:** usar **AdamW** com `weight_decay = 0` em vieses e parâmetros 1D de normalização.'
-      sanity_check: 'Sua resposta é satisfatória se distinguiu viés de variância amostral inicial em (A) e identificou tanto o acoplamento $L_2$ quanto a regularização indevida de $\boldsymbol{\gamma}$ em (B).'
-      insight: 'Correção de viés não substitui *warmup*, e `weight_decay` no Adam só significa regularização isotrópica quando desacoplado e restrito a pesos matriciais.'
-      verified_by: 'verification/cap14_verify.py::verify_ex_03'
+          text: >-
+            **(2)** $h(x) = 3\operatorname{ReLU}(x) - 6\operatorname{ReLU}(x - 1/3) +
+            6\operatorname{ReLU}(x - 2/3)$ gera $3^k$ regiões em $h^{(k)}$ com $N = 3k$ neurônios e
+            $P = 12k - 2$ parâmetros:
+        - type: formula
+          latex: |
+            R_{\text{bin}} = 2^{N/2} \approx 1{,}4142^N < 3^{N/3} \approx 1{,}4422^N = R_{\text{ter}}, \qquad
+            2^{P/6} \approx 1{,}1225^P > 3^{P/12} \approx 1{,}0959^P
+      sanity_check: 'Nos vértices: $h(0) = 0$, $h(1/3) = 1$, $h(2/3) = 0$ e $h(1) = 3 - 4 + 2 = 1$.'
+      insight: 'Por neurônio, largura $3$ vence porque $q^{1/q}$ tem máximo em $q = e$; por parâmetro, o custo $m^2$ das matrizes ocultas devolve a vantagem à largura $2$.'
+      verified_by: "verification/cap14_verify.py::verify_exercise_3"
 
   - type: exercise
     id: cap14-ex-04
     number: 4
     level: proof
-    title: 'Cota superior do passo do Adam sob gradientes anômalos ($\beta_1 = 0$)'
+    title: 'Separação em norma uniforme $L_\infty$ e profundidade $L'' \le \sqrt{k}$'
     prompt:
-      - type: paragraph
-        text: 'Para o Adam escalar com $\beta_1 = 0$, $\beta_2 \in (0, 1)$, $\eta > 0$ e $\varepsilon > 0$, prove que para qualquer sequência de gradientes $g_1, \dots, g_t$ e todo $t \ge 1$:'
-      - type: formula
-        latex: |
-          |\Delta \theta_t| = \frac{\eta |g_t|}{\sqrt{\hat{v}_t} + \varepsilon}
-          < \eta\sqrt{\frac{1 - \beta_2^t}{1 - \beta_2}}
-          < \frac{\eta}{\sqrt{1 - \beta_2}}.
-      - type: paragraph
-        text: 'Calcule a cota global para $\eta = 0{,}05$, $\beta_2 = 0{,}99$ e explique o efeito sobre um gradiente anômalo $g_t = 10^4$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Prove que toda função afim $\ell(u) = \alpha u + \beta$ em $[0, 1]$ cumpre $\max_{u \in [0, 1]} |g(u) - \ell(u)| \ge 1/2$, exibindo um caso de igualdade.'
+          - text: 'Deduza que qualquer MLP ReLU 1D com $(m + 1)^{L''} - 1 < 2^{k-1}$ tem $\|g^{(k)} - f\|_{L_\infty} \ge 1/2$.'
+          - text: 'Prove que, para $L'' \le \sqrt{k}$ ($k \ge 4$), erro uniforme $< 1/2$ exige $m > \frac{1}{\sqrt{2}} 2^{\sqrt{k}} - 1 = \Omega(2^{\sqrt{k}})$.'
     hint:
       - type: paragraph
-        text: 'Use $v_t = \beta_2 v_{t-1} + (1 - \beta_2)g_t^2 \ge (1 - \beta_2)g_t^2$ para limitar inferiormente $\sqrt{\hat{v}_t}$.'
+        text: 'Use $\ell(1/2) = \frac{1}{2}(\ell(0) + \ell(1))$ em $\{0, 1/2, 1\}$. No item (2), basta um único triângulo intacto.'
     solution:
-      strategy: 'Retemos apenas o termo mais recente na soma não negativa de $v_t$ e cancelamos $|g_t|$.'
+      strategy: 'Usar a afinidade de $\ell$ nos vértices de $g$, a casa dos pombos com $(m+1)^{L''}$ e isolar $m$.'
       steps:
         - type: paragraph
-          text: 'O caso $g_t = 0$ é trivial. Para $g_t \neq 0$, como $v_{t-1} \ge 0$, temos $v_t \ge (1 - \beta_2)g_t^2$, donde:'
+          text: >-
+            **(1)** Sendo $\ell(1/2) = (\ell(0) + \ell(1))/2$, $g(0) = g(1) = 0$, $g(1/2) = 1$ e
+            $M = \max_{u \in [0, 1]} |g(u) - \ell(u)|$:
         - type: formula
           latex: |
-            \sqrt{\hat{v}_t} + \varepsilon
-            > \sqrt{\frac{1 - \beta_2}{1 - \beta_2^t}}\,|g_t|
-            \implies
-            |\Delta\theta_t|
-            < \eta\sqrt{\frac{1 - \beta_2^t}{1 - \beta_2}}
-            < \frac{\eta}{\sqrt{1 - \beta_2}}.
+            1 = \Big(g\!\left(\tfrac{1}{2}\right) - \ell\!\left(\tfrac{1}{2}\right)\Big)
+            - \frac{1}{2}\big(g(0) - \ell(0)\big)
+            - \frac{1}{2}\big(g(1) - \ell(1)\big)
+            \le 2M
         - type: paragraph
-          text: 'Com $\eta = 0{,}05$ e $\beta_2 = 0{,}99$, a cota é $0{,}05 / \sqrt{0{,}01} = 0{,}50$: mesmo um pico $g_t = 10^4$ produz passo menor que $0{,}50$ (contra $500$ no SGD).'
-      sanity_check: 'Em $t = 1$, a cota reduz-se a $|\Delta\theta_1| < \eta$ (e tende a $\eta$ quando $\varepsilon \to 0$); para $t$ grande com um pico isolado $g_t = 10^4$ após gradientes $O(1)$, $v_t \approx (1 - \beta_2)g_t^2$ faz $|\Delta\theta_t|$ aproximar-se de $0{,}50$ sem nunca exceder a cota.'
-      insight: 'O denominador $\sqrt{\hat{\mathbf{v}}_t}$ funciona como uma região de confiança automática em norma $\ell_\infty$ contra *outliers* de gradiente.'
-      verified_by: 'verification/cap14_verify.py::verify_ex_04'
+          text: >-
+            Logo $M \ge 1/2$, com igualdade em $\ell^*(u) \equiv 1/2$. **(2)** Com no máximo
+            $(m + 1)^{L'} - 1 < 2^{k-1}$ quebras internas, ao menos um triângulo $T_j$ permanece
+            intacto, forçando $\|g^{(k)} - f\|_{L_\infty} \ge 1/2$. **(3)** Erro $< 1/2$ exige
+            $m + 1 > 2^{(k-1)/L'}$; para $L' \le \sqrt{k}$ e $k \ge 4$,
+            $(k - 1)/L' \ge \sqrt{k} - 1/2$, donde $m > \frac{1}{\sqrt{2}}\,2^{\sqrt{k}} - 1$.
+      sanity_check: 'Coerente com $\|h\|_{L_1} \le \|h\|_{L_\infty}$ ($1/4 \le 1/2$) e com $m \ge 512$ em $L'' = 1, k = 10$.'
+      insight: 'Em $L_\infty$, basta escapar um único dente triangular para o erro saltar a $1/2$, tornando a separação ainda mais rígida que em $L_1$.'
+      verified_by: "verification/cap14_verify.py::verify_exercise_4"
 
   - type: exercise
     id: cap14-ex-05
     number: 5
     level: interleaved
-    title: 'MAP ($L_2$), momento e decaimento desacoplado sob curvaturas díspares'
+    title: 'Intercalado: espectro de $\mathbf{W}$, ativação ReLU e sensibilidade'
     prompt:
       - type: paragraph
-        text: 'Conectando MAP/$L_2$ ([Capítulo 03](cap03#cap03-eq-map-l2)), momento ([Capítulo 13](cap13#cap13-eq-polyak)) e AdamW: considere $f(\boldsymbol{\theta}) = \frac{1}{2}(h_1(\theta_1 - 2)^2 + h_2(\theta_2 - 2)^2)$ com $h_1 = 1$, $h_2 = 100$ e $\lambda = 1$. (1) Calcule o mínimo MAP de $\tilde{f} = f + \frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$ e explique por que o momento de Polyak mantém taxa proporcional de decaimento igual nos dois eixos; (2) em $\boldsymbol{\theta} = [3, 3]^\top$ com $\sqrt{\hat{v}_j} \approx |g_j + \lambda\theta_j|$ e $\eta = 0{,}01$, compare a razão entre as taxas efetivas de decaimento $d_1 / d_2$ no Adam + $L_2$ e no AdamW.'
+        text: >-
+          Integrando [Capítulo 03](cap03), [Capítulo 12](cap12) e [Capítulo 13](cap13), tome
+          $\mathbf{W} = \begin{bmatrix} 2 & -4 \\ 2 & -4 \end{bmatrix}$ da Proposição 14.1:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule posto, valores singulares $\sigma_1, \sigma_2$, $\|\mathbf{W}\|_2$ e $\|\mathbf{W}\|_F$.'
+          - text: 'Com $\mathbf{W} = \mathbf{v}\mathbf{c}^\top$ ($\mathbf{v} = [1, 1]^\top$, $\mathbf{c}^\top = [2, -4]$) e máscara ReLU $\mathbf{D}^{(\ell)} \in \{\operatorname{diag}(1, 0),\, \operatorname{diag}(1, 1)\}$, mostre que o ganho local por camada é $|\mathbf{c}^\top \mathbf{D}^{(\ell)} \mathbf{v}| = 2 < \|\mathbf{W}\|_2$.'
+          - text: 'Compare a rede profunda ($m_\ell = 2$) e a rede rasa exata ($m = 2^k - 1$) para $g^{(k)}$ sob perturbação $\delta$ em $x$ vs. perturbação $\epsilon$ em um peso da camada $1$.'
     hint:
       - type: paragraph
-        text: 'Use $\theta_j^{\text{MAP}} = \frac{2h_j}{h_j + \lambda}$ e avalie $d_j = \frac{\eta\lambda}{|g_j + \lambda\theta_j|}$ para $\mathbf{g} = [1, 100]^\top$.'
+        text: 'Em posto $1$, $\sigma_1 = \|\mathbf{W}\|_2 = \|\mathbf{W}\|_F$. No item (2), reagrupe o produto de Jacobianos em fatores $\mathbf{c}^\top \mathbf{D}^{(\ell)}\mathbf{v}$.'
     solution:
-      strategy: 'Contrastamos a linearidade do momento de Polyak com a divisão dependente da curvatura no Adam + $L_2$.'
+      strategy: "Aplicar SVD em posto $1$, fatorar o produto de Jacobianos ReLU e comparar sensibilidade local vs. multiplicativa."
       steps:
-        - type: formula
-          latex: |
-            \theta_1^{\text{MAP}} = \frac{2 \cdot 1}{2} = 1{,}0,
-            \qquad
-            \theta_2^{\text{MAP}} = \frac{200}{101} \approx 1{,}9802.
         - type: paragraph
-          text: 'Em Polyak ([Equação 13.5](cap13#cap13-eq-polyak)), $\mathbf{v}_{t+1}$ é linear em $\mathbf{g}_t + \lambda\boldsymbol{\theta}_t$, aplicando o mesmo fator escalar $\eta\lambda$ nos dois eixos. No **Adam + $L_2$**, em $\boldsymbol{\theta} = [3, 3]^\top$ temos $\mathbf{g} + \lambda\boldsymbol{\theta} = [4, 103]^\top$:'
-        - type: formula
-          latex: |
-            d_1^{\text{Adam}+L_2} = \frac{0{,}01}{4} = 0{,}00250,
-            \qquad
-            d_2^{\text{Adam}+L_2} = \frac{0{,}01}{103} \approx 0{,}0000971,
-            \qquad
-            \frac{d_1^{\text{Adam}+L_2}}{d_2^{\text{Adam}+L_2}} = 25{,}75.
+          text: >-
+            **(1)** Linhas idênticas implicam $\operatorname{posto}(\mathbf{W}) = 1$, $\sigma_2 = 0$
+            e $\sigma_1 = \|\mathbf{W}\|_2 = \|\mathbf{W}\|_F = \sqrt{40} = 2\sqrt{10} \approx 6{,}3246$.
         - type: paragraph
-          text: 'Já no **AdamW**, $d_1 = d_2 = \eta\lambda = 0{,}01$, com razão exatamente $1{,}00$.'
-      sanity_check: 'A razão $103 / 4 = 25{,}75$ cresce proporcionalmente a $h_2 / h_1$, confirmando o enfraquecimento severo do $L_2$ acoplado em direções íngremes.'
-      insight: 'O AdamW separa duas funções distintas: adaptação à curvatura (via $\hat{\mathbf{m}}_t/\sqrt{\hat{\mathbf{v}}_t}$) e controle uniforme de escala dos pesos (via $1 - \eta_t\lambda$).'
-      verified_by: 'verification/cap14_verify.py::verify_ex_05'
+          text: >-
+            **(2)** Substituindo $\mathbf{W} = \mathbf{v}\mathbf{c}^\top$ no produto de Jacobianos
+            fora dos vértices, temos $(g^{(k)})'(x) = \prod_{\ell=1}^{k}(\mathbf{c}^\top \mathbf{D}^{(\ell)}\mathbf{v})$.
+            Para $\operatorname{diag}(1, 0)$ resulta $+2$; para $\operatorname{diag}(1, 1)$ resulta
+            $2 - 4 = -2$. Logo o ganho efetivo é $\pm 2$ por camada ($\pm 2^k$ no total), abaixo de
+            $\|\mathbf{W}\|_2^k = (2\sqrt{10})^k$. **(3)** Perturbar $x$ em $\delta$ varia ambas em
+            $\pm 2^k\delta$ (mesma função); porém perturbar em $\epsilon$ um peso da camada $1$ age
+            localmente ($O(\epsilon)$) na rede rasa, mas amplifica-se por $\pm 2^{k-1}$ e desloca
+            todas as dobras na rede profunda.
+      sanity_check: 'Os autovalores de $\mathbf{W}\mathbf{W}^\top$ são $40$ e $0$ ($\sigma_1 = \sqrt{40}$); em $k = 5$, $|(g^{(5)})''| = 32$ bate com diferenças finitas.'
+      insight: 'O mesmo acoplamento multiplicativo que gera compressão exponencial na Parte V amplifica a sensibilidade dos pesos iniciais — abrindo a Parte VI.'
+      verified_by: "verification/cap14_verify.py::verify_exercise_5"
+
+  - type: divider
+    label: "Fechamento da Parte V"
 
   - type: paragraph
-    text: 'Fechamos a Parte V capazes de otimizar MLPs profundos até quase zerar a perda de treino — combinando SGD, momento, AdamW e *schedules*. Resta a pergunta central da Parte VI: o que garante que a solução encontrada generalize para dados inéditos? Essa investigação começa no [Capítulo 15](cap15).'
+    text: >-
+      Concluímos a Parte V sabendo *o que* MLPs rasos e profundos expressam e por que a
+      profundidade oferece ganho exponencial em composições hierárquicas. Esse poder abre
+      imediatamente o problema central da Parte VI no [Capítulo 15](cap15): como diferenciar
+      composições profundas exatamente em custo comparável ao *forward* e manter sinais e gradientes
+      numericamente estáveis?
 
   - type: references
-    title: 'Leituras e referências'
+    title: "Leituras e referências"
     items:
-      - cite: duchi2011adagrad
-        context: 'Proposta original do AdaGrad e pré-condicionamento diagonal em otimização esparsa.'
-      - cite: kingma2015adam
-        context: 'Artigo original do Adam com derivação da correção de viés e análise em norma $\ell_\infty$.'
-      - cite: loshchilov2019adamw
-        context: 'Prova da não equivalência entre $L_2$ e *weight decay* no Adam, originando o AdamW.'
-      - cite: loshchilov2017sgdr
-        context: 'Formulação do agendador de taxa de aprendizado por decaimento cosseno.'
+      - cite: telgarsky2016depth
+        context: "Artigo original da separação exponencial profundidade vs. largura via função dente-de-serra."
+      - cite: montufar2014regions
+        context: 'Extensão do dobramento para $\mathbb{R}^d$, com crescimento exponencial de regiões lineares.'
       - cite: prince2023udl
-        context: 'Capítulo 6 compara visualmente SGD, momento, RMSProp e Adam.'
+        context: "Exposição geométrica clara de regiões lineares e eficiência representacional em MLPs ReLU."
       - cite: goodfellow2016dl
-        context: 'Capítulo 8 revisa otimizadores adaptativos e estratégias de agendamento.'
+        context: "Discussão conceitual de representações hierárquicas e composicionalidade."

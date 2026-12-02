@@ -1,373 +1,418 @@
-"""Verificacao computacional completa do Capitulo 15 (cap15.yaml).
+"""Verificacao computacional do Capitulo 15.
 
-Valida via assercoes explicitas:
-- Filtro espectral da regularizacao L2 (ridge) via SVD (cap15-eq-ridge-svd);
-- Proposicao 15.1 (cap15-prop-early-stopping): equivalencia espectral entre
-  parada antecipada (early stopping) do GD e regularizacao L2;
-- Exemplo 15.1 (cap15-ex-trab-filtros): fatores espectrais para sigma = (3.0, 1.0, 0.2);
-- Inverted dropout (esperanca, variancia) e label smoothing (diferenca finita de logits);
-- Teorema 15.1 (cap15-thm-vies-implicito-gd): convergencia direcional do GD sem
-  regularizacao em perda logistica para a solucao SVM de margem maxima;
-- Checkpoints 1 e 2;
-- Codewalk (cap15-code-filtros-e-vies);
-- Exercicios 1 a 5 (cap15-ex-01 a cap15-ex-05).
-
-Compatibilidade: Python 3.9+ e NumPy 2.0+ (sem union types X | Y).
+Valida todos os calculos numericos dos exemplos trabalhados, do codewalk
+executavel (retropropagacao matricial em minilote + diferencas finitas)
+e das solucoes dos exercicios do cap15.yaml.
 """
 
 import math
 import numpy as np
 
 
-def verify_ridge_and_early_stopping_proposition():
-    """Valida cap15-eq-ridge-svd e Proposicao 15.1 (cap15-prop-early-stopping)."""
-    rng = np.random.default_rng(15)
-    # Constroi matriz X (12 x 4) com valores singulares conhecidos
-    U_raw, _ = np.linalg.qr(rng.normal(size=(12, 4)))
-    V_raw, _ = np.linalg.qr(rng.normal(size=(4, 4)))
-    sigmas = np.array([3.0, 1.5, 0.8, 0.2])
-    X = U_raw @ np.diag(sigmas) @ V_raw.T
-    y = rng.normal(size=12)
-
-    # 1) Solucao ridge matricial vs. formula espectral SVD
-    lam = 1.0
-    w_ridge_mat = np.linalg.solve(X.T @ X + lam * np.eye(4), X.T @ y)
-    f_ridge = (sigmas ** 2) / (sigmas ** 2 + lam)
-    w_ridge_svd = V_raw @ (f_ridge * (U_raw.T @ y) / sigmas)
-    assert np.allclose(w_ridge_mat, w_ridge_svd, atol=1e-12)
-
-    # 2) GD puro a partir de w_0 = 0 vs. formula espectral de early stopping
-    eta = 0.05  # < 2 / sigma_max^2 = 2/9 ~= 0.2222
-    t_steps = 20
-    w = np.zeros(4)
-    for _ in range(t_steps):
-        grad = X.T @ (X @ w - y)
-        w = w - eta * grad
-
-    f_es = 1.0 - (1.0 - eta * (sigmas ** 2)) ** t_steps
-    w_es_svd = V_raw @ (f_es * (U_raw.T @ y) / sigmas)
-    assert np.allclose(w, w_es_svd, atol=1e-12)
+def sigmoid(z: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-z))
 
 
-def verify_worked_example_filters():
-    """Valida Exemplo 15.1 (cap15-ex-trab-filtros): ridge vs. early stopping."""
-    sigmas = np.array([3.0, 1.0, 0.2])
-    eta = 0.05
-    t_steps = 20
-    lam_eff = 1.0 / (eta * t_steps)  # 1.0
-
-    assert math.isclose(lam_eff, 1.0, rel_tol=1e-12)
-    assert eta < 2.0 / (sigmas[0] ** 2)  # 0.05 < 0.2222...
-
-    f_ridge = (sigmas ** 2) / (sigmas ** 2 + lam_eff)
-    f_es = 1.0 - (1.0 - eta * (sigmas ** 2)) ** t_steps
-    f_exp = 1.0 - np.exp(-eta * t_steps * (sigmas ** 2))
-
-    # Modo 1: sigma_1 = 3.0 (sigma^2 = 9.0)
-    assert math.isclose(f_ridge[0], 0.9, abs_tol=1e-12)
-    assert math.isclose(f_es[0], 1.0 - 0.55 ** 20, abs_tol=1e-12)
-    assert math.isclose(f_es[0], 0.999993585, abs_tol=1e-6)
-    assert math.isclose(f_exp[0], 1.0 - math.exp(-9.0), abs_tol=1e-12)
-
-    # Modo 2: sigma_2 = 1.0 (sigma^2 = 1.0)
-    assert math.isclose(f_ridge[1], 0.5, abs_tol=1e-12)
-    assert math.isclose(f_es[1], 1.0 - 0.95 ** 20, abs_tol=1e-12)
-    assert math.isclose(f_es[1], 0.6415140776, abs_tol=1e-6)
-    assert math.isclose(f_exp[1], 1.0 - math.exp(-1.0), abs_tol=1e-12)
-    assert math.isclose(f_exp[1], 0.6321205588, abs_tol=1e-6)
-
-    # Modo 3 (faded): sigma_3 = 0.2 (sigma^2 = 0.04)
-    assert math.isclose(f_ridge[2], 0.04 / 1.04, abs_tol=1e-12)
-    assert math.isclose(f_ridge[2], 0.0384615385, abs_tol=1e-6)
-    assert math.isclose(f_es[2], 1.0 - 0.998 ** 20, abs_tol=1e-12)
-    assert math.isclose(f_es[2], 0.0392499824, abs_tol=1e-6)
-    assert math.isclose(f_exp[2], 1.0 - math.exp(-0.04), abs_tol=1e-12)
-    assert math.isclose(f_exp[2], 0.0392105608, abs_tol=1e-6)
+def silu(z: np.ndarray) -> np.ndarray:
+    return z * sigmoid(z)
 
 
-def verify_dropout_and_label_smoothing():
-    """Valida esperanca/variancia do inverted dropout e logit otimo no label smoothing."""
-    # Inverted dropout via Monte Carlo + analitico
-    rng = np.random.default_rng(150)
-    h = np.array([2.0, -1.5, 0.8])
-    p = 0.25
-    n_mc = 200000
-    masks = (rng.random((n_mc, 3)) >= p).astype(float)
-    h_tilde = masks * h / (1.0 - p)
-    assert np.allclose(h_tilde.mean(axis=0), h, atol=0.02)
-    expected_var = (p / (1.0 - p)) * (h ** 2)
-    assert np.allclose(h_tilde.var(axis=0), expected_var, atol=0.04)
-
-    # Label smoothing: q_c = 1 - eps + eps/K, q_j = eps/K (j != c)
-    # Diferenca otima de logits: z_c - z_j = ln(q_c / q_j) = ln(K*(1 - eps)/eps + 1)
-    K = 10
-    eps = 0.1
-    q_c = (1.0 - eps) + eps / K  # 0.91
-    q_j = eps / K                # 0.01
-    delta_z = math.log(q_c / q_j)
-    delta_z_formula = math.log(K * (1.0 - eps) / eps + 1.0)
-    assert math.isclose(q_c, 0.91, abs_tol=1e-12)
-    assert math.isclose(q_j, 0.01, abs_tol=1e-12)
-    assert math.isclose(delta_z, delta_z_formula, abs_tol=1e-12)
-    assert math.isclose(delta_z, math.log(91.0), abs_tol=1e-12)
-    assert math.isclose(delta_z, 4.5108595065, abs_tol=1e-6)
+def silu_grad(z: np.ndarray) -> np.ndarray:
+    s = sigmoid(z)
+    return s * (1.0 + z * (1.0 - s))
 
 
-def verify_implicit_bias_max_margin():
-    """Valida Teorema 15.1 e codewalk: alinhamento cosseno do GD para w_SVM."""
-    # Conjunto 2D linearmente separavel (sem vies) cuja solucao SVM hard-margin
-    # e exatamente conhecida por KKT:
-    # Vetores de suporte: (1, 1) [+1] e (-1, 1) [-1]?
-    # Melhor: incluir (1, 0) [+1] e (-1, 0) [-1] + pontos assimetricos fora da margem
-    # para que o gradiente inicial NAO esteja alinhado a w_SVM!
-    X = np.array([
-        [1.0,  0.5],    # +1 (vetor de suporte)
-        [1.0, -0.5],    # +1 (vetor de suporte)
-        [2.0,  5.0],    # +1 (ponto distante enviesando o gradiente inicial)
-        [-1.0,  0.5],   # -1 (vetor de suporte)
-        [-1.0, -0.5],   # -1 (vetor de suporte)
-        [-2.0, -5.0],   # -1 (ponto distante enviesando o gradiente inicial)
-    ])
-    y = np.array([1.0, 1.0, 1.0, -1.0, -1.0, -1.0])
-
-    # Verifica que w_svm = [1.0, 0.0] satisfaz KKT do SVM hard-margin:
-    # y_i (w^T x_i) >= 1 para todos os pontos, igualdade nos 4 suportes,
-    # e w_svm = sum alpha_i y_i x_i com alpha_i = 0.25 nos 4 suportes (> 0).
-    w_svm = np.array([1.0, 0.0])
-    margins = y * (X @ w_svm)
-    assert np.all(margins >= 1.0 - 1e-12)
-    assert np.sum(np.isclose(margins, 1.0)) == 4
-    w_kkt = 0.25 * (y[0] * X[0] + y[1] * X[1] + y[3] * X[3] + y[4] * X[4])
-    assert np.allclose(w_kkt, w_svm, atol=1e-12)
-
-    # Executa GD puro (sem L2) na perda logistica a partir de w_0 = [0, 0]
-    w = np.zeros(2)
-    eta = 0.5
-    cos_history = {}
-    norm_history = {}
-    for step in range(1, 20001):
-        z = y * (X @ w)
-        # sigmoid(-z) = 1 / (1 + exp(z))
-        probs = 1.0 / (1.0 + np.exp(np.clip(z, -500.0, 500.0)))
-        grad = -(X.T @ (probs * y)) / len(y)
-        w = w - eta * grad
-        if step in (1, 10, 100, 1000, 10000, 20000):
-            norm_w = float(np.linalg.norm(w))
-            cos_sim = float(np.dot(w, w_svm) / (norm_w * np.linalg.norm(w_svm)))
-            cos_history[step] = cos_sim
-            norm_history[step] = norm_w
-
-    # No passo 1, gradiente inicial e enviesado pelos pontos distantes (cos < 0.99)
-    assert cos_history[1] < 0.99
-    # Ao longo do treino, ||w_t|| cresce logaritmicamente e cos -> 1
-    assert norm_history[10000] > norm_history[1000] > norm_history[100] > norm_history[10]
-    assert cos_history[20000] > cos_history[1000] > cos_history[100] > cos_history[10]
-    assert cos_history[20000] > 0.9999
-
-    return cos_history, norm_history
+def relu(z: np.ndarray) -> np.ndarray:
+    return np.maximum(0.0, z)
 
 
-def verify_checkpoints():
-    """Valida numericamente Checkpoints 1 e 2."""
-    # Checkpoint 1: dobrar eta e reduzir t pela metade mantem eta*t constante
-    sigma = 0.5
-    eta1, t1 = 0.05, 40
-    eta2, t2 = 0.10, 20
-    assert math.isclose(eta1 * t1, eta2 * t2, rel_tol=1e-12)
-    f1 = 1.0 - (1.0 - eta1 * sigma ** 2) ** t1
-    f2 = 1.0 - (1.0 - eta2 * sigma ** 2) ** t2
-    # Ambos proximos a 1 - exp(-eta*t*sigma^2) = 1 - exp(-0.5) ~= 0.3935
-    f_cont = 1.0 - math.exp(-eta1 * t1 * sigma ** 2)
-    assert abs(f1 - f_cont) < 0.005
-    assert abs(f2 - f_cont) < 0.01
-
-    # Componente no nucleo ker(X) nao e tocada pelo GD (permanece igual a w_0_null)
-    X = np.array([[1.0, 1.0]])
-    y = np.array([2.0])
-    w = np.array([0.0, 4.0])  # projeccao no nucleo v_null = [1, -1]/sqrt(2) e -2*sqrt(2)
-    v_null = np.array([1.0, -1.0]) / math.sqrt(2.0)
-    proj0 = float(np.dot(w, v_null))
-    for _ in range(50):
-        w = w - 0.1 * (X.T @ (X @ w - y))
-    assert math.isclose(float(np.dot(w, v_null)), proj0, abs_tol=1e-12)
+def softmax(logits: np.ndarray) -> np.ndarray:
+    shifted = logits - np.max(logits, axis=1, keepdims=True)
+    exps = np.exp(shifted)
+    return exps / np.sum(exps, axis=1, keepdims=True)
 
 
-def verify_ex_01():
-    """Valida Exercicio 1 (warmup): inverted dropout e label smoothing."""
-    # Parte A: inverted dropout com h = 2.4, p = 0.25
-    h = 2.4
-    p = 0.25
-    h_active = h / (1.0 - p)  # 2.4 / 0.75 = 3.2
-    mean_h = (1.0 - p) * h_active + p * 0.0
-    var_h = (p / (1.0 - p)) * (h ** 2)  # (1/3) * 5.76 = 1.92
-    assert math.isclose(h_active, 3.2, abs_tol=1e-12)
-    assert math.isclose(mean_h, 2.4, abs_tol=1e-12)
-    assert math.isclose(var_h, 1.92, abs_tol=1e-12)
-
-    # Parte B: label smoothing com K = 4, eps = 0.1
-    K = 4
-    eps = 0.1
-    y_true = np.array([1.0, 0.0, 0.0, 0.0])
-    y_smooth = (1.0 - eps) * y_true + (eps / K) * np.ones(K)
-    assert np.allclose(y_smooth, np.array([0.925, 0.025, 0.025, 0.025]), atol=1e-12)
-    delta_z = math.log(y_smooth[0] / y_smooth[1])  # ln(37)
-    assert math.isclose(delta_z, math.log(37.0), abs_tol=1e-12)
-    assert math.isclose(delta_z, 3.6109179126, abs_tol=1e-6)
+def softmax_cross_entropy(logits: np.ndarray, targets_onehot: np.ndarray):
+    B = logits.shape[0]
+    probs = softmax(logits)
+    loss = -float(np.sum(targets_onehot * np.log(probs + 1e-15)) / B)
+    grad_logits = (probs - targets_onehot) / B
+    return loss, probs, grad_logits
 
 
-def verify_ex_02():
-    """Valida Exercicio 2 (fading): reducao da variancia do ruido por ridge e early stopping."""
-    # Modelo com 2 valores singulares sigma_1 = 4.0, sigma_2 = 0.25, ruido sigma_eps = 0.2
-    # eta = 0.02 (< 2/16 = 0.125), t = 50 => eta*t = 1.0, lam = 1.0
-    s1, s2 = 4.0, 0.25
-    eta, t = 0.02, 50
-    lam = 1.0
-    sigma_eps_sq = 0.04  # 0.2^2
+def verify_worked_example_9_1() -> None:
+    """Exemplo 9.1: f(x1, x2) = ln(x1) + x1 * x2 - sin(x2) em (2, 5)."""
+    x1, x2 = 2.0, 5.0
+    v1 = x1
+    v2 = x2
+    v3 = math.log(v1)
+    v4 = v1 * v2
+    v5 = math.sin(v2)
+    v6 = v3 + v4
+    v7 = v6 - v5
 
-    # Variancia no modo i: sigma_eps^2 * (f_i / sigma_i)^2
-    # Modo 1 (dado): OLS -> 0.04 / 16 = 0.0025; ridge f1 = 16/17 ~= 0.9412
-    var1_ols = sigma_eps_sq / (s1 ** 2)
-    f1_ridge = (s1 ** 2) / (s1 ** 2 + lam)
-    f1_es = 1.0 - (1.0 - eta * s1 ** 2) ** t
-    var1_ridge = sigma_eps_sq * (f1_ridge / s1) ** 2
-    var1_es = sigma_eps_sq * (f1_es / s1) ** 2
+    # Modo reverso (VJP)
+    v7_bar = 1.0
+    v6_bar = v7_bar * 1.0
+    v5_bar = v7_bar * (-1.0)
+    v3_bar = v6_bar * 1.0
+    v4_bar = v6_bar * 1.0
 
-    assert math.isclose(var1_ols, 0.0025, abs_tol=1e-12)
-    assert math.isclose(f1_ridge, 16.0 / 17.0, abs_tol=1e-12)
-    assert math.isclose(f1_es, 1.0 - 0.68 ** 50, abs_tol=1e-12)
-    assert math.isclose(var1_ridge, 0.0022145329, abs_tol=1e-6)
-    assert math.isclose(var1_es, 0.0025, abs_tol=1e-8)
+    # Ramificacao (fan-out) em v1 e v2 -> soma de adjuntos
+    v1_bar = v3_bar * (1.0 / v1) + v4_bar * v2
+    v2_bar = v4_bar * v1 + v5_bar * math.cos(v2)
 
-    # Modo 2 (completar): sigma_2 = 0.25 (sigma_2^2 = 0.0625)
-    var2_ols = sigma_eps_sq / (s2 ** 2)  # 0.04 / 0.0625 = 0.64
-    f2_ridge = (s2 ** 2) / (s2 ** 2 + lam)  # 0.0625 / 1.0625 = 1/17 ~= 0.058824
-    f2_es = 1.0 - (1.0 - eta * s2 ** 2) ** t  # 1 - (0.99875)^50 ~= 0.060623
-    var2_ridge = sigma_eps_sq * (f2_ridge / s2) ** 2
-    var2_es = sigma_eps_sq * (f2_es / s2) ** 2
+    # Conferencia por diferencas finitas centradas
+    def f(a: float, b: float) -> float:
+        return math.log(a) + a * b - math.sin(b)
 
-    assert math.isclose(var2_ols, 0.64, abs_tol=1e-12)
-    assert math.isclose(f2_ridge, 1.0 / 17.0, abs_tol=1e-12)
-    assert math.isclose(f2_es, 0.0606230804, abs_tol=1e-6)
-    assert math.isclose(var2_ridge, 0.64 / 289.0, abs_tol=1e-12)  # 0.00221453
-    assert math.isclose(var2_es, 0.00235210, abs_tol=1e-6)
-    # Reducao de variancia no modo 2: 289x no ridge e ~272x no early stopping!
-    assert math.isclose(var2_ols / var2_ridge, 289.0, abs_tol=1e-9)
-    assert math.isclose(var2_ols / var2_es, 272.0972, abs_tol=1e-2)
+    eps = 1e-6
+    df_dx1_num = (f(x1 + eps, x2) - f(x1 - eps, x2)) / (2.0 * eps)
+    df_dx2_num = (f(x1, x2 + eps) - f(x1, x2 - eps)) / (2.0 * eps)
 
+    assert abs(v7 - 11.652071455223084) < 1e-12
+    assert abs(v1_bar - 5.5) < 1e-12
+    assert abs(v2_bar - (2.0 - math.cos(5.0))) < 1e-12
+    assert abs(v2_bar - 1.7163378145367738) < 1e-12
+    assert abs(v1_bar - df_dx1_num) < 1e-9
+    assert abs(v2_bar - df_dx2_num) < 1e-9
 
-def verify_ex_03():
-    """Valida Exercicio 3 (application): KL no label smoothing e analise de calibracao."""
-    K = 10
-    eps = 0.1
-    u = np.full(K, 1.0 / K)
-    y_smooth = np.full(K, eps / K)
-    y_smooth[0] += 1.0 - eps  # 0.91
+    # Conferencia por modo direto (JVP) nas duas direcoes canonicas
+    # Direcao e1 = (1, 0)
+    dv1, dv2 = 1.0, 0.0
+    dv3 = (1.0 / v1) * dv1
+    dv4 = v2 * dv1 + v1 * dv2
+    dv5 = math.cos(v2) * dv2
+    dv7_e1 = dv3 + dv4 - dv5
+    assert abs(dv7_e1 - v1_bar) < 1e-12
 
-    # D_KL(y_smooth || u) = sum y_smooth * ln(K * y_smooth)
-    kl_smooth_u = float(np.sum(y_smooth * np.log(K * y_smooth)))
-    # D_KL(one_hot || u) = ln(K) = ln(10)
-    kl_onehot_u = math.log(K)
-    # Entropia de y_smooth: H(y_smooth) = ln(K) - D_KL(y_smooth || u)
-    h_smooth = float(-np.sum(y_smooth * np.log(y_smooth)))
+    # Direcao e2 = (0, 1)
+    dv1, dv2 = 0.0, 1.0
+    dv3 = (1.0 / v1) * dv1
+    dv4 = v2 * dv1 + v1 * dv2
+    dv5 = math.cos(v2) * dv2
+    dv7_e2 = dv3 + dv4 - dv5
+    assert abs(dv7_e2 - v2_bar) < 1e-12
 
-    assert math.isclose(kl_onehot_u, 2.302585093, abs_tol=1e-6)
-    assert math.isclose(h_smooth, 0.5002880351, abs_tol=1e-6)
-    assert math.isclose(kl_smooth_u, kl_onehot_u - h_smooth, abs_tol=1e-12)
-    assert math.isclose(kl_smooth_u, 1.8022970579, abs_tol=1e-6)
-
-    # Diferenca de logits otima: ln(91) ~= 4.5109
-    assert math.isclose(math.log(y_smooth[0] / y_smooth[1]), 4.5108595065, abs_tol=1e-6)
-
-
-def verify_ex_04():
-    """Valida Exercicio 4 (proof): inverted dropout em regressao linear = L2 ponderada."""
-    rng = np.random.default_rng(42)
-    n, d = 10, 4
-    X = rng.normal(size=(n, d))
-    y = rng.normal(size=n)
-    w = rng.normal(size=d)
-    p = 0.3
-
-    # Formula analitica exata:
-    # 0.5 * E[||X_tilde w - y||^2] = 0.5 * ||X w - y||^2 + 0.5 * (p / (1 - p)) * w^T diag(X^T X) w
-    base_loss = 0.5 * float(np.sum((X @ w - y) ** 2))
-    diag_xtx = np.sum(X ** 2, axis=0)
-    reg_term = 0.5 * (p / (1.0 - p)) * float(np.sum(diag_xtx * (w ** 2)))
-    expected_total = base_loss + reg_term
-
-    # Conferencia por Monte Carlo com 100 000 mascaras
-    n_mc = 100000
-    masks = (rng.random((n_mc, n, d)) >= p).astype(float) / (1.0 - p)
-    # (n_mc, n, d) @ (d,) -> (n_mc, n)
-    preds = np.einsum("mnd,d->mn", masks * X[None, :, :], w)
-    mc_loss = 0.5 * float(np.mean(np.sum((preds - y[None, :]) ** 2, axis=1)))
-    assert abs(mc_loss - expected_total) / expected_total < 0.005
-
-    # Conferencia exata por enumeracao completa para n=2, d=2 (2^4 = 16 mascaras)
-    X_s = np.array([[1.0, 2.0], [3.0, -1.0]])
-    y_s = np.array([0.5, -1.0])
-    w_s = np.array([1.2, -0.7])
-    exact_sum = 0.0
-    for bits in range(16):
-        m = np.array([(bits >> k) & 1 for k in range(4)], dtype=float).reshape(2, 2)
-        prob = ((1.0 - p) ** np.sum(m)) * (p ** (4.0 - np.sum(m)))
-        X_tilde = (m / (1.0 - p)) * X_s
-        exact_sum += prob * 0.5 * float(np.sum((X_tilde @ w_s - y_s) ** 2))
-
-    exact_formula = (
-        0.5 * float(np.sum((X_s @ w_s - y_s) ** 2))
-        + 0.5 * (p / (1.0 - p)) * float(np.sum(np.sum(X_s ** 2, axis=0) * (w_s ** 2)))
+    print(
+        f"[OK] Ex 9.1: f(2,5)={v7:.6f}, df/dx1={v1_bar:.6f}, df/dx2={v2_bar:.6f}"
     )
-    assert math.isclose(exact_sum, exact_formula, rel_tol=1e-12)
 
 
-def verify_ex_05():
-    """Valida Exercicio 5 (interleaved): SVD (cap01), AdamW (cap14) e filtros (cap15)."""
-    # X com sigma_1 = 4.0, sigma_2 = 0.2 => kappa(X) = 20, kappa(X^T X) = 400
-    s1, s2 = 4.0, 0.2
-    kappa_x = s1 / s2
-    kappa_h = (s1 ** 2) / (s2 ** 2)
-    assert math.isclose(kappa_x, 20.0, abs_tol=1e-12)
-    assert math.isclose(kappa_h, 400.0, abs_tol=1e-12)
+def verify_worked_example_9_2() -> None:
+    """Exemplo 9.2: forward e backward em minilote (B=2) em MLP (2, 2, 1) ReLU + MSE."""
+    X = np.array([[1.0, 2.0], [2.0, -1.0]])  # (2, 2)
+    Y = np.array([[2.0], [0.0]])  # (2, 1)
 
-    # Com lam = 0.4 e eta = 0.05 (< 2/16 = 0.125), t = 50 => eta*t = 2.5 (lam_eff = 0.4)
-    lam = 0.4
-    eta = 0.05
-    t = 50
-    f_ridge_1 = (s1 ** 2) / (s1 ** 2 + lam)  # 16 / 16.4 = 0.97561
-    f_ridge_2 = (s2 ** 2) / (s2 ** 2 + lam)  # 0.04 / 0.44 = 0.09091
-    f_es_1 = 1.0 - (1.0 - eta * s1 ** 2) ** t  # 1 - 0.2^50 ~= 1.0
-    f_es_2 = 1.0 - (1.0 - eta * s2 ** 2) ** t  # 1 - 0.998^50 ~= 0.09525
+    W1 = np.array([[1.0, -1.0], [0.5, 1.0]])  # (2, 2)
+    b1 = np.array([0.0, 0.0])  # (2,)
+    W2 = np.array([[2.0, -1.0]])  # (1, 2)
+    b2 = np.array([0.5])  # (1,)
 
-    assert math.isclose(f_ridge_1, 16.0 / 16.4, abs_tol=1e-12)
-    assert math.isclose(f_ridge_2, 0.04 / 0.44, abs_tol=1e-12)
-    assert math.isclose(f_es_1, 1.0, abs_tol=1e-12)
-    assert math.isclose(f_es_2, 0.09525318, abs_tol=1e-6)
+    # Forward
+    Z1 = X @ W1.T + b1  # [[ -1.0, 2.5 ], [ 3.0, 0.0 ]] -> evitar z=0 exatamente!
+    # Vamos ajustar b1 = [0.0, 0.5] para nenhum z cair em 0 (sem ambiguidade de subgradiente!)
+    b1 = np.array([0.0, 0.5])
+    Z1 = X @ W1.T + b1  # [[-1.0, 3.0], [3.0, 0.5]]
+    H1 = relu(Z1)  # [[0.0, 3.0], [3.0, 0.5]]
+    Z2 = H1 @ W2.T + b2  # [[-2.5], [6.0]]
+    B = X.shape[0]
+    loss = 0.5 * float(np.sum((Z2 - Y) ** 2)) / B
 
-    # No AdamW com w_0 = 0 nao ha diferenca no inicio; em regime estacionario com
-    # curvaturas h1 = 16 e h2 = 0.04 (razao 400), no Adam+L2 a forca efetiva de L2
-    # na direcao de curvatura alta e atenuada por ~|g_1|/|g_2|, enquanto AdamW aplica
-    # decaimento multiplicativo uniforme (1 - eta*lam) em todas as coordenadas.
-    # Conferimos o fator de contracao uniforme por passo em AdamW:
-    assert math.isclose(1.0 - eta * lam, 0.98, abs_tol=1e-12)
+    assert np.allclose(Z1, np.array([[-1.0, 3.0], [3.0, 0.5]]))
+    assert np.allclose(H1, np.array([[0.0, 3.0], [3.0, 0.5]]))
+    assert np.allclose(Z2, np.array([[-2.5], [6.0]]))
+    # (Z2 - Y) = [[-4.5], [6.0]] -> sum sq = 20.25 + 36 = 56.25 -> /4 = 14.0625
+    assert abs(loss - 14.0625) < 1e-12
+
+    # Backward
+    G_Z2 = (Z2 - Y) / B  # [[-2.25], [3.0]]
+    grad_W2 = G_Z2.T @ H1  # [[9.0, -5.25]]
+    grad_b2 = G_Z2.T @ np.ones(B)  # [0.75]
+    G_H1 = G_Z2 @ W2  # [[-4.5, 2.25], [6.0, -3.0]]
+
+    G_Z1 = G_H1 * (Z1 > 0.0).astype(float)  # [[0.0, 2.25], [6.0, -3.0]]
+    grad_W1 = G_Z1.T @ X  # [[12.0, -6.0], [-3.75, 7.5]]
+    grad_b1 = G_Z1.T @ np.ones(B)  # [6.0, -0.75]
+
+    assert np.allclose(G_Z2, np.array([[-2.25], [3.0]]))
+    assert np.allclose(grad_W2, np.array([[9.0, -5.25]]))
+    assert np.allclose(grad_b2, np.array([0.75]))
+    assert np.allclose(G_H1, np.array([[-4.5, 2.25], [6.0, -3.0]]))
+    assert np.allclose(G_Z1, np.array([[0.0, 2.25], [6.0, -3.0]]))
+    assert np.allclose(grad_W1, np.array([[12.0, -6.0], [-3.75, 7.5]]))
+    assert np.allclose(grad_b1, np.array([6.0, -0.75]))
+
+    # Verificacao por diferencas finitas centradas
+    def eval_loss(w1, bb1, w2, bb2) -> float:
+        h1 = relu(X @ w1.T + bb1)
+        z2 = h1 @ w2.T + bb2
+        return 0.5 * float(np.sum((z2 - Y) ** 2)) / B
+
+    eps = 1e-6
+    params = [W1, b1, W2, b2]
+    grads = [grad_W1, grad_b1, grad_W2, grad_b2]
+    for idx, (P, G) in enumerate(zip(params, grads)):
+        num_G = np.zeros_like(P)
+        it = np.nditer(P, flags=["multi_index"])
+        while not it.finished:
+            mi = it.multi_index
+            orig = P[mi]
+            P[mi] = orig + eps
+            lp = eval_loss(W1, b1, W2, b2)
+            P[mi] = orig - eps
+            lm = eval_loss(W1, b1, W2, b2)
+            P[mi] = orig
+            num_G[mi] = (lp - lm) / (2.0 * eps)
+            it.iternext()
+        assert np.allclose(G, num_G, atol=1e-9, rtol=1e-9), f"Param {idx} mismatch"
+
+    print(
+        f"[OK] Ex 9.2: loss={loss:.4f}, grad_W1={grad_W1.tolist()}, grad_b1={grad_b1.tolist()}"
+    )
 
 
-def main():
-    verify_ridge_and_early_stopping_proposition()
-    verify_worked_example_filters()
-    verify_dropout_and_label_smoothing()
-    cos_hist, norm_hist = verify_implicit_bias_max_margin()
-    verify_checkpoints()
+def verify_codewalk_micro_mlp_backward() -> None:
+    """Verifica o codewalk executavel do cap15 (2 camadas ReLU + softmax CE vs FD)."""
+    rng = np.random.default_rng(9)
+    B, d, m1, K = 4, 3, 5, 3
+    X = rng.normal(size=(B, d))
+    y_idx = np.array([0, 2, 1, 2])
+    Y = np.eye(K)[y_idx]
+
+    W1 = rng.normal(0.0, 0.7, size=(m1, d))
+    b1 = np.full(m1, 0.1)
+    W2 = rng.normal(0.0, 0.7, size=(K, m1))
+    b2 = np.zeros(K)
+
+    # Garante afastamento da quebra z=0 da ReLU para validacao por FD
+    Z1 = X @ W1.T + b1
+    assert float(np.min(np.abs(Z1))) > 0.01
+
+    H1 = relu(Z1)
+    Z2 = H1 @ W2.T + b2
+    loss, probs, G_Z2 = softmax_cross_entropy(Z2, Y)
+
+    grad_W2 = G_Z2.T @ H1
+    grad_b2 = np.sum(G_Z2, axis=0)
+    G_H1 = G_Z2 @ W2
+    G_Z1 = G_H1 * (Z1 > 0.0).astype(float)
+    grad_W1 = G_Z1.T @ X
+    grad_b1 = np.sum(G_Z1, axis=0)
+
+    def eval_loss() -> float:
+        h1 = relu(X @ W1.T + b1)
+        z2 = h1 @ W2.T + b2
+        val, _, _ = softmax_cross_entropy(z2, Y)
+        return val
+
+    eps = 1e-6
+    max_rel_err = 0.0
+    for P, G in [(W1, grad_W1), (b1, grad_b1), (W2, grad_W2), (b2, grad_b2)]:
+        num_G = np.zeros_like(P)
+        it = np.nditer(P, flags=["multi_index"])
+        while not it.finished:
+            mi = it.multi_index
+            orig = P[mi]
+            P[mi] = orig + eps
+            lp = eval_loss()
+            P[mi] = orig - eps
+            lm = eval_loss()
+            P[mi] = orig
+            num_G[mi] = (lp - lm) / (2.0 * eps)
+            it.iternext()
+        rel_err = float(
+            np.linalg.norm(G - num_G)
+            / max(1.0, np.linalg.norm(G) + np.linalg.norm(num_G))
+        )
+        max_rel_err = max(max_rel_err, rel_err)
+
+    assert max_rel_err < 1e-9, f"Erro relativo alto: {max_rel_err}"
+    print(f"[OK] Codewalk cap15: loss={loss:.6f}, max_rel_err={max_rel_err:.2e}")
+
+
+def verify_ex_01() -> None:
+    """Exercicio 1: shapes e multiplicacoes-somas (MACs) em MLP (784, 256, 10), B=32."""
+    B, d, m1, K = 32, 784, 256, 10
+    fwd_1 = B * d * m1
+    fwd_2 = B * m1 * K
+    fwd_total = fwd_1 + fwd_2
+
+    # Backward:
+    # Camada 2: grad_W2 (B*m1*K) + G_H1 (B*m1*K)
+    bwd_2 = 2 * B * m1 * K
+    # Camada 1: grad_W1 (B*d*m1); G_X nao precisa para atualizar pesos, mas se computado soma mais B*d*m1
+    bwd_1_weights_only = B * d * m1
+    bwd_1_with_input = 2 * B * d * m1
+
+    ratio_weights_only = (bwd_2 + bwd_1_weights_only) / fwd_total
+    ratio_with_input = (bwd_2 + bwd_1_with_input) / fwd_total
+
+    assert fwd_1 == 6_422_528
+    assert fwd_2 == 81_920
+    assert fwd_total == 6_504_448
+    assert bwd_2 == 163_840
+    assert bwd_1_weights_only == 6_422_528
+    assert bwd_2 + bwd_1_weights_only == 6_586_368
+    assert bwd_2 + bwd_1_with_input == 13_008_896
+    assert abs(ratio_with_input - 2.0) < 1e-12
+    assert abs(ratio_weights_only - 1.0125944584382872) < 1e-9
+
+    print(
+        f"[OK] Ex 1: fwd={fwd_total}, bwd(so pesos)={bwd_2 + bwd_1_weights_only} "
+        f"(razao {ratio_weights_only:.4f}), bwd(com G_X)={bwd_2 + bwd_1_with_input} (razao {ratio_with_input:.1f})"
+    )
+
+
+def verify_ex_02() -> None:
+    """Exercicio 2 (fading): peso compartilhado f(w, x) = sigma(w * sigma(w * x)) em w=1, x=0.5."""
+    w, x = 1.0, 0.5
+    s1 = float(sigmoid(np.array(w * x)))
+    z2 = w * s1
+    s2 = float(sigmoid(np.array(z2)))
+
+    # Ramo 1 (uso de w em z2 = w * s1): df/dz2 * s1
+    # Ramo 2 (uso de w em z1 = w * x): df/dz2 * w * s1*(1 - s1) * x
+    df_dz2 = s2 * (1.0 - s2)
+    ramo_externo = df_dz2 * s1
+    ramo_interno = df_dz2 * w * (s1 * (1.0 - s1)) * x
+    df_dw = ramo_externo + ramo_interno
+
+    eps = 1e-6
+    def f(ww: float) -> float:
+        a = 1.0 / (1.0 + math.exp(-ww * x))
+        return 1.0 / (1.0 + math.exp(-ww * a))
+
+    num_df_dw = (f(w + eps) - f(w - eps)) / (2.0 * eps)
+    assert abs(df_dw - num_df_dw) < 1e-9
+
+    print(
+        f"[OK] Ex 2: s1={s1:.6f}, s2={s2:.6f}, df/dz2={df_dz2:.6f}, "
+        f"ramo_ext={ramo_externo:.6f}, ramo_int={ramo_interno:.6f}, df/dw={df_dw:.6f}"
+    )
+
+
+def verify_ex_03() -> None:
+    """Exercicio 3 (engineering): camada SiLU + MSE + regularizacao L2."""
+    rng = np.random.default_rng(42)
+    B, d, m = 5, 4, 3
+    lam = 0.2
+    X = rng.normal(size=(B, d))
+    Y = rng.normal(size=(B, m))
+    W = rng.normal(0.0, 0.5, size=(m, d))
+    b = rng.normal(0.0, 0.1, size=(m,))
+
+    def forward_loss(W_cur, b_cur):
+        Z = X @ W_cur.T + b_cur
+        H = silu(Z)
+        mse = 0.5 * float(np.sum((H - Y) ** 2)) / B
+        reg = 0.5 * lam * float(np.sum(W_cur ** 2))
+        return mse + reg, Z, H
+
+    loss, Z, H = forward_loss(W, b)
+    G_H = (H - Y) / B
+    G_Z = G_H * silu_grad(Z)
+    grad_W = G_Z.T @ X + lam * W
+    grad_b = np.sum(G_Z, axis=0)
+
+    eps = 1e-6
+    for P, G in [(W, grad_W), (b, grad_b)]:
+        num_G = np.zeros_like(P)
+        it = np.nditer(P, flags=["multi_index"])
+        while not it.finished:
+            mi = it.multi_index
+            orig = P[mi]
+            P[mi] = orig + eps
+            lp, _, _ = forward_loss(W, b)
+            P[mi] = orig - eps
+            lm, _, _ = forward_loss(W, b)
+            P[mi] = orig
+            num_G[mi] = (lp - lm) / (2.0 * eps)
+            it.iternext()
+        err = float(np.max(np.abs(G - num_G)))
+        assert err < 1e-9, f"Erro maximo FD excedido: {err}"
+
+    print(f"[OK] Ex 3: SiLU + MSE + L2 verificado (loss={loss:.6f})")
+
+
+def verify_ex_04() -> None:
+    """Exercicio 4 (proof): Jacobiana da softmax, invariancia a deslocamento e VJP com CE."""
+    z = np.array([1.2, -0.4, 0.7, -1.1])
+    y = np.array([0.0, 0.0, 1.0, 0.0])
+
+    def sm(v: np.ndarray) -> np.ndarray:
+        e = np.exp(v - np.max(v))
+        return e / np.sum(e)
+
+    p = sm(z)
+    J = np.diag(p) - np.outer(p, p)
+
+    # Invariancia a deslocamento: J @ 1 = 0 e softmax(z + c) == softmax(z)
+    assert np.allclose(J @ np.ones_like(z), 0.0, atol=1e-14)
+    assert np.allclose(sm(z + 7.5), p, atol=1e-14)
+
+    # VJP com entropia cruzada: grad_p = -y / p
+    grad_p = -y / p
+    grad_z_vjp = J.T @ grad_p
+    assert np.allclose(grad_z_vjp, p - y, atol=1e-14)
+
+    # Conferencia por diferencas finitas
+    eps = 1e-7
+    num_grad = np.zeros_like(z)
+    for i in range(len(z)):
+        zp = z.copy()
+        zm = z.copy()
+        zp[i] += eps
+        zm[i] -= eps
+        lp = -float(np.sum(y * np.log(sm(zp))))
+        lm = -float(np.sum(y * np.log(sm(zm))))
+        num_grad[i] = (lp - lm) / (2.0 * eps)
+    assert np.allclose(grad_z_vjp, num_grad, atol=1e-9)
+
+    print("[OK] Ex 4: Jacobiana da softmax, invariancia e VJP p - y verificados")
+
+
+def verify_ex_05() -> None:
+    """Exercicio 5 (interleaved): posto do gradiente em minilote e produto de Jacobianas."""
+    rng = np.random.default_rng(2026)
+    m_in, m_out = 8, 6
+    for B in [1, 3, 10]:
+        H = rng.normal(size=(B, m_in))
+        G_Z = rng.normal(size=(B, m_out))
+        grad_W = G_Z.T @ H
+        rank = int(np.linalg.matrix_rank(grad_W))
+        expected_max_rank = min(B, m_in, m_out)
+        assert rank == expected_max_rank
+
+    # Verifica que grad_x = J_f(x)^T g_y para MLP 2 camadas
+    d, m1, K = 3, 4, 2
+    x = rng.normal(size=(d,))
+    W1 = rng.normal(size=(m1, d))
+    b1 = np.full(m1, 0.2)
+    W2 = rng.normal(size=(K, m1))
+    b2 = np.zeros(K)
+    g_y = rng.normal(size=(K,))
+
+    z1 = W1 @ x + b1
+    D1 = np.diag((z1 > 0.0).astype(float))
+    J_f = W2 @ D1 @ W1  # (K, d)
+
+    # Via backprop
+    g_h1 = W2.T @ g_y
+    g_z1 = D1 @ g_h1
+    g_x = W1.T @ g_z1
+    assert np.allclose(g_x, J_f.T @ g_y, atol=1e-14)
+
+    print("[OK] Ex 5: cota de posto min(B, m_{l-1}, m_l) e grad_x = J_f^T g_y verificados")
+
+
+if __name__ == "__main__":
+    verify_worked_example_9_1()
+    verify_worked_example_9_2()
+    verify_codewalk_micro_mlp_backward()
     verify_ex_01()
     verify_ex_02()
     verify_ex_03()
     verify_ex_04()
     verify_ex_05()
-    print("Implicit bias check:")
-    for k in (1, 10, 100, 1000, 10000, 20000):
-        print(f"  t={k:5d}: ||w_t||={norm_hist[k]:.4f}, cos={cos_hist[k]:.6f}")
-    print("cap15_verify.py: TODAS AS VERIFICACOES PASSARAM COM SUCESSO.")
-
-
-if __name__ == "__main__":
-    main()
+    print("Todas as verificacoes do cap15 passaram com sucesso!")

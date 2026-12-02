@@ -1,703 +1,561 @@
 id: cap08
 kind: chapter
 number: "08"
-title: 'Profundidade vs. largura: separação exponencial e composicionalidade'
-summary: 'Construção dente-de-serra por composição, demonstração do Teorema de Separação de Telgarsky, multiplicação de regiões lineares, composicionalidade e fronteira entre expressividade e aprendibilidade.'
+title: 'Vetores aleatórios, covariância, desigualdades e inferência (MLE e MAP)'
+summary: 'Matriz de covariância semidefinida positiva e transformação afim, desigualdades de Markov, Chebyshev e Jensen, Lei dos Grandes Números e estimação paramétrica por Máxima Verossimilhança (MLE) e Máximo *a Posteriori* (MAP).'
 status: revisado
-reading_time_min: 13
+reading_time_min: 14
 blocks:
   - type: chapter_contract
-    context: >-
-      No [Capítulo 07](cap07), vimos que uma camada oculta é aproximadora universal, mas pode exigir
-      largura exponencial. Fechamos a Parte III provando a vantagem exponencial da profundidade e
-      seus limites na otimização.
+    context: 'No [Capítulo 07](cap07) estabelecemos esperança, variância e Bayes para variáveis escalares. Agora estendemos essa base a vetores em $\mathbb{R}^d$, provamos limites de concentração e convexidade e transformamos inferência estatística em otimização.'
     prerequisites:
-      - 'MLPs ReLU e regiões lineares ([Capítulo 06](cap06)); aproximação universal ([Capítulo 07](cap07)).'
-      - 'Norma espectral e SVD ([Capítulo 01](cap01)); cálculo integral elementar.'
+      - 'Matrizes simétricas semidefinidas positivas e Teorema Espectral ([Capítulo 03](cap03#cap03-thm-espectral)).'
+      - 'Gradientes, Hessiana e convexidade ([Capítulo 06](cap06#cap06-def-convexidade)).'
+      - 'Esperança, variância, amostras i.i.d. e Bayes ([Capítulo 07](cap07)).'
     objectives:
-      - 'Construir $g^{(k)}$ como MLP ReLU de $k$ camadas e largura $2$, contando picos, regiões e parâmetros.'
-      - 'Demonstrar o Teorema de Separação Profundidade vs. Largura em norma $L_1$ (Telgarsky).'
-      - 'Conectar multiplicação de regiões em $\mathbb{R}^d$, composicionalidade e limites de aprendibilidade.'
+      - 'Provar $\boldsymbol{\Sigma} \succeq \mathbf{0}$ e derivar $\operatorname{Cov}(\mathbf{A}\mathbf{x} + \mathbf{b}) = \mathbf{A}\boldsymbol{\Sigma}\mathbf{A}^\top$.'
+      - 'Demonstrar Markov, Chebyshev, a Lei dos Grandes Números (LGN) fraca e a Desigualdade de Jensen.'
+      - 'Formular MLE e MAP via log-verossimilhança negativa (NLL) para amostras i.i.d.'
+      - 'Provar que o *prior* gaussiano no MAP equivale à penalização $L_2$ com $\lambda = \sigma^2/\tau^2$.'
     key_terms:
-      - term: 'Função dente-de-serra ($g^{(k)}$)'
-        role: 'Composição $k$ vezes da função tenda em $[0, 1]$, gerando $2^k$ regiões com $O(k)$ parâmetros.'
-      - term: 'Separação profundidade vs. largura'
-        role: 'Funções de custo polinomial em redes profundas que exigem largura exponencial em redes rasas.'
-      - term: 'Cota de segmentos lineares'
-        role: 'Limitante $(m + 1)^{L''}$ para as peças afins de um MLP ReLU 1D de profundidade $L''$ e largura $m$.'
-      - term: 'Composicionalidade hierárquica'
-        role: 'Estrutura de funções construídas por subfunções empilhadas e reutilizadas em múltiplas regiões.'
+      - term: 'Matriz de covariância ($\boldsymbol{\Sigma}$)'
+        role: 'Resumo simétrico semidefinido positivo das variâncias e correlações lineares.'
+      - term: 'Lei dos Grandes Números (LGN)'
+        role: 'Convergência probabilística da média amostral i.i.d. para a esperança.'
+      - term: 'Desigualdade de Jensen'
+        role: 'Relação $\varphi(\mathbb{E}[X]) \le \mathbb{E}[\varphi(X)]$ para $\varphi$ convexa.'
+      - term: 'MLE (*Maximum Likelihood Estimation*)'
+        role: 'Minimização da log-verossimilhança negativa (NLL) dos dados.'
+      - term: 'MAP (Máximo *a Posteriori*)'
+        role: 'Minimização da NLL somada à penalidade $-\ln p(\boldsymbol{\theta})$ do *prior*.'
 
   - type: paragraph
     lead: true
-    text: >-
-      Se uma única camada oculta já aproxima qualquer função contínua em um compacto
-      ([Capítulo 07](cap07)), por que o *Deep Learning* empilha dezenas de camadas? A resposta está
-      no custo paramétrico. Provaremos que existe uma família elementar unidimensional (1D) que um
-      MLP ReLU profundo expressa exatamente com $2k$ neurônios ocultos, enquanto qualquer rede rasa
-      de $1$ camada oculta exige largura $\Omega(2^k)$ mesmo tolerando erro $L_1$ constante
-      [@telgarsky2016depth; @prince2023udl].
+    text: 'Redes neurais recebem vetores $\mathbf{x} \in \mathbb{R}^d$ cujas coordenadas variam em conjunto e atravessam camadas afins $\mathbf{y} = \mathbf{A}\mathbf{x} + \mathbf{b}$. Ao mesmo tempo, estimar parâmetros a partir de amostras finitas exige saber por que médias empíricas convergem e como a inferência probabilística origina as perdas e a regularização $L_2$.'
 
   - type: heading
-    id: cap08-construcao-dente-de-serra
+    id: cap08-vetores-covariancia-afim
     level: 2
-    text: "Dobradura iterada: a construção dente-de-serra"
+    text: 'Vetores aleatórios, matriz de covariância e propagação afim'
 
   - type: paragraph
-    text: >-
-      Imagine dobrar uma tira $[0, 1]$ ao meio, sobrepondo $[1/2, 1]$ a $[0, 1/2]$, e esticá-la de
-      volta ao comprimento $1$. Qualquer padrão aplicado depois dessa dobra atua simultaneamente
-      sobre as duas metades; repetindo a operação $k$ vezes, uma única marca se replica em $2^k$
-      segmentos simétricos.
-
-  - type: callout
-    variant: intuition
-    id: cap08-int-origami-afim
-    title: "Dobradura afim — e o limite da analogia do *origami*"
-    blocks:
-      - type: paragraph
-        text: >-
-          A função tenda $g$ materializa em 1D o dobramento ReLU do [Capítulo 06](cap06): ela mapeia
-          $x$ e $1 - x$ no mesmo ponto de $[0, 1]$. **Limite da analogia:** diferente de um
-          *origami* isométrico em papel, que conserva distâncias, cada camada estica as metades por
-          um fator $2$; após $k$ dobras, a inclinação salta para $\pm 2^k$.
+    text: 'Quando uma nuvem aleatória $\mathbf{x} \in \mathbb{R}^d$ atravessa $\mathbf{y} = \mathbf{A}\mathbf{x} + \mathbf{b}$ ($\mathbf{A} \in \mathbb{R}^{m \times d}$, $\mathbf{b} \in \mathbb{R}^m$), o viés $\mathbf{b}$ translada o centro sem deformar a nuvem, enquanto $\mathbf{A}$ estica, rotaciona e correlaciona coordenadas. Formalizamos esse comportamento pelos dois primeiros momentos vetoriais.'
 
   - type: callout
     variant: definition
-    id: cap08-def-sawtooth
-    title: 'Função tenda e composição dente-de-serra $g^{(k)}$'
+    id: cap08-def-esperanca-covariancia
+    title: 'Esperança vetorial e matriz de covariância'
     blocks:
       - type: paragraph
-        text: >-
-          A **função tenda** $g: \mathbb{R} \to [0, 1]$ é dada em toda a reta por três unidades
-          ReLU:
+        text: 'Para $\mathbf{x} \in \mathbb{R}^d$ com $\mathbb{E}[x_i^2] < \infty$, o **vetor esperança** é $\boldsymbol{\mu} = \mathbb{E}[\mathbf{x}] \in \mathbb{R}^d$ e a **matriz de covariância** é [@deisenroth2020mml, cap. 6]:'
       - type: formula
-        id: cap08-eq-sawtooth
         latex: |
-          g(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}\!\left(x - \frac{1}{2}\right) + 2\operatorname{ReLU}(x - 1)
-          = \begin{cases}
-            2x, & 0 \le x \le \tfrac{1}{2}, \\
-            2 - 2x, & \tfrac{1}{2} < x \le 1, \\
-            0, & \text{fora de } [0, 1].
-          \end{cases}
-        annotations:
-          - symbol: 'g^{(k)}'
-            meaning: 'Composição iterada $k$ vezes: $g^{(1)} = g$ e $g^{(k)} = g \circ g^{(k-1)}$ para $k \ge 2$.'
+          \boldsymbol{\Sigma} = \operatorname{Cov}(\mathbf{x})
+          = \mathbb{E}\!\left[(\mathbf{x} - \boldsymbol{\mu})(\mathbf{x} - \boldsymbol{\mu})^\top\right]
+          = \mathbb{E}[\mathbf{x}\mathbf{x}^\top] - \boldsymbol{\mu}\boldsymbol{\mu}^\top \in \mathbb{R}^{d \times d},
       - type: paragraph
-        text: >-
-          Para $x \in [0, 1]$, o terceiro termo anula-se ($\operatorname{ReLU}(x - 1) = 0$) e bastam
-          dois neurônios: $g(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}(x - 1/2)$. Como
-          $g([0, 1]) = [0, 1]$, essa forma compacta preserva-se sob composição arbitrária.
+        text: 'com variâncias na diagonal ($\Sigma_{ii} = \operatorname{Var}(x_i)$) e covariâncias fora dela ($\Sigma_{ij} = \operatorname{Cov}(x_i, x_j)$).'
 
-  - type: diagram
-    id: cap08-diag-sawtooth-depth
-    title: 'Multiplicação exponencial de oscilações em $g$, $g \circ g$ e $g \circ g \circ g$'
-    engine: svg_asset
-    src: "assets/diagrams/sawtooth-depth.svg"
-    caption: >-
-      Cada camada ReLU aplica $g$ sobre a anterior, dobrando picos e regiões lineares: $L = 1$ gera
-      $2$ regiões, $L = 2$ gera $4$ e $L = 3$ gera $8$, mantendo largura constante $O(1)$.
-    alt: >-
-      Diagrama em três painéis da função dente-de-serra em [0, 1]: g(x) com L=1 camada tem 1 pico
-      e 2 regiões lineares; (g composta com g)(x) com L=2 tem 2 picos e 4 regiões; a terceira
-      composição com L=3 tem 4 picos e 8 regiões. A faixa inferior indica que L camadas geram 2^L
-      regiões com largura constante O(1).
-
-  - type: callout
-    variant: note
-    id: cap08-nota-convencao-profundidade
-    title: "Lembrete de convenção de profundidade"
-    blocks:
-      - type: paragraph
-        text: >-
-          Assim como no [Capítulo 06](cap06#cap06-nota-convencao-profundidade), adotamos neste
-          capítulo a convenção local em que a profundidade ($k$, $L$ ou $L'$) conta apenas as
-          **camadas ocultas** ReLU, acrescidas de uma camada de saída linear — diferentemente da
-          contagem geral de camadas parametrizadas totais do [Capítulo 05](cap05#cap05-def-mlp).
+  - type: paragraph
+    text: 'A segunda igualdade resulta da linearidade da esperança ao expandir o produto externo. A proposição seguinte liga $\boldsymbol{\Sigma}$ ao [Teorema Espectral](cap03#cap03-thm-espectral) e estabelece a propagação afim usada na inicialização ([Capítulo 16](cap16)) e no ruído de minilotes ([Capítulo 19](cap19)).'
 
   - type: callout
     variant: proposition
-    id: cap08-prop-mlp-sawtooth
-    title: 'Representação exata de $g^{(k)}$ por um MLP ReLU de largura $2$'
+    id: cap08-prop-covariancia-afim
+    title: 'Propriedades espectrais e propagação afim da covariância'
     blocks:
-      - type: paragraph
-        text: >-
-          Para todo inteiro $k \ge 1$, existe um MLP ReLU com $L = k$ camadas ocultas de largura $2$
-          e saída linear que computa $g^{(k)}(x)$ exatamente em $[0, 1]$, usando $2k$ neurônios
-          ocultos e $6k + 1$ parâmetros (com viés na saída). Em $[0, 1]$, $g^{(k)}$ possui
-          $2^{k-1}$ picos de altura $1$ em $(2j - 1)/2^k$ ($j = 1, \dots, 2^{k-1}$), $2^k$ regiões
-          lineares $I_r = [(r - 1)/2^k,\, r/2^k]$ de inclinação alternada $\pm 2^k$ e $2^k$
-          cruzamentos de $y = 1/2$.
+      - type: list
+        style: numbered
+        items:
+          - text: '**Linearidade:** $\mathbb{E}[\mathbf{A}\mathbf{x} + \mathbf{b}] = \mathbf{A}\boldsymbol{\mu} + \mathbf{b}$.'
+          - text: '**Simetria e semidefinição positiva:** $\boldsymbol{\Sigma}^\top = \boldsymbol{\Sigma}$ e $\mathbf{v}^\top\boldsymbol{\Sigma}\mathbf{v} = \operatorname{Var}(\mathbf{v}^\top\mathbf{x}) \ge 0$ para todo $\mathbf{v} \in \mathbb{R}^d$ ($\boldsymbol{\Sigma} \succeq \mathbf{0}$).'
+          - text: '**Propagação afim:** $\operatorname{Cov}(\mathbf{A}\mathbf{x} + \mathbf{b}) = \mathbf{A}\boldsymbol{\Sigma}\mathbf{A}^\top$.'
     proof:
       collapsible: false
       blocks:
         - type: paragraph
-          text: >-
-            Definimos $\mathbf{W}^{(1)} \in \mathbb{R}^{2 \times 1}$,
-            $\mathbf{W}^{(\ell)} \in \mathbb{R}^{2 \times 2}$ ($\ell = 2, \dots, k$),
-            $\mathbf{b}^{(\ell)} \in \mathbb{R}^2$ e saída linear $\mathbf{c}^\top \in \mathbb{R}^{1 \times 2}$
-            (viés $b^{(k+1)} = 0$):
+          text: '(1) Por linearidade coordenada a coordenada, $\mathbb{E}[(\mathbf{A}\mathbf{x} + \mathbf{b})_i] = \sum_{j=1}^d A_{ij}\mathbb{E}[x_j] + b_i = (\mathbf{A}\boldsymbol{\mu} + \mathbf{b})_i$.'
+        - type: paragraph
+          text: '(2) Como $[(\mathbf{x} - \boldsymbol{\mu})(\mathbf{x} - \boldsymbol{\mu})^\top]^\top = (\mathbf{x} - \boldsymbol{\mu})(\mathbf{x} - \boldsymbol{\mu})^\top$ e a transposição comuta com $\mathbb{E}[\cdot]$, vale $\boldsymbol{\Sigma}^\top = \boldsymbol{\Sigma}$. Para todo $\mathbf{v} \in \mathbb{R}^d$:'
         - type: formula
-          id: cap08-eq-mlp-recorrente
           latex: |
-            \mathbf{W}^{(1)} = \begin{bmatrix} 1 \\ 1 \end{bmatrix}, \quad
-            \mathbf{W}^{(\ell)} = \begin{bmatrix} 2 & -4 \\ 2 & -4 \end{bmatrix}, \quad
-            \mathbf{b}^{(\ell)} = \begin{bmatrix} 0 \\ -1/2 \end{bmatrix}, \quad
-            \mathbf{c}^\top = \begin{bmatrix} 2 & -4 \end{bmatrix}
-          annotations:
-            - symbol: '\mathbf{c}^\top \mathbf{h}^{(\ell)}'
-              meaning: 'Recupera exatamente $g^{(\ell)}(x) \in [0, 1]$ a partir de $\mathbf{h}^{(\ell)} = \operatorname{ReLU}(\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)} + \mathbf{b}^{(\ell)})$.'
+            \mathbf{v}^\top \boldsymbol{\Sigma} \mathbf{v}
+            = \mathbb{E}\!\left[\left(\mathbf{v}^\top(\mathbf{x} - \boldsymbol{\mu})\right)^2\right]
+            = \operatorname{Var}(\mathbf{v}^\top \mathbf{x}) \ge 0.
         - type: paragraph
-          text: >-
-            Por indução em $\ell$: para $\ell = 1$, $\mathbf{h}^{(1)}(x) = [\operatorname{ReLU}(x),\,
-            \operatorname{ReLU}(x - 1/2)]^\top$, logo $\mathbf{c}^\top \mathbf{h}^{(1)}(x) = g(x) \in [0, 1]$.
-            Para $\ell \ge 2$, como $\mathbf{W}^{(\ell)} = [1, 1]^\top \mathbf{c}^\top$, temos
-            $\mathbf{W}^{(\ell)}\mathbf{h}^{(\ell-1)}(x) = [g^{(\ell-1)}(x),\, g^{(\ell-1)}(x)]^\top$;
-            somando $\mathbf{b}^{(\ell)}$ e aplicando ReLU e $\mathbf{c}^\top$, segue
-            $\mathbf{c}^\top \mathbf{h}^{(\ell)}(x) = g(g^{(\ell-1)}(x)) = g^{(\ell)}(x)$.
-        - type: paragraph
-          text: >-
-            Os parâmetros somam $4 + 6(k - 1) + 3 = 6k + 1$, com $2k$ neurônios ocultos. Indução em
-            $k$: se $g^{(k-1)}$ tem $2^{k-1}$ peças de largura $2^{-(k-1)}$ e inclinação $\pm 2^{k-1}$
-            cobrindo $[0, 1]$, compor $g$ divide cada peça ao meio (onde $g^{(k-1)} = 1/2$) em duas
-            peças de largura $2^{-k}$ e inclinação $\pm 2^k$, alternando $0$ nos vértices pares, $1$
-            nos ímpares e cruzando $y = 1/2$ uma vez por peça.
-
-  - type: worked_example
-    id: cap08-we-composicao-g3
-    title: 'Exemplo 8.1: Rastreando $g^{(3)}(x)$ pelas camadas'
-    setup: >-
-      No MLP de $k = 3$ camadas e largura $2$ da Proposição 8.1, propagamos $x = 3/16 = 0{,}1875$ e,
-      no passo final, você rastreia $x = 5/8 = 0{,}625$.
-    steps:
-      - label: "Passo 1 — Camadas 1 e 2 em x = 3/16"
-        text: 'Como $3/16 < 1/2$ e $3/8 < 1/2$, apenas o primeiro neurônio ativa nas duas primeiras camadas:'
-        formula: |
-          \mathbf{h}^{(1)} = \begin{bmatrix} 3/16 \\ 0 \end{bmatrix} \implies g^{(1)} = \frac{3}{8}, \qquad
-          \mathbf{h}^{(2)} = \begin{bmatrix} 3/8 \\ 0 \end{bmatrix} \implies g^{(2)} = \frac{3}{4}
-      - label: "Passo 2 — Camada 3 e saída em x = 3/16"
-        text: 'Como $3/4 > 1/2$, ambos os neurônios ativam e aplicam a dobra descendente:'
-        formula: |
-          \mathbf{h}^{(3)} = \begin{bmatrix} 3/4 \\ 1/4 \end{bmatrix} \implies
-          g^{(3)}\!\left(\frac{3}{16}\right) = 2\cdot\frac{3}{4} - 4\cdot\frac{1}{4} = \frac{1}{2}
-      - label: "Passo 3 — Sua vez: rastreie x = 5/8 e conte o custo"
-        faded: true
-        prompt: >-
-          Calcule $\mathbf{h}^{(1)}, \mathbf{h}^{(2)}, \mathbf{h}^{(3)}$ e $g^{(3)}(5/8)$, indique
-          as derivadas laterais em $x = 5/8$ e conte neurônios e parâmetros para $k = 3$.
-        text: >-
-          Temos $\mathbf{h}^{(1)} = [5/8,\, 1/8]^\top \Rightarrow g^{(1)} = 3/4$;
-          $\mathbf{h}^{(2)} = [3/4,\, 1/4]^\top \Rightarrow g^{(2)} = 1/2$; e
-          $\mathbf{h}^{(3)} = [1/2,\, 0]^\top \Rightarrow g^{(3)}(5/8) = 1$ (um dos $4$ picos). Em
-          $x = 5/8$, as derivadas laterais são $+8$ à esquerda e $-8$ à direita. A rede usa $6$
-          neurônios ocultos e $6(3) + 1 = 19$ parâmetros para gerar $8$ regiões lineares.
-        formula: |
-          \frac{5}{8} \xrightarrow{\;g\;} \frac{3}{4} \xrightarrow{\;g\;} \frac{1}{2} \xrightarrow{\;g\;} 1
-    takeaway: >-
-      $x = 3/16$ cai exatamente em um cruzamento de $y = 1/2$, enquanto $x = 5/8$ cai em um pico —
-      tudo com apenas $6$ neurônios ocultos.
-    verified_by: "verification/cap08_verify.py::verify_worked_example_8_1"
-
-  - type: checkpoint
-    id: cap08-chk-ativacao-linear
-    title: "Previsão: sem a segunda dobra, quantas regiões restam?"
-    prompt: >-
-      Se removêssemos $-4\operatorname{ReLU}(x - 1/2)$ e compuséssemos $\tilde{g}(x) = 2\operatorname{ReLU}(x)$
-      $k$ vezes em $[0, 1]$, quantas regiões lineares teria $\tilde{g}^{(k)}$? Que propriedade de $g$
-      é indispensável para o crescimento $2^k$?
-    answer:
-      - type: paragraph
-        text: >-
-          Apenas **$1$ região linear** ($\tilde{g}^{(k)}(x) = 2^k x$ em $[0, 1]$). *Critério de
-          autoavaliação:* sua resposta está correta se previu exatamente $1$ região e explicou que
-          a multiplicação $2^k$ exige uma **não linearidade que dobre o contradomínio sobre si mesmo**
-          (colapsando múltiplos subintervalos de volta à mesma região de quebra da camada seguinte).
-
-  - type: heading
-    id: cap08-teorema-telgarsky
-    level: 2
-    text: "Teorema de Separação Profundidade vs. Largura (Telgarsky)"
-
-  - type: paragraph
-    text: >-
-      Por que uma rede rasa fracassa ao tentar aproximar $g^{(k)}$? Se uma função aproximadora $f$
-      possui muito menos pontos de quebra do que os $2^{k-1}$ dentes triangulares de $g^{(k)}$,
-      sobram muitos triângulos nos quais $f$ é forçada a ser uma única reta afim — incapaz de
-      acompanhar o pico triangular. Para quantificar isso, limitamos primeiro o número $t$ de
-      segmentos lineares de um MLP ReLU 1D com $L'$ camadas ocultas de larguras $m_1, \dots, m_{L'}$
-      (máximo $m$): na camada $1$, $m_1$ neurônios geram no máximo $m_1 + 1$ intervalos onde
-      $\mathbf{h}^{(1)}$ é afim; na camada $\ell$, dentro de cada intervalo onde $\mathbf{h}^{(\ell-1)}$
-      é afim, cada pré-ativação $z_j^{(\ell)}(x)$ é afim em $x$ e muda de sinal no máximo $1$ vez,
-      dividindo o intervalo em no máximo $m_\ell + 1$ subintervalos. Por indução:
+          text: '(3) Pondo $\mathbf{y} = \mathbf{A}\mathbf{x} + \mathbf{b}$, o item (1) dá $\mathbf{y} - \mathbb{E}[\mathbf{y}] = \mathbf{A}(\mathbf{x} - \boldsymbol{\mu})$, cancelando $\mathbf{b}$. Logo:'
+        - type: formula
+          latex: |
+            \operatorname{Cov}(\mathbf{y})
+            = \mathbb{E}\!\left[\mathbf{A}(\mathbf{x} - \boldsymbol{\mu})(\mathbf{x} - \boldsymbol{\mu})^\top \mathbf{A}^\top\right]
+            = \mathbf{A}\boldsymbol{\Sigma}\mathbf{A}^\top.
 
   - type: formula
-    id: cap08-eq-cota-segmentos
+    id: cap08-eq-covariancia-afim
+    label: "(8.1)"
     latex: |
-      t \;\le\; \prod_{\ell=1}^{L'} (m_\ell + 1) \;\le\; (m + 1)^{L'}
+      \mathbb{E}[\mathbf{A}\mathbf{x} + \mathbf{b}] = \mathbf{A}\boldsymbol{\mu} + \mathbf{b},
+      \qquad
+      \operatorname{Cov}(\mathbf{A}\mathbf{x} + \mathbf{b}) = \mathbf{A}\boldsymbol{\Sigma}\mathbf{A}^\top
     annotations:
-      - symbol: 't'
-        meaning: 'Número máximo de segmentos lineares em $[0, 1]$ (logo no máximo $t - 1$ quebras internas em $(0, 1)$).'
+      - symbol: '\mathbf{A} \in \mathbb{R}^{m \times d}'
+        meaning: 'Deforma e rotaciona os eixos principais da nuvem aleatória.'
+      - symbol: '\mathbf{b} \in \mathbb{R}^m'
+        meaning: 'Desloca a média sem alterar a covariância.'
+      - symbol: '\boldsymbol{\Sigma} \succeq \mathbf{0}'
+        meaning: 'Autovalores $\lambda_i \ge 0$ são variâncias ao longo dos autovetores ortogonais.'
 
-  - type: callout
-    variant: theorem
-    id: cap08-thm-telgarsky-1d
-    title: "Separação exponencial profundidade vs. largura em 1D (Telgarsky)"
-    blocks:
-      - type: paragraph
-        text: >-
-          Para $k \ge 2$ e **toda** função contínua linear por partes $f: [0, 1] \to \mathbb{R}$ com
-          no máximo $t$ segmentos lineares ($t - 1$ quebras internas em $(0, 1)$):
-      - type: formula
-        id: cap08-eq-telgarsky-l1
-        latex: |
-          \|g^{(k)} - f\|_{L_1([0,1])}
-          = \int_0^1 \big|g^{(k)}(x) - f(x)\big|\,dx
-          \;\ge\; \frac{1}{4}\left(1 - \frac{t - 1}{2^{k-1}}\right)
-        annotations:
-          - symbol: '\|g^{(k)} - f\|_{L_1([0,1])}'
-            meaning: 'Erro médio absoluto integrado em $[0, 1]$.'
-      - type: paragraph
-        text: >-
-          **Consequências [@telgarsky2016depth]:** (i) Em $L' = 1$ camada oculta com $m \le 2^{k-2}$
-          neurônios ($t - 1 \le m$), vale $\|g^{(k)} - f\|_{L_1} \ge 1/8$; logo, obter erro
-          $< 1/8$ exige largura **exponencial** $m > 2^{k-2} = \Omega(2^k)$. (ii) Em $L'$ camadas
-          de largura máxima $m$, erro $< 1/8$ exige $(m + 1)^{L'} - 1 > 2^{k-2}$, isto é,
-          $m = \Omega\!\left(2^{k / L'}\right)$.
-    proof:
-      collapsible: false
-      blocks:
-        - type: paragraph
-          text: >-
-            **Etapa 1 — Erro $L_1$ mínimo em um dente unitário.** Para $\ell(u) = \alpha u + \beta$
-            em $[0, 1]$, como $g(1 - u) = g(u)$, a troca $u \mapsto 1 - u$ preserva a integral;
-            tomando a média das duas formas e usando $|A| + |B| \ge |A + B|$:
-        - type: formula
-          latex: |
-            \begin{aligned}
-            \int_0^1 |g(u) - (\alpha u + \beta)|\,du
-            &= \frac{1}{2}\int_0^1 \Big(|g(u) - \alpha u - \beta| + |g(u) - \alpha(1 - u) - \beta|\Big)\,du \\
-            &\ge \int_0^1 |g(u) - c|\,du, \qquad c = \frac{\alpha}{2} + \beta
-            \end{aligned}
-        - type: paragraph
-          text: >-
-            Por simetria em $1/2$ e substituição $v = 2u$, $E(c) = \int_0^1 |v - c|\,dv$. Para
-            $c \le 0$ ou $c \ge 1$, $E(c) \ge 1/2$; para $0 \le c \le 1$:
-        - type: formula
-          latex: |
-            E(c) = \int_0^c (c - v)\,dv + \int_c^1 (v - c)\,dv
-            = \left(c - \frac{1}{2}\right)^2 + \frac{1}{4} \ge \frac{1}{4}
-        - type: paragraph
-          text: >-
-            com igualdade apenas em $c = 1/2$.
-        - type: paragraph
-          text: >-
-            **Etapa 2 — Escala nos $2^{k-1}$ triângulos.** Dividimos $[0, 1]$ nos triângulos
-            $T_j = [(j - 1)h,\, jh]$ de largura $h = 2^{-(k-1)}$. Em cada $T_j$ **intacto** (sem
-            quebra interna de $f$), $f$ é afim e $x = (j - 1)h + h u$ leva $g^{(k)}(x) = g(u)$:
-        - type: formula
-          latex: |
-            \int_{T_j} \big|g^{(k)}(x) - f(x)\big|\,dx
-            = h \int_0^1 |g(u) - \tilde{\ell}_j(u)|\,du
-            \ge \frac{h}{4} = \frac{1}{4 \cdot 2^{k-1}}
-        - type: paragraph
-          text: >-
-            **Etapa 3 — Casa dos pombos.** Com interiores disjuntos e no máximo $t - 1$ quebras
-            internas, restam ao menos $\max(0,\, 2^{k-1} - (t - 1))$ triângulos intactos. Somando
-            sobre eles:
-        - type: formula
-          latex: |
-            \int_0^1 \big|g^{(k)}(x) - f(x)\big|\,dx
-            \ge \big(2^{k-1} - (t - 1)\big)\frac{1}{4 \cdot 2^{k-1}}
-            = \frac{1}{4}\left(1 - \frac{t - 1}{2^{k-1}}\right)
-        - type: paragraph
-          text: >-
-            Substituir $t - 1 \le m$ ($L' = 1$) e $t \le (m + 1)^{L'}$ conclui (i) e (ii).
-
-  - type: paragraph
-    text: >-
-      Repare no significado dessa constante: a função constante cega $f \equiv 1/2$ já tem erro
-      $L_1 = 1/4$. Mesmo com $2^{k-2}$ neurônios e escolha *ótima global* de pesos, uma rede rasa
-      não consegue reduzir o erro nem abaixo de metade desse valor trivial ($1/8$).
-
-  - type: worked_example
-    id: cap08-we-separacao-k10
-    title: 'Exemplo 8.2: Quantificando a separação em $k = 10$'
-    setup: >-
-      Compare o MLP profundo exato para $g^{(10)}$ ($1\,024$ regiões, $512$ picos) com redes de
-      $L' = 1$ e $L' = 2$ camadas ocultas buscando erro $L_1 < 1/8 = 0{,}125$.
+  - type: animation
+    id: cap08-anim-covariancia-afim
+    title: 'Geometria da transformação afim sobre uma nuvem gaussiana 2D'
+    engine: manim_video
+    src: 'assets/animations/covariancia-transformacao-afim.mp4'
+    poster: 'assets/animations/covariancia-transformacao-afim-poster.png'
     steps:
-      - label: "Passo 1 — Rede profunda (L = 10) vs. rasa (L' = 1)"
-        text: 'A rede profunda usa $2k = 20$ neurônios ocultos e $6k + 1 = 61$ parâmetros com erro zero. Pelo Teorema 8.1, $L'' = 1$ exige $m > 2^{8} = 256$, logo $m \ge 257$ neurônios e $3m + 1 \ge 772$ parâmetros ($\approx 12{,}66\times$ mais parâmetros para erro próximo de $0{,}125$):'
-        formula: |
-          P_{\text{prof}} = 61 \quad\text{vs.}\quad P_{\text{rasa}} \ge 3(257) + 1 = 772
-      - label: "Passo 2 — Sua vez: e com L' = 2 camadas ocultas?"
-        faded: true
-        prompt: >-
-          Usando $t \le (m + 1)^2$, ache o menor inteiro $m$ com $(m + 1)^2 - 1 > 256$ e calcule o
-          total de neurônios $2m$ e parâmetros ($m^2 + 4m + 1$).
-        text: >-
-          Exigimos $(m + 1)^2 \ge 258$. Como $16^2 = 256$ e $17^2 = 289$, temos $m + 1 \ge 17$, logo
-          $m \ge 16$ por camada ($2m = 32$ neurônios ocultos e $16^2 + 4(16) + 1 = 321$ parâmetros).
-          Uma segunda camada já reduz a largura de $257$ para $16$, mas $L = 10$ segue mais de
-          $5\times$ menor em parâmetros com erro nulo.
-        formula: |
-          (m + 1)^2 \ge 258 \implies m \ge 16, \qquad N_{L'=2} = 32, \qquad P_{L'=2} = 321
-    takeaway: >-
-      Em $k = 30$, a rede profunda exige apenas $60$ neurônios ($181$ parâmetros), enquanto uma rede
-      rasa precisaria de mais de $2^{28} \approx 2{,}68 \times 10^8$ neurônios para cruzar $L_1 < 1/8$.
-    verified_by: "verification/cap08_verify.py::verify_worked_example_8_2"
-
-  - type: checkpoint
-    id: cap08-chk-largura-exata-erro
-    title: 'Diagnóstico: $m = 2^{k-1}$ basta para representar $g^{(k)}$ exatamente?'
-    prompt: >-
-      Um colega afirma: “Como $g^{(k)}$ tem $2^{k-1}$ picos e $m = 2^{k-1}$ neurônios rasos geram
-      $2^{k-1} + 1$ segmentos, essa largura representa $g^{(k)}$ exatamente”. Verdadeiro ou falso?
-    answer:
-      - type: paragraph
-        text: >-
-          **Falso.** Além dos $2^{k-1}$ picos, $g^{(k)}$ muda de inclinação nos $2^{k-1} - 1$ vales
-          internos $2j / 2^k$, exigindo $2^k - 1$ quebras internas e $2^k$ segmentos. *Critério de
-          autoavaliação:* resposta correta se marcou falso, somou picos e vales internos obtendo
-          $2^k - 1$ quebras e notou que $2^{k-1} + 1 < 2^k$ para todo $k \ge 2$.
-
-  - type: codewalk
-    id: cap08-cw-sawtooth-mlp
-    title: 'MLP dente-de-serra em NumPy, cruzamentos e erro $L_1$ raso'
-    language: python
-    executable: true
-    code: |
-      import numpy as np
-
-
-      def relu(z):
-          return np.maximum(0.0, z)
-
-
-      def construir_mlp_dente_de_serra(k):
-          camadas = [(np.array([[1.0], [1.0]]), np.array([0.0, -0.5]))]
-          W_oculta = np.array([[2.0, -4.0], [2.0, -4.0]])
-          b_oculta = np.array([0.0, -0.5])
-          for _ in range(2, k + 1):
-              camadas.append((W_oculta.copy(), b_oculta.copy()))
-          return camadas, np.array([2.0, -4.0])
-
-
-      def avaliar_mlp(x, camadas, c_saida):
-          H = x.reshape(-1, 1)                                # (B, 1)
-          for W, b in camadas:
-              H = relu(np.einsum("bi,oi->bo", H, W) + b)      # (B, 2)
-          return np.einsum("bi,i->b", H, c_saida)             # (B,)
-
-
-      grade = np.linspace(0.0, 1.0, 20001)
-      for k in range(1, 6):
-          camadas, c_saida = construir_mlp_dente_de_serra(k)
-          y = avaliar_mlp(grade, camadas, c_saida)
-          cruzamentos = int(np.sum(np.diff((y > 0.5).astype(np.int64)) != 0))
-          assert cruzamentos == 2 ** k
-          print(f"k={k}: neuronios={2*k:2d}, cruzamentos={cruzamentos}")
-
-      k, m = 5, 6
-      camadas, c_saida = construir_mlp_dente_de_serra(k)
-      y_prof = avaliar_mlp(grade, camadas, c_saida)
-
-      nos = np.linspace(1.0 / (m + 1), m / (m + 1), m)
-      Phi = np.column_stack([np.ones_like(grade), grade] + [relu(grade - t) for t in nos])
-      pesos, _, _, _ = np.linalg.lstsq(Phi, y_prof, rcond=None)
-      y_raso = np.einsum("bi,i->b", Phi, pesos)
-
-      erro_l1 = float(np.trapezoid(np.abs(y_prof - y_raso), grade))
-      cota = 0.25 * (1.0 - m / (2 ** (k - 1)))
-      assert erro_l1 >= cota - 1e-4
-      print(f"k={k}, m={m}: erro L1 raso={erro_l1:.5f} >= cota={cota:.5f}")
-    annotations:
-      - lines: "8-14"
-        note: 'Constrói as matrizes $\mathbf{W}^{(\ell)}$, vieses $\mathbf{b}^{(\ell)}$ e saída $\mathbf{c}^\top$.'
-        shape: "(2, 1), (2, 2), (2,)"
-        eq_ref: "#cap08-eq-mlp-recorrente"
-      - lines: "17-21"
-        note: 'Propaga o lote `(B, m_l)` calculando $\mathbf{H}^{(\ell-1)}(\mathbf{W}^{(\ell)})^\top$ via `einsum`.'
-        shape: "(B, 1) -> (B, 2) -> (B,)"
-      - lines: "24-29"
-        note: 'Confirma exatamente $2^k$ cruzamentos em $y = 1/2$ para $k = 1, \dots, 5$.'
-      - lines: "35-43"
-        note: 'Ajusta um aproximador raso ($m = 6$ em $k = 5$) e confirma erro $L_1 \approx 0{,}250 \ge 0{,}15625$.'
-        shape: "Phi: (20001, m + 2)"
-        eq_ref: "#cap08-eq-telgarsky-l1"
-
-  - type: heading
-    id: cap08-regioes-composicionalidade
-    level: 2
-    text: "Multiplicação de regiões em alta dimensão e composicionalidade"
-
-  - type: paragraph
-    text: >-
-      Aplicando dobraduras coordenadas em paralelo ao longo dos $d$ eixos de $\mathbb{R}^d$,
-      Montúfar et al. [@montufar2014regions] generalizaram o mecanismo 1D para MLPs ReLU de $L$
-      camadas ocultas e largura uniforme $m \ge d$, obtendo um limitante inferior de regiões
-      lineares $R(L, m, d)$ exponencial na profundidade ([Capítulo 06](cap06)):
-
-  - type: formula
-    id: cap08-eq-montufar
-    latex: |
-      R(L, m, d) \;\ge\;
-      \left\lfloor \frac{m}{d} \right\rfloor^{(L - 1)d}
-      \sum_{j=0}^{d} \binom{m}{j}
-    annotations:
-      - symbol: '\sum_{j=0}^{d} \binom{m}{j}'
-        meaning: 'Máximo de regiões de $1$ camada oculta em $\mathbb{R}^d$, apenas polinomial $O(m^d)$.'
-      - symbol: '\lfloor m/d \rfloor^{(L-1)d}'
-        meaning: 'Fator multiplicativo exponencial na profundidade $L$ gerado pelas $L - 1$ camadas de dobramento.'
-
-  - type: paragraph
-    text: >-
-      Funções reais raramente lembram uma serra periódica, mas compartilham sua essência estrutural:
-      **composicionalidade hierárquica** [@goodfellow2016dl; @prince2023udl]. Em visão, fala e
-      linguagem, padrões complexos compõem-se de partes reutilizáveis (bordas $\to$ texturas $\to$
-      objetos). Enquanto uma rede rasa tende a memorizar cada região com neurônios dedicados, uma
-      rede profunda dobra variações equivalentes nas camadas iniciais para reutilizar subfunções
-      inteiras nas camadas superiores.
-
-  - type: table
-    id: cap08-tab-raso-vs-profundo
-    caption: 'Comparação estrutural entre MLPs rasos ($L = 1$) e profundos ($L \gg 1$)'
-    columns:
-      - "Aspecto"
-      - 'MLP raso ($L = 1$, largura $m$)'
-      - 'MLP profundo ($L$ camadas, largura $m_\ell$)'
-    align:
-      - left
-      - left
-      - left
-    rows:
-      - - "Regiões em 1D"
-        - 'No máximo $m + 1$'
-        - 'Até $\prod_{\ell=1}^L (m_\ell + 1)$ ($2^L$ com $m_\ell = 2$)'
-      - - 'Regiões em $\mathbb{R}^d$ [@montufar2014regions]'
-        - '$O(m^d)$ (polinomial em $m$)'
-        - '$\Omega\!\big(\lfloor m_\ell/d \rfloor^{(L-1)d} m_\ell^d\big)$ (exponencial em $L$)'
-      - - 'Custo para $g^{(k)}$ ($L_1 < 1/8$)'
-        - '$m > 2^{k-2}$ ($\Omega(2^k)$ neurônios)'
-        - '$2k$ neurônios ($6k + 1$ parâmetros), erro $0$'
-      - - "Reutilização de padrões"
-        - "Baixa: cortes independentes na entrada"
-        - "Alta: composição hierárquica de dobras"
-      - - "Dinâmica de gradientes"
-        - "Curta e estável"
-        - 'Produto de $L$ Jacobianos (risco de explosão/desvanecimento)'
-
-  - type: heading
-    id: cap08-expressividade-vs-aprendibilidade
-    level: 2
-    text: "A fronteira entre expressividade e aprendibilidade"
+      - time_s: 0.0
+        label: 'Gaussiana isotrópica'
+        note: '160 amostras de $\mathbf{x} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_2)$ com contornos circulares de $1\sigma$ e $2\sigma$.'
+      - time_s: 4.5
+        label: 'Estiramento e rotação (AAᵀ)'
+        note: 'Aplicação de $\mathbf{A} = \bigl[\begin{smallmatrix}1{,}5 & 0{,}7 \\ 0{,}5 & 0{,}9\end{smallmatrix}\bigr]$ deformando círculos em elipses de $\boldsymbol{\Sigma}_{\mathbf{y}} = \mathbf{A}\mathbf{A}^\top$ com autovetores principais ($\lambda_1 \approx 3{,}52$, $\lambda_2 \approx 0{,}28$).'
+      - time_s: 9.5
+        label: 'Translação pela média (+b)'
+        note: 'Deslocamento por $\mathbf{b} = (1{,}4;\, 0{,}8)$ movendo o centro para $\boldsymbol{\mu}_{\mathbf{y}} = \mathbf{b}$ sem alterar a matriz de covariância $\boldsymbol{\Sigma}_{\mathbf{y}}$.'
+    caption: 'Deformação de $\mathbf{x} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_2)$ em $\mathbf{y} = \mathbf{A}\mathbf{x} + \mathbf{b}$: círculos viram elipses alinhadas aos autovetores de $\mathbf{A}\mathbf{A}^\top$ e depois deslocam-se por $\mathbf{b}$.'
+    alt: 'Animação em palco escuro com 160 amostras de uma gaussiana 2D isotrópica sendo deformadas pela matriz A em elipses com autovalores 3,52 e 0,28 e transladadas por b = (1,4; 0,8).'
 
   - type: callout
     variant: pitfall
-    id: cap08-pitfall-expressividade-otimizacao
-    title: "Expressividade exponencial não garante otimização fácil"
+    id: cap08-pitfall-cov-zero-indep
+    title: 'Armadilha comum: covariância zero não implica independência'
     blocks:
       - type: paragraph
-        text: >-
-          A existência de pesos ótimos (aproximação) não garante que o SGD os encontre (otimização)
-          nem que o modelo generalize fora da amostra. Na própria rede $g^{(20)}$ ($40$ neurônios),
-          a derivada local é $\pm 2^{20} = \pm 1\,048\,576$: perturbações minúsculas nos pesos
-          iniciais amplificam-se exponencialmente (**explosão de gradientes**). Se reescalássemos
-          cada camada por $1/2$, sinais e gradientes encolheriam como $2^{-20} \approx 9{,}54 \times
-          10^{-7}$ (**desvanecimento de gradientes**).
+        text: 'Independência implica $\operatorname{Cov}(X, Y) = 0$, mas **a recíproca é falsa**. Para $X \in \{-1, 0, 1\}$ equiprovável e $Y = X^2$, temos $\mathbb{E}[X] = 0$ e $\mathbb{E}[XY] = \mathbb{E}[X^3] = 0$, logo $\operatorname{Cov}(X, Y) = 0$; contudo $Y$ depende deterministicamente de $X$ ($\mathbb{P}(Y = 1 \mid X = 0) = 0 \ne 2/3$). Covariância mede apenas correlação *linear* (equivalendo a independência apenas em vetores conjuntamente gaussianos).'
+
+  - type: worked_example
+    id: cap08-ex-trab-covariancia
+    title: 'Exemplo 8.1: Propagação afim de média e covariância'
+    setup: 'Para $\mathbf{x} \in \mathbb{R}^2$ (caso sintético) com $\boldsymbol{\mu} = [1,\; -2]^\top$, $\boldsymbol{\Sigma} = \begin{bmatrix} 4 & 1 \\ 1 & 2 \end{bmatrix}$, $\mathbf{A} = \begin{bmatrix} 1 & -1 \\ 2 & 1 \end{bmatrix}$ e $\mathbf{b} = [3,\; 0]^\top$, calcule os momentos de $\mathbf{y} = \mathbf{A}\mathbf{x} + \mathbf{b}$.'
+    verified_by: 'verification/cap08_verify.py::verify_worked_example_1'
+    steps:
+      - label: 'Passo 1 — Média'
+        text: 'Pela linearidade:'
+        formula: |
+          \mathbb{E}[\mathbf{y}] = \mathbf{A}\boldsymbol{\mu} + \mathbf{b}
+          = \begin{bmatrix} 1 & -1 \\ 2 & 1 \end{bmatrix}\begin{bmatrix} 1 \\ -2 \end{bmatrix} + \begin{bmatrix} 3 \\ 0 \end{bmatrix}
+          = \begin{bmatrix} 6 \\ 0 \end{bmatrix}.
+      - label: 'Passo 2 — Produto $\mathbf{A}\boldsymbol{\Sigma}$'
+        text: 'Desconsiderando $\mathbf{b}$, obtemos:'
+        formula: |
+          \mathbf{A}\boldsymbol{\Sigma}
+          = \begin{bmatrix} 1 & -1 \\ 2 & 1 \end{bmatrix}\begin{bmatrix} 4 & 1 \\ 1 & 2 \end{bmatrix}
+          = \begin{bmatrix} 3 & -1 \\ 9 & 4 \end{bmatrix}.
+      - label: 'Passo 3 — Covariância final'
+        faded: true
+        prompt: 'Calcule $(\mathbf{A}\boldsymbol{\Sigma})\mathbf{A}^\top$ e verifique pelo determinante se $\operatorname{Cov}(\mathbf{y}) \succ \mathbf{0}$.'
+        text: 'Multiplicando por $\mathbf{A}^\top$, obtemos matriz simétrica com $\Sigma_{y, 11} = 4 > 0$ e $\det(\boldsymbol{\Sigma}_{\mathbf{y}}) = 63 > 0$ (autovalores $\approx 2{,}7044$ e $23{,}2956$):'
+        formula: |
+          \operatorname{Cov}(\mathbf{y})
+          = \begin{bmatrix} 3 & -1 \\ 9 & 4 \end{bmatrix}\begin{bmatrix} 1 & 2 \\ -1 & 1 \end{bmatrix}
+          = \begin{bmatrix} 4 & 5 \\ 5 & 22 \end{bmatrix}.
+    takeaway: 'Conferência: $\det(\mathbf{A}\boldsymbol{\Sigma}\mathbf{A}^\top) = (\det\mathbf{A})^2\det(\boldsymbol{\Sigma}) = 3^2 \cdot 7 = 63$.'
+
+  - type: heading
+    id: cap08-desigualdades-lgn
+    level: 2
+    text: 'Desigualdades de concentração, Lei dos Grandes Números e Jensen'
+
+  - type: paragraph
+    text: 'Mesmo desconhecendo a densidade exata de um erro aleatório, desigualdades universais limitam caudas apenas pela média ou variância e garantem a convergência de médias amostrais.'
+
+  - type: callout
+    variant: proposition
+    id: cap08-prop-markov-chebyshev-lgn
+    title: 'Markov, Chebyshev e Lei dos Grandes Números (LGN) fraca'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - text: '**Markov:** se $X \ge 0$ quase certamente e $\mathbb{E}[X] < \infty$, então $\mathbb{P}(X \ge a) \le \mathbb{E}[X]/a$ ($\forall\, a > 0$).'
+          - text: '**Chebyshev:** se $\mathbb{E}[X] = \mu$ e $\operatorname{Var}(X) = \sigma^2 < \infty$, então $\mathbb{P}(|X - \mu| \ge \varepsilon) \le \sigma^2/\varepsilon^2$ ($\forall\, \varepsilon > 0$).'
+          - text: '**Lei dos Grandes Números (LGN) fraca:** para $X_1, \dots, X_n$ i.i.d. com média $\mu$ e variância $\sigma^2 < \infty$, a média amostral $\bar{X}_n = \frac{1}{n}\sum_{i=1}^n X_i$ satisfaz $\mathbb{P}(|\bar{X}_n - \mu| \ge \varepsilon) \le \dfrac{\sigma^2}{n\varepsilon^2} \xrightarrow{n \to \infty} 0$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '(1) Como $X \ge 0$, vale ponto a ponto $a\,\mathbf{1}_{\{X \ge a\}} \le X$ ($a \le X$ se $X \ge a$; $0 \le X$ fora). Tomando esperança, $a\,\mathbb{P}(X \ge a) \le \mathbb{E}[X]$.'
+        - type: paragraph
+          text: '(2) Aplique Markov a $Y = (X - \mu)^2 \ge 0$ (média $\sigma^2$) com $a = \varepsilon^2$: $\mathbb{P}(|X - \mu| \ge \varepsilon) = \mathbb{P}(Y \ge \varepsilon^2) \le \sigma^2/\varepsilon^2$.'
+        - type: paragraph
+          text: '(3) Pela linearidade e pela [Equação (7.2)](cap07#cap07-eq-variancia-soma), $\mathbb{E}[\bar{X}_n] = \mu$ e $\operatorname{Var}(\bar{X}_n) = \frac{1}{n^2}\sum_{i=1}^n \sigma^2 = \sigma^2/n$. Aplicando Chebyshev a $\bar{X}_n$, segue $\mathbb{P}(|\bar{X}_n - \mu| \ge \varepsilon) \le \sigma^2/(n\varepsilon^2) \to 0$.'
+
+  - type: paragraph
+    text: 'Para conectar probabilidade à convexidade do [Capítulo 06](cap06#cap06-def-convexidade), recorremos à **Desigualdade de Jensen**: como toda função convexa fica acima de sua reta suporte em $\mu = \mathbb{E}[X]$, o termo linear anula-se na esperança.'
+
+  - type: callout
+    variant: theorem
+    id: cap08-thm-jensen
+    title: 'Desigualdade de Jensen'
+    blocks:
+      - type: paragraph
+        text: 'Se $\varphi: I \to \mathbb{R}$ é convexa em um intervalo aberto $I$ e $X \in I$ tem $\mathbb{E}[|X|], \mathbb{E}[|\varphi(X)|] < \infty$, então [@cover2006info, § 2.6; @boyd2004convex]:'
+      - type: formula
+        id: cap08-eq-jensen
+        label: "(8.2)"
+        latex: |
+          \varphi(\mathbb{E}[X]) \le \mathbb{E}[\varphi(X)].
+      - type: paragraph
+        text: 'Para $\varphi$ estritamente convexa, vale igualdade se e somente se $X = \mathbb{E}[X]$ quase certamente; para $\varphi$ côncava, o sentido inverte-se ($\varphi(\mathbb{E}[X]) \ge \mathbb{E}[\varphi(X)]$).'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Seja $\mu = \mathbb{E}[X] \in I$. Pela convexidade, existe inclinação suporte $g \in \mathbb{R}$ (igual a $\varphi''(\mu)$ no caso diferenciável) tal que $\varphi(x) \ge \varphi(\mu) + g(x - \mu)$ para todo $x \in I$. Substituindo $x = X$ e tomando esperança:'
+        - type: formula
+          latex: |
+            \mathbb{E}[\varphi(X)] \ge \varphi(\mu) + g\,\mathbb{E}[X - \mu] = \varphi(\mu) = \varphi(\mathbb{E}[X]).
+        - type: paragraph
+          text: 'Sob convexidade estrita, $\Delta(X) = \varphi(X) - \varphi(\mu) - g(X - \mu)$ satisfaz $\Delta(x) > 0$ para todo $x \ne \mu$, logo $\mathbb{E}[\Delta(X)] = 0 \iff \mathbb{P}(X = \mu) = 1$.'
+
+  - type: checkpoint
+    id: cap08-chk-jensen-lgn
+    title: 'Previsão: Jensen para $\ln$ e escala de amostra na LGN'
+    prompt: '(1) Para $X \in \{1, 9\}$ equiprovável, qual é maior: $\ln(\mathbb{E}[X])$ ou $\mathbb{E}[\ln X]$? Calcule ambas. (2) Na cota $\sigma^2/(n\varepsilon^2)$ da LGN, por qual fator multiplicar $n$ para cortar $\varepsilon$ pela metade mantendo o mesmo limitante?'
+    answer:
+      - type: paragraph
+        text: '(1) Como $\ln x$ é estritamente côncava, $\ln(\mathbb{E}[X]) = \ln 5 \approx 1{,}6094 > \mathbb{E}[\ln X] = \ln 3 \approx 1{,}0986$ (folga $\ln(5/3) \approx 0{,}5108$). (2) Trocar $\varepsilon$ por $\varepsilon/2$ exige multiplicar $n$ por **$4$** (escala $O(1/\sqrt{n})$). **Critério:** inverteu Jensen, calculou $\ln 5 > \ln 3$ e obteve fator $4$.'
+
+  - type: heading
+    id: cap08-inferencia-mle-map
+    level: 2
+    text: 'Inferência paramétrica: MLE, MAP e a origem da penalização $L_2$'
+
+  - type: paragraph
+    text: 'Dada uma amostra i.i.d. $\mathcal{D} = \{\mathbf{x}_1, \dots, \mathbf{x}_n\}$ de $p(\mathbf{x} \mid \boldsymbol{\theta})$, a **Estimativa de Máxima Verossimilhança** (*Maximum Likelihood Estimation*, MLE) escolhe $\boldsymbol{\theta}$ que maximiza a plausibilidade de $\mathcal{D}$ [@goodfellow2016dl, § 5.5]. Aplicar $\ln$ preserva o máximo e evita *underflow* ao converter produtos em somas.'
+
+  - type: callout
+    variant: definition
+    id: cap08-def-mle
+    title: 'Estimador de Máxima Verossimilhança (MLE)'
+    blocks:
+      - type: paragraph
+        text: 'Da verossimilhança $L(\boldsymbol{\theta}) = \prod_{i=1}^n p(\mathbf{x}_i \mid \boldsymbol{\theta})$, o **MLE** minimiza a **log-verossimilhança negativa** (*Negative Log-Likelihood*, NLL):'
+      - type: formula
+        id: cap08-eq-mle
+        label: "(8.3)"
+        latex: |
+          \hat{\boldsymbol{\theta}}_{\mathrm{MLE}}
+          = \arg\max_{\boldsymbol{\theta}} \sum_{i=1}^n \ln p(\mathbf{x}_i \mid \boldsymbol{\theta})
+          = \arg\min_{\boldsymbol{\theta}} \left(-\sum_{i=1}^n \ln p(\mathbf{x}_i \mid \boldsymbol{\theta})\right).
+
+  - type: paragraph
+    text: 'Em amostras pequenas, o MLE pode superajustar (três caras em três jogadas forçam $\hat{\theta}_{\mathrm{MLE}} = 1$). Atribuindo um *prior* $p(\boldsymbol{\theta})$ e invocando o [Teorema de Bayes](cap07#cap07-thm-bayes), obtemos o estimador **Máximo *a Posteriori* (MAP)** [@bishop2024dl, cap. 2; @goodfellow2016dl, § 5.6].'
+
+  - type: callout
+    variant: definition
+    id: cap08-def-map
+    title: 'Estimador Máximo *a Posteriori* (MAP)'
+    blocks:
+      - type: paragraph
+        text: 'Descartando $p(\mathcal{D})$ (independente de $\boldsymbol{\theta}$) em $p(\boldsymbol{\theta} \mid \mathcal{D}) = p(\mathcal{D} \mid \boldsymbol{\theta})p(\boldsymbol{\theta})/p(\mathcal{D})$, o **MAP** minimiza:'
+      - type: formula
+        id: cap08-eq-map
+        label: "(8.4)"
+        latex: |
+          \hat{\boldsymbol{\theta}}_{\mathrm{MAP}}
+          = \arg\min_{\boldsymbol{\theta}} \left[-\sum_{i=1}^n \ln p(\mathbf{x}_i \mid \boldsymbol{\theta}) - \ln p(\boldsymbol{\theta})\right].
+
+  - type: paragraph
+    text: 'No modelo linear gaussiano $y_i = \mathbf{w}^\top\mathbf{x}_i + \varepsilon_i$ com $\varepsilon_i \sim \mathcal{N}(0, \sigma^2)$ i.i.d. e *prior* isotrópico $\mathbf{w} \sim \mathcal{N}(\mathbf{0}, \tau^2\mathbf{I}_d)$, temos $-\ln p(\mathbf{w} \mid \mathcal{D}) = \frac{1}{2\sigma^2}\sum_{i=1}^n (\mathbf{w}^\top\mathbf{x}_i - y_i)^2 + \frac{1}{2\tau^2}\|\mathbf{w}\|_2^2 + C$. Multiplicando por $\sigma^2 > 0$, emerge exatamente a **penalização $L_2$** (regressão *ridge*):'
+
+  - type: formula
+    id: cap08-eq-map-l2
+    label: "(8.5)"
+    latex: |
+      \hat{\mathbf{w}}_{\mathrm{MAP}}
+      = \arg\min_{\mathbf{w} \in \mathbb{R}^d}
+      \left[\frac{1}{2}\sum_{i=1}^n (\mathbf{w}^\top\mathbf{x}_i - y_i)^2 + \frac{\lambda}{2}\|\mathbf{w}\|_2^2\right],
+      \qquad \lambda = \frac{\sigma^2}{\tau^2}
+    annotations:
+      - symbol: '\frac{1}{2}\sum_{i=1}^n (\mathbf{w}^\top\mathbf{x}_i - y_i)^2'
+        meaning: 'Erro quadrático originado pela NLL gaussiana.'
+      - symbol: '\frac{\lambda}{2}\|\mathbf{w}\|_2^2'
+        meaning: 'Penalização $L_2$ induzida pelo *prior* $\mathcal{N}(\mathbf{0}, \tau^2\mathbf{I}_d)$.'
+      - symbol: '\lambda = \sigma^2 / \tau^2'
+        meaning: 'Força da regularização: menor $\tau^2$ ou maior ruído $\sigma^2$ intensifica a contração.'
+
+  - type: paragraph
+    text: 'Analogamente, para qualquer rede neural com *prior* $\boldsymbol{\theta} \sim \mathcal{N}(\mathbf{0}, \tau^2\mathbf{I}_P)$, o termo $-\ln p(\boldsymbol{\theta})$ soma $\frac{1}{2\tau^2}\|\boldsymbol{\theta}\|_2^2$ à NLL — conexão que revisitaremos nos [Capítulos 20](cap20) e [21](cap21).'
+
+  - type: worked_example
+    id: cap08-ex-trab-mle-map-gauss
+    title: 'Exemplo 8.2: MLE vs. MAP da média sob *prior* gaussiano'
+    setup: 'Para $\mathbf{x}_i \mid \boldsymbol{\theta} \sim \mathcal{N}(\boldsymbol{\theta}, \sigma^2\mathbf{I}_2)$ i.i.d. (sintético) com $n = 4$, $\sigma^2 = 2$, $\bar{\mathbf{x}} = [3,\; -1]^\top$ e *prior* $\mathcal{N}(\mathbf{0}, \tau^2\mathbf{I}_2)$ ($\tau^2 = 1$), compare $\hat{\boldsymbol{\theta}}_{\mathrm{MLE}}$ e $\hat{\boldsymbol{\theta}}_{\mathrm{MAP}}$.'
+    verified_by: 'verification/cap08_verify.py::verify_worked_example_2'
+    steps:
+      - label: 'Passo 1 — MLE'
+        text: 'Anulando $\nabla_{\boldsymbol{\theta}} J_{\mathrm{MLE}}(\boldsymbol{\theta}) = \frac{1}{\sigma^2}\sum_{i=1}^n (\boldsymbol{\theta} - \mathbf{x}_i) = \mathbf{0}$, obtemos $\hat{\boldsymbol{\theta}}_{\mathrm{MLE}} = \bar{\mathbf{x}} = [3,\; -1]^\top$.'
+      - label: 'Passo 2 — Objetivo MAP'
+        text: 'Somando $\frac{1}{2\tau^2}\|\boldsymbol{\theta}\|_2^2$ à NLL:'
+        formula: |
+          J_{\mathrm{MAP}}(\boldsymbol{\theta}) = \frac{1}{2\sigma^2}\sum_{i=1}^n \|\mathbf{x}_i - \boldsymbol{\theta}\|_2^2 + \frac{1}{2\tau^2}\|\boldsymbol{\theta}\|_2^2.
+      - label: 'Passo 3 — Solução fechada e curvatura'
+        faded: true
+        prompt: 'Anule $\nabla_{\boldsymbol{\theta}} J_{\mathrm{MAP}}(\boldsymbol{\theta}) = \mathbf{0}$ para $n = 4$, $\sigma^2 = 2$, $\tau^2 = 1$ e confirme pela Hessiana que é mínimo global único.'
+        text: 'Com $n/\sigma^2 = 2$ e $1/\tau^2 = 1$, a Hessiana $\mathbf{H} = 3\mathbf{I}_2 \succ \mathbf{0}$ ([Capítulo 06](cap06#cap06-def-hessiana)) confirma mínimo global único:'
+        formula: |
+          \hat{\boldsymbol{\theta}}_{\mathrm{MAP}}
+          = \frac{n/\sigma^2}{n/\sigma^2 + 1/\tau^2}\,\bar{\mathbf{x}}
+          = \frac{2}{3}\begin{bmatrix} 3 \\ -1 \end{bmatrix}
+          = \begin{bmatrix} 2 \\ -2/3 \end{bmatrix}
+          \approx \begin{bmatrix} 2{,}000 \\ -0{,}667 \end{bmatrix}.
+    takeaway: 'O *prior* contrai o estimador para a origem; quando $n \to \infty$, o fator converge para $1$ e os dados dominam o *prior*.'
+
+  - type: checkpoint
+    id: cap08-chk-map-limites
+    title: 'Previsão nos regimes extremos de $\lambda = \sigma^2/\tau^2$'
+    prompt: 'Na [Equação (8.5)](#cap08-eq-map-l2) com $n$ e $\sigma^2$ fixos, preveja $\hat{\mathbf{w}}_{\mathrm{MAP}}$ quando (a) $\tau^2 \to \infty$ e (b) $\tau^2 \to 0^+$.'
+    answer:
+      - type: paragraph
+        text: '(a) $\tau^2 \to \infty \implies \lambda \to 0^+$: a penalização desaparece e o MAP converge para o MLE. (b) $\tau^2 \to 0^+ \implies \lambda \to +\infty$: o *prior* domina e força $\hat{\mathbf{w}}_{\mathrm{MAP}} \to \mathbf{0}$ (subajuste). **Critério:** ligou $\tau^2$ a $\lambda = \sigma^2/\tau^2$ nos dois extremos.'
+
+  - type: heading
+    id: cap08-ponte-computacional
+    level: 2
+    text: 'Ponte computacional: covariância afim e regressão MAP em NumPy'
+
+  - type: paragraph
+    text: 'O código abaixo valida numericamente a transformação afim da [animação Manim](#cap08-anim-covariancia-afim) via Monte Carlo e resolve a regressão MAP $L_2$ com colunas colineares.'
+
+  - type: codewalk
+    id: cap08-code-cov-mle-map
+    title: 'Propagação afim de covariância (analítica vs. Monte Carlo) e estimador MAP $L_2$'
+    language: python
+    executable: true
+    code: |
+      from typing import Tuple
+      import numpy as np
+
+
+      def affine_moments(
+          mu: np.ndarray,
+          sigma: np.ndarray,
+          a_mat: np.ndarray,
+          b_vec: np.ndarray,
+      ) -> Tuple[np.ndarray, np.ndarray]:
+          """Propaga media e covariancia sob y = A x + b."""
+          mu_y = a_mat @ mu + b_vec
+          sigma_y = a_mat @ sigma @ a_mat.T
+          return mu_y, sigma_y
+
+
+      def ridge_map(X: np.ndarray, y: np.ndarray, sigma2: float, tau2: float) -> np.ndarray:
+          """Resolve o estimador MAP gaussiano (penalizacao L2 com lambda = sigma^2 / tau^2)."""
+          lam = sigma2 / tau2
+          d = X.shape[1]
+          return np.linalg.solve(X.T @ X + lam * np.eye(d), X.T @ y)
+
+
+      if __name__ == "__main__":
+          A = np.array([[1.5, 0.7], [0.5, 0.9]])
+          b = np.array([1.4, 0.8])
+          mu_y, sigma_y = affine_moments(np.zeros(2), np.eye(2), A, b)
+          eigvals = np.linalg.eigvalsh(sigma_y)[::-1]
+
+          rng = np.random.default_rng(808)
+          samples_x = rng.standard_normal((50000, 2))
+          samples_y = np.einsum("ij,nj->ni", A, samples_x) + b
+          assert np.allclose(np.mean(samples_y, axis=0), mu_y, atol=0.03)
+          assert np.allclose(np.cov(samples_y, rowvar=False), sigma_y, atol=0.05)
+          assert np.all(eigvals > 0.0)
+
+          X = np.array([[1.0, 1.0], [2.0, 2.0]])
+          y = np.array([2.0, 4.0])
+          w_map = ridge_map(X, y, sigma2=1.0, tau2=1.0)
+          assert np.allclose(w_map, np.array([10.0 / 11.0, 10.0 / 11.0]), atol=1e-12)
+
+          print(f"eigvals(A A^T) = {eigvals.round(4)}")
+          print(f"w_MAP (lambda=1) = {w_map.round(4)}")
+    annotations:
+      - lines: '12-13'
+        note: 'Propaga média e covariância conforme a lei afim.'
+        shape: '(m, d) @ (d, d) @ (d, m) -> (m, m)'
+        eq_ref: '#cap08-eq-covariancia-afim'
+      - lines: '19-21'
+        note: 'Resolve $(\mathbf{X}^\top\mathbf{X} + \lambda\mathbf{I}_d)\mathbf{w} = \mathbf{X}^\top\mathbf{y}$ com $\lambda = \sigma^2/\tau^2$.'
+        shape: '(d, d) \\ (d,) -> (d,)'
+        eq_ref: '#cap08-eq-map-l2'
+      - lines: '30-34'
+        note: 'Confronta média e covariância empíricas de $50\,000$ amostras com a fórmula fechada.'
 
   - type: heading
     id: cap08-exercicios
     level: 2
-    text: "Exercícios"
+    text: 'Exercícios'
 
   - type: exercise
     id: cap08-ex-01
     number: 1
     level: warmup
-    title: 'Anatomia de $g^{(4)}$ e contagem de parâmetros'
+    title: 'Covariância afim e autovalores da animação 2D'
     prompt:
       - type: paragraph
-        text: >-
-          Para $g^{(4)}$ em $[0, 1]$ no MLP de largura $2$ (com viés na saída), determine: (1)
-          número de picos, regiões lineares e módulo da inclinação; (2) coordenadas $x$ dos picos;
-          (3) total de neurônios ocultos e parâmetros.
+        text: 'Para $\mathbf{x} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_2)$ e $\mathbf{A} = \begin{bmatrix} 1{,}5 & 0{,}7 \\ 0{,}5 & 0{,}9 \end{bmatrix}$ ([animação Manim](#cap08-anim-covariancia-afim)), calcule $\boldsymbol{\Sigma}_{\mathbf{y}} = \mathbf{A}\mathbf{A}^\top$, $\operatorname{tr}(\boldsymbol{\Sigma}_{\mathbf{y}})$, $\det(\boldsymbol{\Sigma}_{\mathbf{y}})$ e os autovalores $\lambda_1, \lambda_2$.'
     hint:
       - type: paragraph
-        text: 'Aplique a Proposição 8.1 com $k = 4$: $2^{k-1}$ picos, $2^k$ regiões, $2k$ neurônios e $6k + 1$ parâmetros.'
+        text: 'Resolva $\lambda^2 - \operatorname{tr}(\boldsymbol{\Sigma}_{\mathbf{y}})\lambda + \det(\boldsymbol{\Sigma}_{\mathbf{y}}) = 0$.'
     solution:
-      strategy: "Aplicar diretamente a Proposição 8.1 para $k = 4$."
+      strategy: 'Calcular $\mathbf{A}\mathbf{A}^\top$ e extrair autovalores do polinômio característico $2 \times 2$.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_01'
       steps:
-        - type: paragraph
-          text: >-
-            **(1)** $8$ picos, $16$ regiões e inclinação $\pm 16$. **(2)**
-            $x \in \{1/16,\, 3/16,\, 5/16,\, 7/16,\, 9/16,\, 11/16,\, 13/16,\, 15/16\}$.
-            **(3)** $8$ neurônios ocultos e $4 + 18 + 3 = 25$ parâmetros.
-      sanity_check: 'Cada pico sustenta $2$ rampas de largura $1/16$ e altura $1$, confirmando $16$ regiões e inclinação $\pm 16$.'
-      insight: 'Com $8$ neurônios ($25$ parâmetros), a rede profunda já supera os $15$ neurônios ($46$ parâmetros) de uma rede rasa equivalente.'
-      verified_by: "verification/cap08_verify.py::verify_exercise_1"
+        - type: formula
+          latex: |
+            \boldsymbol{\Sigma}_{\mathbf{y}} = \mathbf{A}\mathbf{A}^\top
+            = \begin{bmatrix} 2{,}74 & 1{,}38 \\ 1{,}38 & 1{,}06 \end{bmatrix},
+            \qquad
+            \operatorname{tr}(\boldsymbol{\Sigma}_{\mathbf{y}}) = 3{,}80,
+            \qquad
+            \det(\boldsymbol{\Sigma}_{\mathbf{y}}) = 1{,}00.
+        - type: formula
+          latex: |
+            \lambda_{1, 2} = \frac{3{,}80 \pm \sqrt{10{,}44}}{2}
+            \implies \lambda_1 \approx 3{,}5155, \quad \lambda_2 \approx 0{,}2845.
+      sanity_check: '$\det(\mathbf{A}) = 1{,}35 - 0{,}35 = 1 \implies \det(\mathbf{A}\mathbf{A}^\top) = 1$, com $\lambda_1 + \lambda_2 = 3{,}80$ e $\lambda_1\lambda_2 = 1$.'
+      insight: 'Mesmo preservando área ($\det\mathbf{A} = 1$), $\mathbf{A}$ gera razão de variâncias $\lambda_1/\lambda_2 \approx 12{,}36$.'
 
   - type: exercise
     id: cap08-ex-02
     number: 2
     level: fading
-    title: 'Limitante $L_1$ para $k = 5$ e $m = 12$'
+    title: 'Estimação MAP de uma moeda sob *prior* $\mathrm{Beta}(2, 2)$'
     prompt:
       - type: paragraph
-        text: >-
-          Para $g^{(5)}$ aproximada por $1$ camada oculta com $m = 12$ neurônios, já temos: (1)
-          $16$ triângulos de largura $h = 1/16$; (2) erro mínimo $h/4 = 1/64$ por triângulo intacto;
-          (3) no máximo $12$ quebras internas. **Complete:** (a) quantos triângulos ficam intactos?
-          (b) qual a cota inferior em $L_1$? (c) qual o menor inteiro $m$ para o qual o Teorema 8.1
-          deixa de impedir erro $L_1 < 0{,}05$?
+        text: 'Em $n = 3$ lançamentos com $k = 3$ caras e *prior* $p(\theta) = 6\theta(1 - \theta)$ em $(0, 1)$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo 1 (dado):** $\ln p(\mathcal{D} \mid \theta) = 3\ln\theta \implies \hat{\theta}_{\mathrm{MLE}} = 1$.'
+          - text: '**Passo 2 (dado):** $g(\theta) = 4\ln\theta + \ln(1 - \theta) + \ln 6$.'
+          - text: '**Passo 3 (complete):** resolva $g''(\theta) = 0$ para achar $\hat{\theta}_{\mathrm{MAP}}$ e confirme máximo estrito por $g''''(\hat{\theta}_{\mathrm{MAP}})$.'
     hint:
       - type: paragraph
-        text: 'Subtraia $12$ de $16$, multiplique por $1/64$ e resolva $\frac{1}{4}(1 - m/16) < 0{,}05$.'
+        text: 'Use $\frac{d}{d\theta}\ln(1 - \theta) = -\frac{1}{1 - \theta}$ e multiplique por $\theta(1 - \theta) > 0$.'
     solution:
-      strategy: "Aplicar casa dos pombos nos $16$ triângulos e inverter o Teorema 8.1."
+      strategy: 'Anular $g''(\theta)$ em $(0, 1)$ e verificar concavidade estrita pela segunda derivada.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_02'
       steps:
+        - type: formula
+          latex: |
+            g'(\theta) = \frac{4}{\theta} - \frac{1}{1 - \theta} = 0
+            \implies \hat{\theta}_{\mathrm{MAP}} = \frac{4}{5} = 0{,}8,
+            \qquad
+            g''(0{,}8) = -\frac{4}{0{,}64} - \frac{1}{0{,}04} = -31{,}25 < 0.
         - type: paragraph
-          text: >-
-            **(a)** Ao menos $16 - 12 = 4$ triângulos intactos. **(b)** $\|g^{(5)} - f\|_{L_1} \ge
-            4/64 = 1/16 = 0{,}0625$. **(c)** $\frac{1}{4}(1 - m/16) < 0{,}05 \iff m > 12{,}8$, logo
-            $m = 13$.
-      sanity_check: 'Em $m = 12$, cota $= 0{,}0625 > 0{,}05$; em $m = 13$, cota $= 3/64 = 0{,}046875 < 0{,}05$.'
-      insight: 'Mesmo com $m = 75\%$ do número de picos, a rede rasa ainda sofre um quarto do erro da constante trivial $1/2$.'
-      verified_by: "verification/cap08_verify.py::verify_exercise_2"
+          text: 'Como $g''''(\theta) < 0$ em todo $(0, 1)$, $\hat{\theta}_{\mathrm{MAP}} = 0{,}8$ é máximo global único.'
+      sanity_check: '$\hat{\theta}_{\mathrm{MAP}} = (3 + 1)/(3 + 2) = 0{,}8 \in (0, 1)$ evita o extremo $\hat{\theta}_{\mathrm{MLE}} = 1$.'
+      insight: 'O *prior* $\mathrm{Beta}(2, 2)$ equivale a uma pseudo-observação de cada face, regularizando amostras pequenas.'
 
   - type: exercise
     id: cap08-ex-03
     number: 3
     level: application
-    title: "Extensão em toda a reta e eficiência da serra ternária"
+    title: 'Covariância projetada e limitante de Chebyshev'
     prompt:
-      - type: list
-        style: numbered
-        items:
-          - text: 'Verifique por casos que $g_{\mathbb{R}}(x) = 2\operatorname{ReLU}(x) - 4\operatorname{ReLU}(x - 1/2) + 2\operatorname{ReLU}(x - 1)$ anula-se fora de $[0, 1]$, e conte os parâmetros do MLP de largura $3$ e $k$ camadas ocultas (com viés na saída).'
-          - text: 'Construa em $[0, 1]$ a “serra ternária” $h: [0, 1] \to [0, 1]$ ligando $(0, 0) \to (1/3, 1) \to (2/3, 0) \to (1, 1)$ com $3$ ReLUs. Conte as regiões de $h^{(k)}$ e compare as bases exponenciais **por neurônio** e **por parâmetro** contra $g^{(k)}$.'
+      - type: paragraph
+        text: 'Para $\mathbf{x} \in \mathbb{R}^2$ de média $\mathbf{0}$ e $\boldsymbol{\Sigma}_{\mathbf{x}} = \begin{bmatrix} 1 & 0{,}5 \\ 0{,}5 & 1 \end{bmatrix}$ com $z = \mathbf{w}^\top\mathbf{x}$: (1) calcule $\operatorname{Var}(z)$ para $\mathbf{w}_1 = [1,\; -1]^\top$ e $\mathbf{w}_2 = [1,\; 1]^\top$; (2) relacione aos autovalores de $\boldsymbol{\Sigma}_{\mathbf{x}}$ ([Capítulo 03](cap03#cap03-thm-espectral)); (3) limite $\mathbb{P}(|z| \ge 3)$ via Chebyshev.'
     hint:
       - type: paragraph
-        text: 'Em $h$, a inclinação inicia em $+3$ e sofre saltos $-6$ em $1/3$ e $+6$ em $2/3$. Reescreva $2^k$ e $3^k$ em termos de $N$ e $P$.'
+        text: 'Use $\operatorname{Var}(\mathbf{w}^\top\mathbf{x}) = \mathbf{w}^\top\boldsymbol{\Sigma}_{\mathbf{x}}\mathbf{w}$; note que $\mathbf{w}_1, \mathbf{w}_2$ são autovetores de $\boldsymbol{\Sigma}_{\mathbf{x}}$.'
     solution:
-      strategy: 'Avaliar $g_{\mathbb{R}}$ nos quatro intervalos de $\mathbb{R}$, montar $h$ pelos saltos de inclinação e comparar $2^k$ vs. $3^k$ por recurso.'
+      strategy: 'Avaliar $\mathbf{w}^\top\boldsymbol{\Sigma}_{\mathbf{x}}\mathbf{w}$, interpretar pelo espectro e aplicar Chebyshev com $\varepsilon = 3$.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_03'
       steps:
-        - type: paragraph
-          text: >-
-            **(1)** $g_{\mathbb{R}}$ vale $0$ em $x \le 0$, $2x$ em $[0, 1/2]$, $2 - 2x$ em
-            $[1/2, 1]$ e $2x - 4(x - 1/2) + 2(x - 1) = 0$ em $x \ge 1$. Em largura $3$:
-            $6 + 12(k - 1) + 4 = 12k - 2$ parâmetros.
-        - type: paragraph
-          text: >-
-            **(2)** $h(x) = 3\operatorname{ReLU}(x) - 6\operatorname{ReLU}(x - 1/3) +
-            6\operatorname{ReLU}(x - 2/3)$ gera $3^k$ regiões em $h^{(k)}$ com $N = 3k$ neurônios e
-            $P = 12k - 2$ parâmetros:
         - type: formula
           latex: |
-            R_{\text{bin}} = 2^{N/2} \approx 1{,}4142^N < 3^{N/3} \approx 1{,}4422^N = R_{\text{ter}}, \qquad
-            2^{P/6} \approx 1{,}1225^P > 3^{P/12} \approx 1{,}0959^P
-      sanity_check: 'Nos vértices: $h(0) = 0$, $h(1/3) = 1$, $h(2/3) = 0$ e $h(1) = 3 - 4 + 2 = 1$.'
-      insight: 'Por neurônio, largura $3$ vence porque $q^{1/q}$ tem máximo em $q = e$; por parâmetro, o custo $m^2$ das matrizes ocultas devolve a vantagem à largura $2$.'
-      verified_by: "verification/cap08_verify.py::verify_exercise_3"
+            \operatorname{Var}(z_1) = \mathbf{w}_1^\top \boldsymbol{\Sigma}_{\mathbf{x}} \mathbf{w}_1 = 1,
+            \qquad
+            \operatorname{Var}(z_2) = \mathbf{w}_2^\top \boldsymbol{\Sigma}_{\mathbf{x}} \mathbf{w}_2 = 3.
+        - type: paragraph
+          text: 'Os autovalores são $\lambda_{\min} = 0{,}5$ ($\mathbf{w}_1$) e $\lambda_{\max} = 1{,}5$ ($\mathbf{w}_2$). Com $\|\mathbf{w}_1\|_2^2 = \|\mathbf{w}_2\|_2^2 = 2$, obtemos $2(0{,}5) = 1$ e $2(1{,}5) = 3$.'
+        - type: formula
+          latex: |
+            \mathbb{P}(|z_1| \ge 3) \le \frac{1}{9} \approx 0{,}1111,
+            \qquad
+            \mathbb{P}(|z_2| \ge 3) \le \frac{3}{9} = \frac{1}{3} \approx 0{,}3333.
+      sanity_check: 'Pelo quociente de Rayleigh com $\|\mathbf{w}\|_2^2 = 2$, $\operatorname{Var}(z) \in [1, 3]$; os dois vetores atingem os extremos.'
+      insight: 'Correlação nas entradas triplica a variância sob mesma norma de pesos, motivando normalização no [Capítulo 17](cap17).'
 
   - type: exercise
     id: cap08-ex-04
     number: 4
     level: proof
-    title: 'Separação em norma uniforme $L_\infty$ e profundidade $L'' \le \sqrt{k}$'
+    title: 'Aplicações de Jensen: $\mathbb{E}[X^2] \ge (\mathbb{E}[X])^2$ e $\mathbb{E}[1/X] \ge 1/\mathbb{E}[X]$'
     prompt:
       - type: list
         style: numbered
         items:
-          - text: 'Prove que toda função afim $\ell(u) = \alpha u + \beta$ em $[0, 1]$ cumpre $\max_{u \in [0, 1]} |g(u) - \ell(u)| \ge 1/2$, exibindo um caso de igualdade.'
-          - text: 'Deduza que qualquer MLP ReLU 1D com $(m + 1)^{L''} - 1 < 2^{k-1}$ tem $\|g^{(k)} - f\|_{L_\infty} \ge 1/2$.'
-          - text: 'Prove que, para $L'' \le \sqrt{k}$ ($k \ge 4$), erro uniforme $< 1/2$ exige $m > \frac{1}{\sqrt{2}} 2^{\sqrt{k}} - 1 = \Omega(2^{\sqrt{k}})$.'
+          - text: 'Pelo [Teorema 8.1](#cap08-thm-jensen), prove $\mathbb{E}[X^2] \ge (\mathbb{E}[X])^2$ com igualdade $\iff X$ é constante quase certamente.'
+          - text: 'Para $X > 0$ quase certamente com momentos finitos, prove $\mathbb{E}[1/X] \ge 1/\mathbb{E}[X]$ e confira a folga para $X \in \{2, 6\}$ equiprovável.'
     hint:
       - type: paragraph
-        text: 'Use $\ell(1/2) = \frac{1}{2}(\ell(0) + \ell(1))$ em $\{0, 1/2, 1\}$. No item (2), basta um único triângulo intacto.'
+        text: 'Mostre convexidade estrita de $\varphi_1(x) = x^2$ em $\mathbb{R}$ e $\varphi_2(x) = 1/x$ em $(0, \infty)$ pela segunda derivada.'
     solution:
-      strategy: 'Usar a afinidade de $\ell$ nos vértices de $g$, a casa dos pombos com $(m+1)^{L''}$ e isolar $m$.'
+      strategy: 'Verificar $\varphi''''(x) > 0$ e aplicar diretamente o Teorema 8.1.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_04'
       steps:
         - type: paragraph
-          text: >-
-            **(1)** Sendo $\ell(1/2) = (\ell(0) + \ell(1))/2$, $g(0) = g(1) = 0$, $g(1/2) = 1$ e
-            $M = \max_{u \in [0, 1]} |g(u) - \ell(u)|$:
-        - type: formula
-          latex: |
-            1 = \Big(g\!\left(\tfrac{1}{2}\right) - \ell\!\left(\tfrac{1}{2}\right)\Big)
-            - \frac{1}{2}\big(g(0) - \ell(0)\big)
-            - \frac{1}{2}\big(g(1) - \ell(1)\big)
-            \le 2M
+          text: '(1) $\varphi_1(x) = x^2$ tem $\varphi_1''''(x) = 2 > 0$, logo é estritamente convexa; por Jensen, $(\mathbb{E}[X])^2 \le \mathbb{E}[X^2]$, com igualdade $\iff X = \mathbb{E}[X]$ quase certamente.'
         - type: paragraph
-          text: >-
-            Logo $M \ge 1/2$, com igualdade em $\ell^*(u) \equiv 1/2$. **(2)** Com no máximo
-            $(m + 1)^{L'} - 1 < 2^{k-1}$ quebras internas, ao menos um triângulo $T_j$ permanece
-            intacto, forçando $\|g^{(k)} - f\|_{L_\infty} \ge 1/2$. **(3)** Erro $< 1/2$ exige
-            $m + 1 > 2^{(k-1)/L'}$; para $L' \le \sqrt{k}$ e $k \ge 4$,
-            $(k - 1)/L' \ge \sqrt{k} - 1/2$, donde $m > \frac{1}{\sqrt{2}}\,2^{\sqrt{k}} - 1$.
-      sanity_check: 'Coerente com $\|h\|_{L_1} \le \|h\|_{L_\infty}$ ($1/4 \le 1/2$) e com $m \ge 512$ em $L'' = 1, k = 10$.'
-      insight: 'Em $L_\infty$, basta escapar um único dente triangular para o erro saltar a $1/2$, tornando a separação ainda mais rígida que em $L_1$.'
-      verified_by: "verification/cap08_verify.py::verify_exercise_4"
+          text: '(2) Em $(0, \infty)$, $\varphi_2(x) = 1/x$ tem $\varphi_2''''(x) = 2/x^3 > 0$, logo $1/\mathbb{E}[X] \le \mathbb{E}[1/X]$. Para $X \in \{2, 6\}$ equiprovável, $\mathbb{E}[X] = 4$ ($1/\mathbb{E}[X] = 0{,}25$), enquanto $\mathbb{E}[1/X] = \frac{1}{2}(0{,}5 + 1/6) = 1/3 \approx 0{,}3333 > 0{,}25$.'
+      sanity_check: 'A folga $1/3 > 1/4$ equivale à desigualdade entre média aritmética ($4$) e média harmônica ($3$).'
+      insight: 'Jensen unifica não negatividade da variância, médias clássicas e, a seguir, a Desigualdade de Gibbs.'
 
   - type: exercise
     id: cap08-ex-05
     number: 5
     level: interleaved
-    title: 'Intercalado: espectro de $\mathbf{W}$, ativação ReLU e sensibilidade'
+    title: 'MAP gaussiano na regressão linear: Hessiana, espectro e condicionamento'
     prompt:
       - type: paragraph
-        text: >-
-          Integrando [Capítulo 01](cap01), [Capítulo 06](cap06) e [Capítulo 07](cap07), tome
-          $\mathbf{W} = \begin{bmatrix} 2 & -4 \\ 2 & -4 \end{bmatrix}$ da Proposição 8.1:
-      - type: list
-        style: numbered
-        items:
-          - text: 'Calcule posto, valores singulares $\sigma_1, \sigma_2$, $\|\mathbf{W}\|_2$ e $\|\mathbf{W}\|_F$.'
-          - text: 'Com $\mathbf{W} = \mathbf{v}\mathbf{c}^\top$ ($\mathbf{v} = [1, 1]^\top$, $\mathbf{c}^\top = [2, -4]$) e máscara ReLU $\mathbf{D}^{(\ell)} \in \{\operatorname{diag}(1, 0),\, \operatorname{diag}(1, 1)\}$, mostre que o ganho local por camada é $|\mathbf{c}^\top \mathbf{D}^{(\ell)} \mathbf{v}| = 2 < \|\mathbf{W}\|_2$.'
-          - text: 'Compare a rede profunda ($m_\ell = 2$) e a rede rasa exata ($m = 2^k - 1$) para $g^{(k)}$ sob perturbação $\delta$ em $x$ vs. perturbação $\epsilon$ em um peso da camada $1$.'
+        text: 'Conectando [Capítulo 03](cap03#cap03-thm-espectral), [Capítulo 06](cap06#cap06-def-hessiana) e a [Equação (8.5)](#cap08-eq-map-l2): para $J(\mathbf{w}) = \frac{1}{2}\|\mathbf{X}\mathbf{w} - \mathbf{y}\|_2^2 + \frac{\lambda}{2}\|\mathbf{w}\|_2^2$ ($\lambda = \sigma^2/\tau^2 > 0$): (1) derive $\nabla J$ e $\mathbf{H} = \nabla^2 J$; (2) prove $\mathbf{H} \succ \mathbf{0}$ mesmo se $\mathbf{X}^\top\mathbf{X}$ for singular; (3) para $\mathbf{X} = \begin{bmatrix} 1 & 1 \\ 2 & 2 \end{bmatrix}$, $\mathbf{y} = \begin{bmatrix} 2 \\ 4 \end{bmatrix}$ e $\lambda = 1$, calcule $\hat{\mathbf{w}}_{\mathrm{MAP}}$, os autovalores de $\mathbf{H}$ e $\kappa(\mathbf{H})$.'
     hint:
       - type: paragraph
-        text: 'Em posto $1$, $\sigma_1 = \|\mathbf{W}\|_2 = \|\mathbf{W}\|_F$. No item (2), reagrupe o produto de Jacobianos em fatores $\mathbf{c}^\top \mathbf{D}^{(\ell)}\mathbf{v}$.'
+        text: 'Em (2), avalie $\mathbf{v}^\top\mathbf{H}\mathbf{v} = \|\mathbf{X}\mathbf{v}\|_2^2 + \lambda\|\mathbf{v}\|_2^2$. Em (3), resolva $(\mathbf{X}^\top\mathbf{X} + \mathbf{I}_2)\mathbf{w} = \mathbf{X}^\top\mathbf{y}$.'
     solution:
-      strategy: "Aplicar SVD em posto $1$, fatorar o produto de Jacobianos ReLU e comparar sensibilidade local vs. multiplicativa."
+      strategy: 'Calcular gradiente e Hessiana, provar positividade definida por forma quadrática e resolver o sistema $2 \times 2$.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_05'
       steps:
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{w}} J(\mathbf{w}) = (\mathbf{X}^\top\mathbf{X} + \lambda\mathbf{I}_d)\mathbf{w} - \mathbf{X}^\top\mathbf{y},
+            \qquad
+            \mathbf{H} = \mathbf{X}^\top\mathbf{X} + \lambda\mathbf{I}_d.
         - type: paragraph
-          text: >-
-            **(1)** Linhas idênticas implicam $\operatorname{posto}(\mathbf{W}) = 1$, $\sigma_2 = 0$
-            e $\sigma_1 = \|\mathbf{W}\|_2 = \|\mathbf{W}\|_F = \sqrt{40} = 2\sqrt{10} \approx 6{,}3246$.
+          text: 'Para todo $\mathbf{v} \ne \mathbf{0}$ e $\lambda > 0$, $\mathbf{v}^\top\mathbf{H}\mathbf{v} = \|\mathbf{X}\mathbf{v}\|_2^2 + \lambda\|\mathbf{v}\|_2^2 \ge \lambda\|\mathbf{v}\|_2^2 > 0 \implies \mathbf{H} \succ \mathbf{0}$ (inversível, mínimo global único).'
+        - type: formula
+          latex: |
+            \mathbf{H} = \begin{bmatrix} 6 & 5 \\ 5 & 6 \end{bmatrix},
+            \quad
+            \mathbf{X}^\top\mathbf{y} = \begin{bmatrix} 10 \\ 10 \end{bmatrix}
+            \implies
+            \hat{\mathbf{w}}_{\mathrm{MAP}} = \begin{bmatrix} 10/11 \\ 10/11 \end{bmatrix} \approx \begin{bmatrix} 0{,}9091 \\ 0{,}9091 \end{bmatrix}.
         - type: paragraph
-          text: >-
-            **(2)** Substituindo $\mathbf{W} = \mathbf{v}\mathbf{c}^\top$ no produto de Jacobianos
-            fora dos vértices, temos $(g^{(k)})'(x) = \prod_{\ell=1}^{k}(\mathbf{c}^\top \mathbf{D}^{(\ell)}\mathbf{v})$.
-            Para $\operatorname{diag}(1, 0)$ resulta $+2$; para $\operatorname{diag}(1, 1)$ resulta
-            $2 - 4 = -2$. Logo o ganho efetivo é $\pm 2$ por camada ($\pm 2^k$ no total), abaixo de
-            $\|\mathbf{W}\|_2^k = (2\sqrt{10})^k$. **(3)** Perturbar $x$ em $\delta$ varia ambas em
-            $\pm 2^k\delta$ (mesma função); porém perturbar em $\epsilon$ um peso da camada $1$ age
-            localmente ($O(\epsilon)$) na rede rasa, mas amplifica-se por $\pm 2^{k-1}$ e desloca
-            todas as dobras na rede profunda.
-      sanity_check: 'Os autovalores de $\mathbf{W}\mathbf{W}^\top$ são $40$ e $0$ ($\sigma_1 = \sqrt{40}$); em $k = 5$, $|(g^{(5)})''| = 32$ bate com diferenças finitas.'
-      insight: 'O mesmo acoplamento multiplicativo que gera compressão exponencial na Parte III amplifica a sensibilidade dos pesos iniciais — abrindo a Parte IV.'
-      verified_by: "verification/cap08_verify.py::verify_exercise_5"
-
-  - type: divider
-    label: "Fechamento da Parte III"
+          text: 'Como $\mathbf{X}^\top\mathbf{X}$ tem autovalores $\{10, 0\}$, $\mathbf{H}$ tem autovalores $11$ e $1$, com $\kappa(\mathbf{H}) = 11$.'
+      sanity_check: 'Sem regularização ($\lambda = 0$), $\det(\mathbf{X}^\top\mathbf{X}) = 0$ gera infinitas soluções em $w_1 + w_2 = 2$; o MAP seleciona solução única com soma $20/11 \approx 1{,}8182$.'
+      insight: 'O *prior* gaussiano regulariza estatisticamente e desloca o espectro nulo em $+\lambda$, estabilizando o sistema linear.'
 
   - type: paragraph
-    text: >-
-      Concluímos a Parte III sabendo *o que* MLPs rasos e profundos expressam e por que a
-      profundidade oferece ganho exponencial em composições hierárquicas. Esse poder abre
-      imediatamente o problema central da Parte IV no [Capítulo 09](cap09): como diferenciar
-      composições profundas exatamente em custo comparável ao *forward* e manter sinais e gradientes
-      numericamente estáveis?
+    text: 'Dominamos covariâncias multivariadas, desigualdades de concentração, Jensen e os estimadores MLE e MAP. Falta quantificar formalmente quanta incerteza existe em uma distribuição $P$ e quanta informação perdemos ao aproximá-la por $Q$. No [Capítulo 09](cap09), fechamos a Parte III construindo a teoria da informação: entropia, entropia cruzada, divergência KL e informação mútua.'
 
   - type: references
-    title: "Leituras e referências"
     items:
-      - cite: telgarsky2016depth
-        context: "Artigo original da separação exponencial profundidade vs. largura via função dente-de-serra."
-      - cite: montufar2014regions
-        context: 'Extensão do dobramento para $\mathbb{R}^d$, com crescimento exponencial de regiões lineares.'
-      - cite: prince2023udl
-        context: "Exposição geométrica clara de regiões lineares e eficiência representacional em MLPs ReLU."
+      - cite: deisenroth2020mml
+        context: 'Capítulo 6 deriva momentos multivariados, covariância afim e distribuições gaussianas.'
       - cite: goodfellow2016dl
-        context: "Discussão conceitual de representações hierárquicas e composicionalidade."
+        context: 'Seções 5.5 e 5.6 conectam MLE e MAP à regularização de redes neurais.'
+      - cite: bishop2024dl
+        context: 'Capítulo 2 apresenta inferência bayesiana, MLE e *priors* gaussianos.'
+      - cite: cover2006info
+        context: 'Seção 2.6 demonstra e aplica a Desigualdade de Jensen.'
+      - cite: boyd2004convex
+        context: 'Base formal de convexidade e retas suporte usadas na prova de Jensen.'

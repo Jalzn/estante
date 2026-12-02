@@ -1,310 +1,407 @@
 id: cap07
 kind: chapter
 number: "07"
-title: 'Teorema da Aproximação Universal: construção e limites'
-summary: 'Construção explícita de aproximadores ReLU em 1D com taxas quantitativas, caracterização necessária e suficiente de Leshno et al. para ativações não polinomiais e a maldição da dimensionalidade na largura.'
+title: 'Probabilidade fundamental: variáveis aleatórias, esperança e Bayes'
+summary: 'Espaços de probabilidade e axiomas de Kolmogorov, variáveis discretas e contínuas (Bernoulli, Categórica, Uniforme e Gaussiana), linearidade da esperança, propagação de variância, probabilidade condicional, independência e Teorema de Bayes.'
 status: revisado
 reading_time_min: 14
 blocks:
   - type: chapter_contract
-    context: 'No [Capítulo 06](cap06), vimos que MLPs ReLU particionam o domínio em regiões lineares e geram funções afins por partes. Abrimos a Parte III investigando o alcance dessa classe: que funções contínuas um MLP de $1$ camada oculta aproxima — e a que custo de largura?'
+    context: 'Nas Partes I e II construímos o ferramental determinístico de vetores, matrizes, espectros, gradientes e convexidade ([Capítulos 01](cap01)–[06](cap06)). Abrimos a Parte III modelando incerteza: variáveis aleatórias, momentos e atualização de crenças diante de dados.'
     prerequisites:
-      - 'Continuidade, derivadas de 2.ª ordem e Hessiana ([Capítulo 02](cap02)).'
-      - 'Risco estatístico e sobreajuste em amostras finitas ([Capítulo 04](cap04)).'
-      - 'Anatomia de MLPs ([Capítulo 05](cap05)) e geometria ReLU ([Capítulo 06](cap06)).'
+      - 'Derivação e integração elementares de funções reais ([Capítulo 04](cap04)).'
     objectives:
-      - 'Construir explicitamente uma função chapéu (*bump*) e qualquer interpolante linear por partes em $[0, 1]$ com $1$ camada oculta ReLU.'
-      - 'Demonstrar o Teorema da Aproximação Universal construtivo em 1D com cotas $O(1/m)$ (Lipschitz) e $O(1/m^2)$ ($C^2$).'
-      - 'Enunciar Cybenko, Hornik–Stinchcombe–White e Leshno et al., provando por que ativações polinomiais não são universais.'
-      - 'Quantificar a maldição da dimensionalidade ($O(\varepsilon^{-d})$) e separar existência de otimização e generalização.'
+      - 'Distinguir eventos, função massa de probabilidade (*Probability Mass Function*, PMF) e função densidade de probabilidade (*Probability Density Function*, PDF), sem confundir densidade com probabilidade.'
+      - 'Operar as distribuições Bernoulli, Categórica, Uniforme e Gaussiana e seus momentos.'
+      - 'Aplicar a linearidade da esperança (mesmo sob dependência) e a variância de transformações afins e somas independentes.'
+      - 'Demonstrar e aplicar o Teorema de Bayes, evitando a falácia da taxa-base.'
     key_terms:
-      - term: 'Norma uniforme ($\|f - \hat{f}\|_\infty$)'
-        role: 'Maior erro pontual $\sup_{\mathbf{x} \in K} |f(\mathbf{x}) - \hat{f}(\mathbf{x})|$ em um compacto $K$.'
-      - term: 'Função chapéu (*bump* triangular)'
-        role: 'Combinação de $3$ ReLUs formando um pulso triangular localizado em torno de um nó.'
-      - term: 'Aproximador universal'
-        role: 'Classe densa em $C(K)$ na norma uniforme para todo compacto $K \subset \mathbb{R}^d$.'
-      - term: 'Maldição da dimensionalidade'
-        role: 'Crescimento exponencial $O(\varepsilon^{-d})$ da largura necessária para cobrir $[0, 1]^d$.'
+      - term: 'Espaço de probabilidade ($\Omega, \mathcal{F}, \mathbb{P}$)'
+        role: 'Estrutura axiomática que atribui probabilidades a eventos.'
+      - term: 'PMF e PDF ($p_X(x)$)'
+        role: 'Massa pontual (discreta) ou densidade por unidade de comprimento (contínua).'
+      - term: 'Esperança ($\mathbb{E}[X]$) e variância ($\operatorname{Var}(X)$)'
+        role: 'Centro de massa e dispersão quadrática média de $X$.'
+      - term: 'Amostra i.i.d.'
+        role: 'Variáveis independentes e identicamente distribuídas.'
+      - term: 'Teorema de Bayes'
+        role: 'Regra exata que converte *prior* e verossimilhança em *posterior*.'
 
   - type: paragraph
     lead: true
-    text: 'Existe alguma função contínua suave que um MLP de uma única camada oculta nunca consiga aproximar, mesmo com largura arbitrária? Entre 1989 e 1993, Cybenko [@cybenko1989approx], Hornik, Stinchcombe e White [@hornik1989universal] e Leshno et al. [@leshno1993nonpolynomial] provaram que **uma camada oculta basta** em qualquer domínio compacto — desde que a ativação não seja polinomial. Como veremos, porém, existência matemática não equivale a eficiência, treinabilidade nem generalização.'
+    text: 'Um classificador de triagem para uma doença rara (prevalência $1\%$) acerta $95\%$ dos doentes e dispara alarme falso em $5\%$ dos saudáveis. Diante de um teste positivo, a intuição sugere “perto de $95\%$” de chance de doença — mas o valor exato é apenas $16{,}1\%$. Para modelar ruído, perdas e inicialização em *Deep Learning* sem armadilhas, precisamos construir a probabilidade desde seus axiomas.'
 
   - type: heading
-    id: cap07-norma-uniforme-e-construcao-1d
+    id: cap07-espaco-probabilidade-variaveis
     level: 2
-    text: 'Norma uniforme e construção explícita em 1D com ReLU'
+    text: 'Espaço de probabilidade, axiomas de Kolmogorov e variáveis aleatórias'
 
   - type: paragraph
-    text: 'Seja $K \subset \mathbb{R}^d$ um conjunto **compacto** (fechado e limitado) e $C(K)$ o espaço das funções contínuas $f : K \to \mathbb{R}$. Avaliamos o pior erro pontual pela **norma uniforme** ($L_\infty$):'
+    text: 'Compare dois experimentos: lançar um dado honesto (desfechos discretos $\{1, \dots, 6\}$) e medir a temperatura com um sensor contínuo (valores em um intervalo real). Ambos são formalizados pela mesma estrutura axiomática [@deisenroth2020mml, cap. 6; @goodfellow2016dl, cap. 3].'
+
+  - type: callout
+    variant: intuition
+    title: 'Leitura frequencista vs. bayesiana (limite da analogia)'
+    blocks:
+      - type: paragraph
+        text: 'A intuição frequencista lê $\mathbb{P}(A)$ como proporção em infinitas repetições idênticas. **Limite da analogia:** ela não cobre incerteza sobre hipóteses únicas, como a plausibilidade de um vetor de pesos $\boldsymbol{\theta}$. A visão bayesiana interpreta $\mathbb{P}$ como grau de crença coerente atualizado por dados — e ambas seguem os mesmos axiomas abaixo.'
+
+  - type: callout
+    variant: definition
+    id: cap07-def-espaco-probabilidade
+    title: 'Espaço de probabilidade e axiomas de Kolmogorov'
+    blocks:
+      - type: paragraph
+        text: 'Um **espaço de probabilidade** $(\Omega, \mathcal{F}, \mathbb{P})$ consiste no espaço amostral $\Omega$, na coleção de eventos $\mathcal{F}$ (fechada por complementos e uniões enumeráveis) e em $\mathbb{P}: \mathcal{F} \to \mathbb{R}$ satisfazendo:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Não negatividade:** $\mathbb{P}(A) \ge 0$ para todo $A \in \mathcal{F}$.'
+          - text: '**Normalização:** $\mathbb{P}(\Omega) = 1$.'
+          - text: '**Aditividade enumerável:** para $A_1, A_2, \dots \in \mathcal{F}$ disjuntos dois a dois, $\mathbb{P}\!\left(\bigcup_{k=1}^\infty A_k\right) = \sum_{k=1}^\infty \mathbb{P}(A_k)$.'
+
+  - type: paragraph
+    text: 'Daí decorrem $\mathbb{P}(\emptyset) = 0$, $\mathbb{P}(A^c) = 1 - \mathbb{P}(A)$, $0 \le \mathbb{P}(A) \le 1$ e $\mathbb{P}(A \cup B) = \mathbb{P}(A) + \mathbb{P}(B) - \mathbb{P}(A \cap B)$. Para operar numericamente, mapeamos desfechos em reais via uma **variável aleatória** $X: \Omega \to \mathbb{R}$.'
+
+  - type: callout
+    variant: definition
+    id: cap07-def-pmf-pdf
+    title: 'Variáveis discretas (PMF) e contínuas (PDF)'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Discreta — função massa de probabilidade (*Probability Mass Function*, PMF):'
+            text: 'Para $\mathcal{X}$ finito ou enumerável, $p_X(x) = \mathbb{P}(X = x) \in [0, 1]$ com $\sum_{x \in \mathcal{X}} p_X(x) = 1$.'
+          - title: 'Contínua — função densidade de probabilidade (*Probability Density Function*, PDF):'
+            text: 'Função $p_X: \mathbb{R} \to [0, \infty)$ integrável com $\int_{-\infty}^{\infty} p_X(x)\,dx = 1$ e $\mathbb{P}(a \le X \le b) = \int_a^b p_X(x)\,dx$.'
+          - title: 'Função de distribuição acumulada (*Cumulative Distribution Function*, CDF):'
+            text: '$F_X(x) = \mathbb{P}(X \le x)$; no caso contínuo, $F_X''(x) = p_X(x)$ onde $p_X$ é contínua.'
+
+  - type: callout
+    variant: pitfall
+    id: cap07-pitfall-densidade-maior-um
+    title: 'Armadilha comum: confundir densidade $p_X(x)$ com probabilidade $\mathbb{P}(X = x)$'
+    blocks:
+      - type: paragraph
+        text: 'No caso contínuo, **a densidade $p_X(x)$ pode exceder $1$**. Para $X \sim \operatorname{Uniforme}(0;\, 0{,}25)$, a normalização exige $p_X(x) = 1/0{,}25 = 4 > 1$ em $[0;\, 0{,}25]$. Só a **integral** sobre um intervalo é uma probabilidade ($\mathbb{P}(x \le X \le x + dx) \approx p_X(x)\,dx$); em qualquer ponto isolado $x_0$, $\mathbb{P}(X = x_0) = \int_{x_0}^{x_0} p_X(x)\,dx = 0$.'
+
+  - type: heading
+    id: cap07-quatro-distribuicoes
+    level: 2
+    text: 'As quatro distribuições centrais do *Deep Learning*'
+
+  - type: paragraph
+    text: 'Quatro famílias estruturam quase toda a modelagem probabilística em redes neurais [@goodfellow2016dl, § 3.9; @bishop2024dl, cap. 2]: **Bernoulli** (alvo binário), **Categórica** (multiclasse via *softmax*), **Uniforme** (amostragem e inicialização em $[-a, a]$) e **Gaussiana** $\mathcal{N}(\mu, \sigma^2)$ (ruído aditivo, pesos iniciais e *priors*):'
 
   - type: formula
-    id: cap07-eq-norma-uniforme
+    id: cap07-eq-gaussiana
     label: "(7.1)"
     latex: |
-      \|f - \hat{f}\|_\infty = \sup_{\mathbf{x} \in K} \bigl|f(\mathbf{x}) - \hat{f}(\mathbf{x})\bigr|.
+      p(x \mid \mu, \sigma^2) = \frac{1}{\sqrt{2\pi\sigma^2}} \exp\!\left(-\frac{(x - \mu)^2}{2\sigma^2}\right), \qquad x \in \mathbb{R}
     annotations:
-      - symbol: 'K \subset \mathbb{R}^d'
-        meaning: 'Domínio compacto onde toda $f \in C(K)$ é uniformemente contínua (Heine–Cantor).'
-      - symbol: '\|\cdot\|_\infty'
-        meaning: 'Controla o erro simultaneamente em todos os pontos de $K$.'
-
-  - type: paragraph
-    text: 'A compacidade é essencial: sobre todo $\mathbb{R}$, um MLP ReLU finito tem número finito de quebras e vira uma única reta para $|x|$ grande, incapaz de acompanhar $\sin(x)$ uniformemente. Em $[0, 1]$, entretanto, montamos qualquer função contínua tijolo por tijolo [@prince2023udl, cap. 3]. O bloco elementar é a **função chapéu** (*bump*) centrada em $x_0$ com semilargura $h > 0$, feita de **$3$ unidades ReLU**:'
-
-  - type: formula
-    id: cap07-eq-bump-relu
-    label: "(7.2)"
-    latex: |
-      \psi_{x_0, h}(x)
-      = \frac{1}{h}\operatorname{ReLU}\bigl(x - (x_0 - h)\bigr)
-      - \frac{2}{h}\operatorname{ReLU}(x - x_0)
-      + \frac{1}{h}\operatorname{ReLU}\bigl(x - (x_0 + h)\bigr).
-    annotations:
-      - symbol: 'x \le x_0 - h'
-        meaning: 'Os três neurônios ficam desligados: $\psi_{x_0, h}(x) = 0$.'
-      - symbol: 'x \in [x_0 - h, x_0]'
-        meaning: 'Rampa linear de $0$ até o pico $1$ em $x_0$; desce a $0$ em $[x_0, x_0 + h]$.'
-      - symbol: 'x \ge x_0 + h'
-        meaning: 'Inclinações somam $\frac{1}{h} - \frac{2}{h} + \frac{1}{h} = 0$, mantendo o valor nulo.'
-
-  - type: paragraph
-    text: 'Reaproveitando os nós comuns entre chapéus vizinhos via *diferenças de inclinação*, reduzimos o orçamento de $3m$ para exatamente **$m$ neurônios ReLU** e obtemos cotas explícitas de erro.'
-
-  - type: callout
-    variant: theorem
-    id: cap07-thm-aprox-1d-relu
-    title: 'Aproximação universal construtiva por MLP ReLU em $[0, 1]$'
-    blocks:
-      - type: paragraph
-        text: 'Seja $f \in C([0, 1])$. Para todo $\varepsilon > 0$, existe $m \ge 1$ e um MLP ReLU de $1$ camada oculta com $m$ neurônios:'
-      - type: formula
-        id: cap07-eq-interpolante-relu
-        label: "(7.3)"
-        latex: |
-          \hat{f}_m(x) = c_0 + \sum_{k=0}^{m-1} v_k \operatorname{ReLU}(x - x_k),
-          \qquad x_k = \frac{k}{m},
-        annotations:
-          - symbol: 'c_0 = f(0)'
-            meaning: 'Viés de saída fixando o valor na extremidade esquerda.'
-          - symbol: 'v_0 = s_1,\; v_k = s_{k+1} - s_k'
-            meaning: 'Inclinação inicial $s_1$ e saltos de inclinação nos nós internos.'
-      - type: paragraph
-        text: 'tal que $\|f - \hat{f}_m\|_\infty < \varepsilon$. Com $s_k = m(f(x_k) - f(x_{k-1}))$: (1) se $f$ é $L_0$-Lipschitz, $\|f - \hat{f}_m\|_\infty \le \frac{L_0}{2m}$; (2) se $f \in C^2([0, 1])$ com $\max |f''''| \le M_2$, então $\|f - \hat{f}_m\|_\infty \le \frac{M_2}{8m^2}$.'
-    proof:
-      collapsible: false
-      blocks:
-        - type: paragraph
-          text: '**1. Exatidão do interpolante:** fixe $h = 1/m$, $x_k = kh$, $s_k = (f(x_k) - f(x_{k-1}))/h$, $c_0 = f(0)$, $v_0 = s_1$ e $v_k = s_{k+1} - s_k$ ($k \ge 1$). Em $[x_{j-1}, x_j]$, apenas $k \le j - 1$ ativa; escrevendo $x - x_k = (x - x_{j-1}) + (x_{j-1} - x_k)$, a soma telescópica fornece coeficiente de $(x - x_{j-1})$ igual a $s_1 + \sum_{k=1}^{j-1}(s_{k+1} - s_k) = s_j$ e valor em $x_{j-1}$ igual a $f(0) + \sum_{r=1}^{j-1} s_r h = f(x_{j-1})$. Logo $\hat{f}_m(x) = f(x_{j-1}) + s_j(x - x_{j-1})$, a secante exata no subintervalo.'
-        - type: paragraph
-          text: '**2. Caso $C([0, 1])$ e Lipschitz:** por continuidade uniforme, dado $\varepsilon > 0$ existe $\delta > 0$ tal que $|x - y| \le \delta \implies |f(x) - f(y)| < \varepsilon$. Escolha $h = 1/m < \delta$. Em $[x_{j-1}, x_j]$, com $t = (x - x_{j-1})/h \in [0, 1]$, $\hat{f}_m(x) = (1 - t)f(x_{j-1}) + t f(x_j)$, donde $|f(x) - \hat{f}_m(x)| \le (1 - t)|f(x) - f(x_{j-1})| + t|f(x) - f(x_j)| < \varepsilon$. Se $f$ é $L_0$-Lipschitz, o lado direito limita-se por $2t(1 - t)L_0 h \le \frac{L_0 h}{2} = \frac{L_0}{2m}$.'
-        - type: paragraph
-          text: '**3. Taxa $O(1/m^2)$ para $C^2$:** fixe $x \in (x_{j-1}, x_j)$ e defina $g(u) = f(u) - \hat{f}_m(u) - C(u - x_{j-1})(u - x_j)$ com $C$ tal que $g(x) = 0$. Como $g$ zera em $x_{j-1} < x < x_j$, duas aplicações do Teorema de Rolle dão $\xi \in (x_{j-1}, x_j)$ com $g''''(\xi) = f''''(\xi) - 2C = 0 \implies C = f''''(\xi)/2$. Substituindo em $g(x) = 0$:'
-        - type: formula
-          latex: |
-            \bigl|f(x) - \hat{f}_m(x)\bigr|
-            = \frac{|f''(\xi)|}{2}(x - x_{j-1})(x_j - x)
-            \le \frac{M_2}{2}\left(\frac{h}{2}\right)^2
-            = \frac{M_2}{8m^2}.
-
-  - type: worked_example
-    id: cap07-ex-trab-quadratica-relu
-    title: 'Exemplo 7.1: Aproximando $f(x) = x^2$ em $[0, 1]$ com $m = 4$ neurônios ReLU'
-    setup: 'Construa $\hat{f}_4(x)$ pela equação [7.3](#cap07-eq-interpolante-relu) para $f(x) = x^2$ em $[0, 1]$ ($h = 0{,}25$) e confronte o erro em $x = 0{,}625$ com a cota teórica.'
-    verified_by: 'verification/cap07_verify.py::verify_worked_example_1'
-    steps:
-      - label: 'Passo 1 — Inclinações secantes'
-        text: 'Nos nós $0;\; 0{,}25;\; 0{,}50;\; 0{,}75;\; 1$, temos $f(x_k) \in \{0;\; 0{,}0625;\; 0{,}25;\; 0{,}5625;\; 1\}$, logo $s_1 = 0{,}25$, $s_2 = 0{,}75$, $s_3 = 1{,}25$ e $s_4 = 1{,}75$.'
-      - label: 'Passo 2 — Pesos de saída'
-        text: 'Com $c_0 = 0$, $v_0 = 0{,}25$ e $v_1 = v_2 = v_3 = 0{,}50$:'
-        formula: |
-          \hat{f}_4(x)
-          = 0{,}25\,\operatorname{ReLU}(x)
-          + 0{,}50\,\operatorname{ReLU}(x - 0{,}25)
-          + 0{,}50\,\operatorname{ReLU}(x - 0{,}50)
-          + 0{,}50\,\operatorname{ReLU}(x - 0{,}75).
-      - label: 'Passo 3 — Erro no ponto médio $x = 0{,}625$'
-        faded: true
-        prompt: 'Avalie $\hat{f}_4(0{,}625)$, calcule $|0{,}625^2 - \hat{f}_4(0{,}625)|$ e compare com $\frac{M_2}{8m^2}$.'
-        text: 'Apenas os $3$ primeiros neurônios ativam: $\hat{f}_4(0{,}625) = 0{,}25(0{,}625) + 0{,}50(0{,}375) + 0{,}50(0{,}125) = 0{,}40625$, frente a $0{,}625^2 = 0{,}390625$. O erro é $0{,}015625 = 1/64$, igualando exatamente $\frac{M_2}{8m^2} = \frac{2}{8 \cdot 16} = \frac{1}{64}$!'
-        formula: |
-          \bigl|f(0{,}625) - \hat{f}_4(0{,}625)\bigr| = \frac{1}{64} = 0{,}015625 = \frac{M_2}{8m^2}.
-    takeaway: 'Em funções de curvatura constante ($f''''(x) = 2$), a cota $M_2 / (8m^2)$ é atingida com igualdade exata nos pontos médios.'
-
-  - type: interactive_lab
-    id: cap07-lab-aprox-universal
-    title: 'Aproximação universal 1D com neurônios ReLU'
-    widget: "universal-approx-lab"
-    props:
-      target: "sine"
-      neurons: 8
-    predict_prompt: 'Antes de mover o controle, preveja por qual fator cairá $\|f - \hat{f}\|_\infty$ ao dobrar a largura de $8$ para $16$ neurônios em $\sin(2\pi x)$ — e o que acontecerá na função degrau (*step*) descontínua.'
-    instructions: 'Alterne entre `sine`, `quadratic` e `step` variando o número de neurônios. Acompanhe os nós de quebra (*knots*) e o erro uniforme.'
-    fallback_summary: 'O laboratório exibe a aproximação linear por partes em [0, 1] por uma camada oculta ReLU, mostrando os nós de quebra e o erro uniforme ||f - f_hat||_inf. Em funções suaves, dobrar a largura reduz o erro aproximadamente por 4 (O(1/m^2)); na função degrau descontínua, o erro uniforme não tende a zero.'
-
-  - type: heading
-    id: cap07-teoremas-classicos-e-leshno
-    level: 2
-    text: 'De Cybenko a Leshno: quando uma ativação é universal em $\mathbb{R}^d$?'
-
-  - type: paragraph
-    text: 'Em dimensão geral $\mathbb{R}^d$ e para ativações $\phi$ arbitrárias, três marcos consolidaram a teoria: Cybenko [@cybenko1989approx] provou densidade em $C([0, 1]^d)$ para sigmoidais contínuas (via Hahn–Banach e Riesz); Hornik, Stinchcombe e White [@hornik1989universal] estenderam o resultado para funções *squashing* (via Stone–Weierstrass) e normas $L_p$; e Leshno et al. [@leshno1993nonpolynomial] estabeleceram a condição **necessária e suficiente**, cobrindo diretamente ativações ilimitadas como a ReLU.'
-
-  - type: callout
-    variant: theorem
-    id: cap07-thm-leshno
-    title: 'Caracterização de Leshno–Lin–Pinkus–Schocken'
-    blocks:
-      - type: paragraph
-        text: 'Seja $\phi : \mathbb{R} \to \mathbb{R}$ contínua (mais geralmente, localmente limitada e contínua em quase toda parte) e considere o conjunto de MLPs de $1$ camada oculta sobre $\mathbb{R}^d$:'
-      - type: formula
-        id: cap07-eq-espaco-mlp
-        label: "(7.4)"
-        latex: |
-          \mathcal{H}_\phi
-          = \left\{ \mathbf{x} \mapsto \sum_{j=1}^{m} v_j \,\phi(\mathbf{w}_j^\top \mathbf{x} + b_j)
-          \;:\; m \in \mathbb{N},\; v_j, b_j \in \mathbb{R},\; \mathbf{w}_j \in \mathbb{R}^d \right\}.
-      - type: paragraph
-        text: 'Então $\mathcal{H}_\phi$ é denso em $C(K)$ na norma uniforme para todo compacto $K \subset \mathbb{R}^d$ **se e somente se** $\phi$ **não for um polinômio** algébrico de grau finito [@leshno1993nonpolynomial, Teorema 1].'
-    proof:
-      collapsible: false
-      blocks:
-        - type: paragraph
-          text: '**Necessidade (se $\phi$ é polinômio, $\mathcal{H}_\phi$ não é universal):** suponha $\phi(z) = \sum_{k=0}^{r} \alpha_k z^k$ de grau $r$. Pela expansão multinomial de $(\mathbf{w}_j^\top \mathbf{x} + b_j)^k$, toda soma finita em $\mathcal{H}_\phi$ pertence ao subespaço $\mathcal{P}_r(\mathbb{R}^d)$ dos polinômios em $d$ variáveis de grau total $\le r$, qualquer que seja $m$. Como $\dim \mathcal{P}_r(\mathbb{R}^d) = \binom{d+r}{d} < \infty$, esse subespaço é **fechado** e próprio em $C(K)$ (se $K$ tem interior não vazio): funções como $x_1^{r+1}$ ou $e^{x_1}$ mantêm distância uniforme positiva a $\mathcal{H}_\phi$.'
-        - type: paragraph
-          text: '**Ideia da suficiência:** a prova completa usa distribuições e análise funcional (fora dos pré-requisitos deste volume; ver [@leshno1993nonpolynomial]), mas apoia-se em dois passos claros: (i) para $\phi \in C^\infty$ não polinomial, diferenças finitas em $\mathcal{H}_\phi$ recuperam $\left.\frac{\partial^k}{\partial w^k}\phi(wx + z_0)\right|_{w=0} = \phi^{(k)}(z_0)x^k$ com $\phi^{(k)}(z_0) \neq 0$, gerando todos os polinômios e concluindo por Weierstrass; (ii) para $\phi$ não suave (como ReLU), combinações de translações aproximam uma convolução suave $\phi * \eta_\delta \in C^\infty$ que segue não polinomial.'
+      - symbol: '\mu \in \mathbb{R}'
+        meaning: 'Média e pico simétrico da curva em sino.'
+      - symbol: '\sigma^2 > 0'
+        meaning: 'Variância que controla o espalhamento (desvio-padrão $\sigma$).'
+      - symbol: '\frac{1}{\sqrt{2\pi\sigma^2}}'
+        meaning: 'Normalização garantindo $\int_{-\infty}^{\infty} p(x \mid \mu, \sigma^2)\,dx = 1$.'
 
   - type: table
-    id: cap07-tab-teoremas-aprox
-    caption: 'Evolução dos teoremas clássicos de aproximação universal para MLPs rasos em compactos $K \subset \mathbb{R}^d$.'
+    id: cap07-tab-distribuicoes
+    caption: 'As quatro distribuições fundamentais em *Deep Learning* e seus momentos'
     columns:
-      - 'Trabalho'
-      - 'Ativações $\phi$'
-      - 'Condição'
-      - 'Técnica'
-      - 'Inclui ReLU?'
+      - 'Distribuição'
+      - 'Suporte'
+      - 'PMF / PDF'
+      - 'Média e variância'
+      - 'Papel em *Deep Learning*'
     align:
       - left
       - left
       - left
       - left
-      - center
+      - left
     rows:
-      - - 'Cybenko (1989) [@cybenko1989approx]'
-        - 'Sigmoidais contínuas'
-        - 'Suficiente'
-        - 'Hahn–Banach e Riesz'
-        - 'Não diretamente'
-      - - 'Hornik et al. (1989) [@hornik1989universal]'
-        - 'Funções *squashing*'
-        - 'Suficiente'
-        - 'Stone–Weierstrass'
-        - 'Não diretamente'
-      - - 'Leshno et al. (1993) [@leshno1993nonpolynomial]'
-        - 'Contínuas não polinomiais'
-        - 'Necessária e suficiente'
-        - 'Convolução e Weierstrass'
-        - 'Sim'
-
-  - type: checkpoint
-    id: cap07-chk-ativacao-polinomial
-    title: 'Teste da condição de Leshno em três ativações'
-    prompt: 'Quais destas ativações tornam um MLP de $1$ camada oculta aproximador universal em $[0, 1]$: (a) $\phi_1(z) = z^3 - 2z$; (b) $\phi_2(z) = \max(0, z)^2$; (c) $\phi_3(z) = \cos(z)$? Justifique (b).'
-    answer:
-      - type: paragraph
-        text: 'Apenas **(b) e (c)**. (a) é um polinômio global de grau $3$, aprisionado em $\mathcal{P}_3$. (b) coincide com $z^2$ para $z \ge 0$, mas vale $0$ em $z < 0$ — logo **não é** um polinômio em $\mathbb{R}$ (sua 2.ª derivada salta em $0$, e $\lim_{\delta \to 0^+} (\phi_2(z+\delta)-\phi_2(z))/\delta = 2\operatorname{ReLU}(z)$). (c) não é polinômio. **Critério:** rejeitou apenas (a) e justificou (b) distinguindo polinômio global de polinomial por partes.'
+      - - '$\operatorname{Bernoulli}(p)$'
+        - '$\{0, 1\}$'
+        - '$p^x(1 - p)^{1 - x}$'
+        - '$p$, $\;p(1 - p)$'
+        - 'Classificação binária (sigmoide) e *dropout*.'
+      - - '$\text{Categórica}(\mathbf{p})$'
+        - '$\{1, \dots, K\}$'
+        - '$p_k$ ($\sum_k p_k = 1$)'
+        - 'Indicador $\mathbf{1}_k$: $p_k$, $\;p_k(1 - p_k)$'
+        - 'Classificação multiclasse e *softmax*.'
+      - - '$\operatorname{Uniforme}(a, b)$'
+        - '$[a, b]$'
+        - '$\dfrac{1}{b - a}$'
+        - '$\dfrac{a + b}{2}$, $\;\dfrac{(b - a)^2}{12}$'
+        - 'Inicialização uniforme e amostragem.'
+      - - '$\mathcal{N}(\mu, \sigma^2)$'
+        - '$\mathbb{R}$'
+        - '$\dfrac{1}{\sqrt{2\pi\sigma^2}} e^{-\frac{(x-\mu)^2}{2\sigma^2}}$'
+        - '$\mu$, $\;\sigma^2$'
+        - 'Ruído em regressão, pesos iniciais e *priors*.'
 
   - type: heading
-    id: cap07-maldicao-e-limites
+    id: cap07-esperanca-variancia
     level: 2
-    text: 'A maldição da dimensionalidade e o que o teorema NÃO garante'
+    text: 'Esperança, linearidade e propagação de variância'
 
   - type: paragraph
-    text: 'Se uma única camada oculta já é universal, por que construímos *Deep Learning* em vez de *Wide Learning*? O obstáculo é a **explosão da largura $m$ com a dimensão $d$**. Cobrir $[0, 1]^d$ com células de lado $h$ exige $h^{-d}$ unidades localizadas; para funções $L_0$-Lipschitz genéricas sem estrutura especial ($h \propto \varepsilon$), a largura necessária escala exponencialmente:'
-
-  - type: formula
-    id: cap07-eq-maldicao
-    label: "(7.5)"
-    latex: |
-      m = \Omega\!\left(\varepsilon^{-d}\right)
-      \qquad\text{(ou } m = \Omega\!\left(\varepsilon^{-d/2}\right) \text{ para } f \in C^2\text{ genéricas).}
-
-  - type: paragraph
-    text: 'Mesmo em uma miniatura de $10 \times 10$ pixels ($d = 100$), apenas $2$ divisões por eixo ($h = 0{,}5$) exigem $2^{100} \approx 1{,}27 \times 10^{30}$ células — muito além de qualquer rede viável [@goodfellow2016dl, cap. 6].'
+    text: 'Para acompanhar o sinal $z = \sum_{j=1}^d w_j x_j + b$ através das camadas de um MLP, resumimos uma distribuição pelo seu centro (**esperança**) e sua dispersão quadrática média (**variância**).'
 
   - type: callout
-    variant: pitfall
-    id: cap07-pitfall-limites-uat
-    title: 'Três coisas que o Teorema da Aproximação Universal NÃO garante'
+    variant: definition
+    id: cap07-def-esperanca-variancia
+    title: 'Esperança, variância e desvio-padrão'
+    blocks:
+      - type: paragraph
+        text: 'Para $g: \mathbb{R} \to \mathbb{R}$ integrável em relação a $p_X$, a **esperança** de $g(X)$ é $\sum_x g(x)p_X(x)$ (discreto) ou $\int_{-\infty}^{\infty} g(x)p_X(x)\,dx$ (contínuo). Com $g(x) = x$, definimos a média $\mu_X = \mathbb{E}[X]$, a **variância** $\operatorname{Var}(X) = \mathbb{E}[(X - \mu_X)^2]$ e o **desvio-padrão** $\sigma_X = \sqrt{\operatorname{Var}(X)}$.'
+
+  - type: paragraph
+    text: 'A esperança é linear **mesmo sem independência**; já a variância escala quadraticamente e só se soma diretamente sob ausência de correlação linear (como na independência).'
+
+  - type: callout
+    variant: proposition
+    id: cap07-prop-esperanca-variancia
+    title: 'Propriedades algébricas da esperança e da variância'
     blocks:
       - type: list
         style: numbered
         items:
-          - title: 'Eficiência paramétrica:'
-            text: 'Garante apenas existência de algum $m < \infty$, que pode explodir como $\varepsilon^{-d}$.'
-          - title: 'Otimização (treinabilidade):'
-            text: 'Nada assegura que o SGD encontre os pesos aproximadores a partir de inicialização aleatória.'
-          - title: 'Generalização:'
-            text: 'Capacidade universal não evita sobreajuste (*overfitting*) em amostras finitas e ruidosas ([Capítulo 04](cap04)).'
+          - text: '**Linearidade da esperança:** $\mathbb{E}[aX + bY + c] = a\mathbb{E}[X] + b\mathbb{E}[Y] + c$ (para quaisquer $X, Y$, mesmo dependentes).'
+          - text: '**Fórmula computacional:** $\operatorname{Var}(X) = \mathbb{E}[X^2] - (\mathbb{E}[X])^2$.'
+          - text: '**Transformação afim:** $\operatorname{Var}(aX + b) = a^2\operatorname{Var}(X)$.'
+          - text: '**Soma sob independência:** se $X_1, \dots, X_n$ são independentes duas a duas ($\mathbb{E}[X_i X_j] = \mathbb{E}[X_i]\mathbb{E}[X_j]$, $i \ne j$), então $\operatorname{Var}\!\left(\sum_{i=1}^n X_i\right) = \sum_{i=1}^n \operatorname{Var}(X_i)$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '(1) Pela linearidade da integral (ou somatório) sobre a conjunta $p_{X, Y}(x, y)$, cuja marginalização em $y$ dá $p_X(x)$ e em $x$ dá $p_Y(y)$:'
+        - type: formula
+          latex: |
+            \mathbb{E}[aX + bY + c]
+            = \iint (ax + by + c)\,p_{X, Y}(x, y)\,dx\,dy
+            = a\mathbb{E}[X] + b\mathbb{E}[Y] + c,
+        - type: paragraph
+          text: 'sem exigir fatoração de $p_{X, Y}$.'
+        - type: paragraph
+          text: '(2) Pondo $\mu = \mathbb{E}[X]$ e aplicando (1): $\operatorname{Var}(X) = \mathbb{E}[X^2 - 2\mu X + \mu^2] = \mathbb{E}[X^2] - 2\mu^2 + \mu^2 = \mathbb{E}[X^2] - \mu^2$.'
+        - type: paragraph
+          text: '(3) Como $(aX + b) - \mathbb{E}[aX + b] = a(X - \mu)$, segue $\operatorname{Var}(aX + b) = \mathbb{E}[a^2(X - \mu)^2] = a^2\operatorname{Var}(X)$.'
+        - type: paragraph
+          text: '(4) Seja $\tilde{X}_i = X_i - \mathbb{E}[X_i]$ (média zero). Expandindo o quadrado da soma:'
+        - type: formula
+          latex: |
+            \operatorname{Var}\!\left(\sum_{i=1}^n X_i\right)
+            = \mathbb{E}\!\left[\left(\sum_{i=1}^n \tilde{X}_i\right)^2\right]
+            = \sum_{i=1}^n \mathbb{E}[\tilde{X}_i^2] + \sum_{i \ne j} \mathbb{E}[\tilde{X}_i \tilde{X}_j].
+        - type: paragraph
+          text: 'Sob independência, $\mathbb{E}[\tilde{X}_i \tilde{X}_j] = \mathbb{E}[\tilde{X}_i]\mathbb{E}[\tilde{X}_j] = 0$ para $i \ne j$, restando $\sum_{i=1}^n \operatorname{Var}(X_i)$.'
+
+  - type: formula
+    id: cap07-eq-variancia-soma
+    label: "(7.2)"
+    latex: |
+      \operatorname{Var}(aX + b) = a^2\operatorname{Var}(X),
+      \qquad
+      \operatorname{Var}\!\left(\sum_{i=1}^n X_i\right) = \sum_{i=1}^n \operatorname{Var}(X_i) \quad (\text{sob independência})
+    annotations:
+      - symbol: 'a^2'
+        meaning: 'Escala multiplica a variância por $a^2$; o viés $b$ não a altera.'
+      - symbol: '\sum_{i=1}^n \operatorname{Var}(X_i)'
+        meaning: 'Base direta da teoria de inicialização Glorot e He ([Capítulo 16](cap16)).'
+
+  - type: worked_example
+    id: cap07-ex-trab-neuronio
+    title: 'Exemplo 7.1: Média e variância da pré-ativação de um neurônio linear'
+    setup: 'No modelo sintético $z = \sum_{j=1}^{100} w_j x_j + b$, suponha $d = 100$ entradas independentes $x_j$ (média $0$, variância $1$), pesos independentes $w_j$ (média $0$, variância $\sigma_w^2 = 1/100$, independentes de $x_j$) e viés $b = 2$. Calcule $\mathbb{E}[z]$ e $\operatorname{Var}(z)$.'
+    verified_by: 'verification/cap07_verify.py::verify_worked_example_1'
+    steps:
+      - label: 'Passo 1 — Esperança'
+        text: 'Como $w_j$ e $x_j$ são independentes, $\mathbb{E}[w_j x_j] = \mathbb{E}[w_j]\mathbb{E}[x_j] = 0$, logo $\mathbb{E}[z] = 0 + 2 = 2$.'
+      - label: 'Passo 2 — Variância de cada produto'
+        text: 'Pela fórmula $\operatorname{Var}(U) = \mathbb{E}[U^2] - (\mathbb{E}[U])^2$ e independência entre $w_j^2$ e $x_j^2$:'
+        formula: |
+          \operatorname{Var}(w_j x_j) = \mathbb{E}[w_j^2]\,\mathbb{E}[x_j^2] = \sigma_w^2 \cdot 1 = 0{,}01.
+      - label: 'Passo 3 — Variância total e contraste'
+        faded: true
+        prompt: 'Some as variâncias dos $100$ termos independentes para obter $\operatorname{Var}(z)$, e indique quanto valeriam $\operatorname{Var}(z)$ e $\sigma_z$ se usássemos $\sigma_w^2 = 1$.'
+        text: 'Pela [Equação (7.2)](#cap07-eq-variancia-soma) (com $\operatorname{Var}(b) = 0$):'
+        formula: |
+          \operatorname{Var}(z) = 100 \cdot 0{,}01 = 1 \qquad (\text{vs. } \operatorname{Var}(z) = 100,\; \sigma_z = 10 \text{ se } \sigma_w^2 = 1).
+    takeaway: 'Escalar $\sigma_w^2 = 1/d$ preserva exatamente a variância unitária da entrada para a saída.'
+
+  - type: checkpoint
+    id: cap07-chk-linearidade-sem-indep
+    title: 'Previsão: linearidade da esperança vs. soma de variâncias'
+    prompt: 'Seja $X \sim \operatorname{Bernoulli}(0{,}5)$ e $Y = 1 - X$. Calcule $\mathbb{E}[X + Y]$ e $\operatorname{Var}(X + Y)$, comparando com $\operatorname{Var}(X) + \operatorname{Var}(Y)$.'
+    answer:
+      - type: paragraph
+        text: 'Como $X + Y = 1$ sempre, $\mathbb{E}[X + Y] = 1 = 0{,}5 + 0{,}5$ (linearidade vale sob dependência!), mas $\operatorname{Var}(X + Y) = 0 \ne 0{,}25 + 0{,}25 = 0{,}50$. **Critério:** obteve $1$ e $0$, explicando que a soma de variâncias falhou por $X$ e $Y$ serem negativamente dependentes.'
+
+  - type: heading
+    id: cap07-condicional-bayes
+    level: 2
+    text: 'Probabilidade condicional, independência e Teorema de Bayes'
+
+  - type: paragraph
+    text: 'Condicionar a um evento $B$ restringe o universo amostral a $B$ e renormaliza as probabilidades dividindo por $\mathbb{P}(B)$. Esse mecanismo formaliza independência e permite inverter causas e efeitos via Bayes.'
+
+  - type: callout
+    variant: definition
+    id: cap07-def-condicional-indep
+    title: 'Probabilidade condicional, independência e amostra i.i.d.'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Condicional e regra do produto:'
+            text: 'Para $\mathbb{P}(B) > 0$, $\mathbb{P}(A \mid B) = \frac{\mathbb{P}(A \cap B)}{\mathbb{P}(B)}$, logo $\mathbb{P}(A \cap B) = \mathbb{P}(A \mid B)\mathbb{P}(B)$.'
+          - title: 'Probabilidade total:'
+            text: 'Para uma partição $\{H_k\}_{k=1}^m$ de $\Omega$, $\mathbb{P}(B) = \sum_{k=1}^m \mathbb{P}(B \mid H_k)\mathbb{P}(H_k)$.'
+          - title: 'Independência e i.i.d.:'
+            text: 'Eventos satisfazem $\mathbb{P}(A \cap B) = \mathbb{P}(A)\mathbb{P}(B)$ e variáveis satisfazem $p(x_1, \dots, x_n) = \prod_{i=1}^n p_{X_i}(x_i)$. Variáveis mutuamente independentes com a mesma distribuição marginal são ditas **independentes e identicamente distribuídas (i.i.d.)**.'
+
+  - type: callout
+    variant: theorem
+    id: cap07-thm-bayes
+    title: 'Teorema de Bayes'
+    blocks:
+      - type: paragraph
+        text: 'Para uma partição $\{H_k\}_{k=1}^m$ de $\Omega$ com $\mathbb{P}(H_k) > 0$ e evento $B$ com $\mathbb{P}(B) > 0$, vale $\mathbb{P}(H_k \mid B) = \frac{\mathbb{P}(B \mid H_k)\mathbb{P}(H_k)}{\sum_{j=1}^m \mathbb{P}(B \mid H_j)\mathbb{P}(H_j)}$. Na forma paramétrica para parâmetros $\theta$ e dados $\mathcal{D}$ com $p(\mathcal{D}) > 0$ [@bishop2024dl, cap. 2]:'
+      - type: formula
+        id: cap07-eq-bayes
+        label: "(7.3)"
+        latex: |
+          p(\theta \mid \mathcal{D}) = \frac{p(\mathcal{D} \mid \theta)\,p(\theta)}{p(\mathcal{D})},
+          \qquad
+          p(\mathcal{D}) = \int p(\mathcal{D} \mid \theta')\,p(\theta')\,d\theta'
+        annotations:
+          - symbol: 'p(\theta)'
+            meaning: '*Prior*: crença sobre $\theta$ antes de observar os dados.'
+          - symbol: 'p(\mathcal{D} \mid \theta)'
+            meaning: 'Verossimilhança: plausibilidade dos dados sob $\theta$.'
+          - symbol: 'p(\mathcal{D})'
+            meaning: 'Evidência (somatório no caso discreto; integral no contínuo).'
+          - symbol: 'p(\theta \mid \mathcal{D})'
+            meaning: '*Posterior*: distribuição atualizada de $\theta$ após observar $\mathcal{D}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Pela simetria da interseção ($H_k \cap B = B \cap H_k$) e pela regra do produto:'
+        - type: formula
+          latex: |
+            \mathbb{P}(H_k \mid B)\,\mathbb{P}(B) = \mathbb{P}(H_k \cap B) = \mathbb{P}(B \mid H_k)\,\mathbb{P}(H_k).
+        - type: paragraph
+          text: 'Dividindo por $\mathbb{P}(B) > 0$ e substituindo $\mathbb{P}(B)$ pela lei da probabilidade total, obtemos a fórmula discreta. A forma paramétrica segue da mesma fatoração $p(\theta, \mathcal{D}) = p(\theta \mid \mathcal{D})p(\mathcal{D}) = p(\mathcal{D} \mid \theta)p(\theta)$ integrando a conjunta em $\theta$.'
+
+  - type: worked_example
+    id: cap07-ex-trab-bayes-triagem
+    title: 'Exemplo 7.2: Atualização bayesiana na triagem de doença rara'
+    setup: 'No problema sintético da abertura, temos *prior* $\mathbb{P}(D) = 0{,}01$, sensibilidade $\mathbb{P}(+ \mid D) = 0{,}95$ e falso positivo $\mathbb{P}(+ \mid D^c) = 0{,}05$. Calcule $\mathbb{P}(D \mid +)$ após um teste positivo e $\mathbb{P}(D \mid +, +)$ após um segundo teste positivo condicionalmente independente dado $D$.'
+    verified_by: 'verification/cap07_verify.py::verify_worked_example_2'
+    steps:
+      - label: 'Passo 1 — Evidência $\mathbb{P}(+)$'
+        text: 'Pela lei da probabilidade total:'
+        formula: |
+          \mathbb{P}(+) = 0{,}95(0{,}01) + 0{,}05(0{,}99) = 0{,}0095 + 0{,}0495 = 0{,}0590.
+      - label: 'Passo 2 — *Posterior* após um teste positivo'
+        text: 'Pelo [Teorema de Bayes](#cap07-thm-bayes), os falsos positivos dominam o denominador:'
+        formula: |
+          \mathbb{P}(D \mid +) = \frac{0{,}0095}{0{,}0590} = \frac{19}{118} \approx 0{,}1610 \quad (16{,}10\%).
+      - label: 'Passo 3 — Segundo teste positivo'
+        faded: true
+        prompt: 'Usando $\mathbb{P}(D \mid +) = 19/118$ como novo *prior* (ou a verossimilhança conjunta $0{,}95^2$ e $0{,}05^2$), calcule $\mathbb{P}(D \mid +, +)$.'
+        text: 'A probabilidade de dois falsos positivos seguidos cai para $0{,}05^2 = 0{,}0025$:'
+        formula: |
+          \mathbb{P}(D \mid +, +)
+          = \frac{0{,}95^2 \cdot 0{,}01}{0{,}95^2 \cdot 0{,}01 + 0{,}05^2 \cdot 0{,}99}
+          = \frac{0{,}009025}{0{,}011500}
+          = \frac{361}{460} \approx 0{,}7848 \quad (78{,}48\%).
+    takeaway: 'O *posterior* de uma etapa torna-se o *prior* da seguinte ($1\% \to 16{,}10\% \to 78{,}48\%$).'
+
+  - type: checkpoint
+    id: cap07-chk-falacia-taxa-base
+    title: 'Diagnóstico da falácia da taxa-base em detecção de fraude'
+    prompt: 'Em um cenário sintético com $0{,}2\%$ de fraudes, um detector acerta $99\%$ das fraudes e gera $1\%$ de falsos positivos. Um colega afirma: “Se o alerta disparou, há $99\%$ de chance de fraude.” Diagnostique o erro e calcule $\mathbb{P}(\text{Fraude} \mid \text{Alerta})$.'
+    answer:
+      - type: paragraph
+        text: 'O erro é a **falácia da taxa-base**: confundir $\mathbb{P}(\text{Alerta} \mid \text{Fraude}) = 0{,}99$ com $\mathbb{P}(\text{Fraude} \mid \text{Alerta})$. A evidência é $0{,}99(0{,}002) + 0{,}01(0{,}998) = 0{,}01196$, logo $\mathbb{P}(\text{Fraude} \mid \text{Alerta}) = 0{,}00198 / 0{,}01196 \approx 0{,}1656$ ($16{,}56\%$). **Critério:** distinguiu $\mathbb{P}(A \mid B)$ de $\mathbb{P}(B \mid A)$, incluiu a prevalência $0{,}2\%$ e obteve $\approx 16{,}6\%$.'
+
+  - type: heading
+    id: cap07-ponte-computacional
+    level: 2
+    text: 'Ponte computacional: Monte Carlo e atualização bayesiana em NumPy'
+
+  - type: paragraph
+    text: 'O código executável abaixo valida por simulação Monte Carlo tanto a variância da pré-ativação do Exemplo 7.1 quanto a atualização bayesiana sequencial do Exemplo 7.2.'
 
   - type: codewalk
-    id: cap07-code-aprox-1d
-    title: 'Aproximador ReLU 1D por diferenças de inclinação e taxa $O(1/m^2)$'
+    id: cap07-code-prob-bayes
+    title: 'Validação Monte Carlo da variância do neurônio e da atualização bayesiana'
     language: python
     executable: true
     code: |
-      import math
+      from typing import Tuple
       import numpy as np
 
-      def build_relu_interpolant(f, m):
-          knots = np.linspace(0.0, 1.0, m + 1)             # m + 1 nos em [0, 1]
-          h = 1.0 / m
-          vals = np.array([f(float(x)) for x in knots])
-          slopes = np.diff(vals) / h                       # inclinacoes s_1..s_m
-          c0 = float(vals[0])
-          v = np.empty(m, dtype=float)
-          v[0] = slopes[0]
-          v[1:] = np.diff(slopes)                          # saltos v_k = s_{k+1} - s_k
-          biases = -knots[:-1]                             # -x_0, ..., -x_{m-1}
 
-          def f_hat(x_grid):
-              H = np.maximum(0.0, x_grid[:, None] + biases[None, :])  # (N, m)
-              return c0 + np.sum(H * v[None, :], axis=1)              # (N,)
-          return f_hat
+      def bayes_update_discrete(
+          prior: np.ndarray,
+          likelihood: np.ndarray,
+      ) -> Tuple[np.ndarray, float]:
+          """Atualiza um prior discreto via Teorema de Bayes."""
+          unnormalized = prior * likelihood
+          evidence = float(np.sum(unnormalized))
+          return unnormalized / evidence, evidence
 
-      grid = np.linspace(0.0, 1.0, 20001)
-      for name, func, m2 in [
-          ("x^2", lambda x: x ** 2, 2.0),
-          ("sin(2*pi*x)", lambda x: math.sin(2.0 * math.pi * x), 4.0 * math.pi ** 2),
-      ]:
-          prev_err = None
-          print(f"=== {name} ===")
-          for m in [4, 8, 16, 32, 64]:
-              f_hat = build_relu_interpolant(func, m)
-              y_true = np.array([func(float(x)) for x in grid])
-              err = float(np.max(np.abs(y_true - f_hat(grid))))
-              bound = m2 / (8.0 * m * m)
-              ratio = prev_err / err if prev_err is not None else float("nan")
-              print(f"m={m:2d} | err={err:.6f} | cota={bound:.6f} | razao={ratio:.2f}")
-              prev_err = err
+
+      if __name__ == "__main__":
+          rng = np.random.default_rng(42)
+
+          # 1) Variancia da pre-ativacao z = sum_{j=1}^d w_j x_j + b
+          d, n_sim = 100, 50000
+          w = rng.normal(0.0, np.sqrt(1.0 / d), size=(n_sim, d))
+          x = rng.normal(0.0, 1.0, size=(n_sim, d))
+          z = np.sum(w * x, axis=1) + 2.0
+          assert abs(float(np.mean(z)) - 2.0) < 0.03
+          assert abs(float(np.var(z)) - 1.0) < 0.04
+
+          # 2) Triagem bayesiana: formula exata vs. simulacao
+          prior = np.array([0.01, 0.99])        # [Doente, Saudavel]
+          lik_pos = np.array([0.95, 0.05])      # P(+ | estado)
+          post_1, evid_1 = bayes_update_discrete(prior, lik_pos)
+          post_2, _ = bayes_update_discrete(post_1, lik_pos)
+
+          n_patients = 200000
+          sick = rng.random(n_patients) < 0.01
+          pos = np.where(sick, rng.random(n_patients) < 0.95, rng.random(n_patients) < 0.05)
+          emp_post_1 = float(np.mean(sick[pos]))
+
+          assert np.isclose(evid_1, 0.059, atol=1e-12)
+          assert np.isclose(post_1[0], 19.0 / 118.0, atol=1e-12)
+          assert np.isclose(post_2[0], 361.0 / 460.0, atol=1e-12)
+          assert abs(emp_post_1 - float(post_1[0])) < 0.01
+
+          print(f"Neuronio: E[z]={np.mean(z):.3f}, Var(z)={np.var(z):.3f}")
+          print(f"Bayes 1 teste: exato={post_1[0]:.4f}, MC={emp_post_1:.4f} | 2 testes={post_2[0]:.4f}")
     annotations:
-      - lines: "4-13"
-        note: 'Calcula $c_0 = f(0)$, saltos $v_k = s_{k+1} - s_k$ e vieses $-x_k$ em forma fechada.'
-        eq_ref: '#cap07-eq-interpolante-relu'
-      - lines: "15-18"
-        note: 'Avaliação vetorizada dos $m$ neurônios ReLU sobre toda a grade.'
-        shape: '(N, 1) + (1, m) -> (N, m) -> (N,)'
-      - lines: "20-34"
-        note: 'Confirma razão exata $4{,}00$ para $x^2$ e convergência para $3{,}98$ em $\sin(2\pi x)$ ($m = 64$), validando $O(1/m^2)$.'
-
-  - type: checkpoint
-    id: cap07-chk-taxa-erro-dobrar-m
-    title: 'Largura mínima garantida para $\varepsilon = 10^{-4}$ em $\sin(2\pi x)$'
-    prompt: 'Pela cota $\frac{M_2}{8m^2}$ do [Teorema 7.1](#cap07-thm-aprox-1d-relu) em $f(x) = \sin(2\pi x)$ sobre $[0, 1]$, determine o menor inteiro $m$ garantindo erro uniforme $\le 10^{-4}$.'
-    answer:
-      - type: paragraph
-        text: 'Como $f''''(x) = -4\pi^2 \sin(2\pi x)$, temos $M_2 = 4\pi^2 \approx 39{,}4784$. Impondo $\frac{4\pi^2}{8m^2} \le 10^{-4}$, vem $m \ge \sqrt{\frac{\pi^2}{2}\cdot 10^4} \approx 222{,}14$, logo $m = 223$. **Critério:** usou $M_2 = 4\pi^2$, dividiu por $8m^2$ e arredondou para $223$.'
+      - lines: '10-12'
+        note: 'Calcula *prior* $\times$ verossimilhança e normaliza pela evidência.'
+        shape: '(m,) * (m,) -> (m,)'
+        eq_ref: '#cap07-eq-bayes'
+      - lines: '20-24'
+        note: 'Confirma $\mathbb{E}[z] = 2$ e $\operatorname{Var}(z) = 1$ sob $\sigma_w^2 = 1/d$.'
+        shape: '(50000, 100) -> (50000,)'
+        eq_ref: '#cap07-eq-variancia-soma'
+      - lines: '29-30'
+        note: 'Encadeia `post_1` como novo *prior* no segundo teste.'
+      - lines: '33-35'
+        note: 'Estima $\mathbb{P}(D \mid +)$ pela proporção empírica `sick[pos]`.'
 
   - type: heading
     id: cap07-exercicios
@@ -315,142 +412,168 @@ blocks:
     id: cap07-ex-01
     number: 1
     level: warmup
-    title: 'Pulso triangular (*bump*) com $3$ neurônios ReLU'
+    title: 'Momentos discretos e densidade contínua maior que $1$'
     prompt:
-      - type: paragraph
-        text: 'Escreva com $3$ ReLUs o pulso triangular $g(x)$ centrado em $x_0 = 0{,}5$, semilargura $h = 0{,}25$ e altura $A = 3$, e avalie $g$ em $x \in \{0{,}1;\; 0{,}4;\; 0{,}5;\; 0{,}7;\; 0{,}9\}$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para $X \in \{0, 1, 2\}$ com PMF $(0{,}2;\; 0{,}5;\; 0{,}3)$, calcule $\mathbb{E}[X]$, $\operatorname{Var}(X)$ e $\sigma_X$.'
+          - text: 'Para $Y$ contínua com PDF $p_Y(y) = 8y$ em $[0;\, 0{,}5]$ (e $0$ fora), verifique $\int_0^{0{,}5} p_Y(y)\,dy = 1$, ache $\max p_Y(y)$ e calcule $\mathbb{P}(Y \ge 0{,}25)$.'
     hint:
       - type: paragraph
-        text: 'Multiplique a equação [7.2](#cap07-eq-bump-relu) por $A = 3$ usando os nós $0{,}25;\; 0{,}50;\; 0{,}75$.'
+        text: 'Use $\operatorname{Var}(X) = \mathbb{E}[X^2] - (\mathbb{E}[X])^2$ em (1) e a primitiva $4y^2$ em (2).'
     solution:
-      strategy: 'Escalar a fórmula do chapéu unitário por $A = 3$ e avaliar os termos ativos.'
+      strategy: 'Aplicar as definições de PMF, PDF e variância diretamente.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_01'
       steps:
         - type: formula
           latex: |
-            g(x) = 12\,\operatorname{ReLU}(x - 0{,}25) - 24\,\operatorname{ReLU}(x - 0{,}50) + 12\,\operatorname{ReLU}(x - 0{,}75).
-        - type: paragraph
-          text: 'Valores: $g(0{,}1) = 0$; $g(0{,}4) = 1{,}8$; $g(0{,}5) = 3{,}0$; $g(0{,}7) = 5{,}4 - 4{,}8 = 0{,}6$; $g(0{,}9) = 7{,}8 - 9{,}6 + 1{,}8 = 0$.'
-      verified_by: 'verification/cap07_verify.py::verify_ex_01'
+            \mathbb{E}[X] = 1{,}1, \qquad
+            \mathbb{E}[X^2] = 0{,}5 + 1{,}2 = 1{,}7, \qquad
+            \operatorname{Var}(X) = 1{,}7 - 1{,}21 = 0{,}49, \qquad
+            \sigma_X = 0{,}7.
+        - type: formula
+          latex: |
+            \int_0^{0{,}5} 8y\,dy = \left[4y^2\right]_0^{0{,}5} = 1, \quad
+            \max p_Y(y) = p_Y(0{,}5) = 4 > 1, \quad
+            \mathbb{P}(Y \ge 0{,}25) = \left[4y^2\right]_{0{,}25}^{0{,}5} = 0{,}75.
+      sanity_check: 'Integral total igual a $1$, $\mathbb{P}(Y \ge 0{,}25) = 3/4 \in [0, 1]$ e $\sigma_X = 0{,}7 > 0$.'
+      insight: 'O valor $p_Y(0{,}5) = 4$ confirma que densidades contínuas não têm teto em $1$.'
 
   - type: exercise
     id: cap07-ex-02
     number: 2
     level: fading
-    title: 'Aproximação ReLU de $f(x) = e^x$ por diferenças de inclinação'
+    title: 'Variância da distribuição Uniforme e escala de inicialização'
     prompt:
       - type: paragraph
-        text: 'Para $f(x) = e^x$ em $[0, 1]$ com $m = 4$ ($h = 0{,}25$), os valores nos nós são $1;\; 1{,}284025;\; 1{,}648721;\; 2{,}117000;\; 2{,}718282$, dando $s_1 \approx 1{,}136102$, $s_2 \approx 1{,}458783$, $c_0 = 1$, $v_0 \approx 1{,}136102$ e $v_1 \approx 0{,}322682$.'
-      - type: paragraph
-        text: '**Complete:** (a) calcule $s_3, s_4$ e $v_2, v_3$; (b) avalie $|e^{0{,}875} - \hat{f}_4(0{,}875)|$ e confronte com $\frac{M_2}{8m^2}$.'
+        text: 'Sejam pesos independentes $W_1, \dots, W_{d_{\text{in}}} \sim \operatorname{Uniforme}(-a, a)$ ($a > 0$) e entradas independentes $x_j$ (média $0$, variância $1$):'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo 1 (dado):** $p_W(w) = \frac{1}{2a}$ em $[-a, a]$ e $\mathbb{E}[W_j] = 0$ por simetria.'
+          - text: '**Passo 2 (dado):** $\mathbb{E}[W_j^2] = \int_{-a}^{a} \frac{w^2}{2a}\,dw = \frac{a^2}{3}$.'
+          - text: '**Passo 3 (complete):** obtenha $\operatorname{Var}(W_j)$, escolha $a(d_{\text{in}})$ para $\operatorname{Var}\!\left(\sum_{j=1}^{d_{\text{in}}} W_j x_j\right) = 1$ e calcule $a$ para $d_{\text{in}} = 75$.'
     hint:
       - type: paragraph
-        text: 'Use $s_k = 4(f(x_k) - f(x_{k-1}))$, $v_k = s_{k+1} - s_k$ e $M_2 = \max_{[0, 1]} e^x = e$.'
+        text: 'Como $\mathbb{E}[W_j] = 0$, $\operatorname{Var}(W_j) = a^2/3$; iguale $d_{\text{in}}\operatorname{Var}(W_j) = 1$.'
     solution:
-      strategy: 'Concluir as inclinações e diferenças finais e checar o ponto médio de $[0{,}75;\; 1]$.'
+      strategy: 'Impor variância unitária à soma de $d_{\text{in}}$ termos independentes e resolver para $a$.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_02'
       steps:
         - type: formula
           latex: |
-            s_3 \approx 1{,}873115, \quad s_4 \approx 2{,}405127,
-            \qquad
-            v_2 = s_3 - s_2 \approx 0{,}414332, \quad v_3 = s_4 - s_3 \approx 0{,}532012.
+            \operatorname{Var}(W_j) = \frac{a^2}{3}
+            \;\Longrightarrow\;
+            \operatorname{Var}(z) = \frac{d_{\text{in}} a^2}{3} = 1
+            \;\Longrightarrow\;
+            a = \sqrt{\frac{3}{d_{\text{in}}}}.
         - type: paragraph
-          text: 'Em $x = 0{,}875$, $\hat{f}_4(0{,}875) = \frac{1}{2}(e^{0{,}75} + e^1) \approx 2{,}417641$ e $e^{0{,}875} \approx 2{,}398875$, gerando erro $0{,}018766 \le \frac{e}{8 \cdot 16} \approx 0{,}021237$.'
-      sanity_check: 'Pela soma direta de ReLUs em $0{,}875$: $1 + 1{,}136102(0{,}875) + 0{,}322682(0{,}625) + 0{,}414332(0{,}375) + 0{,}532012(0{,}125) \approx 2{,}417641$.'
-      insight: 'Todos os saltos $v_k > 0$ porque $e^x$ é convexa, conectando esta construção ao resultado do Exercício 6.5.'
-      verified_by: 'verification/cap07_verify.py::verify_ex_02'
+          text: 'Para $d_{\text{in}} = 75$, obtemos $a = \sqrt{3/75} = \sqrt{1/25} = 0{,}2$.'
+      sanity_check: 'Com $a = 0{,}2$, $\operatorname{Var}(W_j) = 0{,}04/3 = 1/75$ e $75 \cdot (1/75) = 1$.'
+      insight: 'A regra $a = \sqrt{3/d_{\text{in}}}$ é o protótipo das inicializações uniformes do [Capítulo 16](cap16).'
 
   - type: exercise
     id: cap07-ex-03
     number: 3
-    level: engineering
-    title: 'Falha da taxa $O(1/m^2)$ em $\sqrt{x}$ e recuperação com nós graduados'
+    level: application
+    title: 'Atualização bayesiana e probabilidade preditiva com três moedas'
     prompt:
       - type: paragraph
-        text: 'Para $f(x) = \sqrt{x}$ em $[0, 1]$ (cuja derivada diverge em $x = 0$): (1) calcule o erro máximo em $[0, 1/m]$ na grade uniforme $x_k = k/m$ mostrando queda para $O(m^{-1/2})$; (2) usando nós graduados $x_k = (k/m)^2$, mostre que o erro acelera para $O(1/m)$; (3) especifique como adaptar `build_relu_interpolant` em NumPy para nós arbitrários e compare os erros em $m \in \{4, 16, 64\}$.'
+        text: 'Uma caixa contém $M_1$ ($\theta_1 = 0{,}5$), $M_2$ ($\theta_2 = 0{,}8$) e $M_3$ ($\theta_3 = 1{,}0$), sorteadas com *prior* $1/3$ cada. Em dois lançamentos condicionalmente independentes, observam-se duas caras ($C, C$). Calcule: (1) o *posterior* $\mathbb{P}(M_k \mid C, C)$ para $k = 1, 2, 3$; e (2) a preditiva $\mathbb{P}(C_3 \mid C, C)$.'
     hint:
       - type: paragraph
-        text: 'Maximize $e(x) = \sqrt{x} - x/\sqrt{h}$ em $[0, h]$ igualando $e''(x) = 0$.'
+        text: 'Use $\mathbb{P}(C, C \mid M_k) = \theta_k^2$ e pondere $\theta_k$ pelos *posteriors* para a 3.ª jogada.'
     solution:
-      strategy: 'Resolver o extremo do erro no primeiro subintervalo $[0, h]$ e concentrar nós perto da singularidade $x = 0$.'
-      steps:
-        - type: paragraph
-          text: '(1) Em $[0, h]$ ($h = 1/m$), a secante é $x/\sqrt{h}$. De $e''(x) = \frac{1}{2\sqrt{x}} - \frac{1}{\sqrt{h}} = 0$, obtemos $x^* = h/4$, donde $\max_{[0, h]} |e(x)| = \frac{\sqrt{h}}{4} = \frac{1}{4\sqrt{m}}$ ($0{,}125$, $0{,}0625$ e $0{,}03125$ para $m = 4, 16, 64$).'
-        - type: paragraph
-          text: '(2) Com $x_k = (k/m)^2$, o primeiro intervalo tem largura $h_1 = 1/m^2$, reduzindo o erro máximo nele para $\frac{\sqrt{h_1}}{4} = \frac{1}{4m}$ ($0{,}0625$, $0{,}015625$ e $0{,}003906$ em $m = 4, 16, 64$ — $8\times$ menor para $m = 64$). Para fechar o máximo global em $[0, 1]$, observe que no $k$-ésimo subintervalo $[x_{k-1}, x_k]$ ($k = 1, \dots, m$) a secante tem inclinação $s_k = \frac{1/m}{(2k - 1)/m^2} = \frac{m}{2k - 1}$; igualando $e_k''(x) = \frac{1}{2\sqrt{x}} - s_k = 0$ obtém-se $\sqrt{x_k^*} = \frac{2k - 1}{2m}$, onde o erro máximo é exatamente $\frac{1}{4m(2k - 1)}$, estritamente menor que $\frac{1}{4m}$ para todo $k \ge 2$. Logo o erro uniforme global em $[0, 1]$ é exatamente $\frac{1}{4m}$.'
-        - type: paragraph
-          text: '(3) Para `knots` arbitrários, substitua a divisão por `h` por `slopes = np.diff(vals) / np.diff(knots)`, mantendo `v[0] = slopes[0]`, `v[1:] = np.diff(slopes)` e `biases = -knots[:-1]`.'
-      sanity_check: 'Para $m = 16$: $\frac{1}{4\sqrt{16}} = 0{,}0625$ (uniforme) vs. $\frac{1}{4 \cdot 16} = 0{,}015625$ (graduada, ganho exato de $4\times$).'
-      insight: 'Treinar os vieses da 1.ª camada permite à rede alocar nós adaptativamente onde a curvatura é maior, superando grades fixas.'
+      strategy: 'Aplicar Bayes com verossimilhanças $\theta_k^2$ e marginalizar sobre o *posterior*.'
       verified_by: 'verification/cap07_verify.py::verify_ex_03'
+      steps:
+        - type: formula
+          latex: |
+            \mathbb{P}(C, C) = \frac{0{,}25 + 0{,}64 + 1{,}00}{3} = 0{,}63,
+            \qquad
+            \mathbb{P}(M_k \mid C, C) = \left(\frac{25}{189},\; \frac{64}{189},\; \frac{100}{189}\right) \approx (0{,}1323;\; 0{,}3386;\; 0{,}5291).
+        - type: formula
+          latex: |
+            \mathbb{P}(C_3 \mid C, C)
+            = \frac{25(0{,}5) + 64(0{,}8) + 100(1{,}0)}{189}
+            = \frac{163{,}7}{189} \approx 0{,}8661.
+      sanity_check: 'Os *posteriors* somam $189/189 = 1$, e $0{,}8661 \in [0{,}5;\, 1{,}0]$ supera a média *a priori* $0{,}7667$.'
+      insight: 'A predição bayesiana pondera todas as hipóteses compatíveis em vez de apostar apenas na mais provável ($M_3$).'
 
   - type: exercise
     id: cap07-ex-04
     number: 4
     level: proof
-    title: 'Barreira quantitativa: ativação $\phi(z) = z^2$ não aproxima $x^3$'
+    title: 'Variância da soma com covariância e variância máxima de Bernoulli'
     prompt:
-      - type: paragraph
-        text: 'Prove que, para qualquer MLP de $1$ camada oculta com ativação quadrática $\hat{f}(x) = c_0 + \sum_{j=1}^{m} v_j(w_j x + b_j)^2$, vale $\sup_{x \in [-1, 1]} |x^3 - \hat{f}(x)| \ge \frac{1}{4}$ independentemente de $m$, e exiba $p^*(x)$ atingindo a igualdade.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Definindo $\operatorname{Cov}(X, Y) = \mathbb{E}[(X - \mathbb{E}[X])(Y - \mathbb{E}[Y])]$, prove $\operatorname{Var}(X + Y) = \operatorname{Var}(X) + \operatorname{Var}(Y) + 2\operatorname{Cov}(X, Y)$.'
+          - text: 'Para $X \sim \operatorname{Bernoulli}(p)$, use $X^2 = X$ para provar $\operatorname{Var}(X) = p(1 - p)$ e determine qual $p \in [0, 1]$ a maximiza.'
     hint:
       - type: paragraph
-        text: 'Reduza $\hat{f}$ a $ax^2 + bx + c \in \mathcal{P}_2$ e avalie $\bigl(e(1) - e(-1)\bigr) - 2\bigl(e(1/2) - e(-1/2)\bigr)$ para $e(x) = x^3 - \hat{f}(x)$.'
+        text: 'Expanda $(\tilde{X} + \tilde{Y})^2$ com variáveis centradas em (1) e complete o quadrado de $p - p^2$ em (2).'
     solution:
-      strategy: 'Mostrar que $\hat{f} \in \mathcal{P}_2$ e aplicar um funcional linear nos quatro pontos $\{-1, -1/2, 1/2, 1\}$ que anula todo $\mathcal{P}_2$.'
+      strategy: 'Aplicar linearidade da esperança à soma centrada ao quadrado e completar o quadrado em $p$.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_04'
       steps:
         - type: paragraph
-          text: '**1. Colapso em $\mathcal{P}_2$:** expandindo $(w_j x + b_j)^2$, toda soma finita resulta em $p(x) = a x^2 + b x + c$.'
-        - type: paragraph
-          text: '**2. Limitante inferior:** para qualquer $p \in \mathcal{P}_2$, $p(1) - p(-1) = 2b$ e $p(1/2) - p(-1/2) = b$, donde $\bigl(p(1) - p(-1)\bigr) - 2\bigl(p(1/2) - p(-1/2)\bigr) = 0$. Logo, para $e(x) = x^3 - p(x)$ com $E = \|e\|_\infty$:'
+          text: '(1) Com $\tilde{X} = X - \mathbb{E}[X]$ e $\tilde{Y} = Y - \mathbb{E}[Y]$, temos $(X + Y) - \mathbb{E}[X + Y] = \tilde{X} + \tilde{Y}$. Logo:'
         - type: formula
           latex: |
-            \frac{3}{2}
-            = \bigl(1 - (-1)\bigr) - 2\!\left(\frac{1}{8} - \left(-\frac{1}{8}\right)\right)
-            = \bigl(e(1) - e(-1)\bigr) - 2\bigl(e(1/2) - e(-1/2)\bigr)
-            \le 6E
-            \implies E \ge \frac{1}{4}.
+            \operatorname{Var}(X + Y) = \mathbb{E}[(\tilde{X} + \tilde{Y})^2]
+            = \mathbb{E}[\tilde{X}^2] + \mathbb{E}[\tilde{Y}^2] + 2\mathbb{E}[\tilde{X}\tilde{Y}]
+            = \operatorname{Var}(X) + \operatorname{Var}(Y) + 2\operatorname{Cov}(X, Y).
         - type: paragraph
-          text: '**3. Igualdade:** $p^*(x) = \frac{3}{4}x = \frac{3}{16}(x+1)^2 - \frac{3}{16}(x-1)^2$ produz $e^*(x) = x^3 - \frac{3}{4}x = \frac{1}{4}\cos(3\arccos x)$, cujo máximo em $[-1, 1]$ é exatamente $\frac{1}{4}$.'
-      sanity_check: 'Pontos críticos de $e^*(x) = x^3 - \frac{3}{4}x$: $3x^2 = \frac{3}{4} \implies x = \pm\frac{1}{2}$, onde $|e^*(\pm\frac{1}{2})| = \frac{1}{4}$, igualando $|e^*(\pm 1)| = \frac{1}{4}$.'
-      insight: 'A falha de ativações polinomiais no Teorema de Leshno é quantitativa: impõe um piso irredutível de erro impossível de vencer alargando a camada.'
-      verified_by: 'verification/cap07_verify.py::verify_ex_04'
+          text: '(2) Como $X \in \{0, 1\} \implies X^2 = X$, temos $\mathbb{E}[X^2] = p$ e:'
+        - type: formula
+          latex: |
+            \operatorname{Var}(X) = p - p^2 = p(1 - p) = \frac{1}{4} - \left(p - \frac{1}{2}\right)^2 \le \frac{1}{4},
+        - type: paragraph
+          text: 'atingindo o máximo único $0{,}25$ em $p = 0{,}5$.'
+      sanity_check: 'Para $Y = 1 - X$, $\operatorname{Cov}(X, Y) = -\operatorname{Var}(X)$ zera $\operatorname{Var}(X + Y)$; para $p \in \{0, 1\}$, $\operatorname{Var}(X) = 0$.'
+      insight: 'O termo cruzado $\operatorname{Cov}(X, Y)$ prepara a matriz de covariância $\boldsymbol{\Sigma}$ do próximo capítulo.'
 
   - type: exercise
     id: cap07-ex-05
     number: 5
     level: interleaved
-    title: 'Quando a estrutura vence a maldição: $\|\mathbf{x}\|_2^2$ em $[0, 1]^d$'
+    title: 'Moda e pontos de inflexão da densidade gaussiana via cálculo diferencial'
     prompt:
       - type: paragraph
-        text: 'Conectando ao [Capítulo 02](cap02) (Hessiana) e ao [Capítulo 06](cap06#cap06-thm-zaslavsky) (Zaslavsky), considere $f(\mathbf{x}) = \|\mathbf{x}\|_2^2 = \sum_{i=1}^{d} x_i^2$ em $[0, 1]^d$: (1) construa um MLP ReLU de $1$ camada oculta com erro uniforme $\le \varepsilon$ usando apenas $m = d\lceil\sqrt{d/(4\varepsilon)}\rceil$ neurônios; (2) para $d = 4$ e $\varepsilon = 0{,}04$, calcule $m$, o número de regiões lineares criadas em $[0, 1]^4$ e compare com $R(m, 4)$; (3) explique por que $f$ escapa de $\Omega(\varepsilon^{-d})$.'
+        text: 'Conectando o [Capítulo 04](cap04) à [Equação (7.1)](#cap07-eq-gaussiana): (1) derive $p''(x)$ e prove que $x = \mu$ é o único máximo global; (2) derive $p''''(x)$ e mostre que os pontos de inflexão ocorrem exatamente em $x = \mu \pm \sigma$; (3) calcule $p(2)$ e $p(2 \pm 0{,}5)$ para $\mu = 2$, $\sigma = 0{,}5$.'
     hint:
       - type: paragraph
-        text: 'Aplique o [Teorema 7.1](#cap07-thm-aprox-1d-relu) a cada $x_i^2$ separadamente com $k$ neurônios (erro $\frac{1}{4k^2}$) e some os $d$ erros.'
+        text: 'Escreva $p''(x) = -\frac{x - \mu}{\sigma^2}p(x)$ e aplique a regra do produto para obter $p''''(x)$.'
     solution:
-      strategy: 'Explorar a separabilidade aditiva (Hessiana diagonal $2\mathbf{I}_d$) para decompor o problema em $d$ aproximações 1D em paralelo.'
-      steps:
-        - type: paragraph
-          text: '(1) Aplicando o [Teorema 7.1](#cap07-thm-aprox-1d-relu) a cada coordenada $x_i^2$ com $k$ neurônios (vetores de peso paralelos a $\mathbf{e}_i$), cada parcela erra no máximo $\frac{2}{8k^2} = \frac{1}{4k^2}$. Somando em $1$ camada oculta de largura $m = dk$, o erro global é $\le \frac{d}{4k^2} \le \varepsilon$ bastando $k = \lceil\sqrt{d/(4\varepsilon)}\rceil$, donde $m = d\lceil\sqrt{d/(4\varepsilon)}\rceil = O(d^{3/2}\varepsilon^{-1/2})$.'
-        - type: paragraph
-          text: '(2) Para $d = 4$ e $\varepsilon = 0{,}04$, $k = \lceil\sqrt{25}\rceil = 5$ e $m = 20$. Os $4$ cortes internos por eixo particionam $[0, 1]^4$ em $5^4 = 625$ hipercubos — bem abaixo de $R(20, 4) = 1 + 20 + 190 + 1\,140 + 4\,845 = 6\,196$, pois os hiperplanos de cada eixo são paralelos.'
-        - type: paragraph
-          text: '(3) A Hessiana diagonal $\mathbf{H}_f = 2\mathbf{I}_d$ ([Capítulo 02](cap02)) indica ausência de termos cruzados $x_i x_j$. A maldição $\Omega(\varepsilon^{-d})$ é um limitante de pior caso para funções sem estrutura aditiva ou composicional.'
-      sanity_check: 'Em $\mathbf{x}^* = (0{,}1;\; 0{,}1;\; 0{,}1;\; 0{,}1)$, cada parcela erra exatamente $\frac{1}{4 \cdot 25} = 0{,}01$, somando erro total exatamente $0{,}04 = \varepsilon$.'
-      insight: 'Escapar da maldição da dimensionalidade exige estrutura na função alvo — como separabilidade aditiva ou hierarquia composicional, tema central do próximo capítulo.'
+      strategy: 'Aplicar regras da cadeia e do produto usando $p(x) > 0$ em todo $\mathbb{R}$.'
       verified_by: 'verification/cap07_verify.py::verify_ex_05'
+      steps:
+        - type: formula
+          latex: |
+            p'(x) = -\frac{x - \mu}{\sigma^2}\,p(x),
+            \qquad
+            p''(x) = \frac{(x - \mu)^2 - \sigma^2}{\sigma^4}\,p(x).
+        - type: paragraph
+          text: 'Como $p(x) > 0$, $p''(x)$ troca de positivo para negativo unicamente em $x = \mu$ (máximo global), e $p''''(x)$ anula-se trocando de sinal exatamente em $x = \mu \pm \sigma$.'
+        - type: formula
+          latex: |
+            p(2) = \frac{1}{\sqrt{2\pi}\cdot 0{,}5} \approx 0{,}7979,
+            \qquad
+            p(2 \pm 0{,}5) = p(2)\,e^{-1/2} \approx 0{,}4839.
+      sanity_check: 'Em $x = \mu$, $p''''(\mu) = -p(\mu)/\sigma^2 < 0$; nos pontos de inflexão, a altura cai pelo fator universal $e^{-1/2} \approx 0{,}6065$.'
+      insight: 'Geometricamente, $\sigma$ mede exatamente a distância do pico gaussiano aos seus pontos de inflexão.'
 
   - type: paragraph
-    text: 'O Teorema da Aproximação Universal fecha uma porta e abre outra mais funda: uma camada oculta aproxima qualquer função contínua, mas cobra largura exponencial em funções complexas sem decomposição aditiva. O que acontece quando empilhamos camadas para explorar o dobramento composicional do [Capítulo 06](cap06)? No [Capítulo 08](cap08), demonstraremos o teorema de separação exponencial de Telgarsky, exibindo funções simples para redes profundas que exigem largura exponencial em redes rasas.'
+    text: 'Com espaços de probabilidade, PMF/PDF, esperança, variância e Bayes consolidados em 1D, precisamos agora lidar com vetores aleatórios $\mathbf{x} \in \mathbb{R}^d$, médias de amostras grandes e estimação de parâmetros. No [Capítulo 08](cap08), introduzimos a matriz de covariância, provamos Markov, Chebyshev, a Lei dos Grandes Números e Jensen, e derivamos MLE e MAP.'
 
   - type: references
-    title: 'Leituras e referências'
     items:
-      - cite: cybenko1989approx
-        context: 'Artigo pioneiro da aproximação universal para redes rasas com ativações sigmoidais.'
-      - cite: hornik1989universal
-        context: 'Prova independente via Stone–Weierstrass e extensão para funções mensuráveis.'
-      - cite: leshno1993nonpolynomial
-        context: 'Caracterização necessária e suficiente: aproximação universal equivale à não polinomialidade.'
-      - cite: prince2023udl
-        context: 'Capítulo 3 constrói geometricamente aproximadores ReLU em 1D e 2D.'
+      - cite: deisenroth2020mml
+        context: 'Capítulo 6 apresenta espaços de probabilidade, distribuições e Teorema de Bayes para aprendizado de máquina.'
       - cite: goodfellow2016dl
-        context: 'Seção 6.4 analisa o Teorema da Aproximação Universal, seu custo de largura e limites práticos.'
+        context: 'Capítulo 3 cobre distribuições fundamentais, esperança, variância e independência em redes neurais.'
+      - cite: bishop2024dl
+        context: 'Capítulo 2 aprofunda distribuições probabilísticas, regra do produto e inferência bayesiana.'
