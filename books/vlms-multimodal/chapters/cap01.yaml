@@ -1,0 +1,666 @@
+id: cap01
+kind: chapter
+number: "01"
+title: "Imagens como tensores, convoluções 2D e vieses indutivos espaciais"
+summary: "Como a convolução discreta 2D vence a explosão paramétrica de redes densas, a prova formal da equivariância à translação, o crescimento do campo receptivo em ResNet e ConvNeXt e o dilema entre viés indutivo forte e escala."
+status: revisado
+reading_time_min: 17
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 00](cap00) mapeamos o abismo entre sequências discretas 1D e grades visuais contínuas 2D. Antes de adaptar o *Transformer* às imagens, formalizamos o tensor visual e o paradigma que definiu uma década de visão computacional: a convolução discreta 2D.'
+    prerequisites:
+      - 'Camadas lineares de *Multilayer Perceptrons* (MLPs), contagem de parâmetros e FLOPs ($2$ operações por multiplicação-acumulação) e conexões residuais (Volume 01).'
+      - 'Convenções de tensores `(B, C, H, W)` e perfis `micro-vlm-config` e `perfil-vlm-7b` do [Capítulo 00](cap00).'
+    objectives:
+      - 'Quantificar o custo proibitivo de um MLP denso sobre imagens e contrastá-lo com o compartilhamento de pesos da convolução discreta 2D.'
+      - 'Demonstrar formalmente a equivariância à translação da convolução discreta e distinguir equivariância exata de invariância aproximada sob *pooling*.'
+      - 'Calcular o crescimento do campo receptivo $R_\ell$ ao longo de camadas empilhadas e analisar o *trade-off* entre viés indutivo espacial (*ResNet*, *ConvNeXt*) e flexibilidade em larga escala.'
+    key_terms:
+      - term: 'Correlação cruzada / convolução discreta 2D'
+        role: 'Operador linear local que desliza filtros de suporte $k \times k$ sobre a imagem compartilhando pesos em todas as coordenadas.'
+      - term: 'Equivariância à translação'
+        role: 'Propriedade $\mathcal{T}_{\Delta}(I * K) = (\mathcal{T}_\Delta I) * K$: transladar a entrada translada identicamente o mapa de características.'
+      - term: 'Campo receptivo ($R_\ell$)'
+        role: 'Largura espacial na imagem original capaz de afetar uma única ativação na camada $\ell$.'
+      - term: 'Viés indutivo espacial'
+        role: 'Restrições arquiteturais (localidade e compartilhamento de pesos) que favorecem generalização com menos dados ao custo de alcance global tardio.'
+
+  - type: paragraph
+    lead: true
+    text: 'Considere uma fotografia em canais *Red–Green–Blue* (RGB) de resolução modesta, $224 \times 224$ pixels com $C = 3$ canais, representada como o tensor $\mathbf{I} \in \mathbb{R}^{3 \times 224 \times 224}$. Se achatarmos essa grade em um único vetor $\mathbf{x} \in \mathbb{R}^{150\,528}$ e o conectarmos à primeira camada oculta de um MLP denso com $d_h = 1024$ neurônios, essa única camada exigirá $150\,528 \times 1024 + 1024 = 154\,141\,696$ parâmetros — cerca de $616{,}57\text{ MB}$ em precisão `FP32` apenas para a primeira projeção linear.'
+
+  - type: paragraph
+    text: 'O problema do MLP denso vai muito além da memória. Como cada peso liga uma posição absoluta $(u, v)$ específica a um neurônio, a rede precisa reaprender independentemente o que é uma borda vertical no canto superior esquerdo e no centro da imagem. Para contextualizar como a visão computacional evoluiu de operadores estritamente locais até Modelos Visão-Linguagem (*Vision-Language Models*, VLMs) contemporâneos, a linha do tempo abaixo sintetiza uma década de rupturas arquiteturais.'
+
+  - type: timeline
+    id: cap01-timeline-visao-vlms
+    title: "Uma década da visão computacional aos VLMs modernos (2015–2025)"
+    events:
+      - date: "2015 (CVPR 2016)"
+        title: "ResNet e profundidade via atalhos residuais"
+        summary: "He et al. introduzem blocos residuais com atalhos de identidade, desbloqueando Redes Neurais Convolucionais (*Convolutional Neural Networks*, CNNs) com mais de cem camadas sem degradação de otimização."
+        details: 'A formulação $\mathbf{y} = \mathbf{x} + \mathcal{F}(\mathbf{x})$ garante um caminho direto para o gradiente e permanece a espinha dorsal tanto de CNNs modernas quanto dos blocos *Transformer*.'
+        tag: "CNNs"
+        cite: he2016resnet
+      - date: "2020 (ICLR 2021)"
+        title: "*Vision Transformer* (ViT)"
+        summary: 'Dosovitskiy et al. abandonam convoluções internas e aplicam um *Transformer* padrão a sequências de *patches* $16 \times 16$, superando CNNs quando pré-treinados em centenas de milhões de imagens.'
+        details: "Ao abrir mão do viés indutivo local forte em favor da autoatenção global, o ViT unificou o vocabulário arquitetural entre visão e linguagem."
+        tag: "Arquitetura"
+        cite: dosovitskiy2021vit
+      - date: "2021"
+        title: "CLIP e pré-treino contrastivo em escala"
+        summary: "Radford et al. alinham um codificador visual e um codificador textual via perda contrastiva sobre $400$ milhões de pares imagem–texto, viabilizando classificação *zero-shot*."
+        details: "O espaço compartilhado do CLIP tornou-se a pedra angular dos codificadores visuais acoplados à primeira geração de VLMs generativos."
+        tag: "Alinhamento"
+        cite: radford2021clip
+      - date: "2022"
+        title: "*Masked Autoencoders* (MAE) e *Flamingo*"
+        summary: 'He et al. escalam o pré-treino visual autossupervisionado (*Self-Supervised Learning*, SSL) mascarando $75\%$ dos *patches*, enquanto Alayrac et al. [@alayrac2022flamingo] conectam visão a LLMs congelados via *Perceiver Resampler* e atenção cruzada.'
+        details: "No mesmo ano, ConvNeXt [@liu2022convnext] mostrou que CNNs modernizadas continuam altamente competitivas, antecipando codificadores híbridos."
+        tag: "SSL & VLMs"
+        cite: he2022mae
+      - date: "2023 (1.º sem.)"
+        title: "*BLIP-2* e *SigLIP*"
+        summary: "Li et al. [@li2023blip2] propõem o *Q-Former* para comprimir tokens visuais com baixa sobrecarga, e Zhai et al. substituem a *softmax* global do CLIP pela perda sigmoide par a par do *SigLIP*."
+        details: "O *SigLIP* remove a dependência de lotes gigantescos sincronizados e se consolida como codificador visual padrão de VLMs de fronteira."
+        tag: "Eficiência"
+        cite: zhai2023siglip
+      - date: "2023 (2.º sem.)"
+        title: "*DINOv2* e *LLaVA*"
+        summary: "Oquab et al. [@oquab2023dinov2] demonstram geometria espacial densa por autodestilação pura, enquanto Liu et al. popularizam o conector MLP simples e o *Visual Instruction Tuning* no *LLaVA*."
+        details: "A combinação de codificador pré-treinado, projetor leve e ajuste fino por instruções tornou-se a arquitetura modular dominante."
+        tag: "VLMs Modulares"
+        cite: liu2023llava
+      - date: "2024"
+        title: "*Chameleon* e *Qwen2-VL*"
+        summary: "O time de *Chameleon* [@chameleon2024] demonstra fusão precoce (*early-fusion*) com tokens visuais discretos, e Wang et al. introduzem resolução dinâmica nativa com *M-RoPE* 3D em *Qwen2-VL*."
+        details: "O campo supera a grade quadrada fixa e passa a tratar imagens de proporção arbitrária e vídeo com codificação posicional unificada."
+        tag: "Resolução Dinâmica"
+        cite: wang2024qwen2vl
+      - date: "2025"
+        title: "*Qwen2.5-VL* e percepção nativa em tempo real"
+        summary: "Bai et al. combinam atenção em janelas nativa no ViT, *M-RoPE* ancorado a tempo absoluto em segundos e localização espacial em coordenadas absolutas."
+        details: "A fronteira atual integra percepção densa, leitura de documentos, agentes de interface gráfica e raciocínio verificável em um único sistema."
+        tag: "Fronteira"
+        cite: bai2025qwen25vl
+    caption: "Genealogia técnica da visão computacional profunda aos VLMs contemporâneos. Clique em cada marco para expandir o contexto estrutural."
+
+  - type: heading
+    id: cap01-operador-convolucao-2d
+    level: 2
+    text: "Imagens como tensores e o operador de convolução discreta 2D"
+
+  - type: paragraph
+    text: 'Para explorar a estrutura bidimensional de $\mathbf{I} \in \mathbb{R}^{C_{\text{in}} \times H \times W}$, a convolução impõe duas restrições simultâneas ao mapeamento linear: **localidade** (cada saída depende apenas de uma vizinhança $k \times k$ ao redor da sua posição) e **compartilhamento espacial de pesos** (o mesmo filtro percorre toda a grade $H \times W$). Em aprendizado profundo, a operação implementada por `nn.Conv2d` é tecnicamente a **correlação cruzada discreta** (sem rebater os índices do filtro), ainda que a literatura a chame universalmente de convolução.'
+
+  - type: callout
+    variant: definition
+    id: cap01-def-convolucao-2d
+    title: "Correlação cruzada e convolução discreta 2D"
+    blocks:
+      - type: paragraph
+        text: 'Seja um tensor de entrada $\mathbf{I} \in \mathbb{R}^{C_{\text{in}} \times H \times W}$, um tensor de filtros (*kernels*) $\mathbf{K} \in \mathbb{R}^{C_{\text{out}} \times C_{\text{in}} \times k \times k}$, um vetor de vieses $\mathbf{b} \in \mathbb{R}^{C_{\text{out}}}$, preenchimento (*padding*) simétrico $p \ge 0$ e passo (*stride*) $s \ge 1$. As dimensões espaciais do mapa de saída $\mathbf{Y} \in \mathbb{R}^{C_{\text{out}} \times H_{\text{out}} \times W_{\text{out}}}$ são:'
+      - type: formula
+        id: cap01-eq-dim-conv
+        label: "(1.1)"
+        latex: |
+          H_{\text{out}} = \left\lfloor \frac{H + 2p - k}{s} \right\rfloor + 1,
+          \qquad
+          W_{\text{out}} = \left\lfloor \frac{W + 2p - k}{s} \right\rfloor + 1
+      - type: paragraph
+        text: 'A saída da correlação cruzada ($\star$) no canal $o \in \{0, \dots, C_{\text{out}} - 1\}$ e na coordenada $(u, v)$ é dada por:'
+      - type: formula
+        id: cap01-eq-corr-2d
+        label: "(1.2)"
+        latex: |
+          (\mathbf{I} \star \mathbf{K})_{o, u, v}
+          = b_o + \sum_{c=0}^{C_{\text{in}}-1} \sum_{i=0}^{k-1} \sum_{j=0}^{k-1}
+            \mathbf{K}_{o, c, i, j}\, \mathbf{I}_{c,\, s u + i - p,\, s v + j - p}
+        annotations:
+          - symbol: 'C_{\text{in}},\, C_{\text{out}}'
+            meaning: "Número de canais de entrada e de filtros (canais de saída)."
+          - symbol: 'k,\, p,\, s'
+            meaning: 'Tamanho do filtro ($k \times k$), preenchimento de borda e passo espacial.'
+          - symbol: '\mathbf{I}_{c,\, r,\, q}'
+            meaning: 'Valor do tensor de entrada após a política de borda (zeros ou contorno circular) quando $r, q$ saem de $[0, H) \times [0, W)$.'
+      - type: paragraph
+        text: 'A convolução matemática clássica ($*$) difere apenas pela inversão do filtro, substituindo $+i, +j$ por $-i, -j$ com índices centrados. Como os pesos $\mathbf{K}$ são aprendidos por descida do gradiente, ambas as formulações parametrizam exatamente a mesma família de funções.'
+
+  - type: paragraph
+    text: 'A contagem exata de parâmetros e FLOPs decorre diretamente da Equação (1.2). Cada filtro de saída combina $C_{\text{in}} k^2$ pesos (mais $1$ viés opcional), logo o número de parâmetros da camada é independente da resolução $(H, W)$ da imagem! Por outro lado, o custo computacional escala proporcionalmente ao número de posições espaciais de saída $H_{\text{out}} W_{\text{out}}$, pois cada posição executa $C_{\text{in}} k^2$ operações multiplicação-acumulação ($2$ FLOPs por MAC):'
+
+  - type: formula
+    id: cap01-eq-params-flops-conv
+    label: "(1.3)"
+    latex: |
+      N_{\text{params}}^{\text{conv}} = C_{\text{out}}\left(C_{\text{in}} k^2 + 1\right),
+      \qquad
+      \operatorname{FLOPs}_{\text{conv}} = 2\, H_{\text{out}}\, W_{\text{out}}\, C_{\text{out}}\, C_{\text{in}}\, k^2
+    annotations:
+      - symbol: 'C_{\text{out}} C_{\text{in}} k^2'
+        meaning: 'Número de pesos sem o vetor de viés $\mathbf{b}$; independe de $H$ e $W$.'
+      - symbol: '2\, H_{\text{out}} W_{\text{out}}'
+        meaning: "Fator $2$ FLOPs por MAC aplicado em todas as posições espaciais da grade de saída."
+
+  - type: worked_example
+    id: cap01-ex-trab-mlp-vs-conv
+    title: "Exemplo 1.1: Parâmetros vs. FLOPs — MLP denso contra convolução 3×3"
+    setup: 'Compare uma camada densa de MLP com $d_h = 64$ neurônios e uma camada convolucional 2D (`Conv2d`) com $C_{\text{out}} = 64$, filtro $k = 3$, *padding* $p = 1$ e *stride* $s = 1$, ambas recebendo uma imagem $\mathbf{I} \in \mathbb{R}^{3 \times 224 \times 224}$ (com viés habilitado).'
+    steps:
+      - label: "Passo 1 — Parâmetros e FLOPs do MLP denso"
+        text: 'A entrada achatada tem dimensão $D_{\text{in}} = 3 \times 224 \times 224 = 150\,528$. Conectá-la a $d_h = 64$ neurônios consome $150\,528 \times 64 + 64 = 9\,633\,856$ parâmetros e produz um vetor de $64$ escalares ao custo de $2 \times 150\,528 \times 64$ FLOPs:'
+        formula: |
+          N_{\text{params}}^{\text{MLP}} = 150\,528 \times 64 + 64 = 9\,633\,856,
+          \qquad
+          \operatorname{FLOPs}_{\text{MLP}} = 2 \times 150\,528 \times 64 = 19\,267\,584 \approx 19{,}27\text{ MFLOPs}
+      - label: "Passo 2 — Dimensões de saída e parâmetros da camada convolucional"
+        text: 'Com $k = 3$, $p = 1$ e $s = 1$, a Equação (1.1) preserva a resolução espacial: $H_{\text{out}} = W_{\text{out}} = \lfloor (224 + 2 - 3)/1 \rfloor + 1 = 224$. Pela Equação (1.3), os parâmetros somam apenas:'
+        formula: |
+          N_{\text{params}}^{\text{conv}} = 64 \times (3 \times 3^2 + 1) = 64 \times 28 = 1\,792
+      - label: "Passo 3 — FLOPs da camada convolucional e razão com o MLP"
+        faded: true
+        prompt: 'Antes de revelar: calcule $\operatorname{FLOPs}_{\text{conv}}$ pela Equação (1.3) e determine qual das duas camadas executa **mais** FLOPs (e por qual fator exato), explicando o motivo estrutural dessa aparente inversão.'
+        text: 'Aplicando os $1\,728$ pesos a cada uma das $224 \times 224 = 50\,176$ posições espaciais, a convolução realiza $173{,}41\text{ MFLOPs}$ — exatamente $9\times$ **mais** FLOPs que o MLP, apesar de usar $5\,376\times$ menos parâmetros!'
+        formula: |
+          \operatorname{FLOPs}_{\text{conv}} = 2 \times 224^2 \times 64 \times 3 \times 9 = 173\,408\,256 \approx 173{,}41\text{ MFLOPs}
+          = 9 \times \operatorname{FLOPs}_{\text{MLP}}
+    takeaway: 'Poucos parâmetros não significam poucos FLOPs: o MLP gera apenas $64$ escalares (perdendo toda a geometria 2D), enquanto a convolução reaplica seus $1\,792$ parâmetros em $50\,176$ posições para produzir um mapa espacial denso de $64 \times 224 \times 224 = 3\,211\,264$ ativações.'
+    verified_by: "verification/cap01_verify.py::test_worked_example_1"
+
+  - type: heading
+    id: cap01-equivariancia-translacao
+    level: 2
+    text: "Equivariância à translação e invariância sob *pooling*"
+
+  - type: paragraph
+    text: 'O ganho de eficiência paramétrica é apenas metade da história. A razão geométrica pela qual CNNs generalizam tão bem em visão é que reconhecer uma borda ou textura não deveria depender da sua coordenada absoluta na tela. Se deslocarmos um objeto $\Delta_u$ pixels para baixo e $\Delta_v$ pixels para a direita na imagem de entrada, um extrator espacial coerente deve produzir **o mesmo mapa de ativações**, deslocado exatamente por $(\Delta_u, \Delta_v)$. Formalizamos essa simetria no teorema a seguir.'
+
+  - type: callout
+    variant: theorem
+    id: cap01-thm-equivariancia
+    title: "Equivariância à translação da convolução discreta 2D"
+    blocks:
+      - type: paragraph
+        text: 'Seja $I : \Omega \to \mathbb{R}$ um sinal bidimensional definido sobre a grade infinita $\Omega = \mathbb{Z}^2$ (ou sobre o toro discreto $\Omega = \mathbb{Z}_H \times \mathbb{Z}_W$, correspondente a *padding* circular) e $K : \mathcal{S} \to \mathbb{R}$ um filtro de suporte finito $\mathcal{S} \subset \mathbb{Z}^2$. Para qualquer deslocamento inteiro $\Delta = (\Delta_u, \Delta_v) \in \Omega$, defina o operador de translação $(\mathcal{T}_{\Delta} I)[u, v] = I[u - \Delta_u,\, v - \Delta_v]$. Então a convolução discreta com *stride* $s = 1$ é **estritamente equivariante à translação**:'
+      - type: formula
+        id: cap01-eq-equivariancia
+        label: "(1.4)"
+        latex: |
+          \mathcal{T}_{\Delta}(I * K) = (\mathcal{T}_{\Delta} I) * K
+      - type: paragraph
+        text: 'A mesma identidade vale integralmente para a correlação cruzada discreta $\mathcal{T}_{\Delta}(I \star K) = (\mathcal{T}_{\Delta} I) \star K$ e estende-se termo a termo para múltiplos canais $C_{\text{in}}, C_{\text{out}}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Demonstramos a igualdade avaliando ambos os lados em uma coordenada arbitrária $(u, v) \in \Omega$ (com aritmética modular em $\mathbb{Z}_H \times \mathbb{Z}_W$ no caso periódico). Para a convolução discreta $(I * K)[u, v] = \sum_{(a, b) \in \mathcal{S}} I[u - a,\, v - b]\, K[a, b]$, aplicamos primeiro a definição do operador de translação $\mathcal{T}_{\Delta}$ ao mapa de saída $I * K$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \big[\mathcal{T}_{\Delta}(I * K)\big][u, v]
+            &= (I * K)[u - \Delta_u,\, v - \Delta_v] \\
+            &= \sum_{(a, b) \in \mathcal{S}} I\big[(u - \Delta_u) - a,\; (v - \Delta_v) - b\big]\, K[a, b]
+            \end{aligned}
+        - type: paragraph
+          text: 'Pela associatividade e comutatividade da subtração no grupo abeliano $\Omega$ (seja $\mathbb{Z}^2$ ou $\mathbb{Z}_H \times \mathbb{Z}_W$), reagrupamos os índices de cada coordenada de modo a isolar o deslocamento $(\Delta_u, \Delta_v)$:'
+        - type: formula
+          latex: |
+            (u - \Delta_u) - a = (u - a) - \Delta_u,
+            \qquad
+            (v - \Delta_v) - b = (v - b) - \Delta_v
+        - type: paragraph
+          text: 'Reconhecemos imediatamente que $I[(u - a) - \Delta_u,\, (v - b) - \Delta_v]$ é exatamente o sinal transladado $(\mathcal{T}_{\Delta} I)$ avaliado em $(u - a, v - b)$. Substituindo essa identidade de volta na soma, obtemos:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \big[\mathcal{T}_{\Delta}(I * K)\big][u, v]
+            &= \sum_{(a, b) \in \mathcal{S}} (\mathcal{T}_{\Delta} I)[u - a,\, v - b]\, K[a, b] \\
+            &= \big[(\mathcal{T}_{\Delta} I) * K\big][u, v]
+            \end{aligned}
+        - type: paragraph
+          text: 'Como $(u, v) \in \Omega$ é arbitrário, segue $\mathcal{T}_{\Delta}(I * K) = (\mathcal{T}_{\Delta} I) * K$. Para a correlação cruzada $(I \star K)[u, v] = \sum_{(a, b) \in \mathcal{S}} I[u + a,\, v + b]\, K[a, b]$, a substituição idêntica $(u - \Delta_u) + a = (u + a) - \Delta_u$ produz $[\mathcal{T}_{\Delta}(I \star K)][u, v] = [(\mathcal{T}_{\Delta} I) \star K][u, v]$. Por fim, para tensores multicanal com viés constante $b_o$ independente de $(u, v)$, somar sobre $c \in \{0, \dots, C_{\text{in}} - 1\}$ e adicionar $b_o$ preserva a identidade ponto a ponto.'
+
+  - type: paragraph
+    text: 'É crucial distinguir **equivariância** de **invariância**. Um operador $f$ é *equivariante* quando a saída acompanha o deslocamento da entrada ($\mathcal{T}_{\Delta} f(I) = f(\mathcal{T}_{\Delta} I)$), preservando a localização espacial — indispensável para segmentação e detecção. Já um classificador global busca **invariância** ($f(\mathcal{T}_{\Delta} I) = f(I)$): a classe “gato” não muda se o gato está à esquerda ou à direita. Em CNNs clássicas, aproxima-se a invariância empilhando subamostragem local (*max pooling* ou *average pooling* $2 \times 2$), que absorve pequenos deslocamentos dentro de cada janela, e alcança-se invariância exata à translação no domínio periódico ao aplicar *Global Average Pooling* (GAP) ao final da rede (como você demonstrará formalmente no Exercício 5).'
+
+  - type: checkpoint
+    id: cap01-chk-equivariancia-stride
+    title: "Quando a equivariância exata se quebra?"
+    prompt: 'Suponha que apliquemos `nn.Conv2d(3, 8, kernel_size=3, stride=2, padding=1, padding_mode="circular")` a uma imagem $32 \times 32$ e a uma cópia deslocada em $\Delta = (0, 1)$ (apenas $1$ pixel para a direita) via `torch.roll`. A saída da imagem deslocada será exatamente igual a algum `torch.roll` da saída original? Preveja a resposta e justifique usando a Equação (1.2).'
+    answer:
+      - type: paragraph
+        text: '**Não.** Com *stride* $s = 2$, a camada amostra apenas coordenadas pares $(2u, 2v)$ da imagem. Um deslocamento ímpar $\Delta_v = 1$ faz os filtros recaírem sobre as colunas ímpares — um conjunto distinto de vizinhanças que nunca foi avaliado na imagem original (fenômeno de *aliasing* espacial).'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta está sólida se você identificou que $s > 1$ restringe a equivariância exata apenas a deslocamentos múltiplos do passo ($\Delta \in s\mathbb{Z}^2$, por exemplo $\Delta_v = 2$, que corresponde a um salto de $1$ pixel na grade de saída).'
+
+  - type: heading
+    id: cap01-campo-receptivo-resnet-convnext
+    level: 2
+    text: "Campo receptivo, *ResNet*, *ConvNeXt* e o dilema da localidade"
+
+  - type: paragraph
+    text: 'Se uma camada convolucional $3 \times 3$ enxerga apenas $9$ pixels vizinhos, como uma CNN reconhece objetos que ocupam toda a largura de uma fotografia? Empilhando camadas. Cada ativação da camada $\ell$ agrega uma vizinhança $k_\ell \times k_\ell$ da camada $\ell - 1$, que por sua vez já agrega regiões da camada anterior. Chamamos de **campo receptivo teórico** $R_\ell$ a largura (em pixels da imagem original) da região capaz de influenciar uma única ativação na camada $\ell$, e de **salto efetivo** (*effective stride*) $S_\ell = \prod_{j=1}^{\ell} s_j$ a distância em pixels de entrada entre duas ativações adjacentes da camada $\ell$:'
+
+  - type: formula
+    id: cap01-eq-campo-receptivo
+    label: "(1.5)"
+    latex: |
+      R_0 = 1, \quad S_0 = 1,
+      \qquad
+      R_\ell = R_{\ell-1} + (k_\ell - 1)\prod_{j=1}^{\ell-1} s_j = R_{\ell-1} + (k_\ell - 1)\, S_{\ell-1},
+      \qquad
+      S_\ell = S_{\ell-1}\, s_\ell
+    annotations:
+      - symbol: 'R_\ell'
+        meaning: 'Campo receptivo teórico (em pixels de entrada) após $\ell$ camadas convolucionais ou de *pooling*.'
+      - symbol: 'S_{\ell-1}'
+        meaning: 'Produto dos *strides* das camadas anteriores ($j < \ell$); amplifica o ganho de alcance de filtros profundos.'
+
+  - type: worked_example
+    id: cap01-ex-trab-campo-receptivo
+    title: "Exemplo 1.2: Evolução do campo receptivo com e sem *downsampling*"
+    setup: 'Calcule $R_\ell$ e $S_\ell$ ao longo de uma pilha de $4$ camadas convolucionais $3 \times 3$ com *strides* sucessivos $s_1 = 1$, $s_2 = 2$, $s_3 = 1$ e $s_4 = 2$.'
+    steps:
+      - label: "Passo 1 — Camada 1 (k₁ = 3, s₁ = 1)"
+        text: 'Partindo de $R_0 = 1$ e $S_0 = 1$, a Equação (1.5) fornece:'
+        formula: |
+          R_1 = 1 + (3 - 1) \cdot 1 = 3, \qquad S_1 = 1 \cdot 1 = 1
+      - label: "Passo 2 — Camada 2 (k₂ = 3, s₂ = 2)"
+        text: 'Note que o *stride* $s_2 = 2$ ainda **não** multiplica $(k_2 - 1)$, pois entra apenas em $S_2$ para as camadas seguintes:'
+        formula: |
+          R_2 = 3 + (3 - 1) \cdot 1 = 5, \qquad S_2 = 1 \cdot 2 = 2
+      - label: "Passo 3 — Camada 3 (k₃ = 3, s₃ = 1)"
+        text: 'Agora $S_2 = 2$ dobra a taxa de expansão espacial do filtro $3 \times 3$:'
+        formula: |
+          R_3 = 5 + (3 - 1) \cdot 2 = 9, \qquad S_3 = 2 \cdot 1 = 2
+      - label: "Passo 4 — Camada 4 (k₄ = 3, s₄ = 2)"
+        faded: true
+        prompt: 'Calcule $R_4$ e $S_4$ usando a Equação (1.5) e verifique quantas camadas $3 \times 3$ com $s = 1$ constante seriam necessárias para atingir $R_\ell \ge 224$ pixels.'
+        text: 'Na Camada 4, $S_3 = 2$ ainda multiplica $(k_4 - 1) = 2$, elevando o campo receptivo para $13$ pixels com salto efetivo $4$. Já sem *downsampling* ($s_j = 1$ sempre), temos $R_\ell = 1 + 2\ell$, exigindo $\lceil (224 - 1)/2 \rceil = 112$ camadas para cobrir uma imagem $224 \times 224$!'
+        formula: |
+          R_4 = 9 + (3 - 1) \cdot 2 = 13, \qquad S_4 = 2 \cdot 2 = 4;
+          \qquad
+          1 + 2\ell \ge 224 \implies \ell \ge 112
+    takeaway: 'Filtros locais $3 \times 3$ expandem o campo receptivo apenas linearmente com a profundidade quando $s = 1$; depender de *downsampling* agressivo acelera o alcance, mas sacrifica resolução espacial fina.'
+    verified_by: "verification/cap01_verify.py::test_worked_example_2"
+
+  - type: chart
+    id: cap01-chart-campo-receptivo
+    title: "Crescimento linear do campo receptivo em CNNs ($s = 1$) vs. alcance global no ViT"
+    kind: line
+    x_label: "Profundidade (camada l)"
+    y_label: "Campo receptivo (pixels)"
+    y_min: 0
+    y_max: 240
+    labels: ["1", "2", "4", "8", "12", "16", "24", "32"]
+    series:
+      - name: "Conv 3×3 (s = 1)"
+        values: [3, 5, 9, 17, 25, 33, 49, 65]
+        style: solid
+      - name: "Conv 7×7 ConvNeXt (s = 1)"
+        values: [7, 13, 25, 49, 73, 97, 145, 193]
+        style: dashed
+      - name: "Autoatenção global ViT (224 px)"
+        values: [224, 224, 224, 224, 224, 224, 224, 224]
+        style: dotted
+    annotations:
+      - axis: y
+        at: 224
+        label: "Alcance global (224 px)"
+      - axis: x
+        at: "12"
+        label: "Camada 12"
+    caption: 'Comparação exata pela Equação (1.5) em resolução $224 \times 224$ com $s = 1$: mesmo após $32$ camadas, filtros $3 \times 3$ alcançam apenas $65\text{ px}$ ($29\%$ da largura), enquanto a autoatenção global do ViT ([Capítulo 02](cap02)) conecta toda a imagem desde a Camada 1.'
+    alt: "Gráfico de linhas comparando três curvas em função da profundidade de 1 a 32 camadas: Conv 3x3 cresce linearmente de 3 a 65 pixels; Conv 7x7 estilo ConvNeXt cresce linearmente de 7 a 193 pixels; e a autoatenção global do ViT mantém-se constante no teto de 224 pixels desde a primeira camada."
+    source: "Cálculo analítico exato pela Equação (1.5), verificado em `verification/cap01_verify.py`."
+
+  - type: paragraph
+    text: 'Para empilhar dezenas de camadas convolucionais sem que o gradiente desapareça nem a acurácia de treino degrade, He et al. [@he2016resnet] introduziram as **redes residuais (*ResNet*)**: cada bloco aprende a perturbação residual $\mathcal{F}(\mathbf{x})$ somada ao atalho de identidade, $\mathbf{y} = \mathbf{x} + \mathcal{F}(\mathbf{x})$. Sete anos depois, Liu et al. [@liu2022convnext] mostraram com o **ConvNeXt** que a diferença histórica entre *ResNet* e *Transformers* visuais devia-se tanto a escolhas de engenharia quanto à autoatenção em si: modernizando a CNN com um *stem* não sobreposto $4 \times 4$ (*stride* $4$), convoluções *depthwise* $7 \times 7$ (um filtro espacial por canal seguido de projeções $1 \times 1$), *LayerNorm* e ativação GELU, o *ConvNeXt* recuperou paridade competitiva em classificação e tornou-se peça valiosa em codificadores híbridos de alta resolução (como veremos na Parte II).'
+
+  - type: callout
+    variant: pitfall
+    id: cap01-pitfall-campo-receptivo-efetivo
+    title: "Armadilha comum: confundir campo receptivo teórico com campo receptivo efetivo"
+    blocks:
+      - type: paragraph
+        text: 'A Equação (1.5) mede o **suporte máximo teórico**: quais pixels de entrada possuem ao menos um caminho de produto não nulo até a ativação central. Entretanto, em pilhas convolucionais profundas, o número de caminhos combinatórios concentra-se fortemente perto do centro da janela, fazendo com que a sensibilidade real ($\partial y / \partial I_{u,v}$) decaia aproximadamente como uma gaussiana.'
+      - type: paragraph
+        text: 'Na prática, o **campo receptivo efetivo** ocupa apenas uma fração do teórico e cresce aproximadamente com $\mathcal{O}(\sqrt{\ell})$ em vez de $\mathcal{O}(\ell)$ — o que torna ainda mais difícil para uma CNN pura relacionar dois objetos em extremidades opostas de uma cena de alta resolução.'
+
+  - type: checkpoint
+    id: cap01-chk-vies-indutivo-escala
+    title: "O dilema viés indutivo forte vs. escala de dados"
+    prompt: 'Suponha dois cenários de treinamento do zero para classificação médica ou natural: (A) um conjunto pequeno com $5\,000$ imagens rotuladas; (B) um conjunto massivo com $300$ milhões de pares imagem–texto. Em qual cenário o viés indutivo forte de uma CNN (localidade + equivariância à translação) tende a trazer vantagem clara, e por que esse mesmo viés pode virar um teto no outro cenário?'
+    answer:
+      - type: paragraph
+        text: 'No **cenário A ($5\,000$ imagens)**, a CNN tem forte vantagem estatística: localidade e compartilhamento de pesos restringem drasticamente o espaço de hipóteses, impedindo sobreajuste quando há poucos exemplos. No **cenário B ($300$ milhões de amostras)**, o volume de dados permite aprender padrões espaciais e relações de longo alcance diretamente sem restringir cada camada a janelas locais rígidas — precisamente o regime em que o *Vision Transformer* ([Capítulo 02](cap02)) supera CNNs puras.'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta está completa se relacionou o tamanho da amostra à variância do estimador (vantagem do viés indutivo em dados escassos) e ao viés de aproximação em larga escala (dificuldade da localidade estrita para modelar dependências globais precoces).'
+
+  - type: heading
+    id: cap01-verificacao-pytorch
+    level: 2
+    text: "Verificação em PyTorch: equivariância à translação e custos exatos"
+
+  - type: paragraph
+    text: 'O bloco de código executável abaixo valida numericamente em PyTorch puro o Teorema 1.1 e as contagens da Equação (1.3): primeiro confirma que uma camada `nn.Conv2d` com `padding_mode="circular"` e `stride=1` satisfaz $\mathcal{T}_{\Delta}(I \star K) = (\mathcal{T}_{\Delta} I) \star K$ até precisão numérica de ponto flutuante ($< 10^{-6}$); em seguida demonstra a quebra da equivariância sob `stride=2` para deslocamento ímpar e confere os números exatos de parâmetros e FLOPs do Exemplo 1.1.'
+
+  - type: codewalk
+    id: cap01-code-equivariancia-flops
+    title: "Teste numérico de equivariância à translação e contagem CNN vs. MLP"
+    language: python
+    executable: true
+    code: |
+      from typing import Tuple
+      import torch
+      import torch.nn as nn
+
+
+      def conv2d_out_hw(h: int, w: int, k: int, p: int, s: int) -> Tuple[int, int]:
+          return (h + 2 * p - k) // s + 1, (w + 2 * p - k) // s + 1
+
+
+      def conv2d_flops(
+          h_in: int, w_in: int, c_in: int, c_out: int, k: int, p: int, s: int
+      ) -> int:
+          h_out, w_out = conv2d_out_hw(h_in, w_in, k, p, s)
+          return 2 * h_out * w_out * c_out * c_in * (k * k)
+
+
+      def main() -> None:
+          torch.manual_seed(42)
+          img = torch.randn(1, 3, 32, 32)  # (B, C, H, W) no perfil micro-vlm-config
+
+          # 1) Equivariancia exata sob padding circular e stride=1 (Teorema 1.1)
+          conv_s1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1, padding_mode="circular")
+          shift = (5, -7)  # deslocamento arbitrario (Delta_u, Delta_v)
+          y_then_shift = torch.roll(conv_s1(img), shifts=shift, dims=(2, 3))
+          shift_then_y = conv_s1(torch.roll(img, shifts=shift, dims=(2, 3)))
+          err_s1 = (y_then_shift - shift_then_y).abs().max().item()
+          assert err_s1 < 1e-6, f"Equivariancia violada: {err_s1}"
+
+          # 2) Quebra de equivariancia sob stride=2 com deslocamento impar
+          conv_s2 = nn.Conv2d(3, 16, kernel_size=3, stride=2, padding=1, padding_mode="circular")
+          y_base = conv_s2(img)
+          y_odd = conv_s2(torch.roll(img, shifts=(0, 1), dims=(2, 3)))
+          err_odd = (y_base - y_odd).abs().max().item()
+          assert err_odd > 1e-2, "Esperava-se quebra de equivariancia para deslocamento impar."
+
+          # 3) Contagem analitica vs. real (Exemplo 1.1: 224x224x3, d_h=C_out=64)
+          mlp = nn.Linear(3 * 224 * 224, 64, bias=True)
+          conv_ex = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=True)
+          p_mlp = sum(p.numel() for p in mlp.parameters())
+          p_conv = sum(p.numel() for p in conv_ex.parameters())
+          fl_mlp = 2 * (3 * 224 * 224) * 64
+          fl_conv = conv2d_flops(224, 224, 3, 64, 3, 1, 1)
+
+          assert p_mlp == 9_633_856 and p_conv == 1_792
+          assert fl_mlp == 19_267_584 and fl_conv == 173_408_256
+          assert fl_conv == 9 * fl_mlp
+          print(f"OK | err_s1={err_s1:.2e} | err_s2_odd={err_odd:.3f} | ratio_params={p_mlp/p_conv:.2f}x")
+
+
+      if __name__ == "__main__":
+          main()
+    annotations:
+      - lines: "18-24"
+        note: 'Testa o Teorema 1.1 com `padding_mode="circular"` (domínio $\mathbb{Z}_{32} \times \mathbb{Z}_{32}$) e deslocamento arbitrário via `torch.roll`, confirmando erro $< 10^{-6}$.'
+        shape: "(1, 3, 32, 32) -> (1, 16, 32, 32)"
+        eq_ref: "#cap01-eq-equivariancia"
+      - lines: "26-31"
+        note: "Confirma o *checkpoint* anterior: com `stride=2`, deslocar $1$ pixel altera os subconjuntos de pixels amostrados e quebra a equivariância exata."
+        shape: "(1, 3, 32, 32) -> (1, 16, 16, 16)"
+      - lines: "33-42"
+        note: "Valida as fórmulas de parâmetros e FLOPs do Exemplo 1.1 diretamente contra os módulos `nn.Linear` e `nn.Conv2d`."
+        eq_ref: "#cap01-eq-params-flops-conv"
+
+  - type: table
+    id: cap01-tab-mlp-cnn-vit
+    caption: "Comparação estrutural entre MLP denso, CNN clássica/moderna (*ResNet*/*ConvNeXt*) e o paradigma *Transformer* visual ([Capítulo 02](cap02))."
+    columns:
+      - "Propriedade"
+      - "MLP denso sobre pixels"
+      - "CNN (*ResNet* / *ConvNeXt*)"
+      - "ViT (antecipação do Cap. 02)"
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - "Parâmetros na 1.ª camada"
+        - '$O(C H W d_h)$ (explosivo)'
+        - '$O(C_{\text{out}} C_{\text{in}} k^2)$ (independe de $H, W$)'
+        - '$O(d_v C P^2)$ (projeção de *patches*)'
+      - - "Equivariância à translação"
+        - "Nenhuma"
+        - "Exata ($s = 1$, contorno periódico)"
+        - "Quebrada pelos *embeddings* posicionais"
+      - - "Alcance na Camada 1"
+        - "Global (sem estrutura 2D)"
+        - 'Local ($k \times k$, ex.: $3 \times 3$ ou $7 \times 7$)'
+        - "Global (todos os *patches* interagem)"
+      - - "Regime de dados favorável"
+        - "Inviável em imagens reais"
+        - "Excelente de pequena a grande escala"
+        - "Brilha em pré-treino massivo ($10^7$–$10^9$)"
+
+  - type: heading
+    id: cap01-exercicios
+    level: 2
+    text: "Exercícios"
+
+  - type: exercise
+    id: cap01-ex-01
+    number: 1
+    level: warmup
+    title: "Dimensões, parâmetros e FLOPs no perfil `micro-vlm-config`"
+    prompt:
+      - type: paragraph
+        text: 'Uma camada `nn.Conv2d` recebe uma imagem do perfil `micro-vlm-config` ($\mathbf{I} \in \mathbb{R}^{3 \times 32 \times 32}$) e aplica $C_{\text{out}} = 16$ filtros de tamanho $k = 3$ com *padding* $p = 1$ e *stride* $s = 2$. Calcule: (a) o *shape* da saída `(C_out, H_out, W_out)`; (b) o número exato de parâmetros sem viés e com viés; e (c) o total de FLOPs da camada (adotando $2$ FLOPs por MAC).'
+    hint:
+      - type: paragraph
+        text: 'Substitua diretamente os valores nas Equações (1.1) e (1.3), lembrando que $H_{\text{out}} = W_{\text{out}} = \lfloor (32 + 2\cdot 1 - 3)/2 \rfloor + 1$.'
+    solution:
+      strategy: "Aplicar as fórmulas fechadas de dimensões de saída, contagem paramétrica e FLOPs diretamente aos hiperparâmetros do perfil `micro-vlm-config`."
+      steps:
+        - type: paragraph
+          text: '(a) **Dimensões de saída:** $H_{\text{out}} = W_{\text{out}} = \lfloor (32 + 2 - 3) / 2 \rfloor + 1 = \lfloor 31/2 \rfloor + 1 = 15 + 1 = 16$. O *shape* de saída é `(16, 16, 16)`.'
+        - type: paragraph
+          text: '(b) **Parâmetros:** sem viés, $C_{\text{out}} C_{\text{in}} k^2 = 16 \times 3 \times 9 = 432$ pesos. Com o vetor de $16$ vieses, totalizamos $432 + 16 = 448$ parâmetros.'
+        - type: paragraph
+          text: '(c) **FLOPs:** $\operatorname{FLOPs} = 2 \times H_{\text{out}} \times W_{\text{out}} \times C_{\text{out}} \times C_{\text{in}} \times k^2 = 2 \times 16 \times 16 \times 432 = 221\,184$ FLOPs ($\approx 0{,}221\text{ MFLOPs}$).'
+      sanity_check: 'Como $s = 2$ reduz altura e largura pela metade, o número de posições espaciais cai $4\times$ (de $1024$ para $256$), e o custo por posição é exatamente $2 \times 432 = 864$ FLOPs ($256 \times 864 = 221\,184$).'
+      insight: "A cada passo de *downsampling* com $s = 2$, a área espacial encolhe por um fator de $4$, razão pela qual CNNs costumam dobrar o número de canais $C$ a cada estágio mantendo os FLOPs por bloco aproximadamente equilibrados."
+      verified_by: "verification/cap01_verify.py::test_ex_1_1"
+
+  - type: exercise
+    id: cap01-ex-02
+    number: 2
+    level: fading
+    title: "Campo receptivo de um estágio estilo *ConvNeXt*"
+    prompt:
+      - type: paragraph
+        text: 'Considere os $5$ primeiros operadores espaciais de uma CNN moderna inspirada em *ConvNeXt* [@liu2022convnext]:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Camada 1 (*patchify stem*): $k_1 = 4$, $s_1 = 4$ (já calculado: $R_1 = 4$, $S_1 = 4$).'
+          - text: 'Camada 2 (*depthwise*): $k_2 = 7$, $s_2 = 1$ (já calculado: $R_2 = 4 + 6 \cdot 4 = 28$, $S_2 = 4$).'
+          - text: 'Camadas 3 e 4 (*depthwise*): $k_3 = k_4 = 7$, $s_3 = s_4 = 1$.'
+          - text: 'Camada 5 (*downsampling*): $k_5 = 2$, $s_5 = 2$.'
+      - type: paragraph
+        text: 'Complete o cálculo de $(R_3, S_3)$, $(R_4, S_4)$ e $(R_5, S_5)$, e compare $R_5$ com o campo receptivo de $5$ camadas $3 \times 3$ consecutivas sem *downsampling* ($s = 1$).'
+    hint:
+      - type: paragraph
+        text: 'Na Equação (1.5), o incremento da camada $\ell$ é sempre $(k_\ell - 1)\, S_{\ell-1}$. Note que enquanto $S_{\ell-1} = 4$, cada filtro $7 \times 7$ adiciona $6 \times 4 = 24$ pixels ao campo receptivo!'
+    solution:
+      strategy: 'Iterar a recorrência da Equação (1.5) a partir de $(R_2, S_2) = (28, 4)$, tomando cuidado para atualizar $S_\ell$ somente depois de calcular $R_\ell$.'
+      steps:
+        - type: formula
+          latex: |
+            \begin{aligned}
+            R_3 &= R_2 + (k_3 - 1) S_2 = 28 + 6 \cdot 4 = 52, & S_3 &= 4 \cdot 1 = 4 \\
+            R_4 &= R_3 + (k_4 - 1) S_3 = 52 + 6 \cdot 4 = 76, & S_4 &= 4 \cdot 1 = 4 \\
+            R_5 &= R_4 + (k_5 - 1) S_4 = 76 + 1 \cdot 4 = 80, & S_5 &= 4 \cdot 2 = 8
+            \end{aligned}
+        - type: paragraph
+          text: 'Em comparação, cinco convoluções $3 \times 3$ com $s = 1$ alcançam apenas $R_5^{(3 \times 3)} = 1 + 2 \cdot 5 = 11$ pixels — mais de $7\times$ menor que os $80$ pixels atingidos pelo bloco *ConvNeXt*.'
+      sanity_check: 'Para um *stem* $4 \times 4$ seguido de três filtros $7 \times 7$ na grade reduzida, o alcance na grade pós-*stem* é $1 + 3 \times 6 = 19$ blocos; somando $1$ bloco do filtro $2 \times 2$ obtemos $20$ blocos de largura $4$ pixels cada: $20 \times 4 = 80$ pixels exatos.'
+      insight: 'O *stem* de passo $4$ combinado a filtros *depthwise* $7 \times 7$ permite que o *ConvNeXt* expanda seu campo receptivo $24$ pixels por camada — aproximando a abrangência espacial de janelas de atenção sem abandonar a estrutura convolucional.'
+      verified_by: "verification/cap01_verify.py::test_ex_1_2"
+
+  - type: exercise
+    id: cap01-ex-03
+    number: 3
+    level: application
+    title: 'Economia da convolução *depthwise separable* ($7 \times 7$) no *ConvNeXt*'
+    prompt:
+      - type: paragraph
+        text: 'Em um estágio intermediário com mapa de características de resolução $H = W = 56$ e $C_{\text{in}} = C_{\text{out}} = 256$ canais (desconsidere vieses), compare: (a) uma convolução padrão densa $7 \times 7$ com $p = 3, s = 1$; e (b) uma convolução *depthwise separable* composta por uma convolução *depthwise* $7 \times 7$ ($1$ filtro independente por canal, $C$ filtros no total) seguida de uma convolução *pointwise* $1 \times 1$ misturando todos os $256$ canais. Calcule parâmetros, memória dos pesos em `FP32` (MB, base $10^6$), FLOPs totais e a razão exata de redução.'
+    hint:
+      - type: paragraph
+        text: 'Na convolução *depthwise* (`groups=C`), cada canal só enxerga a si mesmo, logo o número de pesos cai de $C^2 k^2$ para $C k^2$; já a *pointwise* $1 \times 1$ custa $C^2$ pesos.'
+    solution:
+      strategy: 'Fatorar o operador $7 \times 7$ em mistura espacial independente por canal ($C k^2$ pesos) seguida de mistura linear entre canais ($C^2$ pesos), e aplicar o fator espacial $2 H W$ para obter FLOPs.'
+      steps:
+        - type: paragraph
+          text: '(a) **Convolução padrão $7 \times 7$:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{std}} &= C^2 k^2 = 256^2 \times 49 = 3\,211\,264 \quad (12{,}845\text{ MB em FP32}) \\
+            \operatorname{FLOPs}_{\text{std}} &= 2 \times 56^2 \times 3\,211\,264 = 20\,141\,047\,808 \approx 20{,}14\text{ GFLOPs}
+            \end{aligned}
+        - type: paragraph
+          text: '(b) **Convolução *depthwise separable* ($7 \times 7$ + $1 \times 1$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{dw}} &= C k^2 = 256 \times 49 = 12\,544, \qquad N_{\text{pw}} = C^2 = 65\,536 \\
+            N_{\text{sep}} &= 12\,544 + 65\,536 = 78\,080 \quad (0{,}312\text{ MB em FP32}) \\
+            \operatorname{FLOPs}_{\text{sep}} &= 2 \times 56^2 \times 78\,080 = 489\,717\,760 \approx 0{,}490\text{ GFLOPs}
+            \end{aligned}
+        - type: paragraph
+          text: '**Razão de redução (idêntica para parâmetros e FLOPs):** $3\,211\,264 / 78\,080 \approx 41{,}13\times$!'
+      sanity_check: 'Algebricamente, a razão é $\frac{C^2 k^2}{C k^2 + C^2} = \frac{1}{\frac{1}{C} + \frac{1}{k^2}} = \frac{1}{\frac{1}{256} + \frac{1}{49}} \approx 41{,}128$, confirmando o valor numérico e mostrando que o fator é limitado superiormente por $k^2 = 49$.'
+      insight: 'Separar a agregação espacial da mistura de canais é o segredo que viabiliza *kernels* grandes ($7 \times 7$) no *ConvNeXt* sem explosão computacional — uma separação análoga à divisão entre autoatenção (mistura entre tokens) e MLP (mistura entre canais) no *Transformer*.'
+      verified_by: "verification/cap01_verify.py::test_ex_1_3"
+
+  - type: exercise
+    id: cap01-ex-04
+    number: 4
+    level: diagnosis
+    title: 'Por que o teste de equivariância falhou com erro de $10^{-1}$?'
+    prompt:
+      - type: paragraph
+        text: 'Uma engenheira implementou um teste unitário para o Teorema 1.1 em PyTorch usando `conv = nn.Conv2d(3, 8, kernel_size=3, stride=1, padding=1)` e comparou `torch.roll(conv(x), shifts=(2, 3), dims=(2, 3))` contra `conv(torch.roll(x, shifts=(2, 3), dims=(2, 3)))` em uma imagem `x` de tamanho `(1, 3, 16, 16)`. Em vez de $< 10^{-6}$, obteve erro máximo de aproximadamente $0{,}4$. Diagnostique a causa raiz exata e especifique dois testes controlados que comprovam o diagnóstico.'
+    hint:
+      - type: paragraph
+        text: 'Qual é o valor padrão do argumento `padding_mode` em `nn.Conv2d` do PyTorch, e qual hipótese do Teorema 1.1 ele viola?'
+    solution:
+      strategy: 'Confrontar os argumentos padrão de `nn.Conv2d` com as hipóteses de domínio ($\mathbb{Z}_H \times \mathbb{Z}_W$) exigidas pelo Teorema 1.1.'
+      steps:
+        - type: paragraph
+          text: '**Causa raiz:** o padrão do PyTorch é `padding_mode="zeros"`. Enquanto `torch.roll` aplica translação periódica no toro $\mathbb{Z}_{16} \times \mathbb{Z}_{16}$ (pixels que saem por uma borda reaparecem na oposta), a convolução com *zero-padding* injeta zeros artificiais em uma moldura de espessura $p = 1$ ao redor da imagem. Pixels que estavam na borda (e enxergavam zeros) passam ao interior após `torch.roll` (passando a enxergar pixels reais da borda oposta), quebrando a identidade exatamente nas linhas e colunas afetadas pelo deslocamento.'
+        - type: paragraph
+          text: '**Teste controlado 1 (troca de contorno):** instanciar a camada com os mesmos pesos e `padding_mode="circular"`. O erro máximo em toda a grade $16 \times 16$ cai imediatamente para $< 10^{-6}$.'
+        - type: paragraph
+          text: '**Teste controlado 2 (recorte do interior sob *zero-padding*):** manter `padding_mode="zeros"`, mas aplicar um deslocamento não periódico (com *padding* adequado) e comparar apenas a sub-região estritamente interior que jamais toca a moldura de zeros nem antes nem depois da translação; nessa sub-região interior, a diferença também zera até a precisão de máquina.'
+      sanity_check: 'Critério objetivo: o diagnóstico é satisfatório se (1) identificar `padding_mode="zeros"` como violação da condição periódica do Teorema 1.1, (2) explicar por que o erro nasce nas bordas propagadas pelo `torch.roll`, e (3) separar claramente erro de contorno de erro de *stride*.'
+      insight: "Na prática, o *zero-padding* vazando a posição absoluta da borda permite que CNNs profundas aprendam implicitamente coordenadas absolutas — um detalhe sutil frequentemente ignorado em análises teóricas puras."
+      verified_by: "verification/cap01_verify.py::test_ex_1_4"
+
+  - type: exercise
+    id: cap01-ex-05
+    number: 5
+    level: proof
+    title: "Composição de operadores equivariantes e invariância exata via GAP"
+    prompt:
+      - type: paragraph
+        text: 'Considere o domínio periódico $\Omega = \mathbb{Z}_H \times \mathbb{Z}_W$ e o operador de translação $(\mathcal{T}_{\Delta} X)[u, v] = X[u - \Delta_u,\, v - \Delta_v]$. Prove formalmente:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Se $f$ e $g$ são operadores equivariantes à translação sobre $\Omega$, então a composição $g \circ f$ é equivariante à translação — e toda não linearidade aplicada ponto a ponto $\sigma$ (como ReLU ou GELU) é equivariante.'
+          - text: 'Se $f$ é equivariante à translação, então a composição com *Global Average Pooling* $\operatorname{GAP}(X) = \frac{1}{HW} \sum_{u=0}^{H-1} \sum_{v=0}^{W-1} X[u, v]$ produz um operador **estritamente invariante** à translação: $(\operatorname{GAP} \circ f)(\mathcal{T}_{\Delta} I) = (\operatorname{GAP} \circ f)(I)$.'
+    hint:
+      - type: paragraph
+        text: 'Na parte (b), observe que para qualquer $\Delta \in \mathbb{Z}_H \times \mathbb{Z}_W$, o mapa $(u, v) \mapsto (u - \Delta_u \bmod H,\, v - \Delta_v \bmod W)$ é uma bijeção de $\Omega$ sobre si mesmo.'
+    solution:
+      strategy: 'Aplicar encadeamento direto de identidades operacionais para a parte (a) e mudança de variável bijetiva na soma dupla sobre o grupo finito $\mathbb{Z}_H \times \mathbb{Z}_W$ para a parte (b).'
+      steps:
+        - type: paragraph
+          text: '**Parte (a) — Composição e não linearidade ponto a ponto:** para qualquer entrada $X$ e deslocamento $\Delta \in \Omega$, usando primeiro a equivariância de $f$ e em seguida a de $g$:'
+        - type: formula
+          latex: |
+            (g \circ f)(\mathcal{T}_{\Delta} X)
+            = g\big(f(\mathcal{T}_{\Delta} X)\big)
+            = g\big(\mathcal{T}_{\Delta} f(X)\big)
+            = \mathcal{T}_{\Delta}\, g\big(f(X)\big)
+            = \mathcal{T}_{\Delta}\, (g \circ f)(X)
+        - type: paragraph
+          text: 'Para uma função escalar $\sigma : \mathbb{R} \to \mathbb{R}$ aplicada coordenada a coordenada ($[\sigma(X)][u, v] = \sigma(X[u, v])$):'
+        - type: formula
+          latex: |
+            \big[\sigma(\mathcal{T}_{\Delta} X)\big][u, v]
+            = \sigma\big((\mathcal{T}_{\Delta} X)[u, v]\big)
+            = \sigma\big(X[u - \Delta_u,\, v - \Delta_v]\big)
+            = \big[\mathcal{T}_{\Delta}\, \sigma(X)\big][u, v]
+        - type: paragraph
+          text: 'Logo, toda pilha de convoluções ($s = 1$, contorno circular) intercaladas por ativações ponto a ponto permanece estritamente equivariante.'
+        - type: paragraph
+          text: '**Parte (b) — Invariância exata via GAP:** primeiro demonstramos $\operatorname{GAP}(\mathcal{T}_{\Delta} X) = \operatorname{GAP}(X)$ mediante a mudança de variáveis $u^{\prime} = (u - \Delta_u) \bmod H$ e $v^{\prime} = (v - \Delta_v) \bmod W$. Como a translação modular é uma bijeção de $\Omega$ em $\Omega$, a soma percorre exatamente os mesmos $HW$ elementos em ordem permutada:'
+        - type: formula
+          latex: |
+            \operatorname{GAP}(\mathcal{T}_{\Delta} X)
+            = \frac{1}{HW} \sum_{u=0}^{H-1} \sum_{v=0}^{W-1} X[u - \Delta_u,\, v - \Delta_v]
+            = \frac{1}{HW} \sum_{u^{\prime}=0}^{H-1} \sum_{v^{\prime}=0}^{W-1} X[u^{\prime}, v^{\prime}]
+            = \operatorname{GAP}(X)
+        - type: paragraph
+          text: 'Combinando a equivariância de $f$ com a invariância do GAP, concluímos:'
+        - type: formula
+          latex: |
+            (\operatorname{GAP} \circ f)(\mathcal{T}_{\Delta} I)
+            = \operatorname{GAP}\big(f(\mathcal{T}_{\Delta} I)\big)
+            = \operatorname{GAP}\big(\mathcal{T}_{\Delta} f(I)\big)
+            = \operatorname{GAP}\big(f(I)\big)
+            = (\operatorname{GAP} \circ f)(I)
+      sanity_check: 'Em um vetor 1D periódico $[a, b, c]$, deslocar para $[c, a, b]$ mantém a média $(c + a + b)/3 = (a + b + c)/3$ inalterada; a verificação numérica em 2D no script de testes confirma erro $< 10^{-6}$ para duas camadas convolucionais + GELU + GAP.'
+      insight: "A separação limpa entre camadas internas equivariantes (que preservam a geometria espacial) e um agregador final invariante (GAP) explica o desenho canônico da *ResNet* — e também antecipa por que VLMs removem o GAP final para preservar todos os tokens espaciais antes de falar com o LLM."
+      verified_by: "verification/cap01_verify.py::test_ex_1_5"
+
+  - type: paragraph
+    text: 'Neste capítulo você derivou a matemática da convolução 2D, provou sua equivariância à translação e mediu o custo da localidade estrita sobre o campo receptivo. Resta a pergunta que revolucionou a visão em 2020: o que acontece se renunciarmos ao viés indutivo local em troca de conectar qualquer par de regiões da imagem já na primeira camada? No [Capítulo 02](cap02), construímos o *Vision Transformer* (ViT) do zero — provando que sua *patchification* é na verdade uma convolução disfarçada e revelando por que ViTs grandes exigem *register tokens*.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: he2016resnet
+        context: "Introduz as conexões residuais que tornaram viável treinar redes convolucionais profundas com dezenas ou centenas de camadas."
+      - cite: liu2022convnext
+        context: 'Moderniza a arquitetura convolucional com *stem* $4 \times 4$ e filtros *depthwise* $7 \times 7$, reequilibrando a comparação entre CNNs e ViTs.'
+      - cite: dosovitskiy2021vit
+        context: "Marco do *Vision Transformer* citado na linha do tempo e ponto de partida direto do próximo capítulo."
+      - cite: radford2021clip
+        context: "Marco do alinhamento contrastivo visão–linguagem na evolução histórica da área."
+      - cite: he2022mae
+        context: "Marco do aprendizado visual autossupervisionado por reconstrução de *patches* mascarados."
+      - cite: alayrac2022flamingo
+        context: "Marco da integração de visão a LLMs congelados via reamostrador e atenção cruzada."
+      - cite: li2023blip2
+        context: "Marco da compressão de tokens visuais via *Q-Former*."
+      - cite: zhai2023siglip
+        context: "Marco da perda contrastiva sigmoide par a par para codificadores visuais de VLMs."
+      - cite: oquab2023dinov2
+        context: "Marco da autodestilação visual em larga escala produzindo descritores espaciais densos."
+      - cite: liu2023llava
+        context: "Marco do paradigma modular de projetor visual e *Visual Instruction Tuning*."
+      - cite: chameleon2024
+        context: "Marco de modelos nativamente multimodais (*early-fusion*) com tokens discretos."
+      - cite: wang2024qwen2vl
+        context: "Marco de resolução dinâmica nativa e codificação posicional *M-RoPE* 3D."
+      - cite: bai2025qwen25vl
+        context: "Marco recente integrando janelas nativas no ViT, tempo absoluto em vídeo e *grounding* preciso."

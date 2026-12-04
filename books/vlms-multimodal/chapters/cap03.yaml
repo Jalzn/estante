@@ -1,0 +1,682 @@
+id: cap03
+kind: chapter
+number: "03"
+title: 'Aprendizado visual autossupervisionado: *Masked Autoencoders* (MAE)'
+summary: 'Por que o mascaramento de 75% de *patches* supera a redundância espacial das imagens, como a arquitetura assimétrica do MAE economiza de $4\times$ a $16\times$ em FLOPs e por que reconstruir pixels produz representações fortes em *fine-tuning*, mas limitadas em *linear probing*.'
+status: revisado
+reading_time_min: 17
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 02](cap02), construímos o *Vision Transformer* (ViT) e constatamos que a ausência de vieses indutivos convolucionais exige enormes volumes de dados rotulados. Agora atacamos o problema do pré-treino visual sem rótulos por meio da reconstrução de *patches* mascarados.'
+    prerequisites:
+      - '*Patchification* 2D, grade de $N_v = (H/P)(W/P)$ *patches*, *embeddings* posicionais e autoatenção em ViTs ([Capítulo 02](cap02)).'
+      - 'Contagem de Operações de Ponto Flutuante (*Floating-Point Operations*, FLOPs) em projeções lineares, *Feed-Forward Networks* (FFNs) e autoatenção (Volume 03, `transformers-llms`).'
+      - 'Média, variância e Erro Quadrático Médio (*Mean Squared Error*, MSE) (Volume 01, `fundamentos-dl-mlp`).'
+    objectives:
+      - 'Explicar por que o mascaramento de $15\%$ do *Masked Language Modeling* (MLM) falha em imagens devido à redundância espacial e como a taxa $m = 0{,}75$ impõe síntese estrutural.'
+      - 'Provar a fórmula exata do fator de aceleração de FLOPs da arquitetura assimétrica codificador–decodificador do *Masked Autoencoder* (MAE) nos termos lineares e quadráticos.'
+      - 'Formular a perda MSE restrita aos *patches* mascarados com normalização por *patch* e justificar por que ela neutraliza vieses de iluminação local.'
+      - 'Implementar em PyTorch puro o mascaramento aleatório sem tokens `[MASK]` no codificador, o reordenamento exato (*unshuffling*) no decodificador e diagnosticar os limites do MAE em *linear probing*.'
+    key_terms:
+      - term: 'Taxa de mascaramento ($m$)'
+        role: 'Fração de *patches* ocultados antes do codificador; no MAE padrão, $m = 0{,}75$ preserva apenas $N_{\text{vis}} = (1 - m)N_v$ *patches* visíveis.'
+      - term: 'Arquitetura assimétrica codificador–decodificador'
+        role: 'Desenho em que um codificador profundo processa somente os *patches* visíveis e um decodificador leve reconstrói a imagem completa usando tokens `[MASK]` compartilhados.'
+      - term: 'Normalização por *patch* ($\tilde{\mathbf{p}}_i$)'
+        role: 'Padronização dos pixels de cada *patch*-alvo para média zero e variância unitária antes do cálculo do MSE.'
+      - term: '*Linear probing* vs. *fine-tuning*'
+        role: 'Avaliação da representação com pesos do codificador congelados (classificador linear) em contraste com a adaptação completa dos pesos na tarefa-alvo.'
+
+  - type: paragraph
+    lead: true
+    text: 'No processamento de linguagem natural, o pré-treino por *Masked Language Modeling* (MLM) — popularizado pelo *Bidirectional Encoder Representations from Transformers* (BERT) — remove cerca de $15\%$ dos tokens de uma frase e pede ao *Transformer* que preveja as palavras ausentes. Ao tentar transferir essa mesma receita para o *Vision Transformer* (ViT) visto no [Capítulo 02](cap02), surge um resultado desconcertante: mascarar $15\%$ dos *patches* de uma fotografia produz um modelo capaz de reconstruir a imagem com nitidez impressionante, mas cuja representação interna carrega pouquíssima semântica de alto nível.'
+
+  - type: heading
+    id: cap03-redundancia-espacial
+    level: 2
+    text: 'Redundância espacial: por que 15% funciona em texto e falha em imagens'
+
+  - type: paragraph
+    text: 'A diferença entre linguagem e visão computacional nasce da densidade de informação do sinal bruto. Em uma sentença como “o ciclista freou antes do `[MASK]`”, a palavra oculta condensa um conceito discreto e semântico; recuperá-la exige compreender sintaxe, causalidade física e contexto global da frase. Em contrapartida, imagens naturais são sinais contínuos com altíssima correlação espacial entre pixels vizinhos: a cor de um pixel quase sempre se assemelha à dos pixels adjacentes.'
+
+  - type: paragraph
+    text: 'Quando ocultamos apenas $15\%$ dos *patches* de uma grade 2D, quase todo *patch* mascarado permanece cercado por quatro vizinhos visíveis imediatos. Uma rede neural minimiza o erro de reconstrução realizando interpolação local de cores, gradientes de luz e texturas de borda — sem jamais precisar inferir que aquele conjunto de *patches* compõe a asa de um avião ou o rosto de um animal. Como demonstram He et al. [@he2022mae], a solução para quebrar esse atalho interpolativo é elevar drasticamente a taxa de mascaramento para $m = 0{,}75$ (ocultando três quartos da imagem).'
+
+  - type: callout
+    variant: intuition
+    title: 'Mosaico de azulejos sob mascaramento baixo vs. extremo'
+    blocks:
+      - type: paragraph
+        text: 'Pense na grade de *patches* como um mosaico de azulejos. Se retirarmos apenas um azulejo em cada sete ($m \approx 0{,}15$), os azulejos vizinhos já entregam a cor e a inclinação exatas da linha que atravessa o buraco; basta estender os traços da borda. Se retirarmos três em cada quatro azulejos ($m = 0{,}75$), restam apenas fragmentos isolados: para preencher os vazios de modo coerente, o reconstrutor precisa inferir a geometria global dos objetos presentes na cena.'
+      - type: paragraph
+        text: '**Limite da analogia:** mesmo com $m = 0{,}75$, o objetivo do *Masked Autoencoder* (MAE) continua sendo reconstruir valores contínuos de pixels (textura e geometria de baixa ordem), o que não coincide com atribuir rótulos conceituais abstratos ou invariantes à iluminação e ao ponto de vista.'
+
+  - type: callout
+    variant: definition
+    id: cap03-def-particao-mascaramento
+    title: 'Partição aleatória uniforme de *patches* no MAE'
+    blocks:
+      - type: paragraph
+        text: 'Dada uma imagem particionada em $N_v = H_p W_p$ *patches* indexados por $\{1, \dots, N_v\}$ e uma taxa de mascaramento $m \in (0, 1)$, escolhemos uma permutação aleatória uniforme $\pi$ de $\{1, \dots, N_v\}$ sem reposição. Definimos o número de *patches* visíveis e mascarados como:'
+      - type: formula
+        id: cap03-eq-particao
+        label: "(3.1)"
+        latex: |
+          N_{\text{vis}} = \lfloor (1 - m) N_v \rfloor, \qquad
+          N_{\text{mask}} = N_v - N_{\text{vis}}, \qquad
+          \mathcal{V} = \{\pi(1), \dots, \pi(N_{\text{vis}})\}, \qquad
+          \mathcal{M} = \{\pi(N_{\text{vis}} + 1), \dots, \pi(N_v)\}.
+        annotations:
+          - symbol: '\mathcal{V}, \mathcal{M}'
+            meaning: 'Subconjuntos disjuntos de índices visíveis e mascarados ($\mathcal{V} \cup \mathcal{M} = \{1, \dots, N_v\}$).'
+          - symbol: '\pi'
+            meaning: 'Permutação aleatória amostrada de forma independente para cada imagem do lote.'
+      - type: paragraph
+        text: 'He et al. [@he2022mae] verificam empiricamente que a amostragem aleatória uniforme supera estratégias estruturadas (como mascarar blocos contíguos ou grades regulares), pois impede que o modelo explore regularidades fixas de distância entre *patches* visíveis e maximiza o aproveitamento da taxa $m = 0{,}75$.'
+
+  - type: checkpoint
+    id: cap03-chk-mascaramento-extremo
+    title: 'Previsão: o que acontece nos extremos $m = 0{,}15$ e $m = 0{,}95$?'
+    prompt: 'Se $m = 0{,}75$ força aprendizado estrutural melhor do que $m = 0{,}15$, por que não elevar a taxa ainda mais — por exemplo, para $m = 0{,}95$ (deixando apenas $5\%$ dos *patches* visíveis)? Preveja o modo de falha em cada extremo antes de conferir.'
+    answer:
+      - type: paragraph
+        text: 'Em $m = 0{,}15$, a tarefa é subdeterminada em termos semânticos porque a redundância espacial permite interpolação quase trivial a partir dos vizinhos imediatos. No extremo oposto ($m = 0{,}95$), sobra contexto insuficiente para determinar a cena: um único *patch* visível é compatível com dezenas de objetos e posições possíveis, e o preditor sob perda MSE colapsa para uma média espacial borrada e pouco informativa, além de reduzir drasticamente o sinal de gradiente por imagem.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se distinguiu os dois regimes opostos — interpolação local excessivamente fácil em $m$ baixo versus ambiguidade estrutural e escassez de evidência em $m$ excessivamente alto — e reconheceu $m \approx 0{,}75$ como o ponto de equilíbrio entre dificuldade semântica e contexto suficiente.'
+
+  - type: heading
+    id: cap03-arquitetura-assimetrica
+    level: 2
+    text: 'Arquitetura assimétrica: zero tokens `[MASK]` no codificador'
+
+  - type: paragraph
+    text: 'Em um *autoencoder* simétrico ingênuo — análogo ao BERT aplicado a imagens —, substituiríamos os $N_{\text{mask}}$ *patches* ocultos por um token aprendível `[MASK]` logo na entrada e passaríamos todos os $N_v$ tokens pelo codificador ViT profundo. Essa escolha carrega dois defeitos estruturais graves: desperdiça $75\%$ do orçamento computacional do codificador processando símbolos artificiais sem conteúdo visual e cria um descompasso entre pré-treino e uso final (*train-test mismatch*), já que durante o *fine-tuning* ou inferência nenhum token `[MASK]` aparece na entrada.'
+
+  - type: paragraph
+    text: 'A inovação arquitetural central do MAE [@he2022mae] é tornar o par codificador–decodificador fortemente **assimétrico**:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Codificação posicional pré-mascaramento'
+        text: 'Os $N_v$ *patches* passam pela projeção linear inicial e recebem seus *embeddings* posicionais $\mathbf{E}_{\text{pos}} \in \mathbb{R}^{N_v \times d_v}$ **antes** do descarte, preservando a coordenada 2D de cada *patch* sobrevivente.'
+      - title: 'Codificador pesado apenas sobre $\mathcal{V}$'
+        text: 'Os *patches* de $\mathcal{M}$ são fisicamente removidos da sequência. O codificador ViT de $L_e$ camadas e dimensão $d_v$ opera exclusivamente sobre o tensor reduzido $\mathbf{X}_{\mathcal{V}} \in \mathbb{R}^{N_{\text{vis}} \times d_v}$, sem nenhum token `[MASK]`, produzindo $\mathbf{Z}_{\mathcal{V}} = f_{\text{enc}}(\mathbf{X}_{\mathcal{V}}) \in \mathbb{R}^{N_{\text{vis}} \times d_v}$.'
+      - title: 'Projeção, inserção de `[MASK]` e *unshuffling*'
+        text: 'As saídas $\mathbf{Z}_{\mathcal{V}}$ são projetadas linearmente para a largura reduzida do decodificador ($d_{\text{dec}} < d_v$) e concatenadas a $N_{\text{mask}}$ cópias de um único vetor aprendível compartilhado $\mathbf{m} \in \mathbb{R}^{d_{\text{dec}}}$. Em seguida, aplicamos a permutação inversa $\pi^{-1}$ (*unshuffling*) para restaurar a ordem espacial original $1, \dots, N_v$ e somamos um conjunto próprio de *embeddings* posicionais do decodificador $\mathbf{E}_{\text{pos}}^{\text{dec}} \in \mathbb{R}^{N_v \times d_{\text{dec}}}$.'
+      - title: 'Decodificador leve e descartável'
+        text: 'Um *Transformer* raso e estreito ($L_d \ll L_e$, $d_{\text{dec}} \ll d_v$; por exemplo, $L_d = 8$ e $d_{\text{dec}} = 512$ acoplados a um ViT-Large de $L_e = 24$ e $d_v = 1024$) processa a sequência completa de comprimento $N_v$ e projeta cada token de volta ao espaço de pixels $\mathbb{R}^{D_p}$, onde $D_p = P^2 C$. Terminado o pré-treino, o decodificador é integralmente descartado.'
+
+  - type: callout
+    variant: note
+    title: 'Por que o decodificador precisa dos próprios *embeddings* posicionais?'
+    blocks:
+      - type: paragraph
+        text: 'Todos os $N_{\text{mask}}$ tokens faltantes inseridos antes do decodificador são cópias idênticas do mesmo vetor $\mathbf{m} \in \mathbb{R}^{d_{\text{dec}}}$. Sem somar $\mathbf{E}_{\text{pos}}^{\text{dec}}$ após o *unshuffling*, os blocos de autoatenção do decodificador — que são equivariantes à permutação — produziriam previsões rigorosamente idênticas para todos os *patches* mascarados, tornando a reconstrução espacial impossível.'
+
+  - type: paragraph
+    text: 'Para quantificar com exatidão o ganho computacional obtido ao remover $\mathcal{M}$ do codificador, contabilizamos os FLOPs de um bloco ViT padrão [@dosovitskiy2021vit; @vaswani2017attention] sob a convenção $1\text{ multiplicação-acumulação} = 2\text{ FLOPs}$. Para uma sequência de $N$ tokens e dimensão oculta $d_v$, com FFN de duas camadas de razão de expansão $4$ ($d_v \to 4 d_v \to d_v$), os FLOPs por bloco decompõem-se em uma parcela linear em $N$ e uma parcela quadrática em $N$:'
+
+  - type: formula
+    id: cap03-eq-flops-bloco
+    label: "(3.2)"
+    latex: |
+      F_{\text{bloco}}(N, d_v)
+      = \underbrace{4 \cdot (2 N d_v^2)}_{\text{projeções } \mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}}
+      + \underbrace{2 \cdot (2 N d_v \cdot 4 d_v)}_{\text{FFN } (d_v \to 4 d_v \to d_v)}
+      + \underbrace{2 \cdot (2 N^2 d_v)}_{\mathbf{Q}\mathbf{K}^\top \text{ e } \mathbf{A}\mathbf{V}}
+      = 24 N d_v^2 + 4 N^2 d_v
+    annotations:
+      - symbol: '24 N d_v^2'
+        meaning: 'Custo das projeções lineares da autoatenção multicabeça ($8 N d_v^2$) somado à FFN ($16 N d_v^2$), linear no número de tokens $N$.'
+      - symbol: '4 N^2 d_v'
+        meaning: 'Custo dos produtos de matriz da autoatenção escalonada ($\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{A}\mathbf{V}$), quadrático em $N$.'
+
+  - type: callout
+    variant: proposition
+    id: cap03-prop-aceleracao-mae
+    title: 'Fator de aceleração de FLOPs do codificador no MAE'
+    blocks:
+      - type: paragraph
+        text: 'Considere um codificador ViT de $L_e$ blocos idênticos com dimensão $d_v$ e expansão $4$ na FFN processando uma imagem de $N_v$ *patches*. Ao remover uma fração $m \in (0, 1)$ de *patches* antes do codificador (supondo $N_{\text{vis}} = (1 - m)N_v$ inteiro positivo), o custo computacional do codificador reduz-se por um fator exato $\frac{1}{1 - m}$ nos termos lineares, $\frac{1}{(1 - m)^2}$ nos termos de autoatenção e pelo fator global exato:'
+      - type: formula
+        id: cap03-eq-alpha-enc
+        label: "(3.3)"
+        latex: |
+          \alpha_{\text{enc}}(m)
+          = \frac{F_{\text{enc}}(N_v)}{F_{\text{enc}}\bigl((1 - m) N_v\bigr)}
+          = \frac{6 d_v + N_v}{(1 - m)\bigl(6 d_v + (1 - m) N_v\bigr)},
+        annotations:
+          - symbol: '\alpha_{\text{enc}}(m)'
+            meaning: 'Razão entre os FLOPs do codificador sobre todos os $N_v$ *patches* e sobre os $(1 - m)N_v$ *patches* visíveis.'
+      - type: paragraph
+        text: 'o qual satisfaz estritamente $\frac{1}{1 - m} < \alpha_{\text{enc}}(m) < \frac{1}{(1 - m)^2}$ para todo $N_v > 0$, $d_v > 0$ e $m \in (0, 1)$. Em particular, para $m = 0{,}75$, a redução é de $4\times$ nas camadas lineares e $16\times$ na autoatenção.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Pela [Equação (3.2)](#cap03-eq-flops-bloco), multiplicando os FLOPs de um bloco pelas $L_e$ camadas do codificador, obtemos o custo total em função do comprimento de sequência $N$:'
+        - type: formula
+          latex: |
+            F_{\text{enc}}(N) = L_e \bigl(24 N d_v^2 + 4 N^2 d_v\bigr) = 4 L_e N d_v \bigl(6 d_v + N\bigr).
+        - type: paragraph
+          text: 'Comparando separadamente os termos linear $F_{\text{lin}}(N) = 24 L_e N d_v^2$ e quadrático $F_{\text{attn}}(N) = 4 L_e N^2 d_v$ em $N = N_v$ e $N = N_{\text{vis}} = (1 - m) N_v$, decorre diretamente:'
+        - type: formula
+          latex: |
+            \alpha_{\text{lin}}(m) = \frac{24 L_e N_v d_v^2}{24 L_e (1 - m) N_v d_v^2} = \frac{1}{1 - m},
+            \qquad
+            \alpha_{\text{attn}}(m) = \frac{4 L_e N_v^2 d_v}{4 L_e (1 - m)^2 N_v^2 d_v} = \frac{1}{(1 - m)^2}.
+        - type: paragraph
+          text: 'Para a razão total, substituímos $N_{\text{vis}} = (1 - m)N_v$ na forma fatorada de $F_{\text{enc}}(N)$ e cancelamos o fator estritamente positivo $4 L_e N_v d_v$ no numerador e no denominador:'
+        - type: formula
+          latex: |
+            \alpha_{\text{enc}}(m)
+            = \frac{4 L_e N_v d_v (6 d_v + N_v)}{4 L_e (1 - m) N_v d_v \bigl(6 d_v + (1 - m) N_v\bigr)}
+            = \frac{6 d_v + N_v}{(1 - m)\bigl(6 d_v + (1 - m) N_v\bigr)}.
+        - type: paragraph
+          text: 'Resta verificar as cotas estritas. Como $0 < 1 - m < 1$, $d_v > 0$ e $N_v > 0$, valem simultaneamente $(1 - m) N_v < N_v$ e $(1 - m) \cdot 6 d_v < 6 d_v$. Somando $6 d_v$ à primeira desigualdade obtém-se $6 d_v + (1 - m)N_v < 6 d_v + N_v$, donde $\frac{6 d_v + N_v}{6 d_v + (1 - m)N_v} > 1$ e, portanto, $\alpha_{\text{enc}}(m) > \frac{1}{1 - m}$. Somando $(1 - m) N_v$ à segunda desigualdade obtém-se $(1 - m)(6 d_v + N_v) < 6 d_v + (1 - m) N_v$, o que equivale a $\frac{6 d_v + N_v}{6 d_v + (1 - m)N_v} < \frac{1}{1 - m}$ e implica $\alpha_{\text{enc}}(m) < \frac{1}{(1 - m)^2}$. Avaliando em $m = 0{,}75$ (isto é, $1 - m = 0{,}25$), resulta $\alpha_{\text{lin}} = 4$ e $\alpha_{\text{attn}} = 16$.'
+
+  - type: worked_example
+    id: cap03-ex-flops-mae
+    title: 'Exemplo 3.1: Orçamento de FLOPs do MAE em ViT-Large (224 vs. 896 pixels)'
+    setup: 'Considere o ViT-Large adotado por He et al. [@he2022mae] ($L_e = 24$, $d_v = 1024$) acoplado ao decodificador padrão do MAE ($L_d = 8$, $d_{\text{dec}} = 512$), com *patches* $P = 16$ e taxa de mascaramento $m = 0{,}75$. Vamos calcular os FLOPs do codificador sem máscara, do codificador mascarado, do decodificador e o ganho líquido em $224 \times 224$ pixels — e depois estender para alta resolução ($896 \times 896$).'
+    verified_by: 'verification/cap03_verify.py::verify_ex_3_1'
+    steps:
+      - label: 'Passo 1 — Codificador completo vs. mascarado em $224 \times 224$'
+        text: 'Em $224 \times 224$ com $P = 16$, temos $N_v = (224/16)^2 = 14^2 = 196$ *patches* e $N_{\text{vis}} = 0{,}25 \times 196 = 49$. Aplicando $F_{\text{enc}}(N) = 24(24 N \cdot 1024^2 + 4 N^2 \cdot 1024)$:'
+        formula: |
+          \begin{aligned}
+          F_{\text{enc}}(196) &= 118{,}380 + 3{,}776 = 122{,}156\text{ GFLOPs}, \\
+          F_{\text{enc}}(49) &= 29{,}595 + 0{,}236 = 29{,}831\text{ GFLOPs}.
+          \end{aligned}
+      - label: 'Passo 2 — Verificação do fator $\alpha_{\text{enc}}$ e sobrecarga do decodificador'
+        text: 'A aceleração pura do codificador é $\alpha_{\text{enc}} = 122{,}156 / 29{,}831 = 4{,}095\times$ — próxima do piso linear $4\times$ porque $N_v = 196 \ll 6 d_v = 6144$. O decodificador processa todos os $N_v = 196$ tokens, mas com $L_d = 8$ e $d_{\text{dec}} = 512$:'
+        formula: |
+          F_{\text{dec}}(196) = 8 \bigl(24 \cdot 196 \cdot 512^2 + 4 \cdot 196^2 \cdot 512\bigr) = 10{,}494\text{ GFLOPs}.
+      - label: 'Passo 3 — Ganho líquido do MAE completo'
+        text: 'O decodificador acrescenta apenas $8{,}59\%$ do custo do codificador sem máscara. O custo total da passada *forward* do MAE vale $F_{\text{MAE}} = 29{,}831 + 10{,}494 = 40{,}325\text{ GFLOPs}$, entregando uma aceleração líquida de $122{,}156 / 40{,}325 = 3{,}03\times$ mesmo incluindo o decodificador — em pleno acordo com o fator $\ge 3\times$ medido empiricamente por He et al. [@he2022mae].'
+      - label: 'Passo 4 — Efeito da alta resolução ($896 \times 896$)'
+        faded: true
+        prompt: 'Agora eleve a resolução para $896 \times 896$ mantendo $P = 16$, $d_v = 1024$ e $m = 0{,}75$ ($N_v = 56^2 = 3136$, $N_{\text{vis}} = 784$). Use a fórmula fechada da [Proposição 3.1](#cap03-prop-aceleracao-mae) para calcular $\alpha_{\text{enc}}(0{,}75)$ e explique por que o ganho aumenta de forma expressiva.'
+        text: 'Substituindo $d_v = 1024$, $N_v = 3136$ e $1 - m = 0{,}25$ na [Equação (3.3)](#cap03-eq-alpha-enc), onde $6 d_v = 6144$:'
+        formula: |
+          \alpha_{\text{enc}}(0{,}75)
+          = \frac{6144 + 3136}{0{,}25 \cdot (6144 + 784)}
+          = \frac{9280}{1732}
+          \approx 5{,}358\times.
+    takeaway: 'O decodificador leve consome menos de $9\%$ do custo de um codificador sem máscara, preservando aceleração total acima de $3\times$ em $224 \times 224$; em resoluções maiores, o termo quadrático $N_v^2$ ganha peso e empurra $\alpha_{\text{enc}}$ na direção do limite assintótico de $16\times$.'
+
+  - type: heading
+    id: cap03-perda-mse-normalizada
+    level: 2
+    text: 'Perda MSE apenas nos *patches* mascarados e normalização por *patch*'
+
+  - type: paragraph
+    text: 'Uma vez que o decodificador produz uma previsão $\hat{\mathbf{p}}_i \in \mathbb{R}^{D_p}$ ($D_p = P^2 C$) para cada posição $i \in \{1, \dots, N_v\}$, surge uma decisão crucial de projeto: devemos penalizar o erro de reconstrução sobre toda a imagem ou exclusivamente sobre os *patches* mascarados $\mathcal{M}$? Embora computar o erro em todos os $N_v$ *patches* pareça inofensivo, estudos de ablação em He et al. [@he2022mae] mostram que isso degrada a qualidade das representações, pois desvia capacidade do codificador e do decodificador para copiar identicamente pixels já presentes na entrada.'
+
+  - type: paragraph
+    text: 'Por isso, o MAE computa o Erro Quadrático Médio (MSE) estritamente sobre o conjunto mascarado $\mathcal{M}$, comparando cada previsão $\hat{\mathbf{p}}_i$ ao alvo normalizado $\tilde{\mathbf{p}}_i$:'
+
+  - type: formula
+    id: cap03-eq-loss-mae
+    label: "(3.4)"
+    latex: |
+      \mathcal{L}_{\text{MAE}}
+      = \frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}} \frac{1}{D_p} \|\hat{\mathbf{p}}_i - \tilde{\mathbf{p}}_i\|_2^2
+    annotations:
+      - symbol: '\mathcal{M}'
+        meaning: 'Conjunto dos $N_{\text{mask}}$ índices mascarados; *patches* visíveis em $\mathcal{V}$ têm peso zero na perda.'
+      - symbol: 'D_p = P^2 C'
+        meaning: 'Número total de componentes escalares de pixel em um *patch* (média por componente, compatível com `F.mse_loss`).'
+      - symbol: '\tilde{\mathbf{p}}_i \in \mathbb{R}^{D_p}'
+        meaning: 'Vetor de pixels do *patch* $i$ após normalização local por média e desvio-padrão.'
+
+  - type: paragraph
+    text: 'A segunda escolha sutil — e decisiva — é a **normalização por *patch*** dos alvos. Dado o vetor bruto de pixels $\mathbf{p}_i = (p_{i,1}, \dots, p_{i,D_p})^\top$ do $i$-ésimo *patch*, calculamos sua média $\mu_i$ e variância $\sigma_i^2$ individuais (internas ao próprio *patch*, sem misturar *patches* distintos) e definimos o alvo padronizado:'
+
+  - type: formula
+    id: cap03-eq-patch-norm
+    label: "(3.5)"
+    latex: |
+      \mu_i = \frac{1}{D_p} \sum_{j=1}^{D_p} p_{i,j},
+      \qquad
+      \sigma_i^2 = \frac{1}{D_p} \sum_{j=1}^{D_p} (p_{i,j} - \mu_i)^2,
+      \qquad
+      \tilde{\mathbf{p}}_i = \frac{\mathbf{p}_i - \mu_i \mathbf{1}}{\sqrt{\sigma_i^2 + \varepsilon}},
+    annotations:
+      - symbol: '\mu_i, \sigma_i^2'
+        meaning: 'Brilho médio e variância de contraste locais do *patch* $i$.'
+      - symbol: '\varepsilon'
+        meaning: 'Constante numérica pequena (tipicamente $10^{-6}$) para estabilidade em regiões perfeitamente planas.'
+
+  - type: paragraph
+    text: 'Por que normalizar cada *patch*-alvo eleva consistentemente o desempenho em *linear probing* e *fine-tuning* [@he2022mae]? Em pixels brutos, diferenças de brilho médio entre regiões iluminadas e sombreadas respondem pela maior parte da energia quadrática do erro. Um modelo que acerte aproximadamente o tom médio de cada *patch* e produza superfícies lisas já obtém MSE bruto baixíssimo. Ao subtrair $\mu_i$ e dividir por $\sqrt{\sigma_i^2 + \varepsilon}$, removemos o viés de brilho e igualamos a importância de todo *patch* — escuro ou claro —, forçando a rede a concentrar gradientes na reconstrução de **contraste local, orientação de bordas e estrutura geométrica**.'
+
+  - type: worked_example
+    id: cap03-ex-patch-norm-mse
+    title: 'Exemplo 3.2: MSE bruto vs. MSE com normalização por *patch*'
+    setup: 'Considere dois *patches* sintéticos monocanal $2 \times 2$ ($D_p = 4$) com exatamente a mesma borda vertical, mas sob iluminações distintas: um *patch* escuro $\mathbf{p}_1 = (0{,}10,\; 0{,}10,\; 0{,}20,\; 0{,}20)^\top$ e um *patch* claro $\mathbf{p}_2 = (0{,}80,\; 0{,}80,\; 0{,}90,\; 0{,}90)^\top$, com $\varepsilon = 10^{-6}$. Compare o comportamento do MSE bruto e do MSE normalizado.'
+    verified_by: 'verification/cap03_verify.py::verify_ex_3_2'
+    steps:
+      - label: 'Passo 1 — Paradoxo do MSE bruto em $\mathbf{p}_1$'
+        text: 'Compare dois preditores no espaço de pixels brutos para $\mathbf{p}_1$: o preditor constante $\hat{\mathbf{p}}_{\text{const}} = (0{,}15,\; 0{,}15,\; 0{,}15,\; 0{,}15)^\top$ (acerta apenas o brilho médio, destruindo a borda) e o preditor estrutural deslocado $\hat{\mathbf{p}}_{\text{desl}} = (0{,}30,\; 0{,}30,\; 0{,}40,\; 0{,}40)^\top$ (reproduz a borda com erro exato $+0{,}20$ de brilho):'
+        formula: |
+          \begin{aligned}
+          \operatorname{MSE}_{\text{bruto}}(\hat{\mathbf{p}}_{\text{const}}, \mathbf{p}_1)
+          &= \frac{4 \cdot (0{,}05)^2}{4} = 0{,}0025, \\
+          \operatorname{MSE}_{\text{bruto}}(\hat{\mathbf{p}}_{\text{desl}}, \mathbf{p}_1)
+          &= \frac{4 \cdot (0{,}20)^2}{4} = 0{,}0400.
+          \end{aligned}
+      - label: 'Passo 2 — Normalização de $\mathbf{p}_1$ e $\mathbf{p}_2$'
+        text: 'Calculando média e variância individuais, temos $\mu_1 = 0{,}15$, $\mu_2 = 0{,}85$ e $\sigma_1^2 = \sigma_2^2 = 0{,}0025$, logo $\sqrt{\sigma_i^2 + 10^{-6}} = \sqrt{0{,}002501} \approx 0{,}050010$. Ambos os *patches* mapeiam para o mesmo alvo normalizado:'
+        formula: |
+          \tilde{\mathbf{p}}_1 = \tilde{\mathbf{p}}_2
+          = \frac{(-0{,}05,\; -0{,}05,\; +0{,}05,\; +0{,}05)^\top}{0{,}050010}
+          \approx (-0{,}9998,\; -0{,}9998,\; +0{,}9998,\; +0{,}9998)^\top.
+      - label: 'Passo 3 — Penalização no espaço normalizado'
+        faded: true
+        prompt: 'No espaço normalizado, compare o MSE do preditor constante nulo $\hat{\mathbf{p}}_0 = (0,\; 0,\; 0,\; 0)^\top$, do preditor estrutural correto $\hat{\mathbf{p}}_{\text{exato}} = (-1,\; -1,\; +1,\; +1)^\top$ e de uma borda invertida $\hat{\mathbf{p}}_{\text{inv}} = (+1,\; +1,\; -1,\; -1)^\top$ contra $\tilde{\mathbf{p}}_1$.'
+        text: 'Como cada coordenada de $\tilde{\mathbf{p}}_1$ tem módulo $0{,}999800$, obtemos:'
+        formula: |
+          \begin{aligned}
+          \operatorname{MSE}(\hat{\mathbf{p}}_0, \tilde{\mathbf{p}}_1) &= (0{,}9998)^2 \approx 0{,}9996, \\
+          \operatorname{MSE}(\hat{\mathbf{p}}_{\text{exato}}, \tilde{\mathbf{p}}_1) &= (0{,}0002)^2 \approx 4{,}0 \times 10^{-8}, \\
+          \operatorname{MSE}(\hat{\mathbf{p}}_{\text{inv}}, \tilde{\mathbf{p}}_1) &= (1{,}9998)^2 \approx 3{,}9992.
+          \end{aligned}
+    takeaway: 'No MSE bruto, destruir completamente a borda era $16\times$ mais barato ($0{,}0025$ vs. $0{,}0400$) do que errar o brilho em $0{,}20$. Após a normalização por *patch*, o brilho absoluto desaparece, prever constante custa $\approx 1{,}0$ e reconstruir a geometria da borda reduz a perda a praticamente zero.'
+
+  - type: callout
+    variant: pitfall
+    title: 'Armadilhas da normalização por *patch*: regiões planas e visualização'
+    blocks:
+      - type: paragraph
+        text: 'Dois erros frequentes aparecem ao implementar a [Equação (3.5)](#cap03-eq-patch-norm). Primeiro, em *patches* perfeitamente constantes (por exemplo, céu saturado ou molduras brancas), $\sigma_i^2 = 0$; omitir $\varepsilon$ gera `NaN` imediato nos gradientes. Segundo, o decodificador treinado com alvos normalizados prevê vetores de média zero e desvio-padrão unitário — para renderizar uma imagem reconstruída interpretável em RGB $[0, 1]$, é indispensável inverter a transformação usando $(\mu_i, \sigma_i)$ originais apenas na visualização.'
+
+  - type: heading
+    id: cap03-implementacao-mae
+    level: 2
+    text: 'Implementação inspecionável em PyTorch puro'
+
+  - type: paragraph
+    text: 'A implementação vetorizada do MAE [@he2022mae] evita laços em Python graças a um truque limpo de ordenação dupla: amostramos ruído uniforme em `(B, N_v)` e obtemos `ids_shuffle = torch.argsort(noise, dim=1)`. Os primeiros $N_{\text{vis}}$ índices alimentam o codificador via `torch.gather`; para restaurar a ordem espacial exata antes do decodificador, basta aplicar `ids_restore = torch.argsort(ids_shuffle, dim=1)` — a permutação inversa $\pi^{-1}$ exata.'
+
+  - type: paragraph
+    text: 'O código a seguir implementa esse fluxo completo sobre o perfil `micro-vlm-config` ($32 \times 32$, $P = 8$, $N_v = 16$, $d_v = 16$, $d_{\text{dec}} = 8$, $m = 0{,}75$), verificando *shapes*, invariância do *unshuffling*, perda MSE restrita aos *patches* mascarados e a fórmula de economia de FLOPs da [Proposição 3.1](#cap03-prop-aceleracao-mae).'
+
+  - type: codewalk
+    id: cap03-code-mae
+    title: 'Mascaramento assimétrico, *unshuffling* exato e perda MSE normalizada no MAE'
+    language: python
+    executable: true
+    code: |
+      from typing import Tuple
+      import torch
+      import torch.nn as nn
+
+
+      def patchify(imgs: torch.Tensor, patch_size: int) -> torch.Tensor:
+          """Converte (B, C, H, W) em (B, N_v, P*P*C)."""
+          b, c, h, w = imgs.shape
+          hp, wp = h // patch_size, w // patch_size
+          x = imgs.reshape(b, c, hp, patch_size, wp, patch_size)
+          x = x.permute(0, 2, 4, 3, 5, 1).reshape(b, hp * wp, patch_size * patch_size * c)
+          return x
+
+
+      def random_masking(
+          x: torch.Tensor, mask_ratio: float
+      ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          """Mantem apenas N_vis patches sem inserir tokens [MASK] no codificador."""
+          b, n_v, d_v = x.shape
+          n_vis = int(n_v * (1.0 - mask_ratio))
+          noise = torch.rand(b, n_v, device=x.device)
+          ids_shuffle = torch.argsort(noise, dim=1)
+          ids_restore = torch.argsort(ids_shuffle, dim=1)
+
+          ids_keep = ids_shuffle[:, :n_vis]
+          x_vis = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).expand(-1, -1, d_v))
+
+          mask = torch.ones(b, n_v, device=x.device)
+          mask[:, :n_vis] = 0.0
+          mask = torch.gather(mask, dim=1, index=ids_restore)
+          return x_vis, mask, ids_restore
+
+
+      def unshuffle_with_mask_tokens(
+          z_vis: torch.Tensor,
+          ids_restore: torch.Tensor,
+          mask_token: torch.Tensor,
+          dec_pos_embed: torch.Tensor,
+      ) -> torch.Tensor:
+          """Concatena [MASK], restaura ordem 2D original e soma posicoes do decodificador."""
+          b, n_vis, d_dec = z_vis.shape
+          n_v = ids_restore.shape[1]
+          mask_tokens = mask_token.expand(b, n_v - n_vis, d_dec)
+          z_full = torch.cat([z_vis, mask_tokens], dim=1)
+          z_restored = torch.gather(
+              z_full, dim=1, index=ids_restore.unsqueeze(-1).expand(-1, -1, d_dec)
+          )
+          return z_restored + dec_pos_embed
+
+
+      def mae_normalized_mse_loss(
+          pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor, eps: float = 1e-6
+      ) -> torch.Tensor:
+          """Computa MSE apenas nos patches mascarados com normalizacao por patch."""
+          mean = target.mean(dim=-1, keepdim=True)
+          var = target.var(dim=-1, unbiased=False, keepdim=True)
+          target_norm = (target - mean) / torch.sqrt(var + eps)
+          loss_per_patch = ((pred - target_norm) ** 2).mean(dim=-1)
+          return (loss_per_patch * mask).sum() / mask.sum()
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(42)
+          b, c, h, w, p = 2, 3, 32, 32, 8
+          n_v, d_v, d_dec, m = (h // p) * (w // p), 16, 8, 0.75
+          imgs = torch.randn(b, c, h, w)
+          patches = patchify(imgs, p)
+          x = nn.Linear(p * p * c, d_v)(patches) + torch.randn(1, n_v, d_v) * 0.02
+
+          x_vis, mask, ids_restore = random_masking(x, mask_ratio=m)
+          assert x_vis.shape == (b, 4, d_v) and int(mask.sum().item()) == b * 12
+
+          # Verificacao exata da permutacao inversa ids_restore
+          enc_to_dec = nn.Linear(d_v, d_dec)
+          mask_tok = nn.Parameter(torch.zeros(1, 1, d_dec))
+          dec_pos = nn.Parameter(torch.randn(1, n_v, d_dec) * 0.02)
+          z_dec = unshuffle_with_mask_tokens(enc_to_dec(x_vis), ids_restore, mask_tok, dec_pos)
+          pred_pixels = nn.Linear(d_dec, p * p * c)(z_dec)
+          loss = mae_normalized_mse_loss(pred_pixels, patches, mask)
+          loss.backward()
+          assert mask_tok.grad is not None and mask_tok.grad.abs().sum().item() > 0.0
+
+          # Conferencia dos fatores de economia de FLOPs (lin: 4x, attn: 16x)
+          n_vis = x_vis.shape[1]
+          alpha_lin = (24 * n_v * d_v * d_v) / (24 * n_vis * d_v * d_v)
+          alpha_attn = (4 * n_v * n_v * d_v) / (4 * n_vis * n_vis * d_v)
+          assert abs(alpha_lin - 4.0) < 1e-9 and abs(alpha_attn - 16.0) < 1e-9
+          print(f"OK | loss={loss.item():.4f} | alpha_lin={alpha_lin:.1f}x | alpha_attn={alpha_attn:.1f}x")
+    annotations:
+      - lines: "6-12"
+        note: 'Recorta a imagem em *patches* não sobrepostos sem alterar o número total de escalares.'
+        shape: '(B, C, H, W) -> (B, N_v, P*P*C)'
+      - lines: "15-31"
+        note: 'Gera a permutação $\pi$ (`ids_shuffle`) e sua inversa $\pi^{-1}$ (`ids_restore`); apenas os $N_{\text{vis}}$ *patches* visíveis entram no codificador.'
+        shape: '(B, N_v, d_v) -> (B, N_vis, d_v)'
+        eq_ref: '#cap03-eq-particao'
+      - lines: "34-48"
+        note: 'Concatena $N_{\text{mask}}$ cópias do token `[MASK]`, reordena via `ids_restore` e soma $\mathbf{E}_{\text{pos}}^{\text{dec}}$ antes do decodificador.'
+        shape: '(B, N_vis, d_dec) -> (B, N_v, d_dec)'
+      - lines: "51-59"
+        note: 'Padroniza cada *patch* com `unbiased=False` (variância populacional $\sigma_i^2$) e multiplica por `mask` para zerar *patches* visíveis.'
+        eq_ref: '#cap03-eq-loss-mae'
+      - lines: "82-86"
+        note: 'Confirma numericamente a Proposição 3.1: economia de $4\times$ nos termos lineares e $16\times$ na autoatenção para $m = 0{,}75$.'
+        eq_ref: '#cap03-eq-alpha-enc'
+
+  - type: heading
+    id: cap03-limites-mae-linear-probing
+    level: 2
+    text: 'Geometria local vs. semântica linear: os limites do MAE'
+
+  - type: paragraph
+    text: 'O MAE resolve com brilhantismo a escalabilidade do pré-treino visual autossupervisionado: treinar um ViT-Huge sobre milhões de imagens sem rótulos torna-se mais de $3\times$ mais rápido e menos ávido por memória do que abordagens simétricas. Quando adaptamos todos os seus pesos por *fine-tuning* em classificação, detecção de objetos ou segmentação semântica, os resultados superam modelos pré-treinados de forma puramente supervisionada [@he2022mae].'
+
+  - type: paragraph
+    text: 'Contudo, quando congelamos o codificador do MAE e avaliamos suas características por ***linear probing*** (treinando apenas um classificador linear sobre a saída congelada) ou por busca de vizinhos mais próximos ($k$-NN), ocorre uma queda acentuada de acurácia em comparação a métodos treinados no espaço latente semântico. Além disso, como o MAE nunca observa texto, ele é incapaz de realizar classificação *zero-shot* por descrições em linguagem natural.'
+
+  - type: paragraph
+    text: 'A causa é estrutural: a reconstrução de pixels normalizados incentiva o codificador a preservar **informação geométrica, de textura e de oclusão local** útil para completar a cena, mas não impõe que duas imagens semanticamente equivalentes sob poses ou estilos distintos colapsem para a mesma direção linear no espaço de saída. As informações semânticas existem nas camadas internas do MAE, porém entrelaçadas de forma **não linear** — exigindo várias camadas de adaptação (*fine-tuning*) para serem desenroladas.'
+
+  - type: table
+    id: cap03-tab-mae-propriedades
+    caption: 'Síntese das propriedades estruturais do *Masked Autoencoder* (MAE) como codificador visual'
+    columns:
+      - 'Dimensão de análise'
+      - 'Comportamento no MAE'
+      - 'Mecanismo explicativo'
+    align:
+      - left
+      - left
+      - left
+    rows:
+      - - 'Alvo de supervisão'
+        - 'Pixels normalizados em $\mathcal{M}$'
+        - 'Remove viés de brilho médio, mas permanece no espaço de baixa ordem (pixels).'
+      - - 'Eficiência de pré-treino'
+        - 'Muito alta ($\ge 3\times$ líquido em $224^2$)'
+        - 'Codificador ignora $75\%$ dos *patches*; decodificador leve é descartado após o treino.'
+      - - '*Fine-tuning* e tarefas densas'
+        - 'Excelente'
+        - 'A reconstrução sob alta oclusão induz rica representação de partes, bordas e geometria local.'
+      - - '*Linear probing* e $k$-NN'
+        - 'Moderado a fraco'
+        - 'Falta invariância explícita a transformações de aparência no espaço latente final.'
+      - - 'Transferência *zero-shot* textual'
+        - 'Ausente'
+        - 'Pré-treino puramente visual, sem alinhamento com linguagem natural.'
+
+  - type: checkpoint
+    id: cap03-chk-por-que-linear-probing-fraco
+    title: 'Diagnóstico: por que *fine-tuning* funciona bem onde *linear probing* falha?'
+    prompt: 'Suponha que um codificador MAE receba duas fotografias de uma mesma bicicleta — uma em contraluz lateral e outra frontal sob luz difusa. Explique por que seus vetores finais congelados podem ficar distantes para um classificador linear, mas ainda assim gerar alta acurácia após *fine-tuning*.'
+    answer:
+      - type: paragraph
+        text: 'Como o MAE foi otimizado para reconstruir *patches* faltantes a partir do contexto visível, sua representação retém coordenadas espaciais, orientação, padrão de sombra e textura específica de cada vista — fatores que variam drasticamente entre contraluz lateral e vista frontal. Um hiperplano único (*linear probing*) tem dificuldade em separar “bicicleta” sem confundir essas variações de aparência. Durante o *fine-tuning*, porém, os blocos não lineares do ViT recombinam os descritores de partes (rodas, guidão, quadro) já aprendidos pelo MAE e descartam as variações irrelevantes para a classe.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está satisfatória se apontou que o MAE preserva variáveis geométricas/fotométricas úteis à reconstrução (que dificultam separação linear direta) e que o *fine-tuning* usa a não linearidade das camadas para projetar essas características de partes em fronteiras de classe.'
+
+  - type: heading
+    id: cap03-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap03-ex-01
+    number: 1
+    level: warmup
+    title: 'Contagem de *patches* visíveis, mascarados e dimensão do alvo'
+    prompt:
+      - type: paragraph
+        text: 'Calcule $N_{\text{vis}} = \lfloor(1 - m)N_v\rfloor$, $N_{\text{mask}} = N_v - N_{\text{vis}}$ e a dimensão de pixels por *patch* $D_p = P^2 C$ ($C = 3$) sob taxa de mascaramento $m = 0{,}75$ para os dois perfis de referência do livro: (a) `micro-vlm-config` ($32 \times 32$, $P = 8$, $N_v = 16$) e (b) `perfil-vlm-7b` ($N_v = 27 \times 27 = 729$, $P = 14$).'
+    hint:
+      - type: paragraph
+        text: 'Lembre que para $N_v = 729$, o produto $(1 - m) N_v = 0{,}25 \times 729$ não é inteiro: aplique a função piso $\lfloor \cdot \rfloor$ definida na [Equação (3.1)](#cap03-eq-particao).'
+    solution:
+      strategy: 'Aplicar diretamente as definições de $N_{\text{vis}}$, $N_{\text{mask}}$ e $D_p = P^2 C$ em cada perfil.'
+      steps:
+        - type: paragraph
+          text: '**(a) `micro-vlm-config`:** com $N_v = 16$, $P = 8$ e $C = 3$, temos $N_{\text{vis}} = \lfloor 0{,}25 \times 16 \rfloor = 4$ *patches* visíveis, $N_{\text{mask}} = 16 - 4 = 12$ *patches* mascarados e $D_p = 8^2 \times 3 = 192$ escalares por *patch*.'
+        - type: paragraph
+          text: '**(b) `perfil-vlm-7b`:** com $N_v = 729$, $P = 14$ e $C = 3$, temos $0{,}25 \times 729 = 182{,}25$, donde $N_{\text{vis}} = \lfloor 182{,}25 \rfloor = 182$ *patches* visíveis, $N_{\text{mask}} = 729 - 182 = 547$ *patches* mascarados e $D_p = 14^2 \times 3 = 588$ escalares por *patch*.'
+      sanity_check: 'Em ambos os casos, $N_{\text{vis}} + N_{\text{mask}} = N_v$ ($4 + 12 = 16$ e $182 + 547 = 729$) e a fração real mascarada no `perfil-vlm-7b` é $547 / 729 \approx 75{,}03\%$, consistente com o arredondamento por piso.'
+      insight: 'Mesmo em grades de alta densidade como $N_v = 729$, o codificador MAE processa menos de $200$ tokens, mantendo o custo de autoatenção no mesmo patamar de um ViT tradicional de $224 \times 224$.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_cap03_01'
+
+  - type: exercise
+    id: cap03-ex-02
+    number: 2
+    level: fading
+    title: 'Cálculo manual da perda MSE normalizada sobre *patches* mascarados'
+    prompt:
+      - type: paragraph
+        text: 'Uma mini-imagem possui $3$ *patches* monocanal $2 \times 2$ ($D_p = 4$), com $\varepsilon = 10^{-6}$: o *patch* $0$ é visível ($\mathbf{p}_0 = (0{,}0,\; 0{,}0,\; 1{,}0,\; 1{,}0)^\top$) e os *patches* $1$ e $2$ estão mascarados ($\mathbf{p}_1 = (0{,}2,\; 0{,}2,\; 0{,}6,\; 0{,}6)^\top$ e $\mathbf{p}_2 = (0{,}1,\; 0{,}3,\; 0{,}5,\; 0{,}7)^\top$). O decodificador prevê $\hat{\mathbf{p}}_0 = (9{,}0,\; 9{,}0,\; 9{,}0,\; 9{,}0)^\top$, $\hat{\mathbf{p}}_1 = (-0{,}5,\; -0{,}5,\; 0{,}5,\; 0{,}5)^\top$ e $\hat{\mathbf{p}}_2 = (-1{,}0,\; -0{,}5,\; 0{,}5,\; 1{,}0)^\top$.'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo dado (*patch* 0):** como $0 \in \mathcal{V}$, o erro em $\hat{\mathbf{p}}_0$ recebe peso zero e é descartado.'
+          - text: '**Passo dado (*patch* 1):** $\mu_1 = 0{,}4$, $\sigma_1^2 = 0{,}04$, $\tilde{\mathbf{p}}_1 \approx (-1{,}0000,\; -1{,}0000,\; 1{,}0000,\; 1{,}0000)^\top$ e $\frac{1}{4}\|\hat{\mathbf{p}}_1 - \tilde{\mathbf{p}}_1\|_2^2 \approx 0{,}2500$.'
+          - text: '**Complete agora:** calcule $\mu_2$, $\sigma_2^2$, $\tilde{\mathbf{p}}_2$, o erro quadrático médio do *patch* $2$ e a perda final $\mathcal{L}_{\text{MAE}}$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule os desvios $(p_{2,j} - \mu_2)$ para o vetor $(0{,}1,\; 0{,}3,\; 0{,}5,\; 0{,}7)$: eles são simétricos em torno de $0{,}4$, facilitando o cálculo exato de $\sigma_2^2 = 0{,}05$ e $\sqrt{0{,}05} = \sqrt{5}/10 \approx 0{,}2236$.'
+    solution:
+      strategy: 'Normalizar o *patch* $2$ pela [Equação (3.5)](#cap03-eq-patch-norm), calcular seu MSE individual e tirar a média apenas sobre $|\mathcal{M}| = 2$ *patches* mascarados.'
+      steps:
+        - type: paragraph
+          text: 'Para $\mathbf{p}_2 = (0{,}1,\; 0{,}3,\; 0{,}5,\; 0{,}7)^\top$, a média é $\mu_2 = (0{,}1 + 0{,}3 + 0{,}5 + 0{,}7)/4 = 0{,}40$. Os desvios são $(-0{,}3,\; -0{,}1,\; +0{,}1,\; +0{,}3)^\top$, resultando na variância populacional:'
+        - type: formula
+          latex: |
+            \sigma_2^2 = \frac{0{,}09 + 0{,}01 + 0{,}01 + 0{,}09}{4} = \frac{0{,}20}{4} = 0{,}05.
+        - type: paragraph
+          text: 'Com $\sqrt{\sigma_2^2 + 10^{-6}} = \sqrt{0{,}050001} \approx 0{,}223609$, o alvo normalizado é $\tilde{\mathbf{p}}_2 \approx (-1{,}34163,\; -0{,}44721,\; +0{,}44721,\; +1{,}34163)^\top$. Comparando com $\hat{\mathbf{p}}_2 = (-1{,}0,\; -0{,}5,\; 0{,}5,\; 1{,}0)^\top$, os erros por componente são $(+0{,}34163,\; -0{,}05279,\; +0{,}05279,\; -0{,}34163)$:'
+        - type: formula
+          latex: |
+            \ell_2 = \frac{2 \cdot (0{,}34163)^2 + 2 \cdot (0{,}05279)^2}{4}
+            \approx \frac{0{,}23342 + 0{,}00557}{4}
+            \approx 0{,}05975.
+        - type: paragraph
+          text: 'Fazendo a média exclusivamente sobre os dois *patches* mascarados ($\ell_1 \approx 0{,}24999$, $\ell_2 \approx 0{,}05975$):'
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{MAE}} = \frac{\ell_1 + \ell_2}{2} \approx \frac{0{,}24999 + 0{,}05975}{2} \approx 0{,}15487.
+      sanity_check: 'O erro absurdo no *patch* visível ($\hat{\mathbf{p}}_0 = 9\mathbf{1}$) não alterou $\mathcal{L}_{\text{MAE}}$ em nenhuma casa decimal, e a soma dos quadrados de $\tilde{\mathbf{p}}_2$ dividida por $4$ vale $0{,}99998 \approx 1$, confirmando variância unitária.'
+      insight: 'Restringir a perda a $\mathcal{M}$ garante que $100\%$ do gradiente do decodificador concentre-se em inferir conteúdo oculto, jamais em memorizar a identidade sobre os *patches* visíveis.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_cap03_02'
+
+  - type: exercise
+    id: cap03-ex-03
+    number: 3
+    level: engineering
+    title: 'Diagnóstico geométrico: mascaramento aleatório vs. em bloco na grade 2D'
+    prompt:
+      - type: paragraph
+        text: 'Em uma grade 2D de $14 \times 14$ *patches* ($N_v = 196$) sob taxa $m = 0{,}75$ ($N_{\text{vis}} = 49$, $N_{\text{mask}} = 147$), projete e implemente em Python/PyTorch uma função que compare dois regimes de mascaramento: (a) **aleatório uniforme** (MAE) e (b) **em bloco contíguo** (ocultando um bloco central $12 \times 12$ mais $3$ *patches* adjacentes, ou mantendo apenas a moldura externa). Para cada regime, calcule a distância de Manhattan ($L_1$) média e máxima de cada *patch* mascarado ao *patch* visível mais próximo e explique o impacto sobre a reconstrução.'
+    hint:
+      - type: paragraph
+        text: 'Construa as coordenadas `(r, c)` de todos os $196$ *patches*, separe as coordenadas de $\mathcal{M}$ e $\mathcal{V}$, e use `torch.cdist(coords_m, coords_v, p=1).min(dim=1).values` para obter a distância $L_1$ ao vizinho visível mais próximo em uma única linha vetorizada.'
+    solution:
+      strategy: 'Usar a distância $L_1$ na grade 2D ao *patch* visível mais próximo como métrica objetiva de dificuldade geométrica de interpolação entre os dois regimes de mascaramento.'
+      steps:
+        - type: codewalk
+          title: 'Comparação quantitativa de distância ao *patch* visível mais próximo'
+          language: python
+          executable: false
+          code: |
+            import torch
+
+            def nearest_visible_l1(mask_2d: torch.Tensor) -> tuple:
+                # mask_2d: (Hp, Wp) com 1=mascarado, 0=visivel
+                coords_m = torch.nonzero(mask_2d == 1, as_tuple=False).float()
+                coords_v = torch.nonzero(mask_2d == 0, as_tuple=False).float()
+                d_min = torch.cdist(coords_m, coords_v, p=1).min(dim=1).values
+                return d_min.mean().item(), d_min.max().item()
+        - type: paragraph
+          text: 'Em $100$ sorteios independentes do mascaramento aleatório uniforme ($14 \times 14$, $m = 0{,}75$), a distância $L_1$ média ao *patch* visível mais próximo é cerca de $1{,}40$ células (máximo médio de $3{,}46$ células): quase todo *patch* mascarado está a $1$ ou $2$ passos de alguma âncora visível, mas sem ser cercado pelos $4$ vizinhos (o que impediria inferência global).'
+        - type: paragraph
+          text: 'No mascaramento em bloco contíguo (ocultando o miolo $12 \times 12$ e $3$ *patches* da borda para totalizar $147$ mascarados), a distância média salta para $2{,}51$ células e a máxima atinge $6{,}0$ células no centro do bloco: o centro fica isolado demais para reconstrução estruturada (forçando borrão excessivo), enquanto as bordas permanecem fáceis — piorando o sinal de pré-treino em relação ao aleatório uniforme [@he2022mae].'
+      sanity_check: 'Quando $m = 0{,}15$ (aleatório uniforme), a distância $L_1$ média cai para $\approx 1{,}00$ (quase todos os *patches* mascarados possuem vizinho visível imediato), confirmando quantitativamente por que $m = 0{,}15$ permite interpolação trivial.'
+      insight: 'O mascaramento aleatório a $m = 0{,}75$ distribui o desafio de extrapolação de modo espacialmente homogêneo por toda a imagem, evitando simultaneamente a trivialidade local ($d \approx 1$ com $4$ vizinhos) e o colapso borrado de grandes buracos centrais.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_cap03_03'
+
+  - type: exercise
+    id: cap03-ex-04
+    number: 4
+    level: proof
+    title: 'Invariância afim da normalização por *patch* e ótimo de Bayes do MSE'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre rigorosamente duas propriedades fundamentais da perda do MAE:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para $\varepsilon = 0$, prove que a normalização por *patch* $\tilde{\mathbf{p}}_i = (\mathbf{p}_i - \mu_i \mathbf{1})/\sigma_i$ é **exatamente invariante** a qualquer transformação afim positiva de brilho e contraste $\mathbf{p}_i^\prime = a \mathbf{p}_i + b \mathbf{1}$ com $a > 0$ e $b \in \mathbb{R}$ (supondo $\sigma_i > 0$).'
+          - text: 'Mostre que, dada a distribuição condicional real $p(\tilde{\mathbf{p}}_i \mid \mathbf{X}_{\mathcal{V}})$, o preditor determinístico $\hat{\mathbf{p}}_i^\star$ que minimiza o risco quadrático esperado $\mathbb{E}[\|\hat{\mathbf{p}}_i - \tilde{\mathbf{p}}_i\|_2^2 \mid \mathbf{X}_{\mathcal{V}}]$ é a média condicional $\hat{\mathbf{p}}_i^\star = \mathbb{E}[\tilde{\mathbf{p}}_i \mid \mathbf{X}_{\mathcal{V}}]$, e explique por que isso gera previsões borradas quando a incerteza visual é alta.'
+    hint:
+      - type: paragraph
+        text: 'Na parte (1), use a linearidade da média e a homogeneidade quadrática da variância. Na parte (2), some e subtraia $\boldsymbol{\mu}_{\text{cond}} = \mathbb{E}[\tilde{\mathbf{p}}_i \mid \mathbf{X}_{\mathcal{V}}]$ dentro da norma quadrática antes de expandir o produto interno.'
+    solution:
+      strategy: 'Combinar álgebra elementar de momentos para a invariância afim com a decomposição ortogonal do risco quadrático para o estimador ótimo de Bayes.'
+      steps:
+        - type: paragraph
+          text: '**Parte 1 (Invariância afim positiva):** Seja $\mathbf{p}_i^\prime = a \mathbf{p}_i + b \mathbf{1}$ com $a > 0$. Pela linearidade da média empírica:'
+        - type: formula
+          latex: |
+            \mu_i^\prime = \frac{1}{D_p} \sum_{j=1}^{D_p} (a p_{i,j} + b) = a \mu_i + b.
+        - type: paragraph
+          text: 'Logo, os desvios transformam-se como $p_{i,j}^\prime - \mu_i^\prime = a(p_{i,j} - \mu_i)$, e a variância escala por $a^2$:'
+        - type: formula
+          latex: |
+            (\sigma_i^\prime)^2 = \frac{1}{D_p} \sum_{j=1}^{D_p} a^2 (p_{i,j} - \mu_i)^2 = a^2 \sigma_i^2
+            \implies \sigma_i^\prime = |a| \sigma_i = a \sigma_i \quad (\text{pois } a > 0).
+        - type: paragraph
+          text: 'Substituindo na definição de $\tilde{\mathbf{p}}_i^\prime$, os fatores $b$ e $a$ cancelam-se exatamente:'
+        - type: formula
+          latex: |
+            \tilde{\mathbf{p}}_i^\prime = \frac{a(\mathbf{p}_i - \mu_i \mathbf{1})}{a \sigma_i} = \frac{\mathbf{p}_i - \mu_i \mathbf{1}}{\sigma_i} = \tilde{\mathbf{p}}_i.
+        - type: paragraph
+          text: '**Parte 2 (Preditor ótimo de Bayes sob MSE):** Seja $\boldsymbol{\mu}_c = \mathbb{E}[\tilde{\mathbf{p}}_i \mid \mathbf{X}_{\mathcal{V}}]$. Somando e subtraindo $\boldsymbol{\mu}_c$ dentro da norma:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}\!\left[\|\hat{\mathbf{p}}_i - \tilde{\mathbf{p}}_i\|_2^2 \mid \mathbf{X}_{\mathcal{V}}\right]
+            &= \mathbb{E}\!\left[\|(\hat{\mathbf{p}}_i - \boldsymbol{\mu}_c) + (\boldsymbol{\mu}_c - \tilde{\mathbf{p}}_i)\|_2^2 \mid \mathbf{X}_{\mathcal{V}}\right] \\
+            &= \|\hat{\mathbf{p}}_i - \boldsymbol{\mu}_c\|_2^2
+            + 2 (\hat{\mathbf{p}}_i - \boldsymbol{\mu}_c)^\top \underbrace{\mathbb{E}[\boldsymbol{\mu}_c - \tilde{\mathbf{p}}_i \mid \mathbf{X}_{\mathcal{V}}]}_{\mathbf{0}}
+            + \mathbb{E}\!\left[\|\boldsymbol{\mu}_c - \tilde{\mathbf{p}}_i\|_2^2 \mid \mathbf{X}_{\mathcal{V}}\right].
+            \end{aligned}
+        - type: paragraph
+          text: 'Como o terceiro termo não depende de $\hat{\mathbf{p}}_i$ e o primeiro termo é não negativo anulando-se exclusivamente em $\hat{\mathbf{p}}_i^\star = \boldsymbol{\mu}_c$, a média condicional é o único minimizador global. Quando $p(\tilde{\mathbf{p}}_i \mid \mathbf{X}_{\mathcal{V}})$ é multimodal (várias texturas ou posições de borda plausíveis compatíveis com $\mathbf{X}_{\mathcal{V}}$), a média sobre esses modos superpõe detalhes deslocados e produz reconstruções visualmente borradas.'
+      sanity_check: 'Se $a < 0$ (inversão fotográfica de negativo), $|a| = -a$ e $\tilde{\mathbf{p}}_i^\prime = -\tilde{\mathbf{p}}_i$ (sinal invertido), confirmando por que a hipótese $a > 0$ é estritamente necessária.'
+      insight: 'A média condicional explica tanto por que as reconstruções do MAE parecem suaves em regiões incertas quanto por que o MAE não é um modelo generativo de alta nitidez — objetivo que exigirá modelos discretos ou difusão em Partes posteriores.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_cap03_04'
+
+  - type: exercise
+    id: cap03-ex-05
+    number: 5
+    level: interleaved
+    title: 'MAE com *register tokens*: custo computacional e desenho de máscara'
+    prompt:
+      - type: paragraph
+        text: 'Combine os *register tokens* introduzidos no [Capítulo 02](cap02) com a arquitetura assimétrica do MAE deste capítulo. Considere um codificador ViT-Base com $N_v = 256$ *patches* ($256 \times 256$, $P = 16$), $d_v = 768$, taxa de mascaramento $m = 0{,}75$ e $R = 4$ *register tokens* mantidos **sempre visíveis** junto aos *patches* de $\mathcal{V}$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule o número efetivo de tokens no codificador sem máscara ($N_v + R$) e com máscara ($N_{\text{vis}} + R$), e compare o fator de aceleração $\alpha_{\text{enc}}$ sem *registers* versus com $R = 4$ *registers*.'
+          - text: 'Calcule a sobrecarga percentual de FLOPs que os $4$ *registers* adicionam ao codificador mascarado.'
+          - text: 'Justifique por que *register tokens* não devem ser incluídos no conjunto mascarado $\mathcal{M}$ nem no cálculo da perda $\mathcal{L}_{\text{MAE}}$.'
+    hint:
+      - type: paragraph
+        text: 'Use $F_{\text{bloco}}(N, d_v) = 4 N d_v (6 d_v + N)$ da [Equação (3.2)](#cap03-eq-flops-bloco) diretamente para $N \in \{256, 64, 260, 68\}$.'
+    solution:
+      strategy: 'Avaliar $F_{\text{bloco}}(N, 768)$ nos quatro comprimentos de sequência relevantes e conectar o papel de rascunho global dos *registers* à semântica da perda MSE.'
+      steps:
+        - type: paragraph
+          text: 'Temos $6 d_v = 6 \times 768 = 4608$ e $N_{\text{vis}} = 0{,}25 \times 256 = 64$. Sem *registers*, o fator de aceleração pela [Equação (3.3)](#cap03-eq-alpha-enc) é:'
+        - type: formula
+          latex: |
+            \alpha_{\text{enc}}^{(R=0)} = \frac{256 \cdot (4608 + 256)}{64 \cdot (4608 + 64)} = \frac{4 \cdot 4864}{4672} \approx 4{,}164\times.
+        - type: paragraph
+          text: 'Com $R = 4$ *registers* sempre visíveis, os comprimentos passam a $N_{\text{full}} = 260$ e $N_{\text{vis}} + R = 68$:'
+        - type: formula
+          latex: |
+            \alpha_{\text{enc}}^{(R=4)} = \frac{260 \cdot (4608 + 260)}{68 \cdot (4608 + 68)} = \frac{260 \cdot 4868}{68 \cdot 4676} \approx 3{,}981\times.
+        - type: paragraph
+          text: 'A sobrecarga percentual de FLOPs dos $4$ *registers* no codificador mascarado é:'
+        - type: formula
+          latex: |
+            \frac{68 \cdot 4676 - 64 \cdot 4672}{64 \cdot 4672}
+            = \frac{317\,968 - 299\,008}{299\,008}
+            = \frac{18\,960}{299\,008}
+            \approx 6{,}34\%.
+        - type: paragraph
+          text: 'Por fim, *register tokens* não correspondem a nenhuma região de pixels na imagem — seu papel, visto no [Capítulo 02](cap02), é atuar como rascunho de estatísticas globais para evitar *outliers* em *patches* de fundo. Mascará-los ou exigir que reconstruam pixels careceria de alvo físico bem definido e destruiria sua função de memória auxiliar.'
+      sanity_check: 'Como os $4$ *registers* representam $4 / 64 = 6{,}25\%$ de aumento no número de tokens do codificador mascarado, a sobrecarga total de $6{,}34\%$ é ligeiramente superior a $6{,}25\%$ devido ao pequeno termo quadrático de autoatenção — fisicamente coerente.'
+      insight: 'A composição de técnicas ortogonais em ViTs exige sempre respeitar a semântica de cada token: tokens espaciais sofrem *patchification* e mascaramento, enquanto tokens auxiliares (`[CLS]` e *registers*) atravessam o codificador sem máscara e ficam de fora da perda em pixels.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_cap03_05'
+
+  - type: paragraph
+    text: 'Neste capítulo, derivamos a economia computacional e o funcionamento interno dos *Masked Autoencoders* e identificamos sua fronteira fundamental: reconstruir pixels normalizados produz excelente geometria local para *fine-tuning*, mas representações pouco separáveis linearmente sem adaptação adicional. No [Capítulo 04](cap04), mudamos radicalmente o espaço de supervisão: abandonamos a reconstrução de pixels e estudamos como a autodestilação no espaço latente — DINO e DINOv2 — faz emergir segmentação de objetos e geometria semântica linearmente separável sem nenhum rótulo.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: he2022mae
+        context: 'Artigo original dos *Masked Autoencoders* assimétricos com taxa de mascaramento de $75\%$, normalização por *patch* e ablações completas de *fine-tuning* versus *linear probing*.'
+      - cite: dosovitskiy2021vit
+        context: 'Base arquitetural do *Vision Transformer* (ViT) sobre a qual o codificador e o decodificador do MAE são construídos.'
+      - cite: vaswani2017attention
+        context: 'Formulação original dos blocos de autoatenção multicabeça e FFNs utilizados na contagem exata de FLOPs.'
+      - cite: he2016resnet
+        context: 'Referência clássica de redes convolucionais residuais contrastada historicamente com ViTs pré-treinados via MAE.'

@@ -1,0 +1,708 @@
+id: cap24
+kind: chapter
+number: "24"
+title: 'RAG multimodal e recuperação visual de documentos (*ColPali* e *MaxSim*)'
+summary: 'Limites do *pipeline* RAG clássico baseado em OCR, *layout* e vetor único em PDFs densos; recuperação visual direta de páginas com *ColPali* (*PaliGemma* + projeção *multi-vector* em *patches*); definição e prova da preservação de sinal $O(1)$ do operador de interação tardia *MaxSim* frente à diluição $O(k/N_p)$ do *mean pooling*; e engenharia de índices com quantização binária ($16\times$ menos memória) e distância de Hamming.'
+status: revisado
+reading_time_min: 17
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 23](cap23) estabelecemos protocolos científicos para verificar se um VLM realmente extrai evidência de uma imagem dada. Em bibliotecas reais de relatórios financeiros, manuais de engenharia e artigos científicos em PDF, porém, o gargalo começa um passo antes: como **recuperar** exatamente a página visual certa entre centenas de milhares de páginas para entregá-la ao VLM leitor sem destruir tabelas, gráficos e equações?'
+    prerequisites:
+      - 'Espaços vetoriais contrastivos, normalização $\ell_2$ e similaridade de cosseno ([Capítulos 05](cap05) e [06](cap06)).'
+      - 'Conectores multimodais, *PaliGemma* (*prefix-LM* bidirecional) e compressão espacial $2\times 2$ ([Capítulos 09](cap09) e [10](cap10)).'
+      - 'Noções básicas de Geração Aumentada por Recuperação (*Retrieval-Augmented Generation*, RAG) vetorial (Volume 03, `transformers-llms`).'
+    objectives:
+      - 'Diagnosticar as quatro falhas estruturais do *pipeline* RAG clássico (OCR, detecção de *layout*, *chunking* e colapso em vetor único) sobre documentos visualmente densos.'
+      - 'Formular a arquitetura *ColPali* de recuperação visual direta que mapeia cada página para uma matriz *multi-vector* de *patches* $\mathbf{E}_d \in \mathbb{R}^{N_p \times d_{\text{ret}}}$.'
+      - 'Provar formalmente que o operador de interação tardia *MaxSim* preserva evidência localizada em ordem $\Theta(1)$, enquanto o *mean pooling* sofre diluição $O(k/N_p)$ sob fundo coerente e $\operatorname{SNR} = O(k/\sqrt{N_p})$ sob fundo aleatório isotrópico.'
+      - 'Dimensionar memória de índice em `BF16` vs. quantização binária ($16\times$ compressão) e implementar *MaxSim* denso e binário via distância de Hamming em Python/PyTorch.'
+    key_terms:
+      - term: 'RAG multimodal'
+        role: 'Paradigma em que a recuperação e a geração consomem diretamente páginas visuais (imagens, gráficos, tabelas e texto juntos) sem convertê-las previamente em texto plano.'
+      - term: 'Representação *multi-vector* ($\mathbf{E}_d \in \mathbb{R}^{N_p \times d_{\text{ret}}}$)'
+        role: 'Matriz de $N_p$ vetores unitários de dimensão compacta ($d_{\text{ret}} = 128$) preservando um descritor contextualizado por *patch* visual da página.'
+      - term: 'Interação tardia (*late interaction*)'
+        role: 'Estratégia que codifica consulta e documento separadamente (permitindo indexação *offline* dos documentos) e adia o cruzamento fino token-a-*patch* para o momento da busca.'
+      - term: 'Operador *MaxSim*'
+        role: 'Pontuação $s_{\text{MaxSim}}(q, d) = \sum_{i=1}^{N_q} \max_{j=1}^{N_p} \langle \mathbf{q}_i, \mathbf{d}_j \rangle$ que casa cada token da consulta ao *patch* mais alinhado da página.'
+      - term: 'Quantização binária e distância de Hamming'
+        role: 'Compressão de cada coordenada real para $1\text{ bit}$ via $\operatorname{sign}(\cdot)$, reduzindo o índice em $16\times$ em relação a `BF16` e calculando produtos internos exatos em $\{-1, +1\}^D$ por `XOR` + `popcount`.'
+
+  - type: paragraph
+    lead: true
+    text: 'Suponha que uma engenheira consulte um acervo de $50\,000$ páginas de relatórios técnicos em PDF perguntando: “Em qual trimestre a margem operacional exibida no gráfico de barras do segmento industrial ultrapassou $18\%$?” Um sistema clássico de Geração Aumentada por Recuperação (*Retrieval-Augmented Generation*, RAG) puramente textual costuma falhar silenciosamente nessa busca — não porque o LLM leitor seja incapaz de raciocinar sobre o número, mas porque o gráfico nunca sobreviveu ao *pipeline* de ingestão que converteu o PDF em texto plano.'
+
+  - type: heading
+    id: cap24-fragilidade-rag-classico
+    level: 2
+    text: 'A fragilidade estrutural do *pipeline* RAG clássico sobre PDFs densos'
+
+  - type: paragraph
+    text: 'Em sistemas RAG tradicionais, uma página PDF atravessa quatro estágios sequenciais antes de entrar no banco vetorial: extração por reconhecimento óptico de caracteres (*Optical Character Recognition*, OCR), análise de *layout* (para separar colunas, cabeçalhos, tabelas e figuras), fatiamento em blocos de texto (*chunking*) e codificação por um *bi-encoder* que comprime cada bloco em um **único vetor** $\mathbf{e}_d \in \mathbb{R}^d$. Essa arquitetura carrega quatro fragilidades cumulativas:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Acúmulo de erros em cascata no OCR'
+        text: 'Equações matemáticas, índices subscritos, fontes reduzidas e tabelas densas sofrem erros de transcrição que se propagam irreversivelmente para todas as etapas posteriores.'
+      - title: 'Destruição de topologia bidimensional'
+        text: 'Em tabelas financeiras ou diagramas de circuito, o significado de uma célula depende de seu alinhamento vertical com o cabeçalho da coluna e horizontal com o rótulo da linha; linearizar o texto rompe essas ligações espaciais.'
+      - title: 'Ruptura de contexto no *chunking*'
+        text: 'Cortar texto em janelas fixas (por exemplo, $512$ tokens) frequentemente separa uma legenda ou parágrafo explicativo do gráfico correspondente, descartando completamente a informação visual não verbalizada em texto.'
+      - title: 'Colapso de detalhes locais sob *mean pooling*'
+        text: 'Mesmo quando se aplica um *dual-encoder* visual como o *CLIP* ([Capítulo 06](cap06)) sobre a página inteira, comprimir centenas de elementos distintos (título, parágrafos, notas de rodapé, três gráficos e uma tabela) em um **único vetor global** dilui qualquer detalhe localizado em meio ao restante da página.'
+
+  - type: diagram
+    id: cap24-diag-rag-colpali
+    title: 'Pipeline RAG clássico (OCR + *chunking* + vetor único) vs. recuperação visual direta (*ColPali* + *MaxSim*)'
+    engine: svg_asset
+    src: 'assets/diagrams/rag-multimodal-colpali.svg'
+    caption: 'Contraste arquitetural direto: no painel **(a)**, erros de OCR, quebras de *layout* e compressão em vetor único $\mathbf{e}_d$ descartam gráficos e tabelas antes da busca; no painel **(b)**, o *ColPali* [@faysse2024colpali] codifica a página inteira como imagem via VLM em uma matriz *multi-vector* $\mathbf{E}_d \in \mathbb{R}^{N_p \times d_{\text{ret}}}$ (grafada com $N_v$ *patches* e dimensão projetada $d_p = d_{\text{ret}} = 128$ no esquema) e casa cada token de consulta ao *patch* mais relevante via *MaxSim*.'
+    alt: 'Diagrama vetorial em dois painéis horizontais comparando o pipeline RAG clássico no topo (Página PDF, OCR e Parser descartando gráficos e tabelas, Chunking em blocos de 512 tokens, Bi-Encoder com mean-pooling gerando um único vetor e busca por produto escalar único) com o ColPali na base (Página como imagem com grade de patches, VLM SigLIP mais LLM e projeção para dimensão 128, matriz multi-vector de patches 1024 por 128, matriz de consulta e operador MaxSim selecionando o máximo por linha da matriz de afinidade, com nota de quantização binária em 16 KiB por página).'
+
+  - type: heading
+    id: cap24-arquitetura-colpali
+    level: 2
+    text: 'Recuperação visual direta de páginas: a arquitetura *ColPali*'
+
+  - type: paragraph
+    text: 'A ideia central do ***ColPali*** [@faysse2024colpali] elimina completamente OCR, analisadores de *layout* e *chunking*: cada página de um PDF é renderizada diretamente como uma imagem $\mathbf{I}_d$ (por exemplo, $448 \times 448$ pixels) e alimentada a um VLM pré-treinado, originalmente o ***PaliGemma*** [@beyer2024paligemma]. Como o codificador visual *SigLIP-SO400M* opera com *patches* de $P = 14$, uma página $448 \times 448$ gera exatamente $32 \times 32 = 1\,024$ *patches* visuais ($N_p = N_v = 1\,024$, mais eventuais tokens de instrução fixos).'
+
+  - type: paragraph
+    text: 'Por que passar esses $1\,024$ *patches* pelas camadas do LLM do *PaliGemma* em vez de usar diretamente as saídas brutas do *ViT*? Dois motivos arquiteturais são decisivos. Primeiro, o *PaliGemma* [@beyer2024paligemma] aplica **atenção *prefix-LM* bidirecional** sobre todos os tokens da imagem: cada *patch* visual troca informação com todos os demais *patches* da página — de modo que um *patch* contendo o número “$18{,}4\%$” dentro de uma célula incorpora o contexto do cabeçalho da coluna acima e do título da tabela ao lado! Segundo, o *backbone* do LLM já mapeia os descritores visuais contextualizados para o mesmo espaço semântico dos tokens textuais da consulta.'
+
+  - type: paragraph
+    text: 'Sobre os estados ocultos finais $\mathbf{H}_d \in \mathbb{R}^{N_p \times d}$ da página e $\mathbf{H}_q \in \mathbb{R}^{N_q \times d}$ da consulta textual (com $N_q$ tokens), o *ColPali* adiciona uma única projeção linear compartilhada $\mathbf{W}_{\text{ret}} \in \mathbb{R}^{d_{\text{ret}} \times d}$ com dimensão compacta $d_{\text{ret}} = 128$ (denotada $d_p$ na legenda compacta do diagrama acima), seguida de normalização $\ell_2$ linha a linha:'
+
+  - type: formula
+    id: cap24-eq-colpali-proj
+    label: "(24.1)"
+    latex: |
+      \mathbf{d}_j = \frac{\mathbf{W}_{\text{ret}} \mathbf{h}_{d, j}}{\|\mathbf{W}_{\text{ret}} \mathbf{h}_{d, j}\|_2} \in \mathbb{S}^{d_{\text{ret}} - 1},
+      \qquad
+      \mathbf{q}_i = \frac{\mathbf{W}_{\text{ret}} \mathbf{h}_{q, i}}{\|\mathbf{W}_{\text{ret}} \mathbf{h}_{q, i}\|_2} \in \mathbb{S}^{d_{\text{ret}} - 1},
+    annotations:
+      - symbol: '\mathbf{E}_d \in \mathbb{R}^{N_p \times d_{\text{ret}}}'
+        meaning: 'Matriz *multi-vector* indexada *offline* para a página $d$, com linhas $\mathbf{d}_1, \dots, \mathbf{d}_{N_p}$ unitárias ($1\,024 \times 128$).'
+      - symbol: '\mathbf{E}_q \in \mathbb{R}^{N_q \times d_{\text{ret}}}'
+        meaning: 'Matriz *multi-vector* computada *online* para os $N_q$ tokens da consulta $q$ (tipicamente $16$ a $32$ tokens).'
+
+  - type: paragraph
+    text: 'Durante o treinamento (usando *LoRA* no VLM mais a projeção linear $\mathbf{W}_{\text{ret}}$ sobre pares consulta–página), o *ColPali* otimiza uma perda contrastiva com negativos no lote (*in-batch negatives*, [Capítulo 05](cap05)) diretamente sobre a pontuação de interação tardia entre $\mathbf{E}_q$ e $\mathbf{E}_d$. Uma vez indexadas as matrizes $\mathbf{E}_d$ de todas as páginas, a consulta nunca precisa atravessar o VLM em conjunto com cada documento candidato: ela é codificada uma única vez e pontuada contra o índice pelo operador *MaxSim*.'
+
+  - type: heading
+    id: cap24-operador-maxsim
+    level: 2
+    text: 'Interação tardia (*late interaction*) e o operador *MaxSim*'
+
+  - type: paragraph
+    text: 'Se indexarmos $1\,024$ vetores por página em vez de $1$ único vetor, como calcular um escore escalar de relevância entre a consulta $q$ e a página $d$ sem perder a especificidade espacial de cada *patch*? A resposta vem do paradigma de **interação tardia (*late interaction*)** por meio do operador ***MaxSim***.'
+
+  - type: callout
+    variant: definition
+    id: cap24-def-maxsim
+    title: 'Operador de interação tardia *MaxSim*'
+    blocks:
+      - type: paragraph
+        text: 'Dadas a matriz de consulta $\mathbf{E}_q \in \mathbb{R}^{N_q \times d_{\text{ret}}}$ (linhas unitárias $\mathbf{q}_i$) e a matriz de *patches* da página $\mathbf{E}_d \in \mathbb{R}^{N_p \times d_{\text{ret}}}$ (linhas unitárias $\mathbf{d}_j$), a pontuação ***MaxSim*** define-se como a soma, sobre cada token da consulta, da maior similaridade obtida em qualquer *patch* da página:'
+      - type: formula
+        id: cap24-eq-maxsim
+        label: "(24.2)"
+        latex: |
+          s_{\text{MaxSim}}(q, d)
+          = \sum_{i=1}^{N_q} \max_{j \in \{1, \dots, N_p\}} \langle \mathbf{q}_i, \mathbf{d}_j \rangle
+          = \sum_{i=1}^{N_q} \max_{j \in \{1, \dots, N_p\}} \left(\mathbf{E}_q \mathbf{E}_d^\top\right)_{i, j}.
+        annotations:
+          - symbol: '\mathbf{E}_q \mathbf{E}_d^\top \in \mathbb{R}^{N_q \times N_p}'
+            meaning: 'Matriz de afinidade par a par entre todos os tokens da consulta e todos os *patches* da página.'
+          - symbol: '\max_{j}'
+            meaning: 'Seleção não linear por linha: cada termo da pergunta escolhe o *patch* exato (título, barra do gráfico ou célula da tabela) que melhor responde por ele.'
+
+  - type: callout
+    variant: intuition
+    id: cap24-intuicao-marca-texto
+    title: '*MaxSim* como marca-texto seletivo — e o limite desta analogia'
+    blocks:
+      - type: paragraph
+        text: 'Enxergue o *MaxSim* como um leitor passando um marca-texto sobre a página: para cada palavra-chave $\mathbf{q}_i$ da pergunta (“margem”, “Q3”, “gráfico”), ele varre os $1\,024$ ladrilhos e destaca exclusivamente o ladrilho mais compatível, somando essas evidências máximas e ignorando os $1\,023$ ladrilhos irrelevantes.'
+      - type: paragraph
+        text: '**Limite explícito desta analogia:** a fórmula da [Equação (24.2)](#cap24-eq-maxsim) toma o máximo de forma **independente** para cada token $\mathbf{q}_i$ — o operador *MaxSim* em si não verifica se o *patch* vencedor de “Q3” está geometricamente próximo ao *patch* vencedor de “$18\%$”. Essa coerência relacional depende criticamente da **contextualização prévia** realizada pelas camadas de atenção bidirecional do VLM antes de projetar os *patches* para $\mathbf{E}_d$.'
+
+  - type: paragraph
+    text: 'Qual é o ganho matemático exato do *MaxSim* em relação a um *bi-encoder* global que aplica *mean pooling* sobre os $N_p$ *patches*? Quando a evidência procurada ocupa apenas uma pequena região da página — digamos $k$ *patches* de uma célula de tabela ou de um gráfico dentro de $N_p = 1\,024$ *patches* totais ($k \ll N_p$) —, a proposição a seguir quantifica a diferença de ordem de grandeza entre preservação de sinal e diluição.'
+
+  - type: callout
+    variant: proposition
+    id: cap24-prop-snr-maxsim
+    title: 'Preservação de sinal $O(1)$ no *MaxSim* vs. diluição $O(k/N_p)$ no *mean pooling*'
+    blocks:
+      - type: paragraph
+        text: 'Considere um token de consulta unitário $\mathbf{q} \in \mathbb{S}^{d_{\text{ret}} - 1}$ ($N_q = 1$, sem perda de generalidade pela linearidade da soma sobre $i$) e uma página representada por $N_p$ *patches* unitários $\{\mathbf{d}_1, \dots, \mathbf{d}_{N_p}\} \subset \mathbb{S}^{d_{\text{ret}} - 1}$ particionados em:'
+      - type: list
+        style: bullet
+        items:
+          - text: 'um subconjunto $S$ de $k$ *patches* de evidência ($1 \le k \ll N_p$) com alinhamento $\langle \mathbf{q}, \mathbf{d}_j \rangle = \alpha > 0$ para todo $j \in S$;'
+          - text: '$N_p - k$ *patches* de fundo com $|\langle \mathbf{q}, \mathbf{d}_j \rangle| \le \varepsilon < \alpha$ para todo $j \notin S$ e média de fundo $\bar{\delta} = \frac{1}{N_p - k}\sum_{j \notin S} \langle \mathbf{q}, \mathbf{d}_j \rangle$.'
+      - type: paragraph
+        text: 'Sejam $\bar{\mathbf{d}} = \frac{1}{N_p}\sum_{j=1}^{N_p} \mathbf{d}_j$ o vetor de *mean pooling* não normalizado e $\hat{\mathbf{d}} = \bar{\mathbf{d}} / \|\bar{\mathbf{d}}\|_2$ sua versão normalizada. Então:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Preservação no *MaxSim*'
+            text: '$s_{\text{MaxSim}}(\mathbf{q}, \mathbf{E}_d) = \alpha = \Theta(1)$ (independente de $N_p$ e de $k \ge 1$), com margem sobre uma página distratora puramente de fundo ($k = 0$) satisfazendo $\Delta_{\text{MaxSim}} \ge \alpha - \varepsilon = \Theta(1)$.'
+          - title: 'Diluição linear $O(k/N_p)$ no *mean pooling* (e sob fundo coerente normalizado)'
+            text: 'O produto interno com o centroide não normalizado vale $\langle \mathbf{q}, \bar{\mathbf{d}} \rangle = \frac{k}{N_p}\alpha + \left(1 - \frac{k}{N_p}\right)\bar{\delta}$, reduzindo a margem sobre o distrator de mesma média de fundo a $\frac{k}{N_p}(\alpha - \bar{\delta}) = O(k/N_p)$. Se o fundo possuir uma direção coerente ortogonal a $\mathbf{q}$ (por exemplo, fundo de papel/*layout* padrão com $\mathbf{d}_j = \mathbf{u}_{\text{bg}} \perp \mathbf{q}$ para $j \notin S$ e $\mathbf{d}_j = \mathbf{u}_S \perp \mathbf{u}_{\text{bg}}$ para $j \in S$), então mesmo após normalização $\ell_2$ o escore colapsa em ordem $O(k/N_p)$: $\langle \mathbf{q}, \hat{\mathbf{d}} \rangle = \frac{k\alpha}{\sqrt{k^2 + (N_p - k)^2}} = \frac{k\alpha}{N_p}\bigl(1 + O(k/N_p)\bigr) = O(k/N_p)$.'
+          - title: 'Diluição da relação sinal-ruído sob fundo aleatório isotrópico'
+            text: 'Mesmo no cenário mais favorável ao *mean pooling* — em que os $N_p - k$ *patches* de fundo são vetores aleatórios independentes e uniformemente distribuídos na hiperesfera $\mathbb{S}^{d_{\text{ret}} - 1}$ (cancelando-se em média, $\mathbb{E}[\mathbf{d}_j] = \mathbf{0}$) —, a relação sinal-ruído (*Signal-to-Noise Ratio*, SNR) da projeção $\langle \mathbf{q}, \bar{\mathbf{d}} \rangle$ ainda decai com $N_p$: $\operatorname{SNR}_{\text{mean}} = \frac{k\alpha\sqrt{d_{\text{ret}}}}{\sqrt{N_p - k}} = O\!\left(\frac{k}{\sqrt{N_p}}\right) \xrightarrow{N_p \to \infty} 0$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) Preservação no *MaxSim*:** como $k \ge 1$, o conjunto $S$ é não vazio e todo $j \in S$ satisfaz $\langle \mathbf{q}, \mathbf{d}_j \rangle = \alpha$, enquanto todo $j \notin S$ satisfaz $\langle \mathbf{q}, \mathbf{d}_j \rangle \le \varepsilon < \alpha$. Portanto, o máximo sobre todos os $j \in \{1, \dots, N_p\}$ é atingido exatamente em $S$, donde $s_{\text{MaxSim}}(\mathbf{q}, \mathbf{E}_d) = \max\{\alpha,\; \max_{j \notin S} \langle \mathbf{q}, \mathbf{d}_j \rangle\} = \alpha$. Em uma página distratora sem evidência ($k = 0$), todo *patch* satisfaz $\langle \mathbf{q}, \mathbf{d}_j \rangle \le \varepsilon$, logo $s_{\text{MaxSim}}(\mathbf{q}, \mathbf{E}_{\text{dist}}) \le \varepsilon$ e a margem é $\Delta_{\text{MaxSim}} \ge \alpha - \varepsilon > 0$, constante em $N_p$.'
+        - type: paragraph
+          text: '**(2) Diluição no *mean pooling*:** pela bilinearidade do produto interno:'
+        - type: formula
+          latex: |
+            \langle \mathbf{q}, \bar{\mathbf{d}} \rangle
+            = \frac{1}{N_p}\left(\sum_{j \in S} \langle \mathbf{q}, \mathbf{d}_j \rangle + \sum_{j \notin S} \langle \mathbf{q}, \mathbf{d}_j \rangle\right)
+            = \frac{k}{N_p}\alpha + \frac{N_p - k}{N_p}\bar{\delta}.
+        - type: paragraph
+          text: 'Subtraindo o escore de um distrator puro de mesma média de fundo ($\langle \mathbf{q}, \bar{\mathbf{d}}_{\text{dist}} \rangle = \bar{\delta}$), a margem reduz-se exatamente a $\frac{k}{N_p}(\alpha - \bar{\delta}) = O(k/N_p)$. No caso de fundo coerente onde $\mathbf{d}_j = \mathbf{u}_{\text{bg}}$ para $j \notin S$ (unitário e ortogonal ao plano gerado por $\mathbf{d}_{j \in S}$) e os $k$ *patches* de evidência apontam em uma direção unitária comum $\mathbf{u}_S$ com $\langle \mathbf{q}, \mathbf{u}_S \rangle = \alpha$ e $\langle \mathbf{u}_S, \mathbf{u}_{\text{bg}} \rangle = 0$, temos $\bar{\mathbf{d}} = \frac{k}{N_p}\mathbf{u}_S + \frac{N_p - k}{N_p}\mathbf{u}_{\text{bg}}$. Pelo teorema de Pitágoras:'
+        - type: formula
+          latex: |
+            \|\bar{\mathbf{d}}\|_2 = \frac{\sqrt{k^2 + (N_p - k)^2}}{N_p},
+            \qquad
+            \langle \mathbf{q}, \hat{\mathbf{d}} \rangle
+            = \frac{(k/N_p)\alpha}{\|\bar{\mathbf{d}}\|_2}
+            = \frac{k\alpha}{\sqrt{k^2 + (N_p - k)^2}}
+            = O\!\left(\frac{k}{N_p}\right).
+        - type: paragraph
+          text: '**(3) SNR sob fundo aleatório isotrópico:** seja cada $\mathbf{d}_j$ ($j \notin S$) independente e uniforme em $\mathbb{S}^{d_{\text{ret}} - 1}$. Por invariância rotacional, podemos alinhar $\mathbf{q} = (1, 0, \dots, 0)^\top$, de modo que $X_j = \langle \mathbf{q}, \mathbf{d}_j \rangle = d_{j, 1}$. Por simetria, $\mathbb{E}[X_j] = 0$, e como $\sum_{r=1}^{d_{\text{ret}}} d_{j, r}^2 = \|\mathbf{d}_j\|_2^2 = 1$ com todas as $d_{\text{ret}}$ coordenadas identicamente distribuídas, obtemos $d_{\text{ret}}\,\mathbb{E}[d_{j,1}^2] = 1 \implies \operatorname{Var}(X_j) = \frac{1}{d_{\text{ret}}}$. Pela independência dos $N_p - k$ *patches* de fundo:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\langle \mathbf{q}, \bar{\mathbf{d}} \rangle\right] = \frac{k}{N_p}\alpha,
+            \qquad
+            \operatorname{Var}\!\left(\langle \mathbf{q}, \bar{\mathbf{d}} \rangle\right) = \frac{1}{N_p^2}\sum_{j \notin S}\operatorname{Var}(X_j) = \frac{N_p - k}{N_p^2 \, d_{\text{ret}}}.
+        - type: paragraph
+          text: 'Dividindo o sinal esperado pelo desvio-padrão do ruído de fundo:'
+        - type: formula
+          latex: |
+            \operatorname{SNR}_{\text{mean}}
+            = \frac{\frac{k}{N_p}\alpha}{\sqrt{\frac{N_p - k}{N_p^2\, d_{\text{ret}}}}}
+            = \frac{k\alpha\sqrt{d_{\text{ret}}}}{\sqrt{N_p - k}}
+            = O\!\left(\frac{k}{\sqrt{N_p}}\right).
+        - type: paragraph
+          text: 'À medida que a resolução da página ($N_p$) cresce para acomodar fontes pequenas, a SNR do *mean pooling* colapsa a zero, enquanto o *MaxSim* mantém o sinal em $\alpha = \Theta(1)$.'
+
+  - type: worked_example
+    id: cap24-ex-trab-maxsim-vs-mean
+    title: 'Exemplo 24.1: Evidência em $4$ *patches* dentro de uma página de $1\,024$ *patches*'
+    setup: 'Uma página *PaliGemma-448* possui $N_p = 1\,024$ *patches* em dimensão $d_{\text{ret}} = 128$. Apenas $k = 4$ *patches* contêm a barra alvo de um gráfico alinhada à consulta com $\alpha = 0{,}85$. Compare $s_{\text{MaxSim}}$, o *mean pooling* não normalizado e normalizado (sob fundo coerente ortogonal $\mathbf{u}_{\text{bg}}$) e a $\operatorname{SNR}_{\text{mean}}$ sob fundo aleatório isotrópico.'
+    steps:
+      - label: 'Passo 1 — Pontuação *MaxSim* e *mean pooling* não normalizado'
+        text: 'Pela [Proposição 24.1](#cap24-prop-snr-maxsim), o *MaxSim* recupera integralmente $\alpha$, enquanto o *mean pooling* divide o sinal por $1\,024 / 4 = 256$:'
+        formula: |
+          s_{\text{MaxSim}} = 0{,}8500,
+          \qquad
+          \langle \mathbf{q}, \bar{\mathbf{d}} \rangle = \frac{4}{1\,024}\times 0{,}85 = 0{,}003320.
+      - label: 'Passo 2 — Escore de *mean pooling* normalizado sob fundo coerente'
+        text: 'Com $k = 4$ e $N_p - k = 1\,020$, a norma do vetor médio é $\|\bar{\mathbf{d}}\|_2 = \frac{\sqrt{4^2 + 1\,020^2}}{1\,024} = \frac{\sqrt{1\,040\,416}}{1\,024} \approx 0{,}996101$. Logo:'
+        formula: |
+          \langle \mathbf{q}, \hat{\mathbf{d}} \rangle = \frac{0{,}003320}{0{,}996101} \approx 0{,}003333.
+      - label: 'Passo 3 — Fator de diluição e $\operatorname{SNR}_{\text{mean}}$ sob fundo aleatório isotrópico'
+        faded: true
+        prompt: 'Calcule (a) quantas vezes o escore normalizado do *mean pooling* é menor do que o escore do *MaxSim*, e (b) o valor numérico de $\operatorname{SNR}_{\text{mean}} = \frac{k\alpha\sqrt{d_{\text{ret}}}}{\sqrt{N_p - k}}$ sob fundo aleatório isotrópico ($d_{\text{ret}} = 128$). O sinal fica acima ou próximo do nível de ruído?'
+        text: 'No regime de fundo coerente, o fator de diluição é $0{,}8500 / 0{,}003333 \approx \mathbf{255{,}0\times}$! Mesmo no regime otimista de fundo aleatório isotrópico (onde o fundo se cancela em média):'
+        formula: |
+          \operatorname{SNR}_{\text{mean}}
+          = \frac{4 \times 0{,}85 \times \sqrt{128}}{\sqrt{1\,020}}
+          = \frac{3{,}4 \times 11{,}3137}{31{,}9374}
+          \approx 1{,}20.
+    takeaway: 'Um detalhe visual que ocupa $4$ *patches* perde $99{,}6\%$ de sua magnitude sob *mean pooling* coerente (fator $255\times$) e cai para $\operatorname{SNR} \approx 1{,}20$ sob fundo aleatório — praticamente indistinguível de ruído estatístico em um acervo grande. O *MaxSim* preserva integralmente $0{,}8500$.'
+    verified_by: 'verification/cap24_verify.py::verify_prop_24_1_and_ex_24_1'
+
+  - type: checkpoint
+    id: cap24-chk-ordem-operacoes
+    title: 'Assimetria do operador *MaxSim*'
+    prompt: 'Note que na [Equação (24.2)](#cap24-eq-maxsim) somamos sobre os tokens da consulta ($i = 1 \dots N_q$) e tomamos o máximo sobre os *patches* do documento ($j = 1 \dots N_p$). O que aconteceria em um acervo real se invertêssemos a fórmula para $\sum_{j=1}^{N_p} \max_{i=1}^{N_q} \langle \mathbf{d}_j, \mathbf{q}_i \rangle$?'
+    answer:
+      - type: paragraph
+        text: 'Se somássemos sobre os $1\,024$ *patches* do documento, cada um dos $1\,020$ *patches* irrelevantes da página ainda contribuiria com seu máximo ruído positivo sobre os tokens da consulta — recriando exatamente o problema de diluição de sinal do *mean pooling* e favorecendo artificialmente páginas mais densas ou mais longas (em resolução dinâmica) em vez de páginas que realmente respondem à pergunta!'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta é satisfatória se explicou que a consulta define *o que precisa ser encontrado* (cada termo da pergunta deve encontrar ao menos um *patch* correspondente na página), e não o inverso (a página não precisa corresponder inteira à consulta).'
+
+  - type: heading
+    id: cap24-engenharia-indice
+    level: 2
+    text: 'Engenharia de índice: memória em `BF16`, quantização binária e distância de Hamming'
+
+  - type: paragraph
+    text: 'O ganho qualitativo da representação *multi-vector* cobra um preço concreto de armazenamento. Enquanto um *bi-encoder* tradicional de dimensão $768$ em `BF16` ($2\text{ bytes}$) ocupa apenas $1{,}5\text{ KiB}$ por página, guardar $N_p = 1\,024$ vetores de dimensão $d_{\text{ret}} = 128$ em `BF16` exige:'
+
+  - type: formula
+    id: cap24-eq-memoria-bf16
+    label: "(24.3)"
+    latex: |
+      M_{\text{BF16}} = N_p \cdot d_{\text{ret}} \cdot 2\text{ B}
+      = 1\,024 \times 128 \times 2\text{ B}
+      = 262\,144\text{ B}
+      = 256\text{ KiB/página}.
+    annotations:
+      - symbol: '256\text{ KiB/página}'
+        meaning: 'Para $1$ milhão de páginas, o índice `BF16` consome $244{,}14\text{ GiB}$ ($1\text{ GiB} = 2^{30}\text{ B}$), inviabilizando manutenção integral em RAM de uma máquina modesta.'
+
+  - type: paragraph
+    text: 'Como reduzir esse consumo em uma ordem de grandeza preservando o ranqueamento *MaxSim*? A técnica mais eficaz em produção para *ColPali* [@faysse2024colpali] é a **quantização binária ($1\text{ bit/dimensão}$)**: mapeamos cada coordenada real $x_r$ para seu sinal $b_r = \operatorname{sign}(x_r) \in \{-1, +1\}$ e empacotamos cada $8$ sinais em $1\text{ byte}$ via representação booleana $\tilde{b}_r = \mathbb{I}[x_r \ge 0] \in \{0, 1\}$. Cada *patch* de $128$ dimensões passa a ocupar apenas $128 / 8 = 16\text{ bytes}$, reduzindo o custo por página para exatamente:'
+
+  - type: formula
+    id: cap24-eq-memoria-binaria
+    label: "(24.4)"
+    latex: |
+      M_{\text{bin}} = \frac{N_p \cdot d_{\text{ret}}}{8}\text{ B}
+      = 1\,024 \times 16\text{ B}
+      = 16\,384\text{ B}
+      = 16\text{ KiB/página}
+      = \frac{M_{\text{BF16}}}{16}.
+    annotations:
+      - symbol: '16\times\text{ menor}'
+        meaning: 'Um acervo de $1$ milhão de páginas cai de $244{,}14\text{ GiB}$ (`BF16`) para apenas $15{,}26\text{ GiB}$ em RAM!'
+
+  - type: paragraph
+    text: 'Mais notável ainda é a velocidade de busca: o produto interno entre dois vetores binários $\mathbf{u}, \mathbf{v} \in \{-1, +1\}^D$ reduz-se exatamente à **distância de Hamming** $d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}}) = \operatorname{popcount}(\tilde{\mathbf{u}} \oplus \tilde{\mathbf{v}})$ (número de bits distintos após um `XOR` bit a bit!). Como os dois vetores concordam em $D - d_H$ coordenadas (contribuindo $+1$ cada) e discordam em $d_H$ coordenadas (contribuindo $-1$ cada), vale a identidade exata:'
+
+  - type: formula
+    id: cap24-eq-hamming
+    label: "(24.5)"
+    latex: |
+      \langle \mathbf{u}, \mathbf{v} \rangle = (D - d_H) - d_H = D - 2\, d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}}),
+      \qquad
+      \cos(\mathbf{u}, \mathbf{v}) = 1 - \frac{2\, d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})}{D}.
+    annotations:
+      - symbol: 'd_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})'
+        meaning: 'Contagem de bits ativos (`popcount`) do `XOR` entre os vetores empacotados; para $D = 128$, são apenas duas instruções `XOR` + `POPCNT` de $64$ bits em CPU!'
+
+  - type: table
+    id: cap24-tab-memoria-colpali
+    caption: 'Comparação exata de memória por página e para um acervo de $1\,000\,000$ de páginas ($N_p = 1\,024,\; d_{\text{ret}} = 128$, usando $1\text{ KiB} = 2^{10}\text{ B}$ e $1\text{ GiB} = 2^{30}\text{ B}$).'
+    columns:
+      - 'Representação'
+      - 'Memória por página'
+      - 'Acervo de $10^6$ páginas'
+      - 'Fator vs. `BF16`'
+      - 'Operação de similaridade'
+    align:
+      - left
+      - right
+      - right
+      - center
+      - left
+    rows:
+      - - '*Bi-encoder* global ($1\times 768$, `BF16`)'
+        - '$1{,}5\text{ KiB}$'
+        - '$1{,}43\text{ GiB}$'
+        - '$170{,}7\times$ menor'
+        - '1 produto escalar (sofre diluição $O(k/N_p)$)'
+      - - '*ColPali* `FP32` ($4\text{ B/dim}$)'
+        - '$512\text{ KiB}$'
+        - '$488{,}28\text{ GiB}$'
+        - '$2\times$ maior'
+        - 'Multiplicação Geral de Matrizes (*General Matrix Multiply*, GEMM) $\mathbf{E}_q \mathbf{E}_d^\top$ em ponto flutuante'
+      - - '*ColPali* `BF16` ($2\text{ B/dim}$)'
+        - '$256\text{ KiB}$'
+        - '$244{,}14\text{ GiB}$'
+        - '$1\times$ (base)'
+        - 'GEMM em `BF16` (referência para *reranking*)'
+      - - '*ColPali* `INT8` ($1\text{ B/dim}$)'
+        - '$128\text{ KiB}$'
+        - '$122{,}07\text{ GiB}$'
+        - '$2\times$ menor'
+        - 'Produto interno inteiro de $8$ bits'
+      - - '***ColPali* Binário ($1\text{ bit/dim}$)**'
+        - '**$16\text{ KiB}$**'
+        - '**$15{,}26\text{ GiB}$**'
+        - '**$16\times$ menor**'
+        - '`XOR` + `POPCNT` (busca rápida em RAM)'
+
+  - type: paragraph
+    text: 'Na engenharia de produção, combina-se o melhor dos dois mundos em **busca em dois estágios** (*oversampling + reranking*): o índice binário completo reside em memória RAM para recuperar rapidamente os *top*-$K$ candidatos (por exemplo, $K = 100$ páginas), enquanto os vetores originais em `BF16` ou `INT8` ficam em disco SSD NVMe e são lidos apenas para essas $K$ páginas, recomputando o *MaxSim* de precisão plena com perda virtualmente nula de revocação.'
+
+  - type: worked_example
+    id: cap24-ex-trab-hamming
+    title: 'Exemplo 24.2: Identidade de Hamming e arquitetura em dois estágios para $250\,000$ páginas'
+    setup: 'Considere (a) dois vetores binários de dimensão $D = 8$ representados em bits $\tilde{\mathbf{u}} = (1, 0, 1, 1, 0, 1, 0, 1)$ e $\tilde{\mathbf{v}} = (1, 1, 1, 0, 0, 1, 0, 1)$; e (b) uma biblioteca corporativa de $250\,000$ páginas indexadas por *ColPali* ($N_p = 1\,024,\; d_{\text{ret}} = 128$) usando busca binária em RAM seguida de *reranking* em `BF16` sobre os *top*-$100$ candidatos para uma consulta de $N_q = 24$ tokens.'
+    steps:
+      - label: 'Passo 1 — Conferir a identidade exata de Hamming em $D = 8$'
+        text: 'Comparando bit a bit $\tilde{\mathbf{u}}$ e $\tilde{\mathbf{v}}$, eles diferem apenas nas posições $2$ ($0$ vs. $1$) e $4$ ($1$ vs. $0$), donde $d_H = 2$. Convertendo para $\{-1, +1\}^8$ ($\mathbf{u} = (1, -1, 1, 1, -1, 1, -1, 1)$, $\mathbf{v} = (1, 1, 1, -1, -1, 1, -1, 1)$), a [Equação (24.5)](#cap24-eq-hamming) fornece:'
+        formula: |
+          \langle \mathbf{u}, \mathbf{v} \rangle = 8 - 2(2) = 4,
+          \qquad
+          \cos(\mathbf{u}, \mathbf{v}) = 1 - \frac{2(2)}{8} = 0{,}50.
+      - label: 'Passo 2 — Memória em RAM (binário) vs. disco (`BF16`) para $250\,000$ páginas'
+        text: 'Multiplicando $250\,000$ páginas por $256\text{ KiB}$ (`BF16`) e por $16\text{ KiB}$ (binário), dividindo por $2^{30}\text{ B/GiB}$:'
+        formula: |
+          \text{RAM (binário)} = \frac{250\,000 \times 16\,384}{2^{30}} \approx 3{,}81\text{ GiB},
+          \qquad
+          \text{Disco (BF16)} = \frac{250\,000 \times 262\,144}{2^{30}} \approx 61{,}04\text{ GiB}.
+      - label: 'Passo 3 — Custo de leitura em disco e FLOPs do *reranking* *top*-$100$'
+        faded: true
+        prompt: 'Para reordenar em `BF16` os $K = 100$ candidatos recuperados com uma consulta de $N_q = 24$ tokens ($N_p = 1\,024,\; d_{\text{ret}} = 128$), calcule (1) o volume total de dados lidos do SSD em $\text{MiB}$ e (2) os MFLOPs necessários para calcular todas as $100$ matrizes $\mathbf{E}_q \mathbf{E}_d^\top$ (lembrando que cada MAC vale $2$ FLOPs).'
+        text: 'Ler $100$ páginas em `BF16` exige apenas $100 \times 256\text{ KiB} = 25\,600\text{ KiB} = \mathbf{25{,}0\text{ MiB}}$ (menos de $10\text{ ms}$ em um SSD NVMe moderno!). O custo aritmético das $100$ multiplicações matriciais $(24 \times 128) \cdot (128 \times 1\,024)$ é:'
+        formula: |
+          \text{FLOPs}_{\text{rerank}}
+          = 100 \times 2 \times 24 \times 1\,024 \times 128
+          = 629\,145\,600\text{ FLOPs}
+          \approx 629{,}15\text{ MFLOPs}.
+    takeaway: 'O índice completo de $250\,000$ páginas cabe em apenas $3{,}81\text{ GiB}$ de RAM no modo binário, e o *reranking* exato em `BF16` dos $100$ melhores candidatos consome apenas $25{,}0\text{ MiB}$ de leitura e $0{,}63\text{ GFLOPs}$ — fração de milissegundo em GPU ou poucos milissegundos em CPU.'
+    verified_by: 'verification/cap24_verify.py::verify_memory_table_and_ex_24_2'
+
+  - type: checkpoint
+    id: cap24-chk-quantizacao-assimetrica
+    title: 'Quantização assimétrica na consulta vs. documento'
+    prompt: 'Na prática, muitos sistemas *ColPali* aplicam **quantização assimétrica**: armazenam os *patches* das páginas em $1\text{ bit}$ ($\mathbf{b}_j \in \{-1, +1\}^{128}$), mas mantêm os vetores da consulta $\mathbf{q}_i$ em ponto flutuante (`BF16`/`FP32`) ao calcular $\langle \mathbf{q}_i, \mathbf{b}_j \rangle$. Por que essa escolha praticamente não acrescenta custo de memória e reduz o erro de quantização frente à binarização simétrica?'
+    answer:
+      - type: paragraph
+        text: 'A consulta possui apenas $N_q \approx 16$–$32$ tokens e existe apenas durante a execução de uma única requisição ($32 \times 128 \times 2\text{ B} = 8\text{ KiB}$ — desprezível diante de gigabytes de páginas indexadas!). Mantendo $\mathbf{q}_i$ em precisão plena, elimina-se metade da variância de quantização (preservando as amplitudes relativas das coordenadas da consulta) sem pagar nenhum custo de armazenamento no índice.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta é satisfatória se contrastou o tamanho minúsculo da consulta efêmera ($N_q \sim 32$) com o tamanho massivo do índice persistente ($N_{\text{doc}} \cdot N_p$) e apontou a preservação das magnitudes das coordenadas da consulta como fonte da melhora de precisão.'
+
+  - type: heading
+    id: cap24-codigo-colpali
+    level: 2
+    text: 'Implementação verificável: *MaxSim* denso, *mean pooling* e *MaxSim* binário via Hamming'
+
+  - type: paragraph
+    text: 'O programa autocontido a seguir implementa `maxsim_score`, `mean_pool_score` e `binary_maxsim_hamming` (empacotamento em `uint8` via `np.packbits` + `XOR` + tabela de `popcount`). O experimento sintético cria uma página relevante em que a evidência da consulta de $2$ tokens está concentrada em apenas $2$ *patches* isolados dentre $1\,024$ (um *patch* para cada token!) contra uma página distratora cujo fundo médio tem leve correlação com a consulta — comprovando por `assert` que o *mean pooling* erra o ranqueamento, enquanto tanto o *MaxSim* denso quanto o *MaxSim* binário ($16\times$ menor) recuperam a página correta com ampla margem.'
+
+  - type: codewalk
+    id: cap24-code-colpali
+    title: '*MaxSim* denso vs. *mean pooling* vs. *MaxSim* binário via distância de Hamming ($16\times$ compressão)'
+    language: python
+    executable: true
+    code: |
+      import math
+      import numpy as np
+      import torch
+
+
+      def maxsim_score(q_emb: torch.Tensor, d_emb: torch.Tensor) -> float:
+          # q_emb: (N_q, D), d_emb: (N_p, D), ambos normalizados L2
+          sim = q_emb @ d_emb.T  # (N_q, N_p)
+          return float(sim.max(dim=1).values.sum().item())
+
+
+      def mean_pool_score(q_emb: torch.Tensor, d_emb: torch.Tensor) -> float:
+          q_mean = q_emb.mean(dim=0)
+          d_mean = d_emb.mean(dim=0)
+          q_unit = q_mean / (q_mean.norm() + 1e-12)
+          d_unit = d_mean / (d_mean.norm() + 1e-12)
+          return float(torch.dot(q_unit, d_unit).item())
+
+
+      def pack_binary_embeddings(x: np.ndarray) -> np.ndarray:
+          bits = (x >= 0.0).astype(np.uint8)
+          return np.packbits(bits, axis=-1)
+
+
+      def binary_maxsim_hamming(q_packed: np.ndarray, d_packed: np.ndarray, dim: int) -> float:
+          pop_lut = np.array([bin(i).count("1") for i in range(256)], dtype=np.int32)
+          xor_bytes = np.bitwise_xor(q_packed[:, None, :], d_packed[None, :, :])
+          hamming = pop_lut[xor_bytes].sum(axis=-1)  # (N_q, N_p)
+          dot_bin = dim - 2 * hamming  # identidade exata D - 2*d_H em {-1, +1}^D
+          return float(dot_bin.max(axis=1).sum()) / float(dim)
+
+
+      if __name__ == "__main__":
+          rng = np.random.default_rng(7)
+          n_p, dim = 1024, 128
+
+          # Consulta com 2 tokens unitários ortogonais
+          q_np = rng.normal(size=(2, dim))
+          q_np[1] -= (np.dot(q_np[1], q_np[0]) / np.dot(q_np[0], q_np[0])) * q_np[0]
+          q_np /= np.linalg.norm(q_np, axis=1, keepdims=True)
+
+          # Direção de fundo coerente ortogonal à consulta
+          bg = rng.normal(size=(dim,))
+          bg -= np.dot(bg, q_np[0]) * q_np[0] + np.dot(bg, q_np[1]) * q_np[1]
+          bg /= np.linalg.norm(bg)
+
+          # Página relevante: evidência localizada em apenas 2 patches (42 e 777) dentre 1024
+          doc_rel = bg[None, :] + 0.15 * rng.normal(size=(n_p, dim))
+          doc_rel[42] = q_np[0]
+          doc_rel[777] = q_np[1]
+          doc_rel /= np.linalg.norm(doc_rel, axis=1, keepdims=True)
+
+          # Página distratora: leve correlação global no fundo, mas zero evidência pontual
+          q_avg = q_np.mean(axis=0)
+          q_avg /= np.linalg.norm(q_avg)
+          doc_dist = (
+              0.12 * q_avg[None, :]
+              + math.sqrt(1.0 - 0.12 ** 2) * bg[None, :]
+              + 0.10 * rng.normal(size=(n_p, dim))
+          )
+          doc_dist /= np.linalg.norm(doc_dist, axis=1, keepdims=True)
+
+          q_t = torch.tensor(q_np, dtype=torch.float32)
+          rel_t = torch.tensor(doc_rel, dtype=torch.float32)
+          dist_t = torch.tensor(doc_dist, dtype=torch.float32)
+
+          mp_rel, mp_dist = mean_pool_score(q_t, rel_t), mean_pool_score(q_t, dist_t)
+          ms_rel, ms_dist = maxsim_score(q_t, rel_t), maxsim_score(q_t, dist_t)
+
+          # Mean pooling falha (distrator > relevante); MaxSim acerta com folga!
+          assert mp_dist > mp_rel, "Esperado que mean pooling erre sob evidência localizada"
+          assert ms_rel > ms_dist, "Esperado que MaxSim recupere a página relevante"
+
+          # Quantização binária (16x menor que BF16) + Hamming exato
+          q_pack = pack_binary_embeddings(q_np)
+          rel_pack = pack_binary_embeddings(doc_rel)
+          dist_pack = pack_binary_embeddings(doc_dist)
+          assert (doc_rel.size * 2) // rel_pack.nbytes == 16  # 256 KiB -> 16 KiB
+
+          bms_rel = binary_maxsim_hamming(q_pack, rel_pack, dim)
+          bms_dist = binary_maxsim_hamming(q_pack, dist_pack, dim)
+          assert bms_rel > bms_dist
+          print(
+              f"OK! MeanPool(rel={mp_rel:.4f} < dist={mp_dist:.4f}) | "
+              f"MaxSim(rel={ms_rel:.4f} > dist={ms_dist:.4f}) | "
+              f"BinMaxSim(rel={bms_rel:.4f} > dist={bms_dist:.4f}, 16x menor)"
+          )
+    annotations:
+      - lines: '6-9'
+        note: 'Implementação vetorizada da [Equação (24.2)](#cap24-eq-maxsim): produto matricial `(N_q, N_p)` seguido de máximo por linha e soma sobre os tokens da consulta.'
+        shape: '(N_q, D) @ (D, N_p) -> (N_q, N_p) -> escalar'
+        eq_ref: '#cap24-eq-maxsim'
+      - lines: '20-22'
+        note: 'Quantização binária por sinal (`x >= 0`) empacotando $8$ dimensões por byte (`128` dimensões $\to 16\text{ B}$).'
+        shape: '(N_p, 128) float -> (N_p, 16) uint8'
+        eq_ref: '#cap24-eq-memoria-binaria'
+      - lines: '25-30'
+        note: 'Calcula distância de Hamming via `XOR` + `popcount` e aplica a identidade exata $D - 2\,d_H$.'
+        eq_ref: '#cap24-eq-hamming'
+      - lines: '67-82'
+        note: 'Valida por `assert` a inversão de *ranking* no *mean pooling*, a vitória do *MaxSim* denso e binário e a razão exata de compressão $16\times$.'
+
+  - type: heading
+    id: cap24-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap24-ex-01
+    number: 1
+    level: warmup
+    title: 'Cálculo manual de *MaxSim* vs. *mean pooling* em $\mathbb{R}^2$'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma miniconsulta de $N_q = 2$ tokens unitários $\mathbf{q}_1 = (1, 0)$ e $\mathbf{q}_2 = (0, 1)$, e uma página com $N_p = 4$ *patches* unitários: $\mathbf{d}_1 = (0{,}8,\; 0{,}6)$, $\mathbf{d}_2 = (0{,}6,\; 0{,}8)$, $\mathbf{d}_3 = (-0{,}6,\; 0{,}8)$ e $\mathbf{d}_4 = (-0{,}8,\; -0{,}6)$.'
+      - type: paragraph
+        text: 'Monte a matriz de afinidade $\mathbf{E}_q \mathbf{E}_d^\top \in \mathbb{R}^{2 \times 4}$, calcule $s_{\text{MaxSim}}(q, d)$ e compare-o com a similaridade de cosseno obtida por *mean pooling* normalizado entre $\bar{\mathbf{q}}$ e $\bar{\mathbf{d}}$.'
+    hint:
+      - type: paragraph
+        text: 'A linha $1$ da matriz de afinidade contém simplesmente as primeiras coordenadas de $\mathbf{d}_1, \dots, \mathbf{d}_4$, e a linha $2$ contém as segundas coordenadas.'
+    solution:
+      strategy: 'Construímos explicitamente a matriz de afinidade $2 \times 4$, tomamos o máximo por linha para *MaxSim* e computamos os centroides normalizados para o *mean pooling*.'
+      steps:
+        - type: paragraph
+          text: 'A matriz de afinidade $\mathbf{E}_q \mathbf{E}_d^\top$ é:'
+        - type: formula
+          latex: |
+            \mathbf{E}_q \mathbf{E}_d^\top =
+            \begin{pmatrix}
+              0{,}8 & 0{,}6 & -0{,}6 & -0{,}8 \\
+              0{,}6 & 0{,}8 & 0{,}8 & -0{,}6
+            \end{pmatrix}.
+        - type: paragraph
+          text: 'Os máximos por linha são $\max(0{,}8,\; 0{,}6,\; -0{,}6,\; -0{,}8) = 0{,}8$ (atingido em $\mathbf{d}_1$) e $\max(0{,}6,\; 0{,}8,\; 0{,}8,\; -0{,}6) = 0{,}8$ (atingido em $\mathbf{d}_2$ e $\mathbf{d}_3$). Logo:'
+        - type: formula
+          latex: |
+            s_{\text{MaxSim}}(q, d) = 0{,}8 + 0{,}8 = \mathbf{1{,}60}.
+        - type: paragraph
+          text: 'Para o *mean pooling*, $\bar{\mathbf{q}} = (0{,}5,\; 0{,}5) \implies \hat{\mathbf{q}} = (\frac{1}{\sqrt{2}}, \frac{1}{\sqrt{2}})$ e $\bar{\mathbf{d}} = \frac{1}{4}(0{,}0,\; 1{,}6) = (0,\; 0{,}4) \implies \hat{\mathbf{d}} = (0,\; 1)$. Assim, a similaridade de cosseno global é $\langle \hat{\mathbf{q}}, \hat{\mathbf{d}} \rangle = \frac{1}{\sqrt{2}} \approx \mathbf{0{,}7071}$.'
+      sanity_check: 'Observe que no *mean pooling* as componentes horizontais de $\mathbf{d}_1, \mathbf{d}_2$ ($+1{,}4$) foram exatamente anuladas por $\mathbf{d}_3, \mathbf{d}_4$ ($-1{,}4$), apagando totalmente a evidência correspondente a $\mathbf{q}_1$!'
+      insight: 'Mesmo com apenas $4$ *patches*, o cancelamento vetorial no *mean pooling* apaga sinais complementares de diferentes regiões da página — exatamente o que *MaxSim* evita.'
+      verified_by: 'verification/cap24_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap24-ex-02
+    number: 2
+    level: fading
+    title: 'Dimensionamento de índice e custo computacional para $500\,000$ páginas'
+    prompt:
+      - type: paragraph
+        text: 'Uma editora científica indexa $N_{\text{doc}} = 500\,000$ páginas via *ColPali* ($N_p = 1\,024$, $d_{\text{ret}} = 128$).'
+      - type: paragraph
+        text: '**Passo já iniciado:** cada página ocupa $256\text{ KiB}$ em `BF16`, $128\text{ KiB}$ em `INT8` e $16\text{ KiB}$ em quantização binária ($1\text{ bit/dim}$).'
+      - type: paragraph
+        text: '**Complete o dimensionamento:** (1) calcule a memória total do índice (em $\text{GiB}$, com $1\text{ GiB} = 2^{30}\text{ B}$) nos três formatos (`BF16`, `INT8` e binário); (2) para uma consulta de $N_q = 32$ tokens avaliada contra $K = 200$ páginas candidatas, calcule o total de GFLOPs do *MaxSim* denso (`BF16`) e o número total de operações de palavras de $64$ bits (`XOR` + `POPCNT`) na versão binária.'
+    hint:
+      - type: paragraph
+        text: 'No *MaxSim* denso, cada página candidata exige $2 N_q N_p d_{\text{ret}}$ FLOPs. Na versão binária com $d_{\text{ret}} = 128$ bits, cada par $(\mathbf{q}_i, \mathbf{d}_j)$ equivale a apenas $2$ palavras de $64$ bits.'
+    solution:
+      strategy: 'Multiplicamos o custo por página pelo tamanho do acervo e contamos diretamente as multiplicações matriciais (denso) e operações de $64$ bits (binário) para $K = 200$ candidatos.'
+      steps:
+        - type: paragraph
+          text: '**(1) Memória do acervo ($500\,000$ páginas):**'
+        - type: formula
+          latex: |
+            \text{BF16: } \frac{500\,000 \times 256 \times 1\,024}{2^{30}} = \mathbf{122{,}07\text{ GiB}},
+            \qquad
+            \text{INT8: } \mathbf{61{,}04\text{ GiB}},
+            \qquad
+            \text{Binário: } \mathbf{7{,}63\text{ GiB}}.
+        - type: paragraph
+          text: '**(2) Custo de avaliação sobre $K = 200$ páginas com $N_q = 32$:**'
+        - type: formula
+          latex: |
+            \text{FLOPs}_{\text{denso}} = 200 \times 2 \times 32 \times 1\,024 \times 128 = 1\,677\,721\,600\text{ FLOPs} \approx \mathbf{1{,}68\text{ GFLOPs}}.
+        - type: paragraph
+          text: 'Na versão binária, existem $200 \times 32 \times 1\,024 = 6\,553\,600$ pares $(\mathbf{q}_i, \mathbf{d}_j)$. Como cada vetor tem $128\text{ bits} = 2 \times 64\text{ bits}$, o cálculo exige exatamente $6\,553\,600 \times 2 = \mathbf{13\,107\,200}$ pares de instruções `XOR` + `POPCNT` de $64$ bits (executados em menos de $1\text{ ms}$ em uma CPU moderna vetorizada!).'
+      sanity_check: 'Compare com a Tabela 24.1 ($10^6$ páginas): $500\,000$ páginas devem ocupar exatamente a metade ($244{,}14 / 2 = 122{,}07\text{ GiB}$ em `BF16` e $15{,}26 / 2 = 7{,}63\text{ GiB}$ em binário) — conferido!'
+      insight: 'A quantização binária converte um problema de armazenamento em *cluster* ($122\text{ GiB}$) em um índice compacto de $7{,}63\text{ GiB}$ operável em memória principal de um único servidor.'
+      verified_by: 'verification/cap24_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap24-ex-03
+    number: 3
+    level: diagnosis
+    title: 'Falha espacial ao substituir a máscara *prefix-LM* por atenção estritamente causal no *ColPali*'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe adapta o *ColPali* trocando o *backbone* *PaliGemma* (atenção bidirecional sobre os *patches* visuais) por um VLM baseado em um *Decoder-Only* estritamente **causal**, no qual os $32 \times 32$ *patches* da página são processados em ordem de varredura (*raster scan*: linha por linha, de cima para baixo, da esquerda para a direita) com máscara triangular inferior.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Diagnostique exatamente qual família de elementos visuais em documentos (por exemplo, gráficos com legendas posicionadas **abaixo** da figura ou tabelas com notas de rodapé explicando unidades) sofrerá degradação severa de recuperação sob a máscara causal.'
+          - text: 'Proponha duas soluções arquiteturais distintas para corrigir a falha mantendo o mesmo *backbone* *Decoder-Only*.'
+    hint:
+      - type: paragraph
+        text: 'Em varredura *raster*, um *patch* no topo da página só pode prestar atenção a quais outros *patches*? O que ele enxerga (ou deixa de enxergar) abaixo dele?'
+    solution:
+      strategy: 'Analisamos o fluxo direcional de informação induzido pela máscara triangular inferior sobre a grade 2D linearizada e propomos alterações na máscara de atenção ou no treinamento.'
+      steps:
+        - type: paragraph
+          text: '**(1) Diagnóstico espacial:** sob máscara causal em *raster scan*, um *patch* localizado na linha $h$ só atende a *patches* anteriores ($h'' < h$, ou mesma linha à esquerda). Consequentemente, os *patches* das barras de um gráfico (no topo ou centro da página) **não conseguem atender à legenda ou ao rótulo do eixo horizontal posicionados abaixo do gráfico**, e os *patches* das células de uma tabela **não conseguem atender a notas de rodapé** que definem se os valores estão em milhares ou milhões. Na hora do *MaxSim*, o *patch* que contém o valor numérico carece do contexto semântico localizado abaixo dele, derrubando a similaridade com consultas que mencionam a legenda ou a unidade.'
+        - type: paragraph
+          text: '**(2) Duas soluções arquiteturais:** (i) **converter a máscara sobre o bloco visual para atenção bidirecional** (*prefix-LM*, exatamente como no *PaliGemma* [@beyer2024paligemma]) durante o ajuste fino contrastivo, permitindo troca simétrica de contexto em todas as direções 2D; (ii) **acrescentar tokens-resumo ou *latent queries* ao final da sequência visual** (após o último *patch* do rodapé, que enxergam causalmente a página inteira) ou usar o próprio codificador visual bidirecional *ViT* com camadas extras de fusão cruzada antes da projeção $\mathbf{W}_{\text{ret}}$ — embora a primeira solução (remover a máscara causal dentro dos tokens visuais durante o ajuste fino *ColPali*) seja mais direta e preserve a localização exata *patch* a *patch*.'
+      sanity_check: 'Note a assimetria direcional verificável experimentalmente: no modelo causal defeituoso, páginas cujo título descritivo está **acima** da figura continuam sendo recuperadas normalmente, enquanto inverter o *layout* colocando a legenda **abaixo** da figura derruba o escore *MaxSim*.'
+      insight: 'A atenção bidirecional sobre os tokens visuais no *PaliGemma* não é um detalhe cosmético — ela é o mecanismo que dota cada *patch* individual do *ColPali* de contexto bidimensional completo em toda a página.'
+      verified_by: 'verification/cap24_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap24-ex-04
+    number: 4
+    level: proof
+    title: 'Identidade de Hamming e preservação angular da quantização binária (*SimHash* / Charikar)'
+    prompt:
+      - type: paragraph
+        text: 'Considere vetores unitários $\mathbf{u}, \mathbf{v} \in \mathbb{S}^{D-1}$ separados pelo ângulo $\theta = \arccos(\langle \mathbf{u}, \mathbf{v} \rangle) \in [0, \pi]$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para quaisquer $\mathbf{s}_{\mathbf{u}}, \mathbf{s}_{\mathbf{v}} \in \{-1, +1\}^D$ com representações em bits $\tilde{\mathbf{u}}, \tilde{\mathbf{v}} \in \{0, 1\}^D$, prove rigorosamente a identidade $\langle \mathbf{s}_{\mathbf{u}}, \mathbf{s}_{\mathbf{v}} \rangle = D - 2\, d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})$.'
+          - text: 'Suponha que cada coordenada binária seja obtida por projeção em $D$ hiperplanos aleatórios gaussianos independentes $\mathbf{h}_r \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_D)$, definindo $s_{\mathbf{u}, r} = \operatorname{sign}(\langle \mathbf{h}_r, \mathbf{u} \rangle)$ e $s_{\mathbf{v}, r} = \operatorname{sign}(\langle \mathbf{h}_r, \mathbf{v} \rangle)$. Prove que $P(s_{\mathbf{u}, r} \neq s_{\mathbf{v}, r}) = \frac{\theta}{\pi}$ e deduza que:'
+      - type: formula
+        latex: |
+          \mathbb{E}\!\left[\frac{1}{D}\langle \mathbf{s}_{\mathbf{u}}, \mathbf{s}_{\mathbf{v}} \rangle\right]
+          = 1 - \frac{2\theta}{\pi}
+          = 1 - \frac{2}{\pi}\arccos\!\left(\langle \mathbf{u}, \mathbf{v} \rangle\right),
+      - type: paragraph
+        text: 'mostrando que o produto interno binário esperado é uma função **estritamente crescente** da similaridade de cosseno original $\langle \mathbf{u}, \mathbf{v} \rangle$.'
+    hint:
+      - type: paragraph
+        text: 'Na Parte (2), projete o vetor gaussiano isotrópico $\mathbf{h}_r$ no plano bidimensional gerado por $\mathbf{u}$ e $\mathbf{v}$: pela invariância rotacional da normal padrão, a direção projetada é uniforme no círculo $[0, 2\pi)$!'
+    solution:
+      strategy: 'Contamos concordâncias e discordâncias de bits para a Parte (1) e usamos a invariância rotacional da gaussiana isotrópica no plano $\operatorname{span}(\mathbf{u}, \mathbf{v})$ para a Parte (2).'
+      steps:
+        - type: paragraph
+          text: '**(1) Identidade de Hamming:** para cada coordenada $r \in \{1, \dots, D\}$, se $\tilde{u}_r = \tilde{v}_r$ então $s_{\mathbf{u}, r} s_{\mathbf{v}, r} = (+1)(+1)$ ou $(-1)(-1) = +1$; se $\tilde{u}_r \neq \tilde{v}_r$ então $s_{\mathbf{u}, r} s_{\mathbf{v}, r} = -1$. Como há exatamente $d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})$ coordenadas discordantes e $D - d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})$ concordantes:'
+        - type: formula
+          latex: |
+            \langle \mathbf{s}_{\mathbf{u}}, \mathbf{s}_{\mathbf{v}} \rangle
+            = \sum_{r=1}^D s_{\mathbf{u}, r} s_{\mathbf{v}, r}
+            = (+1)\big(D - d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})\big) + (-1)\, d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})
+            = D - 2\, d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}}).
+        - type: paragraph
+          text: '**(2) Probabilidade de separação por hiperplano aleatório:** fixe um hiperplano com normal $\mathbf{h}_r \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_D)$. Como $\mathbf{u}$ e $\mathbf{v}$ geram um plano bidimensional $P = \operatorname{span}(\mathbf{u}, \mathbf{v})$, apenas a projeção ortogonal $\mathbf{h}_r^{\parallel}$ de $\mathbf{h}_r$ sobre $P$ afeta os produtos internos $\langle \mathbf{h}_r, \mathbf{u} \rangle = \langle \mathbf{h}_r^{\parallel}, \mathbf{u} \rangle$ e $\langle \mathbf{h}_r, \mathbf{v} \rangle = \langle \mathbf{h}_r^{\parallel}, \mathbf{v} \rangle$. Pela invariância rotacional da gaussiana isotrópica, $\mathbf{h}_r^{\parallel} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_2)$ no plano $P$, logo seu ângulo polar $\phi$ é uniformemente distribuído em $[0, 2\pi)$ (com probabilidade $0$ de coincidir exatamente com a ortogonal de $\mathbf{u}$ ou $\mathbf{v}$).'
+        - type: paragraph
+          text: 'A reta perpendicular a $\mathbf{h}_r^{\parallel}$ no plano $P$ separa $\mathbf{u}$ e $\mathbf{v}$ em semiplanos opostos (isto é, $s_{\mathbf{u}, r} \neq s_{\mathbf{v}, r}$) se e somente se essa reta atravessar o setor angular de abertura $\theta$ entre $\mathbf{u}$ e $\mathbf{v}$ (ou seu oposto pelo vértice, também de abertura $\theta$). Assim, a fração do círculo total $2\pi$ que induz sinais opostos é exatamente $\frac{2\theta}{2\pi} = \frac{\theta}{\pi}$.'
+        - type: paragraph
+          text: 'Logo $\mathbb{E}[d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})] = \sum_{r=1}^D P(s_{\mathbf{u}, r} \neq s_{\mathbf{v}, r}) = D\,\frac{\theta}{\pi}$. Substituindo na identidade da Parte (1) e dividindo por $D$:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\frac{1}{D}\langle \mathbf{s}_{\mathbf{u}}, \mathbf{s}_{\mathbf{v}} \rangle\right]
+            = 1 - \frac{2}{D}\mathbb{E}\!\left[d_H(\tilde{\mathbf{u}}, \tilde{\mathbf{v}})\right]
+            = 1 - \frac{2\theta}{\pi}
+            = 1 - \frac{2}{\pi}\arccos\!\left(\langle \mathbf{u}, \mathbf{v} \rangle\right).
+        - type: paragraph
+          text: 'Como $\arccos(x)$ é estritamente decrescente em $[-1, 1]$, a função $x \mapsto 1 - \frac{2}{\pi}\arccos(x)$ é **estritamente crescente** em $[-1, 1]$ (derivada $\frac{2}{\pi\sqrt{1-x^2}} > 0$ em $(-1, 1)$), preservando em esperança a ordenação por similaridade de cosseno!'
+      sanity_check: 'Confira os três ângulos canônicos: $\theta = 0$ ($\cos = 1$) $\implies 1$; $\theta = \pi/2$ ($\cos = 0$) $\implies 0$; $\theta = \pi$ ($\cos = -1$) $\implies -1$. Para $\theta = \pi/3$ ($\cos = 0{,}5$), a fórmula prevê $1 - 2/3 = 1/3 \approx 0{,}3333$, confirmado por Monte Carlo em `cap24_verify.py`!'
+      insight: 'Quando os *embeddings* do *ColPali* são aproximadamente isotrópicos (ou centrados/rotacionados aleatoriamente por uma matriz ortogonal antes de aplicar $\operatorname{sign}(\cdot)$), a quantização binária preserva monotonicamente a geometria angular do espaço *MaxSim*.'
+      verified_by: 'verification/cap24_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap24-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado (*Caps. 10, 22 e 24*): Sistema RAG multimodal *end-to-end* com *ColPali*, *spatial merge* e *FastV*'
+    prompt:
+      - type: paragraph
+        text: 'Projete o orçamento completo de memória e computação de um sistema RAG multimodal corporativo que opera sobre $1\,000\,000$ de páginas em PDF usando:'
+      - type: list
+        style: bullet
+        items:
+          - text: '**Estágio de recuperação:** *ColPali* binário ($N_p = 1\,024,\; d_{\text{ret}} = 128$) recuperando as *top*-$3$ páginas mais relevantes;'
+          - text: '**Estágio de leitura:** VLM no `perfil-vlm-7b` ($L = 32,\; d = 4\,096,\; H = 32,\; H_{\text{kv}} = 8,\; d_{\text{ff}} = 14\,336$; constantes do [Capítulo 22](cap22): $c_1 = 218\,103\,808$ e $c_2 = 8\,192$ MACs por camada), no qual cada página recuperada gera $196$ tokens visuais após *spatial merge* $2\times 2$ ([Capítulo 10](cap10)), acrescidos de $N_{\text{txt}} = 112$ tokens de instrução e pergunta.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Informe a memória RAM ocupada pelo índice *ColPali* binário e o número total de tokens $n$ entregues ao *prefill* do leitor VLM.'
+          - text: 'Calcule os TFLOPs de *prefill* do leitor VLM sem poda e após ativar *FastV* ($K = 2,\; R = 50\%$ sobre os tokens visuais, [Capítulo 22](cap22)), junto ao percentual de economia.'
+          - text: 'Explique por que *FastV* aplicado no leitor VLM precisa ser calibrado com cautela quando a página recuperada pelo *ColPali* contém uma tabela densa de números pequenos.'
+    hint:
+      - type: paragraph
+        text: 'Use $N_{\text{vis}} = 3 \times 196 = 588$ tokens visuais, $n = 588 + 112 = 700$, e após *FastV* ($R = 50\%$ sobre $588$) $n'' = 294 + 112 = 406$; lembre-se de multiplicar os MACs totais das $32$ camadas por $2$ FLOPs/MAC.'
+    solution:
+      strategy: 'Acoplamos o orçamento do índice binário do *ColPali* à contagem de tokens do *spatial merge* $2\times 2$ ([Capítulo 10](cap10)) e à fórmula fechada de FLOPs do *FastV* ([Capítulo 22](cap22)).'
+      steps:
+        - type: paragraph
+          text: '**(1) Memória do índice e comprimento do contexto:** pela Tabela 24.1, o índice *ColPali* binário para $1\,000\,000$ de páginas ocupa exatamente **$15{,}26\text{ GiB}$** em RAM. As $3$ páginas recuperadas contribuem com $N_{\text{vis}} = 3 \times 196 = 588$ tokens visuais; somando $N_{\text{txt}} = 112$ tokens textuais, o leitor recebe $n = \mathbf{700}$ tokens.'
+        - type: paragraph
+          text: '**(2) TFLOPs de *prefill* sem e com *FastV* ($K = 2,\; R = 50\%$):**'
+        - type: paragraph
+          text: 'Sem poda ($n = 700$), cada camada executa $T(700) = 218\,103\,808 \times 700 + 8\,192 \times 700^2 = 152{,}673 \times 10^9 + 4{,}014 \times 10^9 = 156{,}687 \times 10^9\text{ MACs}$. Nas $32$ camadas ($\times 2$ FLOPs/MAC):'
+        - type: formula
+          latex: |
+            \text{FLOPs}_{\text{base}} = 2 \times 32 \times 156{,}687 \times 10^9 \approx \mathbf{10{,}03\text{ TFLOPs}}.
+        - type: paragraph
+          text: 'Com *FastV* ($K = 2,\; R = 50\%$ dos $588$ tokens visuais $\implies 294$ removidos), as $30$ camadas finais operam com $n'' = 294 + 112 = 406$ tokens, donde $T(406) = 218\,103\,808 \times 406 + 8\,192 \times 406^2 = 89{,}900 \times 10^9\text{ MACs}$:'
+        - type: formula
+          latex: |
+            \text{FLOPs}_{\text{FastV}} = 2 \times \big(2 \times 156{,}687 + 30 \times 89{,}900\big) \times 10^9 \approx \mathbf{6{,}02\text{ TFLOPs}},
+        - type: paragraph
+          text: 'retendo $60{,}04\%$ da computação original — uma **economia real de $39{,}96\%$** no *prefill*!'
+        - type: paragraph
+          text: '**(3) Cautela em tabelas densas:** como vimos no [Capítulo 22](cap22), em tarefas de OCR denso e leitura de tabelas, células numéricas pequenas frequentemente recebem atenção dispersa na Camada 2 e só são focadas em camadas mais profundas. Um corte agressivo de $50\%$ em $K = 2$ pode podar exatamente o *patch* da célula recuperada pelo *ColPali*! Como solução elegante, os próprios **escores de afinidade *MaxSim* por *patch*** já calculados pelo *ColPali* na etapa de recuperação podem guiar ou proteger os *patches* mais relevantes contra a poda do *FastV*!'
+      sanity_check: 'Como $n''/n = 406/700 = 0{,}58$, a fração retida $60{,}04\%$ fica logo acima de $n''/n = 58\%$ devido às $2$ camadas iniciais intactas ($2/32 = 6{,}25\%$), plenamente coerente com o Teorema 22.1.'
+      insight: 'Recuperação visual (*ColPali*) e inferência eficiente (*FastV*) não precisam ser caixas pretas desconectadas: o mapa espacial de *patches* vencedores do *MaxSim* informa diretamente ao leitor VLM quais regiões da página carregam a evidência!'
+      verified_by: 'verification/cap24_verify.py::verify_exercises'
+
+  - type: paragraph
+    text: 'Construímos agora o elo completo entre percepção visual, avaliação científica ([Capítulo 23](cap23)) e recuperação de páginas visuais em larga escala (neste capítulo). Resta atravessar a última grande fronteira arquitetural deste volume: incorporar o **áudio e a fala em tempo real** ao mesmo fluxo residual que já unifica texto, imagens e vídeo, conectar essa arquitetura *Omni* à fronteira de geração visual contínua e sintetizar toda a jornada das 7 Partes. Vamos ao capítulo final, o [Capítulo 25](cap25).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: faysse2024colpali
+        context: 'Introduz *ColPali*, recuperação visual direta de páginas PDF via VLM, operador de interação tardia *MaxSim* e análise de quantização binária.'
+      - cite: beyer2024paligemma
+        context: 'Arquitetura *PaliGemma* (*SigLIP-SO400M* + *Gemma* com máscara *prefix-LM* bidirecional na imagem) usada como base do *ColPali*.'
+      - cite: radford2021clip
+        context: 'Paradigma *dual-encoder* de vetor único contrastado neste capítulo com a preservação de sinal da representação *multi-vector*.'
+      - cite: zhai2023siglip
+        context: 'Codificador visual contrastivo *SigLIP* utilizado no *front-end* visual do *PaliGemma*/*ColPali*.'
+      - cite: chen2024internvl
+        context: 'Consolida o *spatial merge* 2×2 utilizado no estágio de leitura do Exercício 5.'
+      - cite: chen2024fastv
+        context: 'Fórmula de poda de tokens visuais integrada ao leitor RAG multimodal no Exercício 5.'

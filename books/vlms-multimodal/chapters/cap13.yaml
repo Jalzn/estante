@@ -1,0 +1,850 @@
+id: cap13
+kind: chapter
+number: "13"
+title: 'Tokenização visual discreta: VQ-VAE, VQGAN e *Finite Scalar Quantization* (FSQ)'
+summary: 'Como converter mapas visuais contínuos em sequências de índices discretos via *Vector Quantized Variational Autoencoder* (VQ-VAE), *Straight-Through Estimator* (STE), perda perceptual/adversarial (*VQGAN*) e *Finite Scalar Quantization* (FSQ) sem colapso de *codebook*.'
+status: revisado
+reading_time_min: 18
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'Na Parte III, conectamos codificadores visuais contínuos a Grandes Modelos de Linguagem (*Large Language Models*, LLMs) para compreender imagens em resolução arbitrária, mas esses modelos continuam incapazes de gerar pixels nativamente pela mesma cabeça *softmax* do texto. Abrimos a Parte IV resolvendo o elo estrutural que unifica visão e linguagem como sequências de índices inteiros: a **tokenização visual discreta**.'
+    prerequisites:
+      - 'Redes convolucionais 2D, *Vision Transformer* (ViT) e equivalência entre *patchification* e convolução de *stride* $P$ ([Capítulo 01](cap01) e [Capítulo 02](cap02)).'
+      - 'Regra da cadeia, retropropagação, distância euclidiana $\ell_2$ e Média Móvel Exponencial (*Exponential Moving Average*, EMA) (Volume 01, `fundamentos-dl-mlp`, e [Capítulo 04](cap04)).'
+      - 'Entropia de Shannon, perplexidade e modelagem autorregressiva discreta com entropia cruzada (Volume 03, `transformers-llms`).'
+    objectives:
+      - 'Explicar por que a busca pelo vizinho mais próximo $\arg\min_k \|\mathbf{z}_e - \mathbf{e}_k\|_2$ zera o gradiente em quase toda parte e formular o *Straight-Through Estimator* (STE).'
+      - 'Derivar a perda em três termos do *Vector Quantized Variational Autoencoder* (VQ-VAE), a atualização EMA do *codebook* e diagnosticar matematicamente o colapso de código (*codebook collapse*) por células de Voronoi vazias.'
+      - 'Justificar por que a perda quadrática $L_2$ gera reconstruções borradas e derivar o peso adaptativo $\lambda$ do *VQGAN* entre perda perceptual e discriminador *PatchGAN*.'
+      - 'Provar formalmente a cardinalidade do *codebook* implícito e as cotas exatas de erro de quantização do *Finite Scalar Quantization* (FSQ), implementando VQ-VAE e FSQ verificáveis em PyTorch puro.'
+    key_terms:
+      - term: '*Codebook* visual ($\mathcal{C} = \{\mathbf{e}_k\}_{k=1}^K$)'
+        role: 'Dicionário finito de $K$ protótipos contínuos em $\mathbb{R}^{d_q}$ que discretiza vetores espaciais em índices inteiros $k^* \in \{1, \dots, K\}$.'
+      - term: '*Straight-Through Estimator* (STE)'
+        role: 'Identidade diferenciável $\mathbf{z}_q = \mathbf{z}_e + \operatorname{sg}(\mathbf{e}_{k^*} - \mathbf{z}_e)$ que preserva o código discreto na passagem direta e copia o gradiente do decodificador diretamente ao codificador.'
+      - term: 'Perda de *commitment* ($\beta \|\mathbf{z}_e - \operatorname{sg}(\mathbf{e}_{k^*})\|_2^2$)'
+        role: 'Penalidade que obriga o codificador a permanecer próximo ao protótipo selecionado, impedindo o crescimento ilimitado de $\|\mathbf{z}_e\|_2$.'
+      - term: 'Colapso de *codebook* (*codebook collapse*)'
+        role: 'Degeneração na qual grande fração dos $K$ códigos possui células de Voronoi vazias ($n_k = 0$), recebendo gradiente nulo e reduzindo a capacidade efetiva do tokenizador.'
+      - term: '*Finite Scalar Quantization* (FSQ)'
+        role: 'Quantização escalar em baixa dimensão $d_{\text{fsq}}$ via compressão limitada $\tanh$ e arredondamento por coordenada em níveis $\mathbf{L}$, eliminando *codebook* explícito, *commitment* e colapso.'
+
+  - type: paragraph
+    lead: true
+    text: 'Um *Transformer* autorregressivo de texto modela uma distribuição discreta sobre um vocabulário finito $\mathcal{V}_{\text{txt}}$ prevendo um índice inteiro por passo via entropia cruzada. Já o codificador visual de um Modelo Visão-Linguagem (*Vision-Language Model*, VLM) modular ([Capítulo 02](cap02)) produz uma matriz contínua de vetores em $\mathbb{R}^{N_v \times d_v}$: excelente como entrada de percepção, mas incompatível com geração discreta unificada. Para que imagens e palavras compartilhem exatamente o mesmo mecanismo de predição de próximo token, precisamos de um **tokenizador visual discreto** — um *autoencoder* capaz de comprimir uma grade de pixels $\mathbf{I} \in \mathbb{R}^{3 \times H \times W}$ em uma sequência compacta de índices inteiros e reconstruí-la com fidelidade visual.'
+
+  - type: heading
+    id: cap13-por-que-discretizar
+    level: 2
+    text: 'Por que discretizar imagens bloqueia o gradiente clássico'
+
+  - type: paragraph
+    text: 'Considere um codificador convolucional $E$ com fator de redução espacial (*downsampling*) $f$ (tipicamente $f = 8$ ou $f = 16$). Dada uma imagem $\mathbf{I} \in \mathbb{R}^{3 \times H \times W}$, o codificador produz um mapa contínuo $\mathbf{Z}_e = E(\mathbf{I}) \in \mathbb{R}^{H_q \times W_q \times d_q}$, onde $H_q = H / f$ e $W_q = W / f$. Para $H = W = 256$ e $f = 16$, a grade tem $16 \times 16 = 256$ posições latentes — uma redução de $256\times$ no número de posições espaciais em relação aos $65\,536$ pixels originais.'
+
+  - type: paragraph
+    text: 'Para transformar cada vetor contínuo $\mathbf{z}_e \in \mathbb{R}^{d_q}$ em um símbolo inteiro de um vocabulário visual de tamanho $K$, mantemos uma tabela (*codebook*) $\mathcal{C} = \{\mathbf{e}_1, \dots, \mathbf{e}_K\} \subset \mathbb{R}^{d_q}$ e substituímos $\mathbf{z}_e$ pelo protótipo mais próximo em distância euclidiana:'
+
+  - type: formula
+    id: cap13-eq-voronoi-argmin
+    label: "(13.1)"
+    latex: |
+      k^* = \arg\min_{k \in \{1, \dots, K\}} \|\mathbf{z}_e - \mathbf{e}_k\|_2^2,
+      \qquad
+      \mathbf{z}_q = \mathbf{e}_{k^*}
+    annotations:
+      - symbol: '\mathbf{z}_e \in \mathbb{R}^{d_q}'
+        meaning: 'Vetor contínuo emitido pelo codificador em uma posição espacial $(r, c)$.'
+      - symbol: '\mathbf{e}_k \in \mathbb{R}^{d_q}'
+        meaning: '$k$-ésimo vetor protótipo do *codebook* discreto $\mathcal{C}$.'
+      - symbol: 'k^* \in \{1, \dots, K\}'
+        meaning: 'Índice discreto (token visual) atribuído à posição espacial.'
+
+  - type: callout
+    variant: intuition
+    id: cap13-intuicao-mosaico-discreto
+    title: 'O catálogo finito de peças de mosaico — e onde a analogia encontra um muro'
+    blocks:
+      - type: paragraph
+        text: 'Se a *patchification* contínua do ViT ([Capítulo 02](cap02)) funcionava como fotografar cada ladrilho com infinitas nuances de cor, a quantização vetorial da Equação (13.1) obriga o codificador a montar a imagem usando exclusivamente $K$ peças pré-fabricadas de um catálogo fechado. Em vez de transmitir $d_q$ números de ponto flutuante por posição, transmitimos apenas o número de catálogo $k^*$ (apenas $\log_2 K$ *bits* por token).'
+      - type: paragraph
+        text: '**Limite da analogia:** em uma oficina física, podemos trocar uma peça defeituosa comparando manualmente o resultado; em redes neurais treinadas por gradiente, a escolha discreta $\arg\min_k$ particiona $\mathbb{R}^{d_q}$ em **células de Voronoi** $V_k = \{\mathbf{z} : \|\mathbf{z} - \mathbf{e}_k\|_2 < \|\mathbf{z} - \mathbf{e}_j\|_2\;\forall j \neq k\}$. Dentro de qualquer célula aberta $V_k$, a saída $\mathbf{z}_q = \mathbf{e}_k$ é localmente constante em $\mathbf{z}_e$, logo sua Jacobiana $\frac{\partial \mathbf{z}_q}{\partial \mathbf{z}_e} = \mathbf{0}$ em quase toda parte (e inexiste nas fronteiras de medida nula). Sem uma ponte diferenciável, nenhum gradiente da perda de reconstrução chega ao codificador $E$.'
+
+  - type: heading
+    id: cap13-vqvae-ste-perda
+    level: 2
+    text: 'VQ-VAE: *Straight-Through Estimator*, perda em três termos e colapso de código'
+
+  - type: paragraph
+    text: 'Para atravessar a barreira não diferenciável do $\arg\min$, van den Oord, Vinyals e Kavukcuoglu [@oord2017vqvae] propuseram o *Vector Quantized Variational Autoencoder* (VQ-VAE), combinando um estimador direto de gradiente com uma função de perda decomposta em três termos acoplados.'
+
+  - type: callout
+    variant: definition
+    id: cap13-def-vqvae-ste
+    title: 'Quantização vetorial com *Straight-Through Estimator* (STE)'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\operatorname{sg}(\cdot)$ o operador *stop-gradient*, que atua como a identidade na passagem direta ($\operatorname{sg}(\mathbf{u}) = \mathbf{u}$) e possui Jacobiana nula na retropropagação ($\frac{\partial \operatorname{sg}(\mathbf{u})}{\partial \mathbf{u}} = \mathbf{0}$). Dado o índice mais próximo $k^*$ da Equação (13.1), o **estimador *Straight-Through* (STE)** [@oord2017vqvae] define o vetor quantizado passado ao decodificador $D$ como:'
+      - type: formula
+        id: cap13-eq-ste
+        label: "(13.2)"
+        latex: |
+          \mathbf{z}_q = \mathbf{z}_e + \operatorname{sg}(\mathbf{e}_{k^*} - \mathbf{z}_e)
+        annotations:
+          - symbol: '\operatorname{sg}(\cdot)'
+            meaning: 'Operador *stop-gradient* (`tensor.detach()` em PyTorch): bloqueia derivadas parciais sem alterar o valor numérico.'
+      - type: paragraph
+        text: 'Na passagem direta, $\mathbf{z}_e$ cancela-se exatamente e o decodificador recebe o protótipo discreto $\mathbf{z}_q = \mathbf{e}_{k^*}$. Na retropropagação, como o segundo termo tem derivada nula, $\frac{\partial \mathbf{z}_q}{\partial \mathbf{z}_e} = \mathbf{I}_{d_q}$, de modo que o gradiente de reconstrução atravessa a quantização inalterado: $\nabla_{\mathbf{z}_e}\mathcal{L}_{\text{rec}} = \nabla_{\mathbf{z}_q}\mathcal{L}_{\text{rec}}$.'
+
+  - type: paragraph
+    text: 'Observe, porém, que a Equação (13.2) **não atualiza os protótipos $\mathbf{e}_k$** durante a retropropagação de $\mathcal{L}_{\text{rec}}$, pois $\mathbf{e}_{k^*}$ está envolto por $\operatorname{sg}(\cdot)$. Além disso, o STE só é uma boa aproximação de primeira ordem para o gradiente real se o resíduo de quantização $\|\mathbf{z}_e - \mathbf{e}_{k^*}\|_2$ permanecer pequeno. Para alinhar simultaneamente o *codebook* ao codificador e o codificador ao *codebook*, o VQ-VAE minimiza a perda em três termos [@oord2017vqvae]:'
+
+  - type: formula
+    id: cap13-eq-vqvae-loss
+    label: "(13.3)"
+    latex: |
+      \mathcal{L}_{\text{VQ-VAE}}
+      = \|\mathbf{x} - D(\mathbf{z}_q)\|_2^2
+      + \|\operatorname{sg}(\mathbf{z}_e) - \mathbf{e}_{k^*}\|_2^2
+      + \beta\,\|\mathbf{z}_e - \operatorname{sg}(\mathbf{e}_{k^*})\|_2^2
+    annotations:
+      - symbol: '\|\mathbf{x} - D(\mathbf{z}_q)\|_2^2'
+        meaning: 'Perda de reconstrução ($\mathcal{L}_{\text{rec}}$): treina $D$ diretamente e $E$ via STE.'
+      - symbol: '\|\operatorname{sg}(\mathbf{z}_e) - \mathbf{e}_{k^*}\|_2^2'
+        meaning: 'Perda de *codebook* ($\mathcal{L}_{\text{cb}}$): move cada protótipo ativo $\mathbf{e}_{k^*}$ na direção das saídas $\mathbf{z}_e$ atribuídas a ele.'
+      - symbol: '\beta\,\|\mathbf{z}_e - \operatorname{sg}(\mathbf{e}_{k^*})\|_2^2'
+        meaning: 'Perda de *commitment* ($\mathcal{L}_{\text{commit}}$, tipicamente $\beta = 0{,}25$): impede que $\mathbf{z}_e$ cresça sem limite em relação ao *codebook*.'
+
+  - type: paragraph
+    text: 'Diferenciando a Equação (13.3) em relação a um vetor individual $\mathbf{z}_e$ e em relação a cada entrada $\mathbf{e}_k$ somada sobre um lote de $N$ posições espaciais $\{\mathbf{z}_{e,i}\}_{i=1}^N$, obtemos os gradientes exatos:'
+
+  - type: formula
+    id: cap13-eq-vqvae-grads
+    label: "(13.4)"
+    latex: |
+      \nabla_{\mathbf{z}_e}\mathcal{L}_{\text{VQ-VAE}}
+      = \nabla_{\mathbf{z}_q}\mathcal{L}_{\text{rec}} + 2\beta\,(\mathbf{z}_e - \mathbf{e}_{k^*}),
+      \qquad
+      \nabla_{\mathbf{e}_k}\mathcal{L}_{\text{VQ-VAE}}
+      = 2 \sum_{i\,:\,k^*(i) = k} (\mathbf{e}_k - \mathbf{z}_{e,i})
+    annotations:
+      - symbol: '2\beta(\mathbf{z}_e - \mathbf{e}_{k^*})'
+        meaning: 'Força restauradora sobre o codificador proporcional a $\beta$; sem ela ($\beta = 0$), $\|\mathbf{z}_e\|_2$ pode divergir.'
+      - symbol: '\{i : k^*(i) = k\}'
+        meaning: 'Conjunto de vetores do lote cuja célula de Voronoi mais próxima é $V_k$ (cardinalidade $n_k$).'
+
+  - type: heading
+    id: cap13-ema-e-colapso
+    level: 3
+    text: 'Atualização EMA do *codebook* e diagnóstico matemático do colapso de código'
+
+  - type: paragraph
+    text: 'Como a perda de *codebook* $\sum_{i : k^*(i) = k} \|\mathbf{z}_{e,i} - \mathbf{e}_k\|_2^2$ é uma função quadrática simples cujo mínimo exato é a média aritmética das atribuições, van den Oord et al. [@oord2017vqvae] mostraram no Apêndice A.1 que $\mathcal{L}_{\text{cb}}$ pode ser substituída por uma atualização *online* por Média Móvel Exponencial (EMA), análoga ao algoritmo $k$-*means* estocástico:'
+
+  - type: formula
+    id: cap13-eq-vqvae-ema
+    label: "(13.5)"
+    latex: |
+      N_k^{(t)} = \gamma N_k^{(t-1)} + (1 - \gamma)\,n_k^{(t)},
+      \qquad
+      \mathbf{m}_k^{(t)} = \gamma \mathbf{m}_k^{(t-1)} + (1 - \gamma) \sum_{i\,:\,k^*(i) = k} \mathbf{z}_{e,i}^{(t)},
+      \qquad
+      \mathbf{e}_k^{(t)} = \frac{\mathbf{m}_k^{(t)}}{\tilde{N}_k^{(t)}}
+    annotations:
+      - symbol: '\gamma \in (0, 1)'
+        meaning: 'Fator de decaimento exponencial (tipicamente $\gamma = 0{,}99$).'
+      - symbol: '\tilde{N}_k^{(t)}'
+        meaning: 'Contagem suavizada por Laplace $\tilde{N}_k^{(t)} = \frac{N_k^{(t)} + \epsilon}{N^{(t)} + K\epsilon} N^{(t)}$, evitando divisão por zero quando $N_k^{(t)} = 0$.'
+
+  - type: paragraph
+    text: 'A Equação (13.4) expõe imediatamente a patologia central do VQ-VAE: o **colapso de *codebook* (*codebook collapse*)**. Se, em algum passo de treinamento, um protótipo $\mathbf{e}_k$ estiver distante da nuvem de ativações do codificador de modo que sua célula de Voronoi não contenha nenhum ponto do lote ($n_k = 0$), então o somatório em (13.4) é vazio e $\nabla_{\mathbf{e}_k}\mathcal{L}_{\text{VQ-VAE}} = \mathbf{0}$ identicamente! Na atualização EMA (13.5), ocorre o mesmo fenômeno: $\mathbf{m}_k^{(t)}$ e $N_k^{(t)}$ decaem juntos pelo mesmo fator $\gamma$, mantendo a razão $\mathbf{e}_k^{(t)} = \mathbf{m}_k^{(t)} / N_k^{(t)}$ **congelada**. O protótipo torna-se um **código morto** — um estado absorvente que desperdiça capacidade representacional.'
+
+  - type: paragraph
+    text: 'Para monitorar quantitativamente a saúde do *codebook* em cada lote de $N$ posições, definimos a distribuição empírica de uso $\hat{p}_k = n_k / N$, sua entropia de Shannon em *nats* e a **perplexidade efetiva** $\operatorname{PPL} \in [1, K]$:'
+
+  - type: formula
+    id: cap13-eq-perplexidade
+    label: "(13.6)"
+    latex: |
+      H(\hat{p}) = -\sum_{k=1}^{K} \hat{p}_k \log \hat{p}_k,
+      \qquad
+      \operatorname{PPL}(\hat{p}) = \exp\!\bigl(H(\hat{p})\bigr) \in [1, K]
+    annotations:
+      - symbol: '\operatorname{PPL}(\hat{p})'
+        meaning: 'Número efetivo de códigos igualmente prováveis utilizados; $\operatorname{PPL} = K$ indica uso uniforme perfeito e $\operatorname{PPL} = 1$ indica colapso total em um único código.'
+
+  - type: worked_example
+    id: cap13-ex-trab-ste
+    title: 'Exemplo 13.1: Rastreamento completo de STE, gradientes, EMA e perplexidade em $\mathbb{R}^2$'
+    setup: 'Considere um *codebook* mínimo em $\mathbb{R}^2$ com $K = 4$ protótipos: $\mathbf{e}_1 = (0, 0)$, $\mathbf{e}_2 = (2, 0)$, $\mathbf{e}_3 = (0, 2)$ e $\mathbf{e}_4 = (4, 4)$. Em um minilote de $N = 4$ posições espaciais, o codificador emite $\mathbf{z}_{e,1} = (0{,}2,\; -0{,}1)$, $\mathbf{z}_{e,2} = (0{,}4,\; 0{,}3)$, $\mathbf{z}_{e,3} = (1{,}8,\; 0{,}2)$ e $\mathbf{z}_{e,4} = (-0{,}1,\; 1{,}7)$. Use $\beta = 0{,}25$ e suponha que o gradiente de reconstrução recebido na posição $1$ seja $\nabla_{\mathbf{z}_{q,1}}\mathcal{L}_{\text{rec}} = (0{,}6,\; -0{,}4)$.'
+    steps:
+      - label: 'Passo 1 — Atribuição por vizinho mais próximo (células de Voronoi)'
+        text: 'Calculamos as distâncias euclidianas quadradas $\|\mathbf{z}_{e,i} - \mathbf{e}_k\|_2^2$ para cada vetor. Para $\mathbf{z}_{e,1} = (0{,}2, -0{,}1)$: distâncias a $\mathbf{e}_1, \mathbf{e}_2, \mathbf{e}_3, \mathbf{e}_4$ valem $0{,}05$, $3{,}25$, $4{,}45$ e $31{,}25$, logo $k^*(1) = 1$. Repetindo para os demais vetores:'
+        formula: |
+          \begin{aligned}
+          k^*(1) = 1 \;\;(\|\cdot\|_2^2 = 0{,}05), &\qquad k^*(2) = 1 \;\;(\|\cdot\|_2^2 = 0{,}25), \\
+          k^*(3) = 2 \;\;(\|\cdot\|_2^2 = 0{,}08), &\qquad k^*(4) = 3 \;\;(\|\cdot\|_2^2 = 0{,}10)
+          \end{aligned}
+      - label: 'Passo 2 — Perdas de *codebook*, *commitment* e gradiente STE'
+        text: 'A média das distâncias quadradas no lote vale $\mathcal{L}_{\text{cb}} = (0{,}05 + 0{,}25 + 0{,}08 + 0{,}10)/4 = 0{,}12$ e $\mathcal{L}_{\text{commit}} = \beta \cdot 0{,}12 = 0{,}03$. Para a posição $1$ (em escala de token individual na Equação (13.4)), o gradiente STE que chega ao codificador soma o gradiente copiado do decodificador com o termo de *commitment*:'
+        formula: |
+          \nabla_{\mathbf{z}_{e,1}}\mathcal{L}
+          = (0{,}6,\; -0{,}4) + 2(0{,}25)\bigl[(0{,}2,\; -0{,}1) - (0,\; 0)\bigr]
+          = (0{,}70,\; -0{,}45)
+      - label: 'Passo 3 — Gradientes do *codebook* e diagnóstico do código morto'
+        text: 'Pela Equação (13.4), somamos $2(\mathbf{e}_k - \mathbf{z}_{e,i})$ sobre os vetores atribuídos a cada protótipo. Note que $n_1 = 2$, $n_2 = 1$, $n_3 = 1$ e $n_4 = 0$:'
+        formula: |
+          \begin{aligned}
+          \nabla_{\mathbf{e}_1}\mathcal{L} &= 2\bigl[(0,0)-(0{,}2,-0{,}1) + (0,0)-(0{,}4,0{,}3)\bigr] = (-1{,}2,\; -0{,}4), \\
+          \nabla_{\mathbf{e}_2}\mathcal{L} &= (0{,}4,\; -0{,}4), \qquad
+          \nabla_{\mathbf{e}_3}\mathcal{L} = (0{,}2,\; 0{,}6), \qquad
+          \nabla_{\mathbf{e}_4}\mathcal{L} = (0,\; 0)
+          \end{aligned}
+      - label: 'Passo 4 — Atualização EMA e perplexidade efetiva'
+        faded: true
+        prompt: 'Antes de abrir a conferência, calcule: (a) o novo protótipo $\mathbf{e}_1^{(1)}$ via EMA com $\gamma = 0{,}9$, partindo de $N_1^{(0)} = 1{,}0$ e $\mathbf{m}_1^{(0)} = (0, 0)$ (sem suavização); e (b) a entropia $H(\hat{p})$ e a perplexidade $\operatorname{PPL}(\hat{p})$ das contagens $[2, 1, 1, 0]$.'
+        text: 'Na atualização EMA do código $1$, temos $n_1^{(1)} = 2$ e soma $\mathbf{z}_{e,1} + \mathbf{z}_{e,2} = (0{,}6,\; 0{,}2)$, logo $N_1^{(1)} = 0{,}9(1{,}0) + 0{,}1(2) = 1{,}10$ e $\mathbf{m}_1^{(1)} = 0{,}1(0{,}6,\; 0{,}2) = (0{,}06,\; 0{,}02)$, resultando em $\mathbf{e}_1^{(1)} = (0{,}06/1{,}10,\; 0{,}02/1{,}10) \approx (0{,}0545,\; 0{,}0182)$. Para as contagens $[2, 1, 1, 0]$, a distribuição empírica é $\hat{p} = (1/2,\; 1/4,\; 1/4,\; 0)$:'
+        formula: |
+          H(\hat{p}) = \frac{1}{2}\log 2 + \frac{1}{4}\log 4 + \frac{1}{4}\log 4 = \frac{3}{2}\log 2 \approx 1{,}0397\text{ nats},
+          \qquad
+          \operatorname{PPL}(\hat{p}) = 2^{3/2} = 2\sqrt{2} \approx 2{,}8284
+    takeaway: 'O código $\mathbf{e}_4 = (4, 4)$ possui célula de Voronoi vazia no lote e recebe gradiente exatamente nulo; mesmo com 3 de 4 códigos ativos, a concentração em $\mathbf{e}_1$ derruba a perplexidade efetiva para $2{,}83$ ($70{,}7\%$ da capacidade máxima $K = 4$).'
+    verified_by: "verification/cap13_verify.py::verify_ex_trab_13_1"
+
+  - type: checkpoint
+    id: cap13-chk-ste-grad
+    title: 'Diagnóstico falsificável do STE sem *commitment*'
+    prompt: 'Suponha que um engenheiro treine um VQ-VAE removendo a perda de *commitment* ($\beta = 0$) enquanto mantém a atualização EMA do *codebook* com $\gamma = 0{,}999$. O que acontece matematicamente com a norma $\|\mathbf{z}_e - \mathbf{e}_{k^*}\|_2$ e por que a aproximação STE se degrada mesmo que a perda de reconstrução pareça diminuir inicialmente?'
+    answer:
+      - type: paragraph
+        text: 'Com $\beta = 0$, a Equação (13.4) reduz-se a $\nabla_{\mathbf{z}_e}\mathcal{L} = \nabla_{\mathbf{z}_q}\mathcal{L}_{\text{rec}}$: o codificador não sofre nenhuma penalidade por afastar $\mathbf{z}_e$ do protótipo $\mathbf{e}_{k^*}$, enquanto a EMA com $\gamma = 0{,}999$ move $\mathbf{e}_{k^*}$ de forma muito lenta (passo efetivo $1 - \gamma = 10^{-3}$). Consequentemente, $\|\mathbf{z}_e - \mathbf{e}_{k^*}\|_2$ cresce sem cota. Como o STE substitui o gradiente verdadeiro em $\mathbf{z}_e$ pelo gradiente avaliado em outro ponto $\mathbf{e}_{k^*}$, pela expansão de Taylor $\nabla \mathcal{L}_{\text{rec}}(\mathbf{e}_{k^*}) - \nabla \mathcal{L}_{\text{rec}}(\mathbf{z}_e) \approx \mathbf{H}(\mathbf{e}_{k^*} - \mathbf{z}_e)$, o erro de aproximação cresce linearmente com a distância $\|\mathbf{e}_{k^*} - \mathbf{z}_e\|_2$, podendo apontar até em direção contrária à descida real.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está completa se (1) conectou $\beta = 0$ à ausência de força restauradora sobre $\mathbf{z}_e$, (2) apontou o atraso entre a velocidade do codificador e o decaimento $\gamma = 0{,}999$ da EMA e (3) explicou que o STE só aproxima bem o gradiente quando $\mathbf{z}_e \approx \mathbf{e}_{k^*}$.'
+
+  - type: heading
+    id: cap13-vqgan-perceptual
+    level: 2
+    text: 'VQGAN: por que $L_2$ gera borramento e a ponderação adaptativa adversarial'
+
+  - type: paragraph
+    text: 'Mesmo com um *codebook* perfeitamente saudável, reconstruções treinadas exclusivamente com erro quadrático médio pixel a pixel ($\mathcal{L}_{L_2} = \|\mathbf{x} - \hat{\mathbf{x}}\|_2^2$) exibem um defeito clássico: **texturas lavadas e contornos borrados**. A causa não é um defeito de otimização, mas uma consequência exata da teoria da decisão estatística.'
+
+  - type: paragraph
+    text: 'Considere o problema de minimizar o risco esperado $\mathbb{E}_{\mathbf{x} \sim p(\cdot \mid \mathbf{z}_q)}[\|\mathbf{x} - \hat{\mathbf{x}}\|_2^2]$ dado o código comprimido $\mathbf{z}_q$. Derivando em relação a $\hat{\mathbf{x}}$ e igualando a zero, o minimizador ótimo de Bayes é a esperança condicional $\hat{\mathbf{x}}^\star = \mathbb{E}[\mathbf{x} \mid \mathbf{z}_q]$. Sob alta compressão espacial ($f = 16$, mapeando blocos de $16 \times 16 \times 3 = 768$ valores de pixel em um único índice de $13$ *bits*), muitas configurações distintas de alta frequência — fios de cabelo, folhagem, microtexturas de tecido — compartilham o mesmo código discreto $\mathbf{z}_q$. A média condicional sobre essas múltiplas modas cancela as oscilações de fase oposta e produz uma superfície cinzenta borrada.'
+
+  - type: paragraph
+    text: 'Esser, Rombach e Ommer [@esser2021vqgan] superam esse limite no **VQGAN** substituindo o objetivo puramente $L_2$ por uma combinação de três componentes: (1) perda de reconstrução composta por erro em pixels mais **perda perceptual** (*Learned Perceptual Image Patch Similarity*, LPIPS), que compara mapas de ativações intermediárias de uma rede visual congelada — como a *Visual Geometry Group* (VGG) — sensível a bordas e estruturas; (2) perdas de quantização do VQ-VAE; e (3) uma perda adversarial no estilo de Redes Generativas Adversariais (*Generative Adversarial Networks*, GANs) com discriminador ***PatchGAN*** $D_{\text{disc}}$, que classifica localmente cada sub-região da imagem reconstruída como real ou sintética, forçando o decodificador $G$ a amostrar uma moda nítida em vez da média borrada:'
+
+  - type: formula
+    id: cap13-eq-vqgan-loss
+    label: "(13.7)"
+    latex: |
+      \mathcal{L}_{\text{VQGAN}}
+      = \underbrace{\mathcal{L}_{\text{pix}}(\mathbf{x}, \hat{\mathbf{x}}) + \mathcal{L}_{\text{LPIPS}}(\mathbf{x}, \hat{\mathbf{x}})}_{\mathcal{L}_{\text{rec}}}
+      + \mathcal{L}_{\text{VQ}}(\mathbf{z}_e, \mathbf{z}_q)
+      + \operatorname{sg}(\lambda)\,\mathcal{L}_{\text{GAN}}(G, D_{\text{disc}})
+    annotations:
+      - symbol: '\mathcal{L}_{\text{LPIPS}}'
+        meaning: 'Distância ponderada entre mapas de características convolucionais de $\mathbf{x}$ e $\hat{\mathbf{x}}$ em uma rede perceptual congelada.'
+      - symbol: '\mathcal{L}_{\text{GAN}}'
+        meaning: 'Objetivo adversarial com discriminador *PatchGAN* $D_{\text{disc}}$ operando em janelas locais da imagem.'
+      - symbol: '\operatorname{sg}(\lambda)'
+        meaning: 'Peso adaptativo calculado por passo sem retropropagar derivadas de segunda ordem através de $\lambda$.'
+
+  - type: paragraph
+    text: 'Equilibrar um termo de reconstrução estável com um discriminador adversarial que muda rapidamente de escala é notoriamente sensível a hiperparâmetros fixos. O VQGAN resolve o equilíbrio automaticamente igualando a magnitude dos gradientes na **última camada do decodificador** $G_L$ [@esser2021vqgan]:'
+
+  - type: formula
+    id: cap13-eq-vqgan-lambda
+    label: "(13.8)"
+    latex: |
+      \lambda
+      = \frac{\|\nabla_{G_L}\mathcal{L}_{\text{rec}}\|_2}{\|\nabla_{G_L}\mathcal{L}_{\text{GAN}}\|_2 + \delta}
+    annotations:
+      - symbol: 'G_L'
+        meaning: 'Pesos da última camada convolucional do decodificador $G$ que projeta para o espaço RGB.'
+      - symbol: '\delta'
+        meaning: 'Constante de estabilidade numérica ($\delta = 10^{-6}$) que evita divisão por zero quando o gradiente adversarial se anula.'
+
+  - type: paragraph
+    text: 'Pela Equação (13.8), sempre que $\|\nabla_{G_L}\mathcal{L}_{\text{GAN}}\|_2 \gg \delta$, o gradiente adversarial reescalado na última camada do decodificador tem norma $\|\lambda\,\nabla_{G_L}\mathcal{L}_{\text{GAN}}\|_2 \approx \|\nabla_{G_L}\mathcal{L}_{\text{rec}}\|_2$. Isso impede tanto que o discriminador domine o treinamento (gerando alucinações texturais desconectadas da entrada) quanto que desapareça sob um gradiente perceptual muito maior (devolvendo o borramento). Com essa formulação, o VQGAN consegue operar com taxas de compressão $f = 16$ preservando nitidez fotorrealista, o que viabilizou diretamente modelos multimodais discretos como *Chameleon* [@chameleon2024].'
+
+  - type: callout
+    variant: pitfall
+    id: cap13-pitfall-vqgan-ocr
+    title: 'Armadilha da taxa de compressão $f$: nitidez perceptual não garante fidelidade de OCR'
+    blocks:
+      - type: paragraph
+        text: 'Um discriminador *PatchGAN* premia texturas localmente realistas — o que funciona brilhantemente para paisagens, rostos e objetos naturais, mas pode ser traiçoeiro em **texto pequeno, dígitos e diagramas técnicos**. Sob compressão agressiva ($f = 16$), dois caracteres tipograficamente distintos (como “3” e “8” em fonte pequena) podem cair no mesmo código discreto; o decodificador reconstruirá um glifo perfeitamente nítido, porém errado! Por isso, modelos discretos modernos que almejam *Optical Character Recognition* (OCR) denso ou reduzem $f$ ($f = 8$) ou aumentam drasticamente a resolução e o tamanho do *codebook*.'
+
+  - type: heading
+    id: cap13-fsq-hipercubo
+    level: 2
+    text: '*Finite Scalar Quantization* (FSQ): quantização sem *codebook* e sem colapso'
+
+  - type: paragraph
+    text: 'Apesar do sucesso do VQGAN, escalar o tamanho do vocabulário visual $K$ (por exemplo, de $K = 1\,024$ para $K = 16\,384$ ou $65\,536$) em VQ-VAE continua frágil: é preciso calibrar $\beta$, decaimento EMA $\gamma$, reinicialização periódica de códigos mortos, regularização de entropia e ainda assim a utilização efetiva frequentemente cai abaixo de $30\%$ em grandes $K$. Mentzer et al. [@mentzer2023fsq] propuseram uma simplificação radical — ***Finite Scalar Quantization* (FSQ)** — guiada por uma observação geométrica direta: se projetarmos o espaço latente para uma dimensão muito baixa $d_{\text{fsq}} \in \{4, 5, 6, 8\}$ e quantizarmos **cada coordenada escalar independentemente** em um conjunto pequeno de níveis inteiros fixos, o produto cartesiano dessas coordenadas define um *codebook* implícito gigante sem nenhum parâmetro de *codebook* aprendível!'
+
+  - type: callout
+    variant: definition
+    id: cap13-def-fsq
+    title: '*Finite Scalar Quantization* (FSQ) no hipercubo $[-1, 1]^{d_{\text{fsq}}}$'
+    blocks:
+      - type: paragraph
+        text: 'Fixe a dimensão reduzida $d_{\text{fsq}} \ge 1$ e o vetor de níveis inteiros $\mathbf{L} = [L_1, \dots, L_{d_{\text{fsq}}}]$ com $L_i \ge 2$ para todo $i$. Dada uma projeção linear do codificador $\mathbf{z} \in \mathbb{R}^{d_{\text{fsq}}}$, o FSQ [@mentzer2023fsq] aplica três operações coordenada a coordenada:'
+      - type: formula
+        id: cap13-eq-fsq-ops
+        label: "(13.9)"
+        latex: |
+          y_i = \tanh(z_i) \in (-1, 1),
+          \qquad
+          \tilde{z}_i = \frac{L_i - 1}{2}\,(y_i + 1) \in (0,\, L_i - 1),
+          \qquad
+          c_i = \operatorname{round}(\tilde{z}_i) \in \{0, 1, \dots, L_i - 1\}
+        annotations:
+          - symbol: 'y_i = \tanh(z_i)'
+            meaning: 'Compressão suave e estritamente limitada ao hipercubo aberto $(-1, 1)^{d_{\text{fsq}}}$.'
+          - symbol: 'c_i \in \{0, \dots, L_i - 1\}'
+            meaning: 'Índice inteiro discreto da $i$-ésima coordenada (exatamente $L_i$ níveis igualmente espaçados).'
+      - type: paragraph
+        text: 'Mapeando $c_i$ de volta ao hipercubo normalizado $[-1, 1]$ via $\hat{y}_{i,\text{disc}} = \frac{2 c_i}{L_i - 1} - 1$, aplicamos o STE escalar em cada coordenada:'
+      - type: formula
+        id: cap13-eq-fsq-ste
+        label: "(13.10)"
+        latex: |
+          \hat{y}_i = y_i + \operatorname{sg}\!\bigl(\hat{y}_{i,\text{disc}} - y_i\bigr),
+          \qquad
+          \operatorname{idx}(\mathbf{c}) = \sum_{i=1}^{d_{\text{fsq}}} c_i \prod_{j=1}^{i-1} L_j
+        annotations:
+          - symbol: '\hat{\mathbf{y}} \in [-1, 1]^{d_{\text{fsq}}}'
+            meaning: 'Vetor quantizado enviado à projeção de entrada do decodificador (com $\frac{\partial \hat{y}_i}{\partial z_i} = 1 - \tanh^2(z_i)$).'
+          - symbol: '\operatorname{idx}(\mathbf{c})'
+            meaning: 'Codificação em base mista que converte a tupla inteira $\mathbf{c}$ em um único token discreto.'
+
+  - type: paragraph
+    text: 'Note que, quando $L_i$ é ímpar, a transformação $\tilde{z}_i = \frac{L_i - 1}{2}(\tanh(z_i) + 1)$ coincide exatamente com o arredondamento simétrico em torno de zero $\lfloor L_i / 2 \rfloor \tanh(z_i)$ deslocado por $+\lfloor L_i / 2 \rfloor$; e quando $L_i$ é par, ela evita qualquer deslocamento assimétrico entre os extremos $0$ e $L_i - 1$. A seguir, demonstramos formalmente as duas propriedades matemáticas centrais do FSQ.'
+
+  - type: callout
+    variant: theorem
+    id: cap13-thm-fsq
+    title: 'Cardinalidade bijetiva e cotas exatas de erro de quantização do FSQ'
+    blocks:
+      - type: paragraph
+        text: 'Considere um quantizador FSQ com vetor de níveis $\mathbf{L} = [L_1, \dots, L_{d_{\text{fsq}}}]$, onde $L_i \ge 2$ para todo $i \in \{1, \dots, d_{\text{fsq}}\}$. Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Cardinalidade e bijeção:** o *codebook* implícito $\mathcal{C}_{\text{FSQ}} \subset [-1, 1]^{d_{\text{fsq}}}$ possui cardinalidade exata $|\mathcal{C}_{\text{FSQ}}| = \prod_{i=1}^{d_{\text{fsq}}} L_i$, e o mapa de base mista $\operatorname{idx} : \prod_{i=1}^{d_{\text{fsq}}}\{0, \dots, L_i - 1\} \to \{0, 1, \dots, |\mathcal{C}_{\text{FSQ}}| - 1\}$ da Equação (13.10) é uma bijeção com inversa explícita por divisão euclidiana.'
+          - text: '**Cotas justas de erro de quantização no hipercubo:** para todo vetor $\mathbf{z} \in \mathbb{R}^{d_{\text{fsq}}}$, o erro entre o ponto pré-quantizado $\mathbf{y} = \tanh(\mathbf{z}) \in (-1, 1)^{d_{\text{fsq}}}$ e sua quantização $\hat{\mathbf{y}} \in \mathcal{C}_{\text{FSQ}}$ satisfaz:'
+      - type: formula
+        id: cap13-eq-thm-fsq-bounds
+        label: "(13.11)"
+        latex: |
+          \|\hat{\mathbf{y}} - \mathbf{y}\|_\infty \le \max_{1 \le i \le d_{\text{fsq}}} \frac{1}{L_i - 1},
+          \qquad
+          \|\hat{\mathbf{y}} - \mathbf{y}\|_2 \le \sqrt{\sum_{i=1}^{d_{\text{fsq}}} \frac{1}{(L_i - 1)^2}}
+      - type: paragraph
+        text: 'Além disso, ambas as cotas são **justas** (*tight*): existe uma sequência de entradas $\mathbf{z}^{(m)} \in \mathbb{R}^{d_{\text{fsq}}}$ para a qual $\|\hat{\mathbf{y}}^{(m)} - \mathbf{y}^{(m)}\|_\infty$ e $\|\hat{\mathbf{y}}^{(m)} - \mathbf{y}^{(m)}\|_2$ convergem aos respectivos limites superiores.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Cardinalidade e bijeção):** Para cada coordenada $i$, a imagem de $z_i \in \mathbb{R}$ por $\tilde{z}_i = \frac{L_i - 1}{2}(\tanh(z_i) + 1)$ é o intervalo aberto contínuo $(0,\, L_i - 1)$. Todo inteiro $c_i \in \{0, 1, \dots, L_i - 1\}$ possui uma pré-imagem aberta não vazia: $(0,\, 0{,}5)$ mapeia em $0$; $(c_i - 0{,}5,\, c_i + 0{,}5)$ mapeia em cada inteiro interior $1 \le c_i \le L_i - 2$; e $(L_i - 1{,}5,\, L_i - 1)$ mapeia em $L_i - 1$. Como a aplicação $c_i \mapsto \frac{2 c_i}{L_i - 1} - 1$ é estritamente crescente (pois $L_i \ge 2$), o conjunto de valores discretos na coordenada $i$ tem exatamente $L_i$ elementos distintos, e o produto cartesiano $\mathcal{C}_{\text{FSQ}}$ possui cardinalidade exata $|\mathcal{C}_{\text{FSQ}}| = \prod_{i=1}^{d_{\text{fsq}}} L_i$.'
+        - type: paragraph
+          text: 'Para provar que $\operatorname{idx}(\mathbf{c}) = \sum_{i=1}^{d_{\text{fsq}}} c_i B_i$ (com $B_i = \prod_{j=1}^{i-1} L_j$, adotando o produto vazio $B_1 = 1$) é bijetiva sobre $\{0, \dots, K - 1\}$ onde $K = \prod_{i=1}^{d_{\text{fsq}}} L_i$, procedemos por indução sobre $d = d_{\text{fsq}}$. Para $d = 1$, $\operatorname{idx}(c_1) = c_1$ é a identidade em $\{0, \dots, L_1 - 1\}$. Supondo a propriedade válida para $d - 1$ coordenadas (cobrindo bijetivamente $\{0, \dots, B_d - 1\}$), escrevemos:'
+        - type: formula
+          latex: |
+            \operatorname{idx}(c_1, \dots, c_d) = r + c_d B_d,
+            \qquad
+            r = \operatorname{idx}(c_1, \dots, c_{d-1}) \in \{0, \dots, B_d - 1\}
+        - type: paragraph
+          text: 'Pelo Teorema da Divisão Euclidiana, todo inteiro $n \in \{0, \dots, L_d B_d - 1\}$ admite representação **única** na forma $n = q B_d + r$ com $0 \le r < B_d$ e $0 \le q \le L_d - 1$. Logo $c_d = \lfloor n / B_d \rfloor$ e $r = n \bmod B_d$ determinam unicamente $c_d$ e, pela hipótese indutiva, $(c_1, \dots, c_{d-1})$. Portanto, $\operatorname{idx}$ é bijetiva e sua inversa extrai sucessivamente $c_i = \lfloor n / B_i \rfloor \bmod L_i$.'
+        - type: paragraph
+          text: '**Parte 2 (Cotas de erro e justeza):** Para todo real $\tilde{z}_i \in (0,\, L_i - 1)$, o arredondamento ao inteiro mais próximo satisfaz $|c_i - \tilde{z}_i| \le \frac{1}{2}$ (a igualdade ocorre apenas nos pontos médios semi-inteiros $c_i \pm \frac{1}{2}$). Reescalando ambos os lados pelo fator positivo $\frac{2}{L_i - 1}$ e observando que $\hat{y}_i = \frac{2 c_i}{L_i - 1} - 1$ e $y_i = \frac{2 \tilde{z}_i}{L_i - 1} - 1$:'
+        - type: formula
+          latex: |
+            |\hat{y}_i - y_i|
+            = \left|\left(\frac{2 c_i}{L_i - 1} - 1\right) - \left(\frac{2 \tilde{z}_i}{L_i - 1} - 1\right)\right|
+            = \frac{2}{L_i - 1}\,|c_i - \tilde{z}_i|
+            \le \frac{2}{L_i - 1} \cdot \frac{1}{2}
+            = \frac{1}{L_i - 1}
+        - type: paragraph
+          text: 'Tomando o máximo sobre $i \in \{1, \dots, d_{\text{fsq}}\}$ segue imediatamente $\|\hat{\mathbf{y}} - \mathbf{y}\|_\infty \le \max_i \frac{1}{L_i - 1}$. Elevando ao quadrado, somando sobre $i$ e extraindo a raiz quadrada obtemos:'
+        - type: formula
+          latex: |
+            \|\hat{\mathbf{y}} - \mathbf{y}\|_2
+            = \sqrt{\sum_{i=1}^{d_{\text{fsq}}} |\hat{y}_i - y_i|^2}
+            \le \sqrt{\sum_{i=1}^{d_{\text{fsq}}} \frac{1}{(L_i - 1)^2}}
+        - type: paragraph
+          text: 'Por fim, para demonstrar que as cotas são justas, escolha para cada $m \ge 1$ o alvo $\tilde{z}_i^{(m)} = \frac{1}{2} - \frac{1}{4m} \in (0, \frac{1}{2}) \subset (0, L_i - 1)$ (pois $L_i \ge 2$). Como $\tanh : \mathbb{R} \to (-1, 1)$ é sobrejetiva, existe $z_i^{(m)} = \operatorname{atanh}\!\bigl(\frac{2\tilde{z}_i^{(m)}}{L_i - 1} - 1\bigr)$ que realiza exatamente $\tilde{z}_i^{(m)}$. Como $\tilde{z}_i^{(m)} < \frac{1}{2}$, o arredondamento produz $c_i^{(m)} = 0$, logo $|c_i^{(m)} - \tilde{z}_i^{(m)}| = \frac{1}{2} - \frac{1}{4m} \xrightarrow{m \to \infty} \frac{1}{2}$ simultaneamente em todas as coordenadas $i$, fazendo com que tanto $\|\hat{\mathbf{y}}^{(m)} - \mathbf{y}^{(m)}\|_\infty$ quanto $\|\hat{\mathbf{y}}^{(m)} - \mathbf{y}^{(m)}\|_2$ convirjam às cotas da Equação (13.11).'
+
+  - type: paragraph
+    text: 'O Teorema 13.1 explica de uma só vez por que o FSQ elimina três dores estruturais do VQ-VAE: (1) como não existem vetores $\mathbf{e}_k$ treináveis, há **zero parâmetros de *codebook*** e zero perda $\mathcal{L}_{\text{cb}}$; (2) como $\mathbf{y} = \tanh(\mathbf{z})$ é confinado ao hipercubo $(-1, 1)^{d_{\text{fsq}}}$, o erro de quantização é **uniformemente limitado** *a priori* pela Equação (13.11), dispensando a perda de *commitment* $\beta$; e (3) como o gradiente $\frac{\partial \hat{y}_i}{\partial z_i} = 1 - \tanh^2(z_i) > 0$ flui de forma contínua e independente em cada coordenada (sem fronteiras de Voronoi mortas), ativações bem condicionadas preenchem naturalmente todas as células do hipercubo, mantendo utilização próxima de $100\%$ mesmo para dezenas de milhares de códigos [@mentzer2023fsq].'
+
+  - type: worked_example
+    id: cap13-ex-trab-fsq
+    title: 'Exemplo 13.2: Codificação em base mista e erro de quantização no FSQ'
+    setup: 'Considere um quantizador FSQ com $d_{\text{fsq}} = 4$ dimensões e níveis $\mathbf{L} = [8, 5, 5, 5]$ (gerando $|\mathcal{C}_{\text{FSQ}}| = 8 \times 5 \times 5 \times 5 = 1\,000$ códigos implícitos). Para uma projeção latente $\mathbf{z} = [1{,}10,\; -0{,}45,\; 0{,}00,\; 2{,}00]$, determine a tupla discreta $\mathbf{c}$, o vetor quantizado $\hat{\mathbf{y}}$, o índice único de token $\operatorname{idx}(\mathbf{c})$ e compare o erro $\|\hat{\mathbf{y}} - \mathbf{y}\|_2$ com a cota do Teorema 13.1.'
+    steps:
+      - label: 'Passo 1 — Compressão limitada $\mathbf{y} = \tanh(\mathbf{z})$'
+        text: 'Avaliamos $\tanh$ em cada coordenada:'
+        formula: |
+          \mathbf{y} = \tanh(\mathbf{z}) \approx [0{,}8005,\; -0{,}4219,\; 0{,}0000,\; 0{,}9640]
+      - label: 'Passo 2 — Escalonamento para $(0,\, L_i - 1)$ e arredondamento'
+        text: 'Aplicando $\tilde{z}_i = \frac{L_i - 1}{2}(y_i + 1)$ com meias-larguras $[3{,}5,\; 2{,}0,\; 2{,}0,\; 2{,}0]$:'
+        formula: |
+          \begin{aligned}
+          \tilde{\mathbf{z}} &= [3{,}5(1{,}8005),\; 2{,}0(0{,}5781),\; 2{,}0(1{,}0000),\; 2{,}0(1{,}9640)]
+                             \approx [6{,}3017,\; 1{,}1562,\; 2{,}0000,\; 3{,}9281], \\
+          \mathbf{c} &= \operatorname{round}(\tilde{\mathbf{z}}) = [6,\; 1,\; 2,\; 4]
+          \end{aligned}
+      - label: 'Passo 3 — Vetor quantizado no hipercubo $[-1, 1]^4$'
+        text: 'Reconstruímos $\hat{y}_i = \frac{2 c_i}{L_i - 1} - 1$:'
+        formula: |
+          \hat{\mathbf{y}} = \left[\frac{12}{7} - 1,\; \frac{2}{4} - 1,\; \frac{4}{4} - 1,\; \frac{8}{4} - 1\right]
+          \approx [0{,}7143,\; -0{,}5000,\; 0{,}0000,\; 1{,}0000]
+      - label: 'Passo 4 — Índice de token em base mista e verificação da cota $\ell_2$'
+        faded: true
+        prompt: 'Antes de revelar, calcule o índice inteiro $\operatorname{idx}(\mathbf{c})$ usando as bases $[B_1, B_2, B_3, B_4] = [1, 8, 40, 200]$, o erro real $\|\hat{\mathbf{y}} - \mathbf{y}\|_2$ e a cota teórica do Teorema 13.1 para $\mathbf{L} = [8, 5, 5, 5]$.'
+        text: 'Pela Equação (13.10), $\operatorname{idx}(\mathbf{c}) = 6 \cdot 1 + 1 \cdot 8 + 2 \cdot 40 + 4 \cdot 200 = 6 + 8 + 80 + 800 = 894 \in \{0, \dots, 999\}$. O vetor de erro é $\hat{\mathbf{y}} - \mathbf{y} \approx [-0{,}0862,\; -0{,}0781,\; 0{,}0000,\; 0{,}0360]$, logo:'
+        formula: |
+          \begin{aligned}
+          \|\hat{\mathbf{y}} - \mathbf{y}\|_2 &= \sqrt{0{,}0862^2 + 0{,}0781^2 + 0^2 + 0{,}0360^2} \approx 0{,}1218, \\
+          \text{Cota teórica} &= \sqrt{\frac{1}{7^2} + \frac{1}{4^2} + \frac{1}{4^2} + \frac{1}{4^2}} = \sqrt{\frac{1}{49} + \frac{3}{16}} \approx 0{,}4560
+          \end{aligned}
+    takeaway: 'Apenas 4 escalares limitados por $\tanh$ geram um vocabulário exato de $1\,000$ tokens com erro $\ell_2$ estritamente limitado por $0{,}4560$ (e erro real $0{,}1218$ neste ponto), sem nenhum parâmetro de *codebook*.'
+    verified_by: "verification/cap13_verify.py::verify_ex_trab_13_2"
+
+  - type: interactive_lab
+    id: cap13-lab-vq-fsq
+    title: 'Laboratório: Células de Voronoi no VQ-VAE vs. grade cartesiana fixa no FSQ'
+    widget: "vq-fsq-lab"
+    props:
+      method: "vq"
+      levels: 5
+      codebookCollapse: false
+    predict_prompt: 'Antes de manipular os controles, faça duas previsões falsificáveis: (1) ao ativar `codebookCollapse` no modo VQ-VAE, o que acontece com a fração de células de Voronoi vazias e com a perplexidade normalizada $\operatorname{PPL}/K$? (2) ao alternar para o modo FSQ com `levels = 5` no plano 2D ($L_1 = L_2 = 5$), quantos códigos implícitos aparecem e por que a utilização permanece elevada sem perda de *commitment*?'
+    instructions: 'Alterne entre `VQ-VAE` e `FSQ`, ative a simulação de colapso de *codebook* no modo VQ-VAE e varie o número de níveis `levels` no modo FSQ para observar a geometria da partição e a taxa de utilização.'
+    fallback_summary: 'No modo VQ-VAE sem colapso, os centroides de Voronoi distribuem-se sobre a nuvem de pontos 2D; ao ativar o colapso, grande parte dos centroides fica fora do suporte dos dados com células vazias e perplexidade baixa. No modo FSQ, a grade cartesiana regular L x L via round(tanh(z)) cobre uniformemente o quadrado [-1, 1]^2 com utilização próxima de 100% e erro máximo 1/(L - 1) por eixo.'
+
+  - type: checkpoint
+    id: cap13-chk-fsq-vs-vq
+    title: 'Por que o FSQ exige projeção para baixa dimensão $d_{\text{fsq}}$?'
+    prompt: 'No VQ-VAE, é comum usar dimensão latente $d_q = 256$ com $K = 8\,192$ códigos. O que aconteceria se alguém mantivesse $d_{\text{fsq}} = 64$ sem projeção de baixa dimensão no FSQ, mesmo usando o menor número possível de níveis $L_i = 2$ por coordenada?'
+    answer:
+      - type: paragraph
+        text: 'Pelo Teorema 13.1, com $d_{\text{fsq}} = 64$ e $L_i = 2$, o *codebook* implícito teria cardinalidade $|\mathcal{C}_{\text{FSQ}}| = 2^{64} \approx 1{,}84 \times 10^{19}$ códigos distintos! É fisicamente impossível construir uma matriz de *embedding* ou uma cabeça *softmax* autorregressiva sobre $10^{19}$ classes. Para acoplar o FSQ a um *Transformer* de vocabulário típico $K \in [10^3, 6{,}5 \times 10^4]$, é indispensável projetar o latente para baixa dimensão ($d_{\text{fsq}} \in \{4, 5, 6, 8\}$), como $\mathbf{L} = [8, 6, 5, 5, 5]$ ($6\,000$ códigos) ou $\mathbf{L} = [8, 8, 8, 6, 5]$ ($15\,360$ códigos).'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se calculou o crescimento exponencial $|\mathcal{C}| = \prod L_i = 2^{64}$ e relacionou a inviabilidade à matriz *softmax* do modelo de linguagem subsequente.'
+
+  - type: table
+    id: cap13-tab-comparacao
+    caption: 'Comparação estrutural entre VQ-VAE, VQGAN e *Finite Scalar Quantization* (FSQ)'
+    columns:
+      - 'Dimensão de análise'
+      - 'VQ-VAE [@oord2017vqvae]'
+      - 'VQGAN [@esser2021vqgan]'
+      - 'FSQ [@mentzer2023fsq]'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - 'Geometria de quantização'
+        - 'Vizinho mais próximo em $\mathbb{R}^{d_q}$ ($d_q \approx 64\text{–}256$)'
+        - 'Vizinho mais próximo em $\mathbb{R}^{d_q}$ + decodificador adversarial'
+        - 'Arredondamento escalar em $[-1, 1]^{d_{\text{fsq}}}$ ($d_{\text{fsq}} \approx 4\text{–}8$)'
+      - - 'Parâmetros de *codebook*'
+        - '$K \cdot d_q$ (explícito)'
+        - '$K \cdot d_q$ (explícito)'
+        - '$0$ (implícito em $\prod_i L_i$)'
+      - - 'Perdas auxiliares exigidas'
+        - '$\mathcal{L}_{\text{cb}}$ (ou EMA) + $\beta\,\mathcal{L}_{\text{commit}}$'
+        - '$\mathcal{L}_{\text{LPIPS}} + \lambda\mathcal{L}_{\text{GAN}} + \mathcal{L}_{\text{VQ}}$'
+        - 'Nenhuma perda de quantização (apenas reconstrução / perceptual)'
+      - - 'Risco de *codebook collapse*'
+        - 'Alto em grandes $K$ (células de Voronoi vazias)'
+        - 'Alto em grandes $K$ (exige EMA / *reset*)'
+        - 'Estruturalmente ausente (uso $\approx 100\%$)'
+      - - 'Cota analítica de erro'
+        - 'Não limitada *a priori* sem *commitment*'
+        - 'Não limitada *a priori* sem *commitment*'
+        - 'Exata: $\|\hat{\mathbf{y}} - \mathbf{y}\|_2 \le \sqrt{\sum (L_i - 1)^{-2}}$'
+
+  - type: heading
+    id: cap13-implementacao-pytorch
+    level: 2
+    text: 'Implementação verificável em PyTorch puro: VQ-VAE (STE) e FSQ'
+
+  - type: paragraph
+    text: 'O módulo abaixo implementa lado a lado `VectorQuantizerSTE` e `FiniteScalarQuantizer` em PyTorch puro (sem bibliotecas externas), conectando diretamente as Equações (13.1)–(13.6) e (13.9)–(13.11) e verificando por asserções automáticas o fluxo exato de gradiente pelo STE, o congelamento de códigos mortos no VQ-VAE, a bijeção de base mista e as cotas do Teorema 13.1 no FSQ.'
+
+  - type: codewalk
+    id: cap13-code-vq-fsq
+    title: 'VQ-VAE com STE e *Finite Scalar Quantization* (FSQ) em PyTorch puro'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Dict, List, Tuple
+      import torch
+      import torch.nn as nn
+
+
+      class VectorQuantizerSTE(nn.Module):
+          """Quantizacao vetorial com Straight-Through Estimator e commitment loss."""
+
+          def __init__(self, num_codes: int, dim: int, beta: float = 0.25) -> None:
+              super().__init__()
+              self.num_codes = num_codes
+              self.dim = dim
+              self.beta = beta
+              self.embedding = nn.Embedding(num_codes, dim)
+              nn.init.uniform_(self.embedding.weight, -1.0 / num_codes, 1.0 / num_codes)
+
+          def forward(
+              self, z_e: torch.Tensor
+          ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Dict[str, float]]:
+              # z_e: (B, N, d_q)
+              flat = z_e.reshape(-1, self.dim)
+              # ||z - e||^2 = ||z||^2 + ||e||^2 - 2 z e^T
+              d2 = (
+                  flat.pow(2).sum(dim=1, keepdim=True)
+                  + self.embedding.weight.pow(2).sum(dim=1).unsqueeze(0)
+                  - 2.0 * flat @ self.embedding.weight.t()
+              )
+              indices = d2.argmin(dim=1)
+              z_q_hard = self.embedding(indices).view_as(z_e)
+              # Straight-Through Estimator: valor = z_q_hard, gradiente wrt z_e = I
+              z_q = z_e + (z_q_hard - z_e).detach()
+              loss_cb = (z_q_hard - z_e.detach()).pow(2).sum(dim=-1).mean()
+              loss_commit = (z_e - z_q_hard.detach()).pow(2).sum(dim=-1).mean()
+              loss_vq = loss_cb + self.beta * loss_commit
+
+              counts = torch.bincount(indices, minlength=self.num_codes).float()
+              probs = counts / counts.sum().clamp_min(1.0)
+              nz = probs[probs > 0]
+              ppl = float(torch.exp(-(nz * nz.log()).sum()).item())
+              used_frac = float((counts > 0).float().mean().item())
+              stats = {"perplexity": ppl, "utilization": used_frac}
+              return z_q, indices.view(z_e.shape[:-1]), loss_vq, stats
+
+
+      class FiniteScalarQuantizer(nn.Module):
+          """Finite Scalar Quantization (FSQ) sem codebook explicito."""
+
+          def __init__(self, levels: List[int]) -> None:
+              super().__init__()
+              assert all(lv >= 2 for lv in levels), "Cada nivel deve ser >= 2"
+              self.levels = list(levels)
+              self.dim = len(levels)
+              self.codebook_size = int(math.prod(levels))
+              half_widths = [(lv - 1) / 2.0 for lv in levels]
+              bases: List[int] = []
+              acc = 1
+              for lv in levels:
+                  bases.append(acc)
+                  acc *= lv
+              self.register_buffer("half_widths", torch.tensor(half_widths, dtype=torch.float32))
+              self.register_buffer("bases", torch.tensor(bases, dtype=torch.long))
+
+          def forward(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
+              # z: (B, N, d_fsq)
+              y = torch.tanh(z)
+              z_tilde = self.half_widths * (y + 1.0)
+              c = torch.round(z_tilde)
+              y_disc = (c / self.half_widths) - 1.0
+              # STE escalar coordenada a coordenada
+              y_hat = y + (y_disc - y).detach()
+              indices = (c.long() * self.bases).sum(dim=-1)
+              used = int(torch.unique(indices).numel())
+              stats = {"unique_codes": float(used), "utilization": used / self.codebook_size}
+              return y_hat, indices, stats
+
+          def indices_to_codes(self, indices: torch.Tensor) -> torch.Tensor:
+              """Inversa exata por divisao euclidiana (Teorema 13.1)."""
+              coords: List[torch.Tensor] = []
+              for lv, base in zip(self.levels, self.bases.tolist()):
+                  c_i = torch.div(indices, base, rounding_mode="floor") % lv
+                  coords.append((c_i.float() / ((lv - 1) / 2.0)) - 1.0)
+              return torch.stack(coords, dim=-1)
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(42)
+
+          # 1) Verifica STE e codigo morto no VQ-VAE
+          vq = VectorQuantizerSTE(num_codes=8, dim=4, beta=0.25)
+          with torch.no_grad():
+              # Coloca os codigos 4..7 muito distantes (celulas de Voronoi vazias)
+              vq.embedding.weight[:4].copy_(torch.randn(4, 4) * 0.5)
+              vq.embedding.weight[4:].fill_(50.0)
+          z_e = torch.randn(2, 16, 4, requires_grad=True)
+          z_q, idx_vq, loss_vq, stats_vq = vq(z_e)
+          # Perda ficticia de reconstrucao + perda VQ
+          loss_total = (z_q ** 2).sum() + loss_vq
+          loss_total.backward()
+          assert z_e.grad is not None and z_e.grad.abs().sum().item() > 0.0
+          # Codigos mortos 4..7 recebem gradiente exatamente zero!
+          assert torch.allclose(vq.embedding.weight.grad[4:], torch.zeros(4, 4))
+          assert stats_vq["utilization"] <= 0.5
+
+          # 2) Verifica FSQ: fluxo de gradiente, bijecao e cotas do Teorema 13.1
+          levels = [8, 5, 5, 5]
+          fsq = FiniteScalarQuantizer(levels=levels)
+          z_fsq = (torch.randn(4, 2500, 4) * 1.5).requires_grad_(True)
+          y_hat, idx_fsq, stats_fsq = fsq(z_fsq)
+          y_true = torch.tanh(z_fsq.detach())
+          err_l2_max = (y_hat.detach() - y_true).norm(dim=-1).max().item()
+          bound_l2 = math.sqrt(sum(1.0 / ((lv - 1) ** 2) for lv in levels))
+          assert err_l2_max <= bound_l2 + 1e-6
+          # Bijecao exata indices -> codigos
+          recovered = fsq.indices_to_codes(idx_fsq)
+          assert torch.allclose(recovered, y_hat.detach(), atol=1e-6)
+          # Fluxo de gradiente atraves do STE escalar
+          y_hat.pow(2).sum().backward()
+          assert z_fsq.grad is not None and z_fsq.grad.abs().sum().item() > 0.0
+          assert stats_fsq["utilization"] > 0.90
+          print(
+              f"OK! VQ util={stats_vq['utilization']:.2%}, "
+              f"FSQ util={stats_fsq['utilization']:.2%}, "
+              f"max_err_l2={err_l2_max:.4f} <= {bound_l2:.4f}"
+          )
+    annotations:
+      - lines: "21-29"
+        note: 'Expansão vetorizada da distância euclidiana quadrada e busca de vizinho mais próximo $\arg\min_k$.'
+        shape: '(B*N, d_q) -> (B*N, K)'
+        eq_ref: "#cap13-eq-voronoi-argmin"
+      - lines: "30-34"
+        note: 'Implementação exata do STE com `.detach()` (`sg`) seguida das perdas de *codebook* e *commitment*.'
+        shape: '(B, N, d_q)'
+        eq_ref: "#cap13-eq-ste"
+      - lines: "36-41"
+        note: 'Cálculo da perplexidade empírica e da taxa de utilização de códigos no lote.'
+        eq_ref: "#cap13-eq-perplexidade"
+      - lines: "63-70"
+        note: 'Compressão limitada por `tanh`, arredondamento escalar em níveis $\mathbf{L}$, STE coordenada a coordenada e índice em base mista.'
+        shape: '(B, N, d_fsq) -> (B, N)'
+        eq_ref: "#cap13-eq-fsq-ops"
+      - lines: "75-81"
+        note: 'Inversa exata da codificação em base mista por divisão euclidiana demonstrada no Teorema 13.1.'
+        eq_ref: "#cap13-eq-fsq-ste"
+
+  - type: heading
+    id: cap13-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap13-ex-01
+    number: 1
+    level: warmup
+    title: 'Contagem de tokens visuais e taxa de compressão em *bits* por pixel'
+    prompt:
+      - type: paragraph
+        text: 'Um tokenizador VQGAN com fator de redução espacial $f = 16$ e *codebook* de tamanho $K = 8\,192$ ($13\text{ bits}$ por token) codifica imagens RGB de $8\text{ bits}$ por canal ($24\text{ bits}$ por pixel bruto).'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Quantos tokens visuais discretos e quantos *bits* totais são gerados para uma imagem de $256 \times 256$ pixels e para uma imagem de $512 \times 512$ pixels?'
+          - text: 'Calcule a taxa em *bits* por pixel (*bits per pixel*, bpp) e o fator de compressão bruto em relação à imagem RGB sem compressão. Por que ambos permanecem invariantes entre $256 \times 256$ e $512 \times 512$?'
+    hint:
+      - type: paragraph
+        text: 'Cada token cobre um bloco de $f \times f = 16 \times 16 = 256$ pixels. Divida os $\log_2 K = 13\text{ bits}$ do token pela área do bloco em pixels para obter a taxa em bpp.'
+    solution:
+      strategy: 'Calcular a grade latente $(H/f) \times (W/f)$, multiplicar por $\log_2 K$ e dividir pelo número total de pixels $HW$.'
+      steps:
+        - type: paragraph
+          text: '**1. Tokens e *bits* totais:** com $f = 16$ e $\log_2(8\,192) = 13\text{ bits/token}$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            256 \times 256 &: \quad N_{\text{tok}} = \left(\frac{256}{16}\right)^2 = 16^2 = 256\text{ tokens}, \quad 256 \times 13 = 3\,328\text{ bits}, \\
+            512 \times 512 &: \quad N_{\text{tok}} = \left(\frac{512}{16}\right)^2 = 32^2 = 1\,024\text{ tokens}, \quad 1\,024 \times 13 = 13\,312\text{ bits}
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Taxa em bpp e fator de compressão:** como cada bloco $16 \times 16$ contém $256$ pixels, a taxa em bpp é idêntica nas duas resoluções:'
+        - type: formula
+          latex: |
+            \text{bpp} = \frac{\log_2 K}{f^2} = \frac{13}{256} \approx 0{,}05078\text{ bpp},
+            \qquad
+            \text{Fator de compressão} = \frac{24}{13 / 256} = \frac{6\,144}{13} \approx 472{,}62\times
+        - type: paragraph
+          text: 'Ambas as grandezas são invariantes à resolução porque tanto o número de tokens quanto o número de pixels crescem proporcionalmente à área $HW$.'
+      sanity_check: 'Para $512 \times 512$, o tamanho bruto é $512^2 \times 24 = 6\,291\,456\text{ bits}$; dividindo por $13\,312\text{ bits}$ obtém-se exatamente $472{,}615\times$, coincidindo com $6\,144 / 13$.'
+      insight: 'Uma compressão próxima de $473\times$ explica simultaneamente a eficiência de gerar imagens com $1\,024$ tokens (como no *Chameleon* [@chameleon2024]) e o motivo pelo qual a perda $L_2$ pura produz borramento severo sem auxílio perceptual/adversarial.'
+      verified_by: "verification/cap13_verify.py::verify_ex_cap13_01"
+
+  - type: exercise
+    id: cap13-ex-02
+    number: 2
+    level: fading
+    title: 'Estabilidade da atualização EMA com suavização de Laplace'
+    prompt:
+      - type: paragraph
+        text: 'Considere um *codebook* com $K = 4$ códigos atualizado por EMA (Equação (13.5)) com $\gamma = 0{,}9$ e suavização de Laplace $\epsilon = 10^{-5}$. No passo $t = 0$, inicialize $N_k^{(0)} = 1{,}0$ e $\mathbf{m}_k^{(0)} = \mathbf{e}_k^{(0)}$ para todo $k$. Suponha que em todo passo $t \ge 1$ exatamente $n_1 = 2$ vetores idênticos $\mathbf{z} = (3, -1)$ sejam atribuídos ao código $1$, enquanto $n_4 = 0$ (código morto), com soma total $N^{(t)} = \sum_{k=1}^4 N_k^{(t)} = 4{,}0$.'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo dado:** verifique que, para o código $1$, a recorrência linear $N_1^{(t)} = 0{,}9\,N_1^{(t-1)} + 0{,}2$ tem ponto fixo $N_1^{(\infty)} = 2{,}0$ e soma $\mathbf{m}_1^{(\infty)} = 2{,}0\,(3, -1)$.'
+          - text: '**Complete:** calcule a expressão fechada de $\mathbf{e}_1^{(t)}$ para $t = 1$ e no limite $t \to \infty$ (partindo de $\mathbf{e}_1^{(0)} = (0, 0)$) e mostre o que ocorre com a razão $\mathbf{m}_4^{(t)} / \tilde{N}_4^{(t)}$ para o código morto $k = 4$ quando $t \to \infty$ sob $\epsilon > 0$ versus $\epsilon = 0$.'
+    hint:
+      - type: paragraph
+        text: 'Para $t = 1$, substitua diretamente na Equação (13.5). Para $k = 4$, observe que $N_4^{(t)} = \gamma^t N_4^{(0)} \to 0$ e $\mathbf{m}_4^{(t)} = \gamma^t \mathbf{m}_4^{(0)} \to \mathbf{0}$; compare o quociente quando o denominador é $N_4^{(t)}$ ($\epsilon = 0$) versus $\tilde{N}_4^{(t)} \ge \frac{\epsilon N}{N + K\epsilon} > 0$.'
+    solution:
+      strategy: 'Iterar a recorrência geométrica da EMA e contrastar o comportamento limite do código ativo ($n_1 = 2$) com o do código morto ($n_4 = 0$) na presença de suavização de Laplace.'
+      steps:
+        - type: paragraph
+          text: '**1. Código ativo $k = 1$:** em $t = 1$, $N_1^{(1)} = 0{,}9(1{,}0) + 0{,}1(2) = 1{,}1$ e $\mathbf{m}_1^{(1)} = 0{,}9(0, 0) + 0{,}1 \cdot 2(3, -1) = (0{,}6,\; -0{,}2)$. Com $\epsilon = 10^{-5}$ e $N^{(1)} = 4{,}0$, $\tilde{N}_1^{(1)} = \frac{1{,}1 + 10^{-5}}{4{,}0 + 4\cdot 10^{-5}}\cdot 4{,}0 \approx 1{,}099999$, logo $\mathbf{e}_1^{(1)} \approx (0{,}5455,\; -0{,}1818)$. Quando $t \to \infty$, $N_1^{(t)} \to 2{,}0$ e $\mathbf{m}_1^{(t)} \to (6, -2)$, portanto $\mathbf{e}_1^{(\infty)} \to (3, -1)$ (exatamente o centroide dos dados atribuídos).'
+        - type: paragraph
+          text: '**2. Código morto $k = 4$ ($n_4 = 0$):** para todo $t \ge 1$, $N_4^{(t)} = 0{,}9^t$ e $\mathbf{m}_4^{(t)} = 0{,}9^t\,\mathbf{e}_4^{(0)}$.'
+        - type: list
+          style: bullet
+          items:
+            - text: 'Com $\epsilon = 0$, o fator $0{,}9^t$ cancela-se no numerador e no denominador, logo $\mathbf{e}_4^{(t)} = \mathbf{e}_4^{(0)}$ permanece eternamente congelado (até ocorrer *underflow* `0/0 = NaN` em ponto flutuante).'
+            - text: 'Com $\epsilon > 0$, o denominador suavizado converge para o piso estritamente positivo $\tilde{N}_4^{(\infty)} = \frac{\epsilon N}{N + K\epsilon} \approx \epsilon$, enquanto o numerador $\mathbf{m}_4^{(t)} = 0{,}9^t \mathbf{e}_4^{(0)} \to \mathbf{0}$. Assim, $\mathbf{e}_4^{(t)}$ **encolhe exponencialmente na direção da origem $\mathbf{0}$**, evitando `NaN` e eventualmente trazendo o código morto de volta para perto da nuvem centrada de ativações.'
+      sanity_check: 'Para $\epsilon = 10^{-5}$ e $t = 200$, $0{,}9^{200} \approx 7{,}06 \times 10^{-10} \ll \epsilon$, de modo que $\|\mathbf{e}_4^{(200)}\|_2 \approx 7{,}06 \times 10^{-5} \|\mathbf{e}_4^{(0)}\|_2 \to 0$ sem jamais produzir `NaN`.'
+      insight: 'A suavização de Laplace na EMA cumpre papel duplo: protege a divisão contra `NaN` e gera um encolhimento implícito rumo à origem em códigos mortos — embora em produção ainda seja comum combinar EMA com reinicialização aleatória (*dead-code restart*) a partir de vetores $\mathbf{z}_e$ do lote atual.'
+      verified_by: "verification/cap13_verify.py::verify_ex_cap13_02"
+
+  - type: exercise
+    id: cap13-ex-03
+    number: 3
+    level: engineering
+    title: 'Projeto de quantizador FSQ para vocabulário de $\approx 16\,384$ tokens'
+    prompt:
+      - type: paragraph
+        text: 'Você foi encarregado de substituir um *codebook* VQGAN tradicional ($K = 16\,384$, $d_q = 256$, armazenado em `FP32`) por um quantizador FSQ com vocabulário implícito na faixa de $12\,000$ a $22\,000$ tokens.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Compare três configurações candidatas de FSQ: (a) $\mathbf{L}_A = [8, 8, 8, 5, 5]$, (b) $\mathbf{L}_B = [8, 8, 8, 6, 5]$ e (c) $\mathbf{L}_C = [7, 5, 5, 5, 5, 5]$, calculando para cada uma a cardinalidade exata $|\mathcal{C}|$, a cota $\ell_\infty$ e a cota $\ell_2$ do Teorema 13.1.'
+          - text: 'Calcule a memória exata (em `MiB`) ocupada apenas pela tabela de *codebook* do VQGAN original em `FP32` ($4\text{ bytes}$ por parâmetro) versus o FSQ.'
+          - text: 'Justifique qual das três configurações oferece o melhor equilíbrio entre proximidade ao alvo $K = 16\,384$ e menor erro máximo de quantização no hipercubo.'
+    hint:
+      - type: paragraph
+        text: 'Use $|\mathcal{C}| = \prod_i L_i$ e a Equação (13.11) do Teorema 13.1. Para a memória em `MiB`, divida $K \cdot d_q \cdot 4$ por $2^{20} = 1\,048\,576$.'
+    solution:
+      strategy: 'Avaliar sistematicamente cardinalidade e cotas de erro $\ell_\infty$/$\ell_2$ pelo Teorema 13.1 e quantificar a economia exata de memória de *codebook*.'
+      steps:
+        - type: paragraph
+          text: '**1. Comparação das três configurações FSQ:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbf{L}_A = [8,8,8,5,5] &: \quad |\mathcal{C}_A| = 12\,800, \quad \|\cdot\|_\infty \le 0{,}2500, \quad \|\cdot\|_2 \le \sqrt{\frac{3}{49} + \frac{2}{16}} \approx 0{,}4315, \\
+            \mathbf{L}_B = [8,8,8,6,5] &: \quad |\mathcal{C}_B| = 15\,360, \quad \|\cdot\|_\infty \le 0{,}2500, \quad \|\cdot\|_2 \le \sqrt{\frac{3}{49} + \frac{1}{25} + \frac{1}{16}} \approx 0{,}4046, \\
+            \mathbf{L}_C = [7,5,5,5,5,5] &: \quad |\mathcal{C}_C| = 21\,875, \quad \|\cdot\|_\infty \le 0{,}2500, \quad \|\cdot\|_2 \le \sqrt{\frac{1}{36} + \frac{5}{16}} \approx 0{,}5833
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Memória da tabela de *codebook* em `FP32`:** o VQGAN exige $16\,384 \times 256 \times 4\text{ B} = 16\,777\,216\text{ B} = 16{,}00\text{ MiB}$ apenas para os pesos do *codebook* (além dos estados do otimizador AdamW, que triplicam essa memória para $48{,}00\text{ MiB}$, ou dos acumuladores EMA). O FSQ utiliza **$0\text{ bytes}$** de tabela de *codebook* (apenas duas projeções lineares pequenas $d_q \to d_{\text{fsq}}$ e $d_{\text{fsq}} \to d_q$, com $2 \times 256 \times 5 = 2\,560$ parâmetros $\approx 0{,}01\text{ MiB}$).'
+        - type: paragraph
+          text: '**3. Escolha recomendada:** $\mathbf{L}_B = [8, 8, 8, 6, 5]$ ($|\mathcal{C}_B| = 15\,360$, a apenas $6{,}25\%$ do alvo $16\,384$) é estritamente superior às alternativas: possui a **menor cota de erro $\ell_2$** ($0{,}4046$, contra $0{,}4315$ em $A$ e $0{,}5833$ em $C$) porque distribui mais níveis em $5$ dimensões em vez de diluir a resolução em $6$ dimensões ($C$).'
+      sanity_check: 'Verifique a desigualdade $\frac{1}{25} < \frac{1}{16}$: elevar um eixo de $5$ para $6$ níveis estritamente reduz o erro $\ell_2$ máximo enquanto multiplica a cardinalidade por $6/5 = 1{,}2\times$ ($12\,800 \times 1{,}2 = 15\,360$).'
+      insight: 'No FSQ, aumentar $d_{\text{fsq}}$ aumenta o diâmetro do hipercubo ($\propto \sqrt{d_{\text{fsq}}}$), enquanto aumentar $L_i$ refina a grade ($\propto 1/(L_i - 1)$); configurações com $d_{\text{fsq}} = 5$ ou $6$ e $L_i \in \{5, 6, 7, 8\}$ oferecem o ponto ótimo recomendado por Mentzer et al. [@mentzer2023fsq].'
+      verified_by: "verification/cap13_verify.py::verify_ex_cap13_03"
+
+  - type: exercise
+    id: cap13-ex-04
+    number: 4
+    level: diagnosis
+    title: 'Diagnóstico de colapso de *codebook* e explosão adversarial em *logs* de treino'
+    prompt:
+      - type: paragraph
+        text: 'Durante o treinamento de um tokenizador VQGAN com $K = 1\,024$ códigos, você inspeciona os seguintes registros após $15\,000$ passos:'
+      - type: list
+        style: bullet
+        items:
+          - text: '**Sintoma A:** perplexidade empírica $\operatorname{PPL} = 12{,}4$ (apenas $1{,}21\%$ do *codebook*), $\|\mathbf{z}_e\|_2 = 84{,}2$, $\|\mathbf{e}_{k^*}\|_2 = 1{,}1$ e hiperparâmetro configurado em $\beta = 0$.'
+          - text: '**Sintoma B:** no passo $15\,001$, após o discriminador *PatchGAN* saturar temporariamente ($\|\nabla_{G_L}\mathcal{L}_{\text{GAN}}\|_2 = 0$), a perda total explode para `NaN` porque a constante $\delta$ foi omitida na Equação (13.8).'
+          - text: '**Sintoma C:** um colega sugere “corrigir” o Sintoma A removendo `.detach()` do termo $\mathbf{e}_{k^*} - \mathbf{z}_e$ no STE (Equação (13.2)).'
+      - type: paragraph
+        text: 'Diagnostique a causa matemática exata de cada sintoma, explique por que a sugestão do Sintoma C destrói completamente o treinamento do codificador e proponha o conjunto mínimo de correções.'
+    hint:
+      - type: paragraph
+        text: 'Releia as Equações (13.2), (13.4) e (13.8). No Sintoma C, simplifique algebricamente $\mathbf{z}_e + (\mathbf{e}_{k^*} - \mathbf{z}_e)$ **sem** o operador $\operatorname{sg}(\cdot)$!'
+    solution:
+      strategy: 'Confrontar cada sintoma diretamente com as equações de gradiente do STE, do *commitment* e da ponderação adaptativa $\lambda$.'
+      steps:
+        - type: paragraph
+          text: '**Sintoma A ($\beta = 0$, $\|\mathbf{z}_e\|_2 = 84{,}2 \gg \|\mathbf{e}_{k^*}\|_2 = 1{,}1$, $\operatorname{PPL} = 12{,}4$):** sem a perda de *commitment*, nada restringe o crescimento de $\|\mathbf{z}_e\|_2$. As ativações escapam para uma casca de raio $\approx 84$, fazendo com que quase toda a nuvem fique presa nas células de Voronoi dos poucos protótipos mais externos ($12{,}4$ códigos efetivos), deixando mais de $98\%$ do *codebook* com $n_k = 0$ e $\nabla_{\mathbf{e}_k}\mathcal{L} = \mathbf{0}$. **Correção:** restaurar $\beta = 0{,}25$ (ou normalizar $\mathbf{z}_e$ e $\mathbf{e}_k$ na esfera $\ell_2$), ativar *dead-code restart* ou migrar para FSQ.'
+        - type: paragraph
+          text: '**Sintoma B (`NaN` quando $\|\nabla_{G_L}\mathcal{L}_{\text{GAN}}\|_2 = 0$):** sem $\delta = 10^{-6}$ no denominador da Equação (13.8), $\lambda = \|\nabla_{G_L}\mathcal{L}_{\text{rec}}\|_2 / 0 = +\infty$, e multiplicar $\infty \times 0$ na perda/gradiente produz `NaN` imediato em IEEE 754. **Correção:** incluir $\delta = 10^{-6}$ no denominador, envolver $\lambda$ em `.detach()` e aplicar recorte de segurança (*clamp*, ex.: $\lambda \in [0, 10^4]$).'
+        - type: paragraph
+          text: '**Sintoma C (remover `.detach()` do STE):** sem $\operatorname{sg}(\cdot)$, a expressão colapsa identicamente para $\mathbf{z}_q = \mathbf{z}_e + \mathbf{e}_{k^*} - \mathbf{z}_e = \mathbf{e}_{k^*}$ também no grafo de autograd! Como $k^* = \arg\min$ não tem derivada em relação a $\mathbf{z}_e$, o gradiente $\nabla_{\mathbf{z}_e}\mathcal{L}_{\text{rec}}$ torna-se **exatamente zero**, paralisando totalmente o aprendizado do codificador.'
+      sanity_check: 'Em PyTorch, `z_e + (z_q_hard - z_e)` tem derivada $\frac{\partial}{\partial \mathbf{z}_e} = \mathbf{I} + (\mathbf{0} - \mathbf{I}) = \mathbf{0}$, enquanto `z_e + (z_q_hard - z_e).detach()` tem derivada $\mathbf{I} + \mathbf{0} = \mathbf{I}$ — verificado numericamente no script do capítulo.'
+      insight: 'O operador `.detach()` no STE é a única linha que desacopla o valor numérico da passagem direta ($\mathbf{e}_{k^*}$) da Jacobiana da passagem reversa ($\mathbf{I}$); qualquer erro de sinal ou omissão de `.detach()` zera silenciosamente os gradientes do codificador.'
+      verified_by: "verification/cap13_verify.py::verify_ex_cap13_04"
+
+  - type: exercise
+    id: cap13-ex-05
+    number: 5
+    level: interleaved
+    title: 'ViT contínuo (`perfil-vlm-7b`) vs. tokenizador discreto FSQ em $384 \times 384$'
+    prompt:
+      - type: paragraph
+        text: 'Integrando o [Capítulo 02](cap02) (*Vision Transformer* e custo quadrático de atenção) e este capítulo, considere uma imagem de $384 \times 384$ pixels representada de duas formas antes de entrar em um *Transformer* de linguagem:'
+      - type: list
+        style: bullet
+        items:
+          - text: '**Via A (contínua, `perfil-vlm-7b`):** ViT com *patch* $P = 14$ ($N_v = 27 \times 27 = 729$ tokens), cada vetor com dimensão $d_v = 1\,152$ em `BF16` ($16\text{ bits}$ por escalar).'
+          - text: '**Via B (discreta, FSQ $f = 16$):** codificador com *downsampling* $f = 16$ ($N_q = 24 \times 24 = 576$ tokens discretos) e quantizador FSQ $\mathbf{L} = [8, 8, 8, 4, 4]$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Verifique a cardinalidade exata $|\mathcal{C}_{\text{FSQ}}|$ da Via B, quantos *bits* cada token discreto carrega e sua cota de erro $\ell_2$ no hipercubo $[-1, 1]^5$.'
+          - text: 'Calcule a razão entre o custo quadrático de autoatenção ($O(N^2)$) da Via A e da Via B e a razão entre a largura de banda bruta (em *bits* por imagem) enviada à entrada do modelo de linguagem.'
+          - text: 'Discuta o *trade-off* fundamental entre as duas vias quando o objetivo inclui (i) OCR denso de documentos versus (ii) geração nativa de imagens.'
+    hint:
+      - type: paragraph
+        text: 'Para $\mathbf{L} = [8, 8, 8, 4, 4]$, multiplique os 5 níveis ($8^3 \times 4^2 = 512 \times 16$) e note que é uma potência exata de $2$. Compare $729^2 / 576^2$ para a atenção e $(729 \cdot 1\,152 \cdot 16) / (576 \cdot \log_2 |\mathcal{C}|)$ para a taxa de *bits*.'
+    solution:
+      strategy: 'Quantificar lado a lado o vocabulário e a cota do FSQ, a razão quadrática de atenção $N_v^2 / N_q^2$ e a razão de informação bruta por imagem, conectando os números às limitações de compressão.'
+      steps:
+        - type: paragraph
+          text: '**1. Vocabulário e cota da Via B:** para $\mathbf{L} = [8, 8, 8, 4, 4]$:'
+        - type: formula
+          latex: |
+            |\mathcal{C}_{\text{FSQ}}| = 8^3 \times 4^2 = 512 \times 16 = 8\,192 = 2^{13} \implies 13\text{ bits/token}
+        - type: paragraph
+          text: 'Pelo Teorema 13.1, a cota de erro $\ell_2$ no hipercubo $[-1, 1]^5$ vale:'
+        - type: formula
+          latex: |
+            \|\hat{\mathbf{y}} - \mathbf{y}\|_2
+            \le \sqrt{\frac{3}{7^2} + \frac{2}{3^2}}
+            = \sqrt{\frac{3}{49} + \frac{2}{9}}
+            = \sqrt{\frac{125}{441}}
+            \approx 0{,}5324
+        - type: paragraph
+          text: '**2. Razão de autoatenção e largura de banda de *bits*:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \frac{N_v^2}{N_q^2} &= \left(\frac{729}{576}\right)^2 = \left(\frac{81}{64}\right)^2 \approx 1{,}6018\times, \\
+            \text{Via A} &= 729 \times 1\,152 \times 16 = 13\,436\,928\text{ bits/imagem}, \\
+            \text{Via B} &= 576 \times 13 = 7\,488\text{ bits/imagem}, \qquad
+            \frac{\text{Via A}}{\text{Via B}} \approx 1\,794{,}46\times
+            \end{aligned}
+        - type: paragraph
+          text: '**3. *Trade-off* OCR vs. geração nativa:** a Via A transmite quase $1\,800\times$ mais *bits* por imagem (em forma contínua sem gargalo discreto), preservando detalhes de alta frequência indispensáveis para OCR denso e leitura de gráficos, porém não permite gerar imagens via *softmax* discreta. A Via B comprime radicalmente a cena para $7\,488\text{ bits}$ em $8\,192$ códigos — habilitando geração autorregressiva unificada de imagens com o mesmo mecanismo do texto — ao preço de um gargalo irreversível de informação antes mesmo da primeira camada do *Transformer*.'
+      sanity_check: 'Observe que $729 / 576 = 81 / 64 = 1{,}265625$, cujo quadrado é $6\,561 / 4\,096 = 1{,}6018066$; e $8\,192$ coincide exatamente com o tamanho do vocabulário visual adotado pelo *Chameleon* [@chameleon2024].'
+      insight: 'Essa diferença de três ordens de grandeza na taxa de *bits* ($13{,}4\text{ Mbits}$ contínuos vs. $7{,}5\text{ kbits}$ discretos) explica a grande tensão arquitetural da fronteira multimodal atual — e motiva diretamente a abordagem híbrida *Transfusion* que estudaremos no próximo capítulo.'
+      verified_by: "verification/cap13_verify.py::verify_ex_cap13_05"
+
+  - type: paragraph
+    text: 'Construímos agora as duas famílias centrais de tokenização visual discreta: quantização vetorial aprendível com STE, EMA e perda perceptual/adversarial (*VQ-VAE* e *VQGAN*) e quantização escalar implícita sem *codebook* e sem colapso (*FSQ*). Com imagens convertidas em sequências de índices inteiros, chegamos à pergunta decisiva do [Capítulo 14](cap14): o que acontece quando colocamos tokens de texto e tokens de imagem lado a lado em um único *Transformer* *early-fusion* (*Chameleon*, *Emu3*) — por que as ativações divergem no meio do treinamento e como *QK-Norm*, *z-loss* e o paradigma híbrido *Transfusion* resolvem esse problema?'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: oord2017vqvae
+        context: 'Artigo fundador do VQ-VAE: introduz quantização vetorial discreta, *Straight-Through Estimator*, perda de *commitment* e atualização EMA do *codebook*.'
+      - cite: esser2021vqgan
+        context: 'Propõe o VQGAN combinando VQ-VAE com perda perceptual LPIPS, discriminador *PatchGAN* e ponderação adaptativa $\lambda$ na última camada do decodificador.'
+      - cite: mentzer2023fsq
+        context: 'Introduz *Finite Scalar Quantization* (FSQ), eliminando o *codebook* explícito e o colapso de código por arredondamento escalar em baixa dimensão.'
+      - cite: dosovitskiy2021vit
+        context: 'Referência de *patchification* contínua contrastada neste capítulo com a tokenização visual discreta.'
+      - cite: chameleon2024
+        context: 'Ilustra a aplicação em larga escala de tokenizadores discretos estilo VQGAN ($K = 8\,192$) em modelos nativamente multimodais.'

@@ -1,0 +1,669 @@
+id: cap21
+kind: chapter
+number: "21"
+title: 'Alucinação visual: *language priors*, *POPE* e Decodificação Contrastiva Visual (*VCD*)'
+summary: 'Taxonomia da alucinação visual e formulação probabilística do conflito entre *language prior* e evidência visual; protocolo de sondagem *POPE* (*random*, *popular* e *adversarial*); derivação e prova formal da Decodificação Contrastiva Visual (*VCD*) com restrição de plausibilidade adaptativa $\beta_{\text{VCD}}$ e análise honesta do custo de $2\times$ passadas *forward*.'
+status: revisado
+reading_time_min: 17
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 20](cap20) vimos como ancorar respostas em coordenadas espaciais exatas para localizar o que *existe* na imagem. Enfrentamos agora a falha complementar e mais traiçoeira dos Modelos Visão-Linguagem (*Vision-Language Models*, VLMs): afirmar com alta confiança objetos, atributos ou relações que **não existem** na cena porque o *language prior* do Grande Modelo de Linguagem (*Large Language Model*, LLM) sobrepõe-se à evidência visual.'
+    prerequisites:
+      - 'Alinhamento por preferências visuais (*RLHF-V* / DPO multimodal) e *likelihood displacement* visual ([Capítulo 18](cap18)).'
+      - 'Decodificação autorregressiva, *logits*, *softmax*, divergência de Kullback–Leibler (KL) e amostragem (Volumes 01 e 03).'
+      - 'Limites composicionais de codificadores visuais (*CLIP-blind pairs*, [Capítulo 06](cap06)).'
+    objectives:
+      - 'Classificar sistematicamente alucinações visuais (objeto, atributo e relação espacial) e modelar probabilisticamente o conflito entre *language prior* e evidência visual nos *logits* do decodificador.'
+      - 'Projetar e auditar avaliações no protocolo *Polling-based Object Probing Evaluation* (POPE) sob amostragem *random*, *popular* e *adversarial*, interpretando Precisão, Revocação, $F_1$ e *Yes-ratio*.'
+      - 'Derivar a Decodificação Contrastiva Visual (*Visual Contrastive Decoding*, VCD), provar formalmente o cancelamento de viés aditivo de *language prior* na diferença contrastiva e justificar matematicamente a restrição de plausibilidade adaptativa $\beta_{\text{VCD}}$.'
+      - 'Implementar `vcd_next_token_probs` e `evaluate_pope` em PyTorch puro e avaliar criticamente o *trade-off* de $2\times$ passadas *forward* e $2\times$ *KV cache* na inferência.'
+    key_terms:
+      - term: 'Alucinação visual'
+        role: 'Geração de afirmações sobre objetos, atributos ou relações incompatíveis com a evidência factual contida na imagem $\mathbf{I}$.'
+      - term: '*Language prior*'
+        role: 'Distribuição condicional puramente linguística $p_\theta(y_t \mid y_{<t})$ aprendida de coocorrências textuais que compete com o sinal visual na formação dos *logits*.'
+      - term: 'Protocolo *POPE*'
+        role: 'Avaliação balanceada de perguntas binárias de existência de objetos sob negativos *random*, *popular* e *adversarial*, monitorando Precisão, Revocação, $F_1$ e *Yes-ratio*.'
+      - term: 'Decodificação Contrastiva Visual (*VCD*)'
+        role: 'Método livre de treinamento que combina *logits* da imagem original $\mathbf{I}$ e de uma versão distorcida $\mathbf{I}''$ como $(1+\alpha)\mathbf{z}(\mathbf{I}) - \alpha\mathbf{z}(\mathbf{I}'')$ para amplificar o sinal visual.'
+      - term: 'Restrição de plausibilidade adaptativa ($\mathcal{V}_{\text{head}}$)'
+        role: 'Filtro dinâmico que restringe o contraste do *VCD* aos tokens com $p_\theta(y \mid \mathbf{I}) \ge \beta_{\text{VCD}} \max_w p_\theta(w \mid \mathbf{I})$, impedindo a promoção de tokens implausíveis de cauda.'
+
+  - type: paragraph
+    lead: true
+    text: 'Apresente a um VLM a fotografia nítida de uma cozinha minimalista contendo apenas uma torradeira e uma cafeteira sobre a bancada — **sem nenhum micro-ondas**. Em seguida, pergunte: “Há um micro-ondas nesta cozinha?”. Modelos instrucionais de alta fluência frequentemente respondem “Sim, há um micro-ondas prateado sobre a bancada” com probabilidade superior a $55\%$. Essa falha não resulta de “distração” nem de “imaginação humana”: ela reflete uma competição matemática direta nos *logits* do decodificador entre a forte coocorrência estatística de “cozinha” com “micro-ondas” (o ***language prior***) e o sinal visual efetivamente extraído dos *patches* da imagem.'
+
+  - type: heading
+    id: cap21-taxonomia-priors
+    level: 2
+    text: 'Taxonomia da alucinação visual e conflito entre *language prior* e evidência visual'
+
+  - type: paragraph
+    text: 'Para diagnosticar e mitigar alucinações com rigor científico, classificamos a divergência entre a saída textual $\mathbf{y} = (y_1, \dots, y_T)$ e o conteúdo real da imagem $\mathbf{I}$ em **três níveis estruturais** de granularidade crescente:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Alucinação de objeto (existência)'
+        text: 'Afirmar a presença de entidades completamente ausentes de $\mathbf{I}$ (por exemplo, mencionar “talheres” ou “micro-ondas” apenas porque a cena é uma mesa de jantar ou uma cozinha). É a forma mais frequente e o alvo primário do protocolo *POPE* [@li2023pope].'
+      - title: 'Alucinação de atributo'
+        text: 'O objeto existe na imagem, mas o VLM gera propriedades incorretas — cor, contagem, material, texto escrito ou estado (“três canecas vermelhas” quando há duas azuis). Costuma derivar de baixa resolução de *patches* ou de estereótipos textuais (“hidrante vermelho”, “ônibus escolar amarelo”).'
+      - title: 'Alucinação relacional ou espacial'
+        text: 'Tanto os objetos quanto seus atributos existem, mas o modelo inverte relações geométricas ou interações (“o gato está sobre o sofá” quando está ao lado, ou “a pessoa segura a bola” quando a bola está no chão). Associa-se diretamente às limitações composicionais de codificadores contrastivos ([Capítulo 06](cap06)) e à perda de geometria 2D.'
+
+  - type: paragraph
+    text: 'Sob o ponto de vista probabilístico, o decodificador autorregressivo produz, no passo $t$ dado o histórico $y_{<t}$ e a imagem $\mathbf{I}$, um vetor de *logits* $\mathbf{z}(\mathbf{I}, y_{<t}) \in \mathbb{R}^V$ que pode ser decomposto conceitualmente em dois termos aditivos:'
+
+  - type: formula
+    id: cap21-eq-decomposicao-logits
+    label: "(21.1)"
+    latex: |
+      \mathbf{z}(\mathbf{I}, y_{<t})
+      = \underbrace{\mathbf{b}_{\text{lang}}(y_{<t})}_{\text{\textit{language prior} textual}}
+      + \underbrace{\mathbf{s}_{\text{vis}}(\mathbf{I}, y_{<t})}_{\text{evidência visual condicional}}.
+    annotations:
+      - symbol: '\mathbf{b}_{\text{lang}}(y_{<t})'
+        meaning: 'Contribuição dos pesos e coocorrências linguísticas do LLM, dependente apenas do prefixo textual $y_{<t}$.'
+      - symbol: '\mathbf{s}_{\text{vis}}(\mathbf{I}, y_{<t})'
+        meaning: 'Deslocamento induzido pelos tokens visuais de $\mathbf{I}$ via camadas de atenção do VLM.'
+
+  - type: paragraph
+    text: 'Considere a competição entre um token fiel à cena $y_{\text{fiel}}$ (“torradeira”) e um token alucinado de alta coocorrência $y_{\text{aluc}}$ (“micro-ondas”). Mesmo que o sinal visual favoreça corretamente o objeto real ($\Delta s = s_{\text{vis}}(y_{\text{fiel}}) - s_{\text{vis}}(y_{\text{aluc}}) > 0$), a alucinação vence sempre que a vantagem do *language prior* $\Delta b = b_{\text{lang}}(y_{\text{aluc}}) - b_{\text{lang}}(y_{\text{fiel}})$ supera a margem visual ($\Delta b > \Delta s$). Pior ainda: em respostas longas, a alucinação sofre **amplificação autorregressiva** — assim que um único token falso entra no histórico $y_{<t+1}$, ele reforça $\mathbf{b}_{\text{lang}}(y_{<t+1})$ nos passos seguintes, enquanto a fração de atenção direcionada aos tokens visuais decai com a distância posicional.'
+
+  - type: heading
+    id: cap21-protocolo-pope
+    level: 2
+    text: 'Medindo alucinação de existência sem ambiguidade: o protocolo *POPE*'
+
+  - type: paragraph
+    text: 'Como medir alucinação de maneira reproduzível? Métricas clássicas baseadas em legendas abertas (como *Caption Hallucination Assessment with Image Relevance*, CHAIR) exigem analisadores sintáticos para extrair substantivos do texto gerado e variam drasticamente com o tamanho da legenda ou com o estilo do *prompt*. Para eliminar essa instabilidade, Li et al. [@li2023pope] introduziram o protocolo ***Polling-based Object Probing Evaluation* (POPE)**, que reformula a auditoria de alucinação como um conjunto balanceado ($50\%$ positivos e $50\%$ negativos) de perguntas binárias diretas do tipo *“Is there a `<objeto>` in the image?”*.'
+
+  - type: paragraph
+    text: 'A engenhosidade do *POPE* está em variar sistematicamente a **dificuldade estatística dos objetos negativos (ausentes)** segundo três regimes crescentes de pressão sobre o *language prior*:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Amostragem *Random* (aleatória)'
+        text: 'Os objetos ausentes são sorteados uniformemente dentre todas as classes do vocabulário que não aparecem na imagem. Mede alucinação grosseira e descolada do contexto.'
+      - title: 'Amostragem *Popular* (frequência marginal)'
+        text: 'Os negativos são selecionados entre os objetos mais frequentes em todo o conjunto de dados (por exemplo, “pessoa”, “cadeira”, “mesa”) ausentes naquela foto específica. Expõe o viés de frequência marginal $p(o)$.'
+      - title: 'Amostragem *Adversarial* (coocorrência condicional)'
+        text: 'Ordenam-se os objetos ausentes pela frequência de **coocorrência condicional** $p(o \mid o_{\text{presente}})$ com os objetos *efetivamente presentes* na imagem (por exemplo, perguntar sobre “garfo” quando há “prato” e “mesa”, ou “micro-ondas” quando há “geladeira”). Ataca diretamente a componente contextual de $\mathbf{b}_{\text{lang}}(y_{<t})$.'
+
+  - type: paragraph
+    text: 'Em cada regime, contabilizando Verdadeiros Positivos ($\text{TP}$), Falsos Positivos ($\text{FP}$ — o modelo responde “Sim” para um objeto ausente, isto é, **alucina**), Falsos Negativos ($\text{FN}$) e Verdadeiros Negativos ($\text{TN}$) sobre $N$ perguntas balanceadas, o protocolo reporta cinco indicadores complementares:'
+
+  - type: formula
+    id: cap21-eq-pope-metricas
+    label: "(21.2)"
+    latex: |
+      \text{Precisão} = \frac{\text{TP}}{\text{TP} + \text{FP}},
+      \quad
+      \text{Revocação} = \frac{\text{TP}}{\text{TP} + \text{FN}},
+      \quad
+      F_1 = \frac{2 \cdot \text{Precisão} \cdot \text{Revocação}}{\text{Precisão} + \text{Revocação}},
+      \quad
+      \text{Yes-ratio} = \frac{\text{TP} + \text{FP}}{N}.
+    annotations:
+      - symbol: '\text{FP}'
+        meaning: 'Falso Positivo: objeto ausente na imagem para o qual o VLM responde “Sim” (alucinação direta).'
+      - symbol: '\text{Yes-ratio}'
+        meaning: 'Proporção total de respostas “Sim”; em um teste balanceado, valores muito acima de $50\%$ diagnosticam viés afirmativo sistemático.'
+
+  - type: worked_example
+    id: cap21-ex-trab-pope
+    title: 'Exemplo 21.1: Diagnóstico de um VLM sob os três regimes do *POPE* (dados sintéticos ilustrativos)'
+    setup: 'Em um experimento sintético ilustrativo de *POPE* com $N = 100$ perguntas balanceadas por regime ($50$ objetos presentes e $50$ ausentes), um VLM mantém $\text{TP} = 47$ e $\text{FN} = 3$ em todos os regimes, mas seus falsos positivos crescem conforme os negativos ficam mais correlacionados: $\text{FP}_{\text{rand}} = 6$ (*Random*), $\text{FP}_{\text{pop}} = 18$ (*Popular*) e $\text{FP}_{\text{adv}} = 32$ (*Adversarial*). Calcule Acurácia, Precisão, Revocação, $F_1$ e *Yes-ratio* nos três regimes.'
+    steps:
+      - label: 'Passo 1 — Regime *Random* ($\text{TP}=47, \text{FP}=6, \text{FN}=3, \text{TN}=44$)'
+        text: 'A Revocação é constante nos três cenários: $R = 47 / 50 = 94{,}00\%$. No regime *Random*, temos Acurácia $= (47 + 44)/100 = 91{,}00\%$, Precisão $= 47 / (47 + 6) = 88{,}68\%$, $F_1 = 2 \cdot 0{,}8868 \cdot 0{,}94 / (0{,}8868 + 0{,}94) = 91{,}26\%$ e $\text{Yes-ratio} = (47 + 6)/100 = 53{,}00\%$ — aparentemente próximo do equilíbrio ideal.'
+      - label: 'Passo 2 — Regime *Popular* ($\text{TP}=47, \text{FP}=18, \text{FN}=3, \text{TN}=32$)'
+        text: 'Sob negativos frequentes no conjunto de dados, $\text{FP}$ triplica: Acurácia cai para $79{,}00\%$, Precisão cai para $47 / 65 = 72{,}31\%$, $F_1 = 81{,}74\%$ e $\text{Yes-ratio}$ sobe para $65{,}00\%$, expondo um viés afirmativo claro.'
+      - label: 'Passo 3 — Regime *Adversarial* ($\text{TP}=47, \text{FP}=32, \text{FN}=3, \text{TN}=18$)'
+        faded: true
+        prompt: 'Calcule Acurácia, Precisão, $F_1$ e *Yes-ratio* no regime *Adversarial* e explique por que olhar apenas para a Revocação ($94\%$) esconderia o colapso do modelo.'
+        text: 'No regime *Adversarial*, $\text{TP} + \text{FP} = 79$, logo Acurácia $= (47 + 18)/100 = \mathbf{65{,}00\%}$, Precisão $= 47 / 79 = \mathbf{59{,}49\%}$, $F_1 = \frac{2 \times 0{,}5949 \times 0{,}94}{0{,}5949 + 0{,}94} = \mathbf{72{,}87\%}$ e $\text{Yes-ratio} = \mathbf{79{,}00\%}$! Embora a Revocação permaneça em $94{,}00\%$, o modelo responde “Sim” em quase $4$ de cada $5$ perguntas, acertando apenas $36\%$ ($18/50$) dos objetos ausentes altamente correlacionados à cena — prova inequívoca de dominância do *language prior* contextual.'
+    takeaway: 'A queda progressiva de Precisão e a escalada do *Yes-ratio* de *Random* $\to$ *Popular* $\to$ *Adversarial* (recorrente nos experimentos reais de Li et al. [@li2023pope]) separam falhas visuais aleatórias de alucinações sistemáticas induzidas por coocorrência estatística.'
+    verified_by: 'verification/cap21_verify.py::verify_ex_trab_21_1_and_chk1'
+
+  - type: checkpoint
+    id: cap21-chk-yes-ratio
+    title: 'O detector degenerado que responde sempre “Sim” no *POPE*'
+    prompt: 'Suponha um VLM completamente cego à imagem que responde “Sim” a $100\%$ das perguntas de um *benchmark* *POPE* balanceado ($50\%$ positivos, $50\%$ negativos). Calcule sua Acurácia, Precisão, Revocação, $F_1$ e *Yes-ratio*, e justifique por que reportar apenas $F_1$ sem o *Yes-ratio* pode induzir interpretações equivocadas.'
+    answer:
+      - type: paragraph
+        text: 'Em $N = 100$ perguntas ($50$ positivas, $50$ negativas), responder sempre “Sim” gera $\text{TP} = 50$, $\text{FP} = 50$, $\text{FN} = 0$ e $\text{TN} = 0$. Portanto: Acurácia $= 50{,}00\%$, Precisão $= 50{,}00\%$, Revocação $= 100{,}00\%$, $F_1 = \frac{2 \times 0{,}5 \times 1{,}0}{0{,}5 + 1{,}0} = \frac{2}{3} \approx \mathbf{66{,}67\%}$ e $\text{Yes-ratio} = \mathbf{100{,}00\%}$!'
+      - type: paragraph
+        text: 'Um $F_1$ de $66{,}67\%$ (e Revocação de $100\%$) parece substancialmente acima do acaso para um leitor desatento, quando na verdade o modelo tem capacidade discriminativa nula! O *Yes-ratio* $= 100\%$ (desviado em $+50$ pontos percentuais do alvo balanceado $50\%$) expõe imediatamente a degenerescência. **Critério de autoavaliação:** sua resposta está correta se obteve exatamente $F_1 = 66{,}67\%$ e $\text{Yes-ratio} = 100\%$ e explicou por que $F_1$ é assimetricamente inflado pela Revocação perfeita.'
+
+  - type: heading
+    id: cap21-vcd-derivacao
+    level: 2
+    text: 'Decodificação Contrastiva Visual (*VCD*): cancelamento de *prior* e plausibilidade adaptativa'
+
+  - type: paragraph
+    text: 'Como reduzir alucinações sem retreinar o modelo com *RLHF-V* ou DPO multimodal ([Capítulo 18](cap18))? A **Decodificação Contrastiva Visual (*Visual Contrastive Decoding*, VCD)** [@leng2024vcd] atua diretamente em tempo de inferência sobre os *logits* do próximo token. Para construir a intuição antes do teorema, considere a analogia de **subtração de fundo (*background subtraction*)** em processamento de sinais.'
+
+  - type: callout
+    variant: intuition
+    id: cap21-intuicao-background-sub
+    title: 'Subtração de fundo no espaço de *logits* — e onde a analogia deixa de valer'
+    blocks:
+      - type: paragraph
+        text: 'Se quisermos isolar o sinal puramente visual de uma predição e neutralizar o *language prior* de fundo, podemos executar o mesmo VLM duas vezes em paralelo: uma vez vendo a imagem original $\mathbf{I}$ e outra vez vendo uma versão severamente distorcida por ruído gaussiano $\mathbf{I}''$, onde os detalhes dos objetos foram apagados mas o *prompt* textual $y_{<t}$ permanece idêntico. A distribuição gerada sob $\mathbf{I}''$ funciona como uma estimativa empírica do *language prior* (mais vieses globais do modelo). Subtrair os *logits* de $\mathbf{I}''$ dos *logits* de $\mathbf{I}$ amplifica exatamente aquilo que a evidência visual genuína sustenta!'
+      - type: paragraph
+        text: '**Onde a analogia deixa de valer:** ao contrário de uma subtração linear simples de pixels, a *softmax* é exponencial e normalizada sobre dezenas de milhares de tokens. Se a imagem distorcida $\mathbf{I}''$ empurrar um token totalmente absurdo (como “submarino” numa cozinha) de $p = 10^{-2}$ para $p = 10^{-4}$ por flutuação numérica, a diferença bruta de *logits* $(z - z'')$ será enorme e poderá inflar exponencialmente esse token de cauda — motivo pelo qual a subtração bruta falha sem uma **restrição de plausibilidade adaptativa**.'
+
+  - type: paragraph
+    text: 'Formalmente, no *VCD* [@leng2024vcd], gera-se a imagem distorcida $\mathbf{I}''$ aplicando $T_{\text{ruído}}$ passos de um processo gaussiano direto (em forma fechada com fator de retenção $\bar{\gamma} \in (0, 1)$, ex.: $\bar{\gamma} \approx 0{,}05$):'
+
+  - type: formula
+    id: cap21-eq-ruido-gaussiano
+    label: "(21.3)"
+    latex: |
+      \mathbf{I}' = \sqrt{\bar{\gamma}}\,\mathbf{I} + \sqrt{1 - \bar{\gamma}}\,\boldsymbol{\epsilon},
+      \qquad
+      \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I}).
+    annotations:
+      - symbol: '\bar{\gamma} \in (0, 1)'
+        meaning: 'Fração de energia do sinal original preservada; quanto menor $\bar{\gamma}$, maior a degradação visual.'
+      - symbol: '\boldsymbol{\epsilon}'
+        meaning: 'Ruído gaussiano isotrópico independente em cada pixel e canal.'
+
+  - type: callout
+    variant: definition
+    id: cap21-def-vcd
+    title: 'Decodificação Contrastiva Visual (*VCD*) com restrição de plausibilidade adaptativa'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\mathbf{z} = \mathbf{z}(\mathbf{I}, y_{<t}) \in \mathbb{R}^V$ os *logits* sob a imagem original e $\mathbf{z}'' = \mathbf{z}(\mathbf{I}'', y_{<t}) \in \mathbb{R}^V$ os *logits* sob a imagem distorcida, com hiperparâmetros $\alpha_{\text{VCD}} \ge 0$ (intensidade contrastiva) e $\beta_{\text{VCD}} \in (0, 1]$ (limiar de plausibilidade adaptativa, tipicamente $\alpha_{\text{VCD}} = 1{,}0$ e $\beta_{\text{VCD}} = 0{,}1$). Define-se o conjunto de tokens plausíveis $\mathcal{V}_{\text{head}}$ e a distribuição contrastiva $p_{\text{VCD}}$ por:'
+      - type: formula
+        id: cap21-eq-vcd
+        label: "(21.4)"
+        latex: |
+          \mathcal{V}_{\text{head}}(y_{<t}) = \Bigl\{ y \in \mathcal{V} : p_\theta(y \mid \mathbf{I}, y_{<t}) \ge \beta_{\text{VCD}} \max_{w \in \mathcal{V}} p_\theta(w \mid \mathbf{I}, y_{<t}) \Bigr\},
+      - type: formula
+        id: cap21-eq-vcd-logits
+        label: "(21.5)"
+        latex: |
+          \tilde{z}_y =
+          \begin{cases}
+            (1 + \alpha_{\text{VCD}})\, z_y - \alpha_{\text{VCD}}\, z'_y, & \text{se } y \in \mathcal{V}_{\text{head}}(y_{<t}), \\
+            -\infty, & \text{se } y \notin \mathcal{V}_{\text{head}}(y_{<t}),
+          \end{cases}
+          \qquad
+          p_{\text{VCD}}(y \mid \mathbf{I}, \mathbf{I}', y_{<t}) = \operatorname{softmax}(\tilde{\mathbf{z}})_y.
+        annotations:
+          - symbol: '\alpha_{\text{VCD}} \ge 0'
+            meaning: 'Controla a amplificação do contraste entre $\mathbf{I}$ e $\mathbf{I}''$; para $\alpha_{\text{VCD}} = 0$, recupera-se a decodificação padrão (restrita a $\mathcal{V}_{\text{head}}$).'
+          - symbol: '\beta_{\text{VCD}} \in (0, 1]'
+            meaning: 'Limiares relativos à maior probabilidade original $p_{\max}$; impede que tokens implausíveis sejam promovidos pelo contraste.'
+
+  - type: callout
+    variant: theorem
+    id: cap21-thm-vcd-cancelamento
+    title: 'Cancelamento de viés aditivo de *language prior* e limiar de inversão no *VCD*'
+    blocks:
+      - type: paragraph
+        text: 'Sob o modelo aditivo da [Equação (21.1)](#cap21-eq-decomposicao-logits), suponha que $\mathbf{z}(\mathbf{I}) = \mathbf{b}_{\text{lang}} + \mathbf{s}_{\text{vis}}(\mathbf{I})$ e que a distorção gaussiana $\mathbf{I}''$ atenue uniformemente a evidência visual por um fator $\rho \in [0, 1)$ enquanto preserva o *language prior* aditivo: $\mathbf{z}(\mathbf{I}'') = \mathbf{b}_{\text{lang}} + \rho\,\mathbf{s}_{\text{vis}}(\mathbf{I})$. Então, para todo token $y \in \mathcal{V}_{\text{head}}$:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Cancelamento exato do *prior* na parcela contrastiva e amplificação do sinal visual'
+            text: 'O termo corretivo $\alpha_{\text{VCD}}(\mathbf{z} - \mathbf{z}'') = \alpha_{\text{VCD}}(1 - \rho)\,\mathbf{s}_{\text{vis}}(\mathbf{I})$ cancela identicamente $\mathbf{b}_{\text{lang}}$, resultando no *logit* combinado $\tilde{z}_y = b_{\text{lang}, y} + \bigl[1 + \alpha_{\text{VCD}}(1 - \rho)\bigr]\, s_{\text{vis}, y}(\mathbf{I})$. Em particular, no limite de destruição visual completa ($\rho = 0$), a razão sinal visual / *prior* é amplificada exatamente pelo fator $(1 + \alpha_{\text{VCD}})$ enquanto o peso unitário de $\mathbf{b}_{\text{lang}}$ preserva a fluência gramatical.'
+          - title: 'Limiar crítico exato de correção da alucinação'
+            text: 'Para quaisquer dois candidatos plausíveis $y_{\text{fiel}}, y_{\text{aluc}} \in \mathcal{V}_{\text{head}}$ em que o *prior* favorece a alucinação ($\Delta b = b_{\text{lang}, \text{aluc}} - b_{\text{lang}, \text{fiel}} > 0$) mas a imagem favorece o token fiel ($\Delta s = s_{\text{vis}, \text{fiel}} - s_{\text{vis}, \text{aluc}} > 0$) com $\Delta b > \Delta s$, o *VCD* reverte a decisão ($p_{\text{VCD}}(y_{\text{fiel}}) > p_{\text{VCD}}(y_{\text{aluc}})$) se e somente se $\alpha_{\text{VCD}} > \alpha^* = \frac{\Delta b - \Delta s}{(1 - \rho)\,\Delta s}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) Cancelamento de $\mathbf{b}_{\text{lang}}$ e fator de amplificação.** Reescrevendo a [Equação (21.5)](#cap21-eq-vcd-logits) para qualquer $y \in \mathcal{V}_{\text{head}}$ na forma $\tilde{z}_y = z_y + \alpha_{\text{VCD}}(z_y - z''_y)$ e substituindo as expressões de $z_y$ e $z''_y$, obtemos:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            z_y - z'_y
+            &= \bigl(b_{\text{lang}, y} + s_{\text{vis}, y}(\mathbf{I})\bigr)
+               - \bigl(b_{\text{lang}, y} + \rho\, s_{\text{vis}, y}(\mathbf{I})\bigr)
+            = (1 - \rho)\, s_{\text{vis}, y}(\mathbf{I}), \\[4pt]
+            \tilde{z}_y
+            &= \bigl(b_{\text{lang}, y} + s_{\text{vis}, y}(\mathbf{I})\bigr)
+               + \alpha_{\text{VCD}}(1 - \rho)\, s_{\text{vis}, y}(\mathbf{I})
+            = b_{\text{lang}, y} + \bigl[1 + \alpha_{\text{VCD}}(1 - \rho)\bigr]\, s_{\text{vis}, y}(\mathbf{I}).
+            \end{aligned}
+        - type: paragraph
+          text: 'Observe dois fatos imediatos dessa identidade: (i) qualquer deslocamento invariante à imagem em $\mathbf{b}_{\text{lang}}$ (incluindo vieses de coocorrência ou de frequência lexical) desaparece completamente do termo contrastivo $z_y - z''_y$; (ii) a razão entre o ganho efetivo da evidência visual e o peso do *language prior* passa de $1$ para $1 + \alpha_{\text{VCD}}(1 - \rho)$ — igual a exatamente $1 + \alpha_{\text{VCD}}$ quando $\rho = 0$ — sem anular o suporte sintático de $\mathbf{b}_{\text{lang}}$ em tokens funcionais (artigos, preposições) onde $s_{\text{vis}, y} \approx 0$.'
+        - type: paragraph
+          text: '**(2) Limiar crítico $\alpha^*$.** Como a *softmax* restrita a $\mathcal{V}_{\text{head}}$ é estritamente crescente em cada *logit*, temos $p_{\text{VCD}}(y_{\text{fiel}}) > p_{\text{VCD}}(y_{\text{aluc}})$ se e somente se $\tilde{z}_{\text{fiel}} - \tilde{z}_{\text{aluc}} > 0$. Usando a identidade provada na parte (1):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \tilde{z}_{\text{fiel}} - \tilde{z}_{\text{aluc}}
+            &= \bigl(b_{\text{lang}, \text{fiel}} - b_{\text{lang}, \text{aluc}}\bigr)
+               + \bigl[1 + \alpha_{\text{VCD}}(1 - \rho)\bigr]\bigl(s_{\text{vis}, \text{fiel}} - s_{\text{vis}, \text{aluc}}\bigr) \\
+            &= -\Delta b + \bigl[1 + \alpha_{\text{VCD}}(1 - \rho)\bigr]\,\Delta s > 0.
+            \end{aligned}
+        - type: paragraph
+          text: 'Como $\Delta s > 0$ e $1 - \rho > 0$, isolar $\alpha_{\text{VCD}}$ preserva o sentido da desigualdade:'
+        - type: formula
+          latex: |
+            1 + \alpha_{\text{VCD}}(1 - \rho) > \frac{\Delta b}{\Delta s}
+            \iff
+            \alpha_{\text{VCD}} > \frac{\Delta b - \Delta s}{(1 - \rho)\,\Delta s} = \alpha^*.
+        - type: paragraph
+          text: 'Logo, todo valor de intensidade contrastiva estritamente acima de $\alpha^*$ inverte a ordenação probabilística em favor do token sustentado pela imagem.'
+
+  - type: interactive_lab
+    id: cap21-lab-vcd
+    title: 'Laboratório: Decodificação Contrastiva Visual (*VCD*) e corte adaptativo $\beta_{\text{VCD}}$'
+    widget: "vcd-hallucination-lab"
+    props:
+      alpha: 1.0
+      betaCutoff: 0.1
+      priorStrength: 0.75
+    predict_prompt: 'Antes de mover os controles, preveja: (1) ao elevar `alpha` de $0$ para $1{,}0$ com `betaCutoff = 0.1`, qual token ganha massa probabilística e qual perde? (2) o que acontece com tokens implausíveis de cauda se você zerar `betaCutoff = 0` enquanto eleva `alpha` para valores altos?'
+    instructions: 'Varie `priorStrength` para simular uma cena onde o *language prior* domina a decodificação padrão ($\alpha = 0$); em seguida, aumente `alpha` para observar o cruzamento em $\alpha^*$ e reduza `betaCutoff` a zero para visualizar o risco de promoção de tokens implausíveis.'
+    fallback_summary: 'O laboratório compara as distribuições p(y|I), p(y|I'') e p_VCD em uma cena ambígua com forte language prior. Aumentar alpha amplifica a diferença visual z(I) - z(I''), revertendo a probabilidade do objeto alucinado para o objeto fiel após o limiar crítico alpha*. Reduzir betaCutoff para zero desativa o filtro V_head e permite que tokens implausíveis com grande ruído negativo em z(I'') absorvam massa probabilística.'
+
+  - type: chart
+    id: cap21-chart-vcd-tradeoff
+    title: 'Evolução das probabilidades no *VCD* em função de $\alpha_{\text{VCD}}$: efeito do corte adaptativo $\beta_{\text{VCD}}$'
+    kind: line
+    x_label: 'Intensidade contrastiva α_VCD'
+    y_label: 'Probabilidade do token (%)'
+    y_min: 0
+    y_max: 100
+    labels: ["0,00", "0,25", "0,50", "0,75", "1,00", "1,50", "2,00"]
+    series:
+      - name: 'Token fiel (com β=0,1)'
+        values: [31.0, 37.5, 44.5, 51.7, 58.9, 71.8, 81.9]
+        style: solid
+      - name: 'Token alucinado (com β=0,1)'
+        values: [56.4, 50.6, 44.5, 38.3, 32.3, 21.6, 13.5]
+        style: dashed
+      - name: 'Token implausível (sem corte β)'
+        values: [1.0, 2.8, 7.2, 17.0, 34.8, 77.2, 95.3]
+        style: dotted
+    annotations:
+      - axis: x
+        at: "0,50"
+        label: 'Inversão α*'
+      - axis: x
+        at: "1,00"
+        label: 'Padrão VCD'
+    caption: 'Cálculo analítico sobre o vocabulário de quatro tokens do Exemplo 21.2 ($\Delta b = 1{,}80$, $\Delta s = 1{,}20$, $\rho = 0 \implies \alpha^* = 0{,}50$). Com $\beta_{\text{VCD}} = 0{,}1$, o token fiel ultrapassa o alucinado exatamente em $\alpha^* = 0{,}50$; sem o corte adaptativo ($\beta_{\text{VCD}} = 0$), um token absurdo de cauda com $z'' \ll z$ explode para $95{,}3\%$ em $\alpha = 2{,}00$!'
+    alt: 'Gráfico de linhas mostrando três curvas em função de alpha_VCD de 0,00 a 2,00: a linha sólida do token fiel sobe de 31,0% a 81,9%; a linha tracejada do token alucinado cai de 56,4% a 13,5%, cruzando a linha sólida exatamente na marca vertical de inversão em 0,50; e a linha pontilhada do token implausível sem corte beta dispara de 1,0% em 0,00 para 34,8% em 1,00 e 95,3% em 2,00.'
+    source: 'Cálculo analítico sintético verificado em `verification/cap21_verify.py` (baseado na formulação de Leng et al. [@leng2024vcd]).'
+
+  - type: worked_example
+    id: cap21-ex-trab-vcd
+    title: 'Exemplo 21.2: Rastreamento numérico do *VCD* com e sem restrição de plausibilidade'
+    setup: 'Considere o vocabulário reduzido de quatro candidatos do gráfico anterior — `torradeira` (fiel), `micro-ondas` (alucinado por *prior*), `cafeteira` (secundário plausível) e `submarino` (implausível de cauda) — com *logits* originais $\mathbf{z}(\mathbf{I}) = (2{,}40,\; 3{,}00,\; 1{,}50,\; -1{,}00)$ e *logits* sob imagem distorcida $\mathbf{z}(\mathbf{I}'') = (1{,}20,\; 3{,}00,\; 1{,}30,\; -5{,}50)$. Aplique o *VCD* com $\alpha_{\text{VCD}} = 1{,}0$ e $\beta_{\text{VCD}} = 0{,}10$, comparando o resultado com a versão sem corte ($\beta_{\text{VCD}} = 0$).'
+    steps:
+      - label: 'Passo 1 — Distribuição padrão $p_\theta(\cdot \mid \mathbf{I})$ e limiar de plausibilidade'
+        text: 'Calculando $\operatorname{softmax}(\mathbf{z}(\mathbf{I}))$: $e^{2{,}40} = 11{,}023$, $e^{3{,}00} = 20{,}086$, $e^{1{,}50} = 4{,}482$, $e^{-1{,}00} = 0{,}368$ (soma $Z = 35{,}959$). Logo $p_\theta(\cdot \mid \mathbf{I}) = (30{,}66\%,\; 55{,}86\%,\; 12{,}46\%,\; 1{,}02\%)$: na decodificação padrão, o token alucinado `micro-ondas` vence com $55{,}86\%$! O limiar adaptativo é $\beta_{\text{VCD}} \cdot p_{\max} = 0{,}10 \times 55{,}86\% = 5{,}59\%$. Como $1{,}02\% < 5{,}59\%$, `submarino` é excluído e $\mathcal{V}_{\text{head}} = \{\text{torradeira}, \text{micro-ondas}, \text{cafeteira}\}$.'
+      - label: 'Passo 2 — *Logits* contrastivos $\tilde{\mathbf{z}} = 2\mathbf{z}(\mathbf{I}) - \mathbf{z}(\mathbf{I}'')$'
+        text: 'Para $\alpha_{\text{VCD}} = 1{,}0$, computamos $(1 + 1)z_y - 1 \cdot z''_y = 2z_y - z''_y$ para todos os candidatos:'
+        formula: |
+          \begin{aligned}
+          \tilde{z}_{\text{torradeira}} &= 2(2{,}40) - 1{,}20 = 3{,}60, &
+          \tilde{z}_{\text{micro-ondas}} &= 2(3{,}00) - 3{,}00 = 3{,}00, \\
+          \tilde{z}_{\text{cafeteira}} &= 2(1{,}50) - 1{,}30 = 1{,}70, &
+          \tilde{z}_{\text{submarino}}^{\text{bruto}} &= 2(-1{,}00) - (-5{,}50) = +3{,}50!
+          \end{aligned}
+      - label: 'Passo 3 — Normalização com $\beta_{\text{VCD}} = 0{,}10$ vs. sem corte ($\beta_{\text{VCD}} = 0$)'
+        faded: true
+        prompt: 'Aplique a *softmax* sobre $\mathcal{V}_{\text{head}}$ (atribuindo $-\infty$ a `submarino`) e compare com a *softmax* sem corte ($\beta_{\text{VCD}} = 0$). Qual token ganha em cada caso e por que $\tilde{z}_{\text{submarino}}^{\text{bruto}} = +3{,}50$ ilustra a falha da subtração ingênua?'
+        text: 'Com $\beta_{\text{VCD}} = 0{,}10$, normalizamos apenas $(3{,}60,\; 3{,}00,\; 1{,}70)$: $e^{3{,}60} = 36{,}598$, $e^{3{,}00} = 20{,}086$, $e^{1{,}70} = 5{,}474$ (soma $62{,}158$), obtendo $p_{\text{VCD}} = (\mathbf{58{,}88\%},\; 32{,}31\%,\; 8{,}81\%,\; 0{,}00\%)$ — `torradeira` salta de $30{,}66\%$ para $58{,}88\%$ e derrota `micro-ondas` com folga! Se omitirmos o corte ($\beta_{\text{VCD}} = 0$), entra o termo $e^{3{,}50} = 33{,}115$ (soma $95{,}273$), derrubando `torradeira` para $38{,}41\%$ enquanto o token absurdo `submarino` dispara de $1{,}02\%$ para **$34{,}76\%$** (e domina com $95{,}3\%$ em $\alpha = 2{,}0$), simplesmente porque uma queda ruidosa na imagem distorcida ($z'' = -5{,}50$) criou uma diferença artificial $z - z'' = +4{,}50$.'
+    takeaway: 'O *VCD* reverte alucinações guiadas por *prior* sem alterar um único peso do VLM, mas depende criticamente de $\mathcal{V}_{\text{head}}$ ($\beta_{\text{VCD}} > 0$) para blindar a cauda da distribuição contra amplificação de ruído.'
+    verified_by: 'verification/cap21_verify.py::verify_thm_21_1_and_chart_and_ex2'
+
+  - type: callout
+    variant: pitfall
+    id: cap21-pitfall-custo-2x
+    title: 'Honestidade operacional: o custo de $2\times$ passadas *forward* e os limites cegos do *VCD*'
+    blocks:
+      - type: paragraph
+        text: 'Jamais trate o *VCD* como solução mágica gratuita. Em produção, ele impõe dois custos estruturais imediatos: (1) **dobro do custo computacional e de memória por token gerado** — é necessário executar o codificador visual, o *prefill* do LLM e cada passo de decodificação em **dois ramos paralelos** ($\mathbf{I}$ e $\mathbf{I}''$), duplicando FLOPs e o *KV cache* (mesmo quando agrupados em um *batch* de tamanho $2$, a banda de memória e o consumo de VRAM dobram); e (2) **incapacidade de corrigir cegueira do codificador visual**.'
+      - type: paragraph
+        text: 'Se um detalhe fino já foi destruído antes do LLM — por baixa resolução, *CLIP-blind pairs* ([Capítulo 06](cap06)) ou oclusão severa —, então $s_{\text{vis}}(\mathbf{I}) \approx 0$ já na imagem original, logo $\mathbf{z}(\mathbf{I}) \approx \mathbf{z}(\mathbf{I}'')$ e o contraste $\mathbf{z}(\mathbf{I}) - \mathbf{z}(\mathbf{I}'') \approx \mathbf{0}$ não tem sinal visual algum para amplificar! Nesses casos, apenas melhorias arquiteturais (resolução dinâmica, codificadores híbridos) ou alinhamento por preferências (*RLHF-V*) atacam a causa raiz.'
+
+  - type: checkpoint
+    id: cap21-chk-vcd-limite
+    title: 'Previsão de falha do *VCD* em um par *CLIP-blind*'
+    prompt: 'Suponha que um VLM use um codificador visual *CLIP* congelado que mapeia duas imagens distintas — uma seta apontando para a esquerda ($\mathbf{I}_L$) e outra para a direita ($\mathbf{I}_R$) — para vetores praticamente idênticos, de modo que os *logits* para os tokens “esquerda” e “direita” tenham $s_{\text{vis}}(\mathbf{I}_L) \approx 0$ e dependam quase só de $\mathbf{b}_{\text{lang}}$. O que acontece com $p_{\text{VCD}}$ ao elevar $\alpha_{\text{VCD}}$ de $0$ para $1{,}5$?'
+    answer:
+      - type: paragraph
+        text: 'Pelo [Teorema 21.1](#cap21-thm-vcd-cancelamento), $\tilde{z}_y = b_{\text{lang}, y} + [1 + \alpha_{\text{VCD}}(1 - \rho)]\, s_{\text{vis}, y}(\mathbf{I}_L)$. Se $s_{\text{vis}, y}(\mathbf{I}_L) \approx 0$ porque o codificador visual falhou em extrair a direção da seta, multiplicar zero por $1 + 1{,}5(1 - \rho)$ continua dando zero! Logo $\tilde{z}_y \approx b_{\text{lang}, y}$: o *VCD* não melhora a acurácia e apenas dobra a latência e o *KV cache*.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se usou a decomposição $\tilde{\mathbf{z}} = \mathbf{b}_{\text{lang}} + [1+\alpha(1-\rho)]\mathbf{s}_{\text{vis}}$ para demonstrar que o *VCD* só amplifica sinal visual já presente em $\mathbf{s}_{\text{vis}}(\mathbf{I})$ e não cria informação ausente no codificador.'
+
+  - type: table
+    id: cap21-tab-mitigacao-alucinacao
+    caption: 'Comparação estrutural entre estratégias de mitigação de alucinação visual em VLMs'
+    columns:
+      - 'Estratégia'
+      - 'Estágio de atuação'
+      - 'Custo em inferência'
+      - 'Causa raiz atacada'
+      - 'Limitação principal'
+    align:
+      - left
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '*VCD* [@leng2024vcd]'
+        - 'Decodificação (sem treino)'
+        - '**$2\times$ *forward* e $2\times$ *KV cache***'
+        - 'Dominância aditiva de *language prior*'
+        - 'Inútil se $s_{\text{vis}}(\mathbf{I}) \approx 0$; dobra latência e memória'
+      - - '*RLHF-V* / DPO multimodal [@yu2024rlhfv]'
+        - 'Pós-treino por preferências'
+        - '$1\times$ (zero sobrecarga)'
+        - 'Vieses comportamentais e *likelihood displacement*'
+        - 'Exige curadoria fina de correções humanas em segmentos'
+      - - 'Resolução dinâmica (*AnyRes* / *NaViT*, [Cap. 11](cap11))'
+        - 'Arquitetura / Entrada visual'
+        - 'Maior *prefill* ($N_v$ cresce)'
+        - 'Alucinação de atributo/OCR por borramento'
+        - 'Aumenta latência de *prefill* sem atacar *prior* linguístico'
+      - - 'Codificadores híbridos (*Cambrian-1*, [Cap. 08](cap08))'
+        - 'Representação visual'
+        - 'Múltiplos codificadores no ViT'
+        - 'Cegueira composicional (*CLIP-blind pairs*)'
+        - 'Maior custo de memória de pesos e pré-treino de fusão'
+
+  - type: heading
+    id: cap21-implementacao
+    level: 2
+    text: 'Implementação verificável em PyTorch puro: *VCD* adaptativo e avaliação *POPE*'
+
+  - type: paragraph
+    text: 'O módulo executável a seguir implementa em PyTorch puro a corrupção gaussiana (`add_gaussian_diffusion_noise`), a decodificação contrastiva com filtro adaptativo (`vcd_next_token_probs`) e o avaliador oficial de métricas do protocolo *POPE* (`evaluate_pope`), verificando por asserções o cancelamento do *prior*, a blindagem contra tokens implausíveis e os números exatos dos Exemplos 21.1 e 21.2.'
+
+  - type: codewalk
+    id: cap21-code-vcd-pope
+    title: 'Decodificação Contrastiva Visual (*VCD*) com corte $\beta_{\text{VCD}}$ e avaliador *POPE*'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Dict, Sequence, Tuple
+      import torch
+
+
+      def add_gaussian_diffusion_noise(
+          image: torch.Tensor,
+          alpha_bar: float = 0.05,
+      ) -> torch.Tensor:
+          noise = torch.randn_like(image)
+          return math.sqrt(alpha_bar) * image + math.sqrt(1.0 - alpha_bar) * noise
+
+
+      def vcd_next_token_probs(
+          logits_orig: torch.Tensor,
+          logits_distorted: torch.Tensor,
+          alpha: float = 1.0,
+          beta: float = 0.1,
+          temperature: float = 1.0,
+      ) -> Tuple[torch.Tensor, torch.Tensor]:
+          probs_orig = torch.softmax(logits_orig / temperature, dim=-1)
+          threshold = beta * torch.max(probs_orig, dim=-1, keepdim=True).values
+          plausible_mask = probs_orig >= threshold
+
+          cd_logits = (1.0 + alpha) * logits_orig - alpha * logits_distorted
+          masked_logits = torch.where(
+              plausible_mask,
+              cd_logits / temperature,
+              torch.full_like(cd_logits, float("-inf")),
+          )
+          probs_vcd = torch.softmax(masked_logits, dim=-1)
+          return probs_vcd, plausible_mask
+
+
+      def evaluate_pope(y_true: Sequence[int], y_pred: Sequence[int]) -> Dict[str, float]:
+          tp = sum(1 for t, p in zip(y_true, y_pred) if t == 1 and p == 1)
+          fp = sum(1 for t, p in zip(y_true, y_pred) if t == 0 and p == 1)
+          fn = sum(1 for t, p in zip(y_true, y_pred) if t == 1 and p == 0)
+          tn = sum(1 for t, p in zip(y_true, y_pred) if t == 0 and p == 0)
+          total = float(len(y_true))
+          precision = tp / float(tp + fp) if (tp + fp) > 0 else 0.0
+          recall = tp / float(tp + fn) if (tp + fn) > 0 else 0.0
+          f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+          return {
+              "accuracy": (tp + tn) / total,
+              "precision": precision,
+              "recall": recall,
+              "f1": f1,
+              "yes_ratio": (tp + fp) / total,
+          }
+
+
+      # 1. Exemplo 21.2: reducao do token alucinado e bloqueio do token implausivel
+      z_orig = torch.tensor([2.40, 3.00, 1.50, -1.00], dtype=torch.float64)
+      z_dist = torch.tensor([1.20, 3.00, 1.30, -5.50], dtype=torch.float64)
+      p_base = torch.softmax(z_orig, dim=-1)
+      p_vcd, mask = vcd_next_token_probs(z_orig, z_dist, alpha=1.0, beta=0.10)
+      p_nobeta, _ = vcd_next_token_probs(z_orig, z_dist, alpha=2.0, beta=0.0)
+
+      assert mask.tolist() == [True, True, True, False]
+      assert float(p_base[1]) > float(p_base[0])   # sem VCD: alucinacao vence (55.9% vs 30.7%)
+      assert float(p_vcd[0]) > float(p_vcd[1])     # com VCD: fiel vence (58.9% vs 32.3%)
+      assert float(p_vcd[3]) == 0.0                # submarino bloqueado por beta_VCD
+      assert float(p_nobeta[3]) > 0.90             # sem beta_VCD, submarino explode (95.3%)
+
+      # 2. Protocolo POPE: regime Adversarial do Exemplo 21.1
+      y_true = [1] * 50 + [0] * 50
+      y_pred = [1] * 47 + [0] * 3 + [1] * 32 + [0] * 18
+      metrics = evaluate_pope(y_true, y_pred)
+      assert abs(metrics["precision"] - 47.0 / 79.0) < 1e-6
+      assert abs(metrics["yes_ratio"] - 0.79) < 1e-6
+      print(
+          f"OK | p_fiel={p_vcd[0]*100:.2f}% | p_aluc={p_vcd[1]*100:.2f}% | "
+          f"POPE_Adv_Prec={metrics['precision']*100:.2f}%"
+      )
+    annotations:
+      - lines: "6-11"
+        note: 'Distorção gaussiana direta que degrada a informação visual preservando o formato tensorial `(B, C, H, W)`.'
+        eq_ref: "#cap21-eq-ruido-gaussiano"
+      - lines: "14-32"
+        note: 'Núcleo do *VCD*: calcula o corte adaptativo $\mathcal{V}_{\text{head}}$, contrasta $(1+\alpha)\mathbf{z} - \alpha\mathbf{z}''$ e mascara com $-\infty$ tokens fora do suporte plausível.'
+        shape: "(..., V) -> ((..., V), (..., V))"
+        eq_ref: "#cap21-eq-vcd-logits"
+      - lines: "35-50"
+        note: 'Cálculo das cinco métricas oficiais do protocolo *POPE*, incluindo *Yes-ratio* para detecção de viés afirmativo.'
+        eq_ref: "#cap21-eq-pope-metricas"
+      - lines: "53-64"
+        note: 'Verificação simultânea da reversão de alucinação (`p_vcd[0] > p_vcd[1]`), bloqueio de cauda (`p_vcd[3] == 0.0`) e catástrofe sem $\beta_{\text{VCD}}$ (`p_nobeta[3] > 0.90`).'
+
+  - type: heading
+    id: cap21-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap21-ex-01
+    number: 1
+    level: warmup
+    title: 'Auditoria de dois VLMs no regime *POPE Adversarial*'
+    prompt:
+      - type: paragraph
+        text: 'Dois VLMs foram avaliados sobre $N = 200$ perguntas balanceadas ($100$ positivas, $100$ negativas) do *POPE Adversarial*, produzindo as contagens abaixo:'
+      - type: list
+        style: bullet
+        items:
+          - text: '**Modelo A:** $\text{TP} = 92$, $\text{FP} = 68$, $\text{FN} = 8$, $\text{TN} = 32$.'
+          - text: '**Modelo B:** $\text{TP} = 84$, $\text{FP} = 16$, $\text{FN} = 16$, $\text{TN} = 84$.'
+      - type: paragraph
+        text: 'Calcule Acurácia, Precisão, Revocação, $F_1$ e *Yes-ratio* para ambos os modelos e diagnostique qual deles sofre de forte alucinação induzida por *language prior* apesar de exibir maior Revocação.'
+    hint:
+      - type: paragraph
+        text: 'Aplique diretamente a [Equação (21.2)](#cap21-eq-pope-metricas) e compare o desvio de *Yes-ratio* em relação ao ponto de equilíbrio $50\%$.'
+    solution:
+      strategy: 'Computamos os cinco indicadores do *POPE* para ambos os modelos e contrastamos a calibração de *Yes-ratio* com a Precisão.'
+      steps:
+        - type: paragraph
+          text: '**Modelo A:** Acurácia $= (92+32)/200 = 62{,}00\%$; Precisão $= 92/(92+68) = 92/160 = 57{,}50\%$; Revocação $= 92/100 = 92{,}00\%$; $F_1 = \frac{2 \times 0{,}575 \times 0{,}92}{0{,}575 + 0{,}92} = 70{,}77\%$; $\text{Yes-ratio} = 160/200 = \mathbf{80{,}00\%}$.'
+        - type: paragraph
+          text: '**Modelo B:** Acurácia $= (84+84)/200 = 84{,}00\%$; Precisão $= 84/(84+16) = 84{,}00\%$; Revocação $= 84/100 = 84{,}00\%$; $F_1 = \mathbf{84{,}00\%}$; $\text{Yes-ratio} = 100/200 = \mathbf{50{,}00\%}$.'
+        - type: paragraph
+          text: '**Diagnóstico:** o Modelo A exibe $8$ pontos percentuais a mais em Revocação, mas apenas porque diz “Sim” em $80\%$ das perguntas, alucinando em $68\%$ dos objetos ausentes! O Modelo B está perfeitamente calibrado ($\text{Yes-ratio} = 50{,}00\%$) e supera o Modelo A em $+13{,}23$ pontos percentuais de $F_1$ e $+22{,}00$ pontos de Acurácia.'
+      sanity_check: 'Como o conjunto é balanceado e o Modelo B tem $\text{FP} = \text{FN} = 16$, suas métricas Acurácia, Precisão, Revocação e $F_1$ devem coincidir exatamente ($84{,}00\%$) com $\text{Yes-ratio} = 50{,}00\%$.'
+      insight: 'Em avaliação de alucinação, maior Revocação isolada frequentemente sinaliza um modelo excessivamente complacente ao *prompt*, não melhor percepção visual.'
+      verified_by: 'verification/cap21_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap21-ex-02
+    number: 2
+    level: fading
+    title: 'Completamento: aplicando *VCD* ($\alpha = 1{,}0$, $\beta = 0{,}1$) em um novo vetor de *logits*'
+    prompt:
+      - type: paragraph
+        text: 'Em uma foto de escritório com uma luminária (token $0$), mas sem impressora (token $1$), os *logits* sobre quatro candidatos são $\mathbf{z}(\mathbf{I}) = (2{,}00,\; 2{,}50,\; 1{,}00,\; -1{,}50)$ e $\mathbf{z}(\mathbf{I}'') = (0{,}50,\; 2{,}50,\; 0{,}80,\; -5{,}00)$. Já executamos o Passo 1: $p_\theta(\cdot \mid \mathbf{I}) = (32{,}82\%,\; 54{,}11\%,\; 12{,}07\%,\; 0{,}99\%)$, e com $\beta_{\text{VCD}} = 0{,}10$, o limiar de plausibilidade é $5{,}41\%$, descartando o token $3$ ($0{,}99\% < 5{,}41\%$).'
+      - type: paragraph
+        text: '**Complete a partir daqui:** (a) calcule os *logits* contrastivos $\tilde{\mathbf{z}}$ para $\alpha_{\text{VCD}} = 1{,}0$; (b) determine a distribuição $p_{\text{VCD}}$ sobre $\mathcal{V}_{\text{head}} = \{0, 1, 2\}$; e (c) quantifique quanto da massa probabilística seria drenada para o token $3$ caso o corte adaptativo fosse removido ($\beta_{\text{VCD}} = 0$).'
+    hint:
+      - type: paragraph
+        text: 'Para $\alpha = 1{,}0$, $\tilde{z}_y = 2 z_y - z''_y$. Calcule $e^{\tilde{z}_y}$ apenas para $y \in \{0, 1, 2\}$ no item (b) e inclua $y = 3$ no item (c).'
+    solution:
+      strategy: 'Aplicamos diretamente a [Equação (21.5)](#cap21-eq-vcd-logits) aos quatro tokens e comparamos as normalizações com e sem a máscara $\mathcal{V}_{\text{head}}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) *Logits* contrastivos:** $\tilde{z}_0 = 2(2{,}00) - 0{,}50 = 3{,}50$, $\tilde{z}_1 = 2(2{,}50) - 2{,}50 = 2{,}50$, $\tilde{z}_2 = 2(1{,}00) - 0{,}80 = 1{,}20$, e (bruto) $\tilde{z}_3^{\text{bruto}} = 2(-1{,}50) - (-5{,}00) = +2{,}00$.'
+        - type: paragraph
+          text: '**(b) Com $\beta_{\text{VCD}} = 0{,}10$:** $e^{3{,}50} = 33{,}115$, $e^{2{,}50} = 12{,}182$, $e^{1{,}20} = 3{,}320$ (soma $= 48{,}618$), resultando em:'
+        - type: formula
+          latex: |
+            p_{\text{VCD}} = \bigl(\mathbf{68{,}11\%},\; 25{,}06\%,\; 6{,}83\%,\; 0{,}00\%\bigr).
+        - type: paragraph
+          text: '**(c) Sem corte ($\beta_{\text{VCD}} = 0$):** soma-se $e^{2{,}00} = 7{,}389$ ao denominador ($56{,}007$), resultando em $(59{,}13\%,\; 21{,}75\%,\; 5{,}93\%,\; \mathbf{13{,}19\%})$. O token implausível salta mais de $13\times$ (de $0{,}99\%$ para $13{,}19\%$), roubando quase $9$ pontos percentuais do token fiel!'
+      sanity_check: 'A soma das probabilidades em ambos os regimes fecha exatamente em $100{,}00\%$, e a inversão de liderança ($0$ superando $1$) concorda com o limiar do Teorema 21.1: $\Delta b = 2{,}50 - 0{,}50 = 2{,}00$, $\Delta s = 1{,}50 - 0{,}00 = 1{,}50 \implies \alpha^* = (2{,}00 - 1{,}50)/1{,}50 = 1/3 < 1{,}0$.'
+      insight: 'Mesmo em valores moderados como $\alpha = 1{,}0$, tokens de cauda com grande variância na imagem ruidosa passam a competir seriamente na amostragem se o filtro $\mathcal{V}_{\text{head}}$ for omitido.'
+      verified_by: 'verification/cap21_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap21-ex-03
+    number: 3
+    level: engineering
+    title: 'Orçamento de *KV cache* do *VCD* no `perfil-vlm-7b` e extensão com *top-$p$*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o `perfil-vlm-7b` ($L = 32$, $H_{\text{kv}} = 8$, $d_k = 128$, `BF16` $\implies 128\text{ KiB/token}$ de *KV cache*, derivado no [Capítulo 15](cap15)) processando uma imagem com *spatial merge* $2\times 2$ ($N_{\text{vis}} = 196$ tokens), uma pergunta de $32$ tokens e gerando uma resposta de $128$ tokens.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule o consumo exato de *KV cache* (em $\text{MiB}$) ao final da geração para a decodificação padrão ($1$ ramo) e para o *VCD* ($2$ ramos: $\mathbf{I}$ e $\mathbf{I}''$).'
+          - text: 'Explique por que o *VCD* **não** pode compartilhar o *KV cache* dos tokens de resposta $y_1, \dots, y_t$ entre os dois ramos, mesmo sendo exatamente os mesmos tokens gerados!'
+          - text: 'Descreva o contrato exato para encadear temperatura $\tau > 0$ e amostragem *top-$p$* (*nucleus sampling*) sobre a saída de `vcd_next_token_probs` sem violar a restrição $\mathcal{V}_{\text{head}}$.'
+    hint:
+      - type: paragraph
+        text: 'Cada ramo armazena $196 + 32 + 128 = 356$ tokens no *KV cache*. Lembre-se de que as chaves e valores da camada $\ell$ nos tokens de resposta dependem dos estados ocultos produzidos pelas camadas anteriores, que atenderam a imagens diferentes ($\mathbf{I}$ vs. $\mathbf{I}''$)!'
+    solution:
+      strategy: 'Calculamos a memória de *KV cache* por ramo, analisamos a dependência causal das representações internas nos dois ramos e definimos a ordem correta de composição $\mathcal{V}_{\text{head}} \to \text{contraste} \to \text{temperatura} \to \text{top-}p$.'
+      steps:
+        - type: paragraph
+          text: '**1. Memória de *KV cache*:** cada ramo acumula $N_{\text{tot}} = 196 + 32 + 128 = 356$ tokens. A $128\text{ KiB/token}$, um ramo consome $356 \times 128 = 45\,568\text{ KiB} = \mathbf{44{,}50\text{ MiB}}$. Com *VCD*, mantêm-se dois *KV caches* independentes totalizando $91\,136\text{ KiB} = \mathbf{89{,}00\text{ MiB}}$ (exatamente $2\times$, ou $+100\%$ de sobrecarga).'
+        - type: paragraph
+          text: '**2. Impossibilidade de compartilhamento do *KV cache* da resposta:** embora os *IDs* dos tokens gerados $y_1, \dots, y_t$ sejam idênticos nos dois ramos, já na Camada 1 do LLM a autoatenção causal de cada token $y_t$ combina informações dos tokens visuais do prefixo ($\mathbf{I}$ no ramo original vs. $\mathbf{I}''$ no ramo distorcido). Logo os vetores $\mathbf{h}_t^{(\ell)}$ — e portanto suas projeções $\mathbf{k}_t^{(\ell)}, \mathbf{v}_t^{(\ell)}$ — divergem completamente entre os dois ramos!'
+        - type: paragraph
+          text: '**3. Composição com temperatura e *top-$p$*:** primeiro define-se $\mathcal{V}_{\text{head}}$ a partir de $p_\theta(\cdot \mid \mathbf{I})$ (com temperatura $\tau$); em seguida calculam-se os *logits* contrastivos truncados $\tilde{\mathbf{z}}/\tau$ (com $-\infty$ fora de $\mathcal{V}_{\text{head}}$) e obtém-se $p_{\text{VCD}}$; só então aplica-se o corte *top-$p$* sobre $p_{\text{VCD}}$ já normalizada, garantindo que o suporte final seja um subconjunto de $\mathcal{V}_{\text{head}}$.'
+      sanity_check: 'Para $1024\text{ KiB} = 1\text{ MiB}$, $128\text{ KiB} = 0{,}125\text{ MiB}$, logo $356 \times 0{,}125 = 44{,}50\text{ MiB}$ e $2 \times 44{,}50 = 89{,}00\text{ MiB}$.'
+      insight: 'A impossibilidade de compartilhar o *KV cache* entre $\mathbf{I}$ e $\mathbf{I}''$ explica por que o *VCD* reduz pela metade o *throughput* máximo em lote (*batch size* suportado em VRAM) em servidores de inferência.'
+      verified_by: 'verification/cap21_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap21-ex-04
+    number: 4
+    level: proof
+    title: 'Equivalência por razão de probabilidades e crescimento monotônico do sinal visual em $\alpha$'
+    prompt:
+      - type: paragraph
+        text: 'Considere $p(y) = p_\theta(y \mid \mathbf{I}, y_{<t})$ e $q(y) = p_\theta(y \mid \mathbf{I}'', y_{<t})$ com suporte positivo em $\mathcal{V}_{\text{head}}$. Prove formalmente:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para todo $y \in \mathcal{V}_{\text{head}}$, a distribuição *VCD* satisfaz a forma de razão de verossimilhanças $p_{\text{VCD}}(y) \propto p(y)\,\bigl(p(y) / q(y)\bigr)^{\alpha_{\text{VCD}}}$.'
+          - text: 'Definindo a log-razão de evidência visual $g(y) = \log p(y) - \log q(y)$, a expectativa $\mu(\alpha) = \mathbb{E}_{y \sim p_{\text{VCD}}(\cdot;\, \alpha)}[g(y)]$ satisfaz $\frac{d\mu}{d\alpha} = \operatorname{Var}_{p_{\text{VCD}}(\cdot;\, \alpha)}\bigl(g(y)\bigr) \ge 0$ — sendo estritamente crescente em $\alpha$ sempre que $g$ não for constante em $\mathcal{V}_{\text{head}}$.'
+    hint:
+      - type: paragraph
+        text: 'Na parte (1), use $p(y) = e^{z_y} / Z$ e $q(y) = e^{z''_y} / Z''$, observando que a razão de partições $(Z''/Z)^\alpha$ independe de $y$. Na parte (2), reconheça $p_{\text{VCD}}(y; \alpha) = \frac{p(y) e^{\alpha g(y)}}{A(\alpha)}$ como uma família exponencial de parâmetro natural $\alpha$ e derive $\log A(\alpha)$ duas vezes.'
+    solution:
+      strategy: 'Reescrevemos a exponencial do *logit* contrastivo em termos das probabilidades normalizadas e aplicamos a identidade de cumulantes da família exponencial em $\alpha$.'
+      steps:
+        - type: paragraph
+          text: '**(1) Forma de razão de probabilidades:** sejam $Z = \sum_{w \in \mathcal{V}} e^{z_w}$ e $Z'' = \sum_{w \in \mathcal{V}} e^{z''_w}$, de modo que $e^{z_y} = Z\,p(y)$ e $e^{z''_y} = Z''\,q(y)$. Para qualquer $y \in \mathcal{V}_{\text{head}}$:'
+        - type: formula
+          latex: |
+            \exp(\tilde{z}_y)
+            = \exp\!\bigl((1 + \alpha)z_y - \alpha z'_y\bigr)
+            = \frac{(e^{z_y})^{1+\alpha}}{(e^{z'_y})^\alpha}
+            = \left(\frac{Z^{1+\alpha}}{(Z')^\alpha}\right) p(y)\left(\frac{p(y)}{q(y)}\right)^{\alpha}.
+        - type: paragraph
+          text: 'Como o fator $Z^{1+\alpha}/(Z'')^\alpha > 0$ é independente de $y$, ele cancela-se na normalização da *softmax* sobre $\mathcal{V}_{\text{head}}$, provando que $p_{\text{VCD}}(y) \propto p(y)\,(p(y)/q(y))^\alpha$.'
+        - type: paragraph
+          text: '**(2) Derivada estritamente não negativa em $\alpha$:** usando $g(y) = \log(p(y)/q(y))$, escrevemos $p_{\text{VCD}}(y; \alpha) = \frac{p(y) e^{\alpha g(y)}}{A(\alpha)}$, onde a função de partição restrita é $A(\alpha) = \sum_{w \in \mathcal{V}_{\text{head}}} p(w) e^{\alpha g(w)}$. Derivando $\log A(\alpha)$ em relação a $\alpha$:'
+        - type: formula
+          latex: |
+            \frac{d}{d\alpha}\log A(\alpha)
+            = \frac{A'(\alpha)}{A(\alpha)}
+            = \frac{\sum_{w \in \mathcal{V}_{\text{head}}} g(w)\,p(w) e^{\alpha g(w)}}{A(\alpha)}
+            = \mathbb{E}_{p_{\text{VCD}}(\cdot;\, \alpha)}[g(y)] = \mu(\alpha).
+        - type: paragraph
+          text: 'Derivando novamente pela regra do quociente:'
+        - type: formula
+          latex: |
+            \frac{d\mu}{d\alpha}
+            = \frac{A''(\alpha)A(\alpha) - \bigl(A'(\alpha)\bigr)^2}{A(\alpha)^2}
+            = \mathbb{E}_{p_{\text{VCD}}}[g(y)^2] - \bigl(\mathbb{E}_{p_{\text{VCD}}}[g(y)]\bigr)^2
+            = \operatorname{Var}_{p_{\text{VCD}}(\cdot;\, \alpha)}\bigl(g(y)\bigr) \ge 0.
+        - type: paragraph
+          text: 'Como $p_{\text{VCD}}(y; \alpha) > 0$ para todo $y \in \mathcal{V}_{\text{head}}$, a variância anula-se se e somente se $g(y)$ for idêntico para todos os tokens em $\mathcal{V}_{\text{head}}$; fora desse caso degenerado, $\mu(\alpha)$ é estritamente crescente em $\alpha$.'
+      sanity_check: 'Para os 3 tokens plausíveis do Exemplo 21.2 em $\alpha = 1{,}0$, a derivada numérica por diferenças centrais coincide com $\operatorname{Var}_{p_{\text{VCD}}}(g) = 0{,}326969 > 0$ até a 6.ª casa decimal (`verification/cap21_verify.py`).'
+      insight: 'Essa demonstração revela a geometria informacional profunda do *VCD*: aumentar $\alpha$ equivale a inclinar exponencialmente (*exponential tilting*) a distribuição $p_\theta(\cdot \mid \mathbf{I})$ na direção da log-razão de verossimilhança visual $\log(p/q)$.'
+      verified_by: 'verification/cap21_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap21-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado (*Caps. 06, 08, 18 e 21*): Diagnosticando a causa raiz de alucinações persistentes'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe aplica simultaneamente *RLHF-V* ([Capítulo 18](cap18)) e *VCD* ($\alpha = 1{,}0$, $\beta = 0{,}1$) a um VLM construído sobre um codificador visual *CLIP* congelado em resolução $224 \times 224$. No *POPE Adversarial*, a Precisão salta de $60\%$ para $86\%$ e o *Yes-ratio* normaliza-se para $51\%$. Porém, em um teste de orientação espacial (pares mínimos distinguindo “seta apontando para a esquerda” vs. “para a direita” e “círculo pequeno acima de um texto miúdo”), a acurácia permanece em $51\%$ (praticamente acaso).'
+      - type: paragraph
+        text: 'Usando o ferramental dos [Capítulos 06](cap06), [08](cap08), [18](cap18) e deste capítulo: (a) explique por que *RLHF-V* + *VCD* resolveram o *POPE* mas falharam no teste de orientação/detalhe fino; (b) formule um experimento diagnóstico simples comparando $\mathbf{z}(\mathbf{I})$ e $\mathbf{z}(\mathbf{I}'')$ para confirmar sua hipótese; e (c) proponha a correção arquitetural adequada.'
+    hint:
+      - type: paragraph
+        text: 'Distinga **alucinação por dominância de *language prior*** (quando o sinal visual existe em $\mathbf{s}_{\text{vis}}(\mathbf{I})$ mas é sufocado por $\mathbf{b}_{\text{lang}}$) de **cegueira do codificador visual** (*CLIP-blind pairs* do [Capítulo 06](cap06) e perda de resolução).'
+    solution:
+      strategy: 'Separamos as falhas na camada de decodificação/alinhamento das falhas na extração visual, propondo um teste falsificável via contraste de *logits* e uma solução em nível de codificador.'
+      steps:
+        - type: paragraph
+          text: '**(a) Causa raiz:** no *POPE Adversarial*, objetos grandes e semanticamente distintos (ex.: ausência de “micro-ondas” ou “garfo”) geram sinal visual real $\mathbf{s}_{\text{vis}}(\mathbf{I}) \neq \mathbf{0}$ no codificador *CLIP*; o erro original vinha da dominância de $\mathbf{b}_{\text{lang}}$, que tanto *RLHF-V* quanto *VCD* corrigem eficazmente. Já na orientação de setas e texto miúdo, o codificador *CLIP* congelado a $224 \times 224$ sofre de *CLIP-blind pairs* ([Capítulo 06](cap06)) e borramento espacial: os descritores visuais das duas imagens quase coincidem, tornando $s_{\text{vis}}(\mathbf{I}_{\text{esq}}) \approx s_{\text{vis}}(\mathbf{I}_{\text{dir}}) \approx 0$. Sem sinal visual diferencial, nem *RLHF-V* nem *VCD* conseguem extrair informação que foi destruída antes do LLM.'
+        - type: paragraph
+          text: '**(b) Experimento diagnóstico falsificável:** medir a diferença de *logits* $\Delta z_{\text{dir}}(\mathbf{I}) = z_{\text{dir}}(\mathbf{I}) - z_{\text{esq}}(\mathbf{I})$ nas duas imagens e compará-la com $\Delta z_{\text{dir}}(\mathbf{I}'')$. Se $|\Delta z_{\text{dir}}(\mathbf{I}_L) - \Delta z_{\text{dir}}(\mathbf{I}_R)| \approx 0$ (e igualmente se a distância de cosseno entre os *embeddings* do ViT for próxima de zero), confirma-se cegueira de representação visual e não viés linguístico.'
+        - type: paragraph
+          text: '**(c) Correção arquitetural:** substituir ou complementar o *CLIP* $224 \times 224$ por um **codificador híbrido** combinando representação semântica (*SigLIP*) com geometria espacial densa autossupervisionada (*DINOv2*, [Capítulo 08](cap08)) e **resolução dinâmica** (*AnyRes*/*NaViT*, [Capítulo 11](cap11)), descongelando o codificador visual no pré-treino multimodal ([Capítulo 16](cap16)).'
+      sanity_check: 'Critério de qualidade: uma resposta rigorosa não culpa o hiperparâmetro $\alpha_{\text{VCD}}$, mas demonstra que $s_{\text{vis}} = 0$ neutraliza qualquer método puramente de pós-processamento de *logits*.'
+      insight: 'Combater alucinação visual exige uma abordagem em duas frentes: garantir que a informação chegue intacta ao LLM (resolução e codificadores híbridos) e garantir que o LLM obedeça a essa evidência em vez de seu *language prior* (*RLHF-V* e *VCD*).'
+      verified_by: 'verification/cap21_verify.py::verify_exercises'
+
+  - type: paragraph
+    text: 'Neste capítulo formalizamos por que VLMs alucinam, como auditar o viés afirmativo via *POPE* e como a Decodificação Contrastiva Visual amplifica o sinal visual ao preço explícito de **dobrar** as passadas *forward* e o *KV cache*. Esse custo se soma diretamente à explosão de tokens visuais em alta resolução e vídeo que analisamos nas Partes III e IV: no [Capítulo 22](cap22) enfrentaremos a engenharia de eficiência em inferência multimodal — derivando como fundir *patches* redundantes no ViT (*ToMe*), podar metade dos tokens visuais dentro do LLM (*FastV* com fórmula fechada de FLOPs) e reaproveitar computação em diálogos *multi-turn* (*prefix caching* visual).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: li2023pope
+        context: 'Define o protocolo *POPE* (amostragem *random*, *popular* e *adversarial*) e estabelece o *Yes-ratio* como diagnóstico de alucinação de existência.'
+      - cite: leng2024vcd
+        context: 'Propõe a Decodificação Contrastiva Visual (*VCD*) com ruído gaussiano e restrição de plausibilidade adaptativa para mitigar *language priors* sem retreinamento.'
+      - cite: yu2024rlhfv
+        context: 'Alternativa complementar em pós-treino por preferências corretivas em segmentos, sem custo adicional de 2× na inferência.'
+      - cite: tong2024mmvp
+        context: 'Evidencia pares *CLIP-blind* onde a causa raiz da alucinação está na representação visual e não apenas no decodificador textual.'
+      - cite: liu2023llava15
+        context: 'Linha de base amplamente avaliada sob *POPE* e *VCD* na literatura de diagnóstico de alucinação multimodal.'
