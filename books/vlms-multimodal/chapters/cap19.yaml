@@ -1,0 +1,780 @@
+id: cap19
+kind: chapter
+number: "19"
+title: 'Raciocínio multimodal, leitura de gráficos/OCR e *RLVR* visual'
+summary: 'Decomposição probabilística entre erro perceptual e erro simbólico em *MathVista* e *MMMU*, extensão do *RLVR* com *GRPO* a problemas visuais verificáveis, prova do *reward hacking* perceptual e formalização do ciclo *thinking with images* com recorte/*zoom* e execução de código.'
+status: revisado
+reading_time_min: 17
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 18](cap18), utilizamos preferências humanas em nível de segmento (*RLHF-V* e DDPO) para reduzir alucinações em descrições visuais. Contudo, em problemas de geometria, leitura de gráficos científicos e Reconhecimento Óptico de Caracteres (*Optical Character Recognition*, OCR) denso, a resposta final admite verificação determinística exata — permitindo substituir juízos humanos ruidosos por Aprendizado por Reforço com Recompensas Verificáveis (*Reinforcement Learning with Verifiable Rewards*, RLVR) e raciocínio visual ativo (*thinking with images*).'
+    prerequisites:
+      - 'Alinhamento multimodal por preferências, *likelihood displacement* e ganho visual líquido $S_{\text{vis}}$ ([Capítulo 18](cap18)).'
+      - 'Resolução dinâmica (*AnyRes*/*NaViT*), *spatial merge* $2 \times 2$ e impacto da densidade de *patches* sobre OCR ([Capítulo 10](cap10) e [Capítulo 11](cap11)).'
+      - '*Group Relative Policy Optimization* (GRPO), normalização de vantagens no grupo e objetivo recortado (*clipped surrogate*) (Volume 03, `transformers-llms`).'
+      - 'Lei da probabilidade total, teorema de Bayes e estimadores de divergência KL (Volume 01, `fundamentos-dl-mlp`).'
+    objectives:
+      - 'Decompor formalmente a acurácia e o erro total de um VLM em tarefas como *MathVista* e *MMMU* entre falha perceptual, falha simbólica e acerto por atalho estatístico.'
+      - 'Formular o objetivo *RLVR* multimodal com *GRPO* condicionado à imagem $\mathbf{I}$, projetando verificadores determinísticos compostos (equivalência algébrica, tolerância relativa para gráficos e formato).'
+      - 'Provar matematicamente sob quais condições o *GRPO* amplifica o *reward hacking* perceptual em questões de múltipla escolha e derivar mitigações estruturais.'
+      - 'Formalizar e implementar em PyTorch puro o ciclo iterativo *thinking with images* (`crop_and_zoom_tensor`), quantificando o fator de ampliação efetiva de *patches* $M_{\text{patch}}$ e sua conexão com o *grounding* espacial do [Capítulo 20](cap20).'
+    key_terms:
+      - term: 'Decomposição perceptual–simbólica'
+        role: 'Partição da probabilidade de acerto $P(E_r \mid \mathbf{I}, x)$ entre extração visual fiel ($p_{\text{perc}}$), dedução condicional ($p_{\text{simb}}$) e atalho cego ($p_{\text{atalho}}$).'
+      - term: '*RLVR* multimodal com *GRPO*'
+        role: 'Otimização de política guiada por verificadores programáticos determinísticos e vantagens normalizadas em grupo $\hat{A}_i$, dispensando modelo de recompensa neural.'
+      - term: '*Reward hacking* perceptual'
+        role: 'Reforço de trajetórias com vantagem $\hat{A}_i > 0$ que atingem a resposta final correta por atalho estatístico apesar de extraírem evidências visuais falsas.'
+      - term: '*Thinking with images*'
+        role: 'Raciocínio visual ativo em múltiplos turnos no qual o VLM emite recortes (*crop*/*zoom*) ou código Python sobre a imagem e reintroduz novos tokens visuais de alta resolução no contexto.'
+      - term: 'Fator de ampliação de *patches* ($M_{\text{patch}}$)'
+        role: 'Razão entre o número de *patches* alocados a uma Região de Interesse (*Region of Interest*, ROI) após o recorte/*zoom* e o número de *patches* que ela ocupava na imagem global reduzida.'
+
+  - type: paragraph
+    lead: true
+    text: 'Diante de um gráfico de barras científico do *benchmark* *MathVista* [@lu2024mathvista] ou de um diagrama de circuitos elétricos de nível universitário do *MMMU* [@yue2024mmmu], um Modelo Visão-Linguagem (*Vision-Language Model*, VLM) frequentemente escreve cinco linhas de álgebra irrepreensíveis — mas chega ao número errado porque leu o marcador de eixo “$12{,}5$” como “$17{,}5$” dentro de um único *patch* borrado de $14 \times 14$ pixels. Em outro item de múltipla escolha, o mesmo modelo inventa um ângulo inexistente no triângulo, mas acerta a alternativa `(C)` por coincidência estatística. Separar rigorosamente percepção de raciocínio simbólico — e treinar o modelo para inspecionar ativamente a imagem em vez de adivinhar — é o desafio central do raciocínio multimodal moderno.'
+
+  - type: heading
+    id: cap19-decomposicao-perceptual-simbolica
+    level: 2
+    text: 'Decomposição formal: erro perceptual versus erro de raciocínio simbólico'
+
+  - type: paragraph
+    text: 'Ao avaliar um VLM em problemas matemáticos visuais, tabelas financeiras ou diagramas disciplinares, um único escalar de acurácia final oculta duas fontes de erro com remédios completamente distintos. Quando o modelo erra a soma das duas maiores barras de um gráfico, precisamos saber se a falha ocorreu na **extração dos valores dos pixels** (eixos, legendas, fontes pequenas de OCR, ângulos geométricos) ou na **manipulação simbólica** desses valores dentro do Grande Modelo de Linguagem (*Large Language Model*, LLM).'
+
+  - type: callout
+    variant: definition
+    id: cap19-def-decomposicao-erro
+    title: 'Decomposição probabilística perceptual–simbólica'
+    blocks:
+      - type: paragraph
+        text: 'Para um par imagem–pergunta $(\mathbf{I}, x)$, definamos dois eventos binários: $E_p$ representa a **extração perceptual fiel** de todos os elementos visuais críticos necessários à resolução (valores de eixos, correspondência de cores na legenda, texto de OCR fino, topologia e medidas geométricas), e $E_r$ representa a **emissão da resposta final correta**. Pela lei da probabilidade total:'
+      - type: formula
+        id: cap19-eq-prob-total
+        label: "(19.1)"
+        latex: |
+          P(E_r \mid \mathbf{I}, x)
+          = \underbrace{P(E_p \mid \mathbf{I}, x)}_{p_{\text{perc}}}
+            \cdot \underbrace{P(E_r \mid E_p, \mathbf{I}, x)}_{p_{\text{simb}}}
+          + \underbrace{\bigl(1 - P(E_p \mid \mathbf{I}, x)\bigr)}_{e_{\text{perc}}}
+            \cdot \underbrace{P(E_r \mid \neg E_p, \mathbf{I}, x)}_{p_{\text{atalho}}}
+      - type: paragraph
+        text: 'Equivalentemente, a taxa de erro total $E_{\text{tot}} = 1 - P(E_r \mid \mathbf{I}, x)$ decompõe-se em duas parcelas disjuntas — o **erro dominado pela percepção** e o **erro simbólico puro**:'
+      - type: formula
+        id: cap19-eq-erro-total
+        label: "(19.2)"
+        latex: |
+          E_{\text{tot}}
+          = \underbrace{e_{\text{perc}}\,(1 - p_{\text{atalho}})}_{\text{erro perceptual líquido}}
+          + \underbrace{p_{\text{perc}}\,(1 - p_{\text{simb}})}_{\text{erro simbólico puro}}
+        annotations:
+          - symbol: 'p_{\text{perc}} = 1 - e_{\text{perc}}'
+            meaning: 'Probabilidade de o codificador visual e o projetor transmitirem sem distorção os dados críticos da imagem.'
+          - symbol: 'p_{\text{simb}}'
+            meaning: 'Acurácia de raciocínio simbólico condicionada à percepção fiel (mensurável via ablação com transcrição oráculo).'
+          - symbol: 'p_{\text{atalho}}'
+            meaning: 'Taxa de falso acerto sob percepção corrompida (ex.: $0{,}25$ ao acaso em $4$ alternativas ou *shortcuts* textuais).'
+
+  - type: paragraph
+    text: 'A Equação [(19.1)](#cap19-eq-prob-total) revela um teto estrutural imediato: mesmo que substituamos o *backbone* textual por um provador matemático perfeito ($p_{\text{simb}} \to 1$), a acurácia multimodal jamais ultrapassará $p_{\text{perc}} + (1 - p_{\text{perc}})\,p_{\text{atalho}}$. Em *benchmarks* como *MathVista* [@lu2024mathvista] e *MMMU* [@yue2024mmmu], estudos de ablação com legendas oráculo demonstram reiteradamente que grande parte da lacuna entre modelos abertos e desempenho humano concentra-se justamente em $e_{\text{perc}}$ (leitura de eixos densos, pequenas anotações geométricas e tabelas compactas).'
+
+  - type: table
+    id: cap19-tab-erros-benchmarks
+    caption: 'Taxonomia de falhas em raciocínio multimodal: diagnóstico entre gargalo perceptual ($e_{\text{perc}}$) e gargalo simbólico ($1 - p_{\text{simb}}$).'
+    columns:
+      - 'Domínio visual (*benchmark*)'
+      - 'Falha perceptual típica ($e_{\text{perc}}$)'
+      - 'Falha simbólica típica ($1 - p_{\text{simb}}$)'
+      - 'Intervenção estrutural prioritária'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '**Gráficos científicos** (*MathVista*)'
+        - 'Inversão de séries na legenda, leitura imprecisa de escala logarítmica ou subestimação de altura de barra.'
+        - 'Erro em razão percentual, variação relativa ou conversão de unidades.'
+        - '*Crop*/*zoom* nos eixos e legenda + cálculo em Python.'
+      - - '**OCR denso e tabelas**'
+        - 'Troca de dígitos pequenos (`3` vs. `8`, `,` vs. `.`) e desalinhamento entre coluna e linha.'
+        - 'Erro de agregação (média ponderada, filtro condicional de linhas).'
+        - 'Resolução dinâmica nativa (*Qwen2.5-VL*) + recorte de célula.'
+      - - '**Geometria visual** (*MathVista*)'
+        - 'Confusão de vértices, leitura trocada de ângulo interno/externo ou perda de marca de perpendicularidade.'
+        - 'Aplicação incorreta de semelhança de triângulos ou trigonometria.'
+        - '*Grounding* de vértices + *RLVR* sobre provas passo a passo.'
+      - - '**Diagramas disciplinares** (*MMMU*)'
+        - 'Omissão de símbolos de circuito, setas de reação química ou rótulos anatômicos minúsculos.'
+        - 'Falta de conhecimento teórico da disciplina (física, engenharia, medicina).'
+        - 'Recorte de alta resolução + cadeia de raciocínio verificada.'
+
+  - type: worked_example
+    id: cap19-ex-decomposicao-perceptual
+    title: 'Exemplo 19.1: Ablação perceptual–simbólica em um *benchmark* sintético de $200$ gráficos'
+    setup: 'Em um experimento sintético ilustrativo com $200$ questões abertas de leitura e aritmética sobre gráficos de barras, uma auditoria constata que o VLM extrai fielmente os valores relevantes em $120$ das $200$ imagens ($p_{\text{perc}} = 0{,}60$). Entre essas $120$ questões bem lidas, acerta o cálculo final em $102$ ($p_{\text{simb}} = 102/120 = 0{,}85$). Entre as $80$ questões com falha perceptual, ainda acerta $8$ por arredondamento coincidente ou atalho ($p_{\text{atalho}} = 8/80 = 0{,}10$). Decomponha a acurácia total, a fração de erro atribuível à percepção e compare duas estratégias de engenharia: (A) tornar o raciocínio simbólico perfeito ($p_{\text{simb}} \to 1{,}00$) mantendo $p_{\text{perc}} = 0{,}60$, versus (B) elevar a percepção para $p_{\text{perc}} = 0{,}90$ via recorte/*zoom* mantendo $p_{\text{simb}} = 0{,}85$.'
+    verified_by: "verification/cap19_verify.py::ex_19_1"
+    steps:
+      - label: 'Passo 1 — Acurácia total e partição do erro'
+        text: 'Aplicando as Equações [(19.1)](#cap19-eq-prob-total) e [(19.2)](#cap19-eq-erro-total) com $e_{\text{perc}} = 1 - 0{,}60 = 0{,}40$:'
+        formula: |
+          \begin{gathered}
+          P(E_r) = 0{,}60 \times 0{,}85 + 0{,}40 \times 0{,}10 = 0{,}51 + 0{,}04 = 0{,}55\;(110/200) \\
+          E_{\text{tot}} = 0{,}45
+          = \underbrace{0{,}40 \times 0{,}90}_{0{,}36\;\text{(perceptual)}}
+          + \underbrace{0{,}60 \times 0{,}15}_{0{,}09\;\text{(simbólico)}}
+          \end{gathered}
+      - label: 'Passo 2 — Peso relativo do gargalo perceptual e falsos positivos'
+        text: 'Do erro total $0{,}45$, a fração causada por falha perceptual é $0{,}36 / 0{,}45 = 80{,}0\%$, enquanto o erro simbólico puro responde por apenas $0{,}09 / 0{,}45 = 20{,}0\%$. Além disso, entre os $110$ acertos totais, a fração de acertos obtidos sob percepção falha é $P(\neg E_p \mid E_r) = 0{,}04 / 0{,}55 = 4/55 \approx 7{,}27\%$.'
+      - label: 'Passo 3 — Comparação das intervenções (A) e (B)'
+        faded: true
+        prompt: 'Calcule a acurácia alcançável pela estratégia (A) ($p_{\text{simb}} = 1{,}00$, $p_{\text{perc}} = 0{,}60$) e pela estratégia (B) ($p_{\text{perc}} = 0{,}90$, $p_{\text{simb}} = 0{,}85$), determinando o ganho em pontos percentuais de cada uma sobre a base de $55{,}0\%$.'
+        text: 'Substituindo na Equação [(19.1)](#cap19-eq-prob-total) para cada cenário:'
+        formula: |
+          \begin{gathered}
+          \text{(A) Teto simbólico:}\quad P_A(E_r) = 0{,}60 \times 1{,}00 + 0{,}40 \times 0{,}10 = 0{,}640 \quad (+9{,}0\text{ p.p.}) \\
+          \text{(B) Ganho perceptual:}\quad P_B(E_r) = 0{,}90 \times 0{,}85 + 0{,}10 \times 0{,}10 = 0{,}775 \quad (+22{,}5\text{ p.p.})
+          \end{gathered}
+    takeaway: 'Quando $80\%$ do erro total provém de $e_{\text{perc}}$, investir apenas em cadeias textuais mais longas no LLM bate em um teto rígido de $64{,}0\%$, enquanto aprimorar a percepção eleva a acurácia em $+22{,}5\text{ p.p.}$ ($2{,}5\times$ mais retorno).'
+
+  - type: heading
+    id: cap19-rlvr-grpo-multimodal
+    level: 2
+    text: 'RLVR multimodal com GRPO e análise matemática do *reward hacking* perceptual'
+
+  - type: paragraph
+    text: 'No Volume 03 (`transformers-llms`), vimos como o *Group Relative Policy Optimization* (GRPO), introduzido em *DeepSeekMath* [@shao2024deepseekmath] e escalado em *DeepSeek-R1* [@deepseek2025r1], treina raciocínio complexo sem precisar de um modelo crítico (*value network*) nem de um modelo de recompensa neural aprendido. Em tarefas multimodais com resposta objetivamente verificável — equações de geometria, valores extraídos de gráficos, contagens exatas ou transcrições de OCR estruturado — estendemos o *RLVR* condicionando toda a política à imagem $\mathbf{I}$ e à pergunta $x$.'
+
+  - type: paragraph
+    text: 'Para cada par $(\mathbf{I}, x)$ do lote, amostramos um grupo de $G$ trajetórias completas (*rollouts*) $\{o_1, \dots, o_G\} \sim \pi_{\theta_{\text{old}}}(\cdot \mid \mathbf{I}, x)$, tipicamente estruturadas com um bloco explícito de raciocínio `<think>...</think>` seguido de `<answer>...</answer>`. Um **verificador determinístico composto** atribui a cada trajetória uma recompensa escalar $r_i \in [0, 1]$:'
+
+  - type: formula
+    id: cap19-eq-recompensa-composta
+    label: "(19.3)"
+    latex: |
+      r_i = (1 - w_{\text{fmt}})\,r_{\text{acc}}(o_i, y^*) + w_{\text{fmt}}\,r_{\text{fmt}}(o_i),
+      \qquad
+      r_{\text{acc}}^{\text{graf}}(\hat{v}_i, v^*) = \mathbb{I}\!\left[\frac{|\hat{v}_i - v^*|}{\max(|v^*|, \epsilon_{\text{val}})} \le \tau_{\text{rel}}\right]
+    annotations:
+      - symbol: 'r_{\text{acc}} \in \{0, 1\}'
+        meaning: 'Verificador de correção: equivalência simbólica exata (ex.: `1/2` $\equiv$ `0.5`) em matemática/OCR, ou tolerância relativa $\tau_{\text{rel}}$ (tipicamente $5\%$) na leitura de gráficos contínuos.'
+      - symbol: 'r_{\text{fmt}} \in \{0, 1\}'
+        meaning: 'Verificador estrutural exigindo delimitadores bem formados (`<think>` e `<answer>`) e resposta única extraível.'
+      - symbol: 'w_{\text{fmt}} \in (0, 0{,}2]'
+        meaning: 'Peso pequeno de formato (ex.: $w_{\text{fmt}} = 0{,}10$), subordinado à correção factual.'
+
+  - type: paragraph
+    text: 'A partir das $G$ recompensas $\{r_1, \dots, r_G\}$ obtidas sobre a **mesma imagem** $\mathbf{I}$ e pergunta $x$, o *GRPO* calcula a vantagem relativa normalizada no grupo e maximiza o objetivo recortado (*clipped surrogate*) regularizado por KL contra $\pi_{\text{ref}}$:'
+
+  - type: formula
+    id: cap19-eq-grpo-adv
+    label: "(19.4)"
+    latex: |
+      \hat{A}_i = \frac{r_i - \mu_G}{\sigma_G + \varepsilon},
+      \qquad
+      \mu_G = \frac{1}{G}\sum_{j=1}^G r_j,
+      \qquad
+      \sigma_G = \sqrt{\frac{1}{G}\sum_{j=1}^G (r_j - \mu_G)^2}
+
+  - type: formula
+    id: cap19-eq-grpo-mm
+    label: "(19.5)"
+    latex: |
+      \mathcal{J}_{\text{GRPO-MM}}(\theta)
+      = \mathbb{E}_{(\mathbf{I}, x),\, \{o_i\}_{i=1}^G \sim \pi_{\theta_{\text{old}}}}
+      \!\left[
+        \frac{1}{G}\sum_{i=1}^G \frac{1}{|o_i|}\sum_{t=1}^{|o_i|}
+        \Bigl(
+          \min\!\bigl(\rho_{i,t}(\theta)\hat{A}_i,\; \operatorname{clip}(\rho_{i,t}(\theta), 1 - \epsilon, 1 + \epsilon)\hat{A}_i\bigr)
+          - \beta_{\text{KL}}\,\widehat{\mathbb{D}}_{\text{KL}}\!\bigl(\pi_\theta \,\|\, \pi_{\text{ref}}\bigr)_{i,t}
+        \Bigr)
+      \right]
+    annotations:
+      - symbol: '\rho_{i,t}(\theta)'
+        meaning: 'Razão de importância token a token $\frac{\pi_\theta(o_{i,t} \mid \mathbf{I}, x, o_{i,<t})}{\pi_{\theta_{\text{old}}}(o_{i,t} \mid \mathbf{I}, x, o_{i,<t})}$.'
+      - symbol: '\widehat{\mathbb{D}}_{\text{KL}}'
+        meaning: 'Estimador não negativo de Schulman por token: $\frac{\pi_{\text{ref}}}{\pi_\theta} - \log\frac{\pi_{\text{ref}}}{\pi_\theta} - 1 \ge 0$.'
+      - symbol: '\hat{A}_i'
+        meaning: 'Vantagem constante para todos os tokens $t \in \{1, \dots, |o_i|\}$ da trajetória $o_i$ — ponto crítico que origina o *reward hacking* perceptual.'
+
+  - type: paragraph
+    text: 'Repare na última anotação da Equação [(19.5)](#cap19-eq-grpo-mm): o verificador avalia apenas a **resposta final** (e o formato), atribuindo a mesma vantagem $\hat{A}_i$ a todos os tokens do `<think>` de $o_i$. Em problemas puramente textuais de álgebra com espaço de respostas infinito, acertar o resultado final por sorte é desprezível. Em *benchmarks* visuais — especialmente questões de múltipla escolha com $4$ opções ou respostas binárias — essa suposição desmorona completamente, gerando o ***reward hacking* perceptual**: a política é recompensada positivamente por cadeias de pensamento visualmente fabricadas que coincidem com a resposta certa por atalho estatístico.'
+
+  - type: callout
+    variant: proposition
+    id: cap19-prop-reward-hacking-perceptual
+    title: 'Reforço de *reward hacking* perceptual sob *GRPO* multimodal'
+    blocks:
+      - type: paragraph
+        text: 'Considere o treinamento *RLVR* com *GRPO* [(19.4)](#cap19-eq-grpo-adv)–[(19.5)](#cap19-eq-grpo-mm) sob recompensa binária de acurácia $r_i = \mathbb{I}[E_r(o_i)] \in \{0, 1\}$ (com $\varepsilon \to 0$). Suponha que, em um grupo de $G$ *rollouts* sobre $(\mathbf{I}, x)$, exatamente $k$ trajetórias acertem a resposta final ($1 \le k \le G - 1$), das quais $k_{\text{hack}} \ge 1$ sejam **visualmente infiéis** ($\neg E_p \cap E_r$). Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Toda trajetória de *reward hacking* recebe a mesma vantagem estritamente positiva de uma trajetória fiel, dada exatamente por $\hat{A}_{\text{hack}} = \sqrt{\frac{G - k}{k}} > 0$ — sendo **máxima** justamente nos problemas perceptualmente mais difíceis (quando $k = 1$, $\hat{A}_{\text{hack}} = \sqrt{G - 1}$).'
+          - text: 'Em esperança sobre a amostragem independente de trajetórias, a fração da massa positiva de gradiente de política direcionada a cadeias visualmente incoerentes é igual à probabilidade posterior de atalho:'
+      - type: formula
+        id: cap19-eq-posterior-hack
+        label: "(19.6)"
+        latex: |
+          P(\neg E_p \mid E_r)
+          = \frac{(1 - p_{\text{perc}})\,p_{\text{atalho}}}{p_{\text{perc}}\,p_{\text{simb}} + (1 - p_{\text{perc}})\,p_{\text{atalho}}}
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Vantagem exata no grupo binário):** Como $k$ *rollouts* têm $r_i = 1$ e $G - k$ têm $r_i = 0$, a média e a variância populacional do grupo são imediatas:'
+        - type: formula
+          latex: |
+            \mu_G = \frac{k}{G},
+            \qquad
+            \sigma_G^2 = \frac{1}{G}\!\left[k\!\left(1 - \frac{k}{G}\right)^2 + (G - k)\!\left(0 - \frac{k}{G}\right)^2\right]
+            = \frac{k(G - k)}{G^2}\!\left(\frac{G - k}{G} + \frac{k}{G}\right)
+            = \frac{k(G - k)}{G^2}.
+        - type: paragraph
+          text: 'Como o verificador observa apenas $E_r(o_i)$ e não $E_p(o_i)$, qualquer trajetória visualmente infiel que acerte a resposta final obtém $r_{\text{hack}} = 1$, logo sua vantagem normalizada vale:'
+        - type: formula
+          latex: |
+            \hat{A}_{\text{hack}}
+            = \frac{1 - k/G}{\sqrt{k(G - k)/G^2}}
+            = \frac{(G - k)/G}{\sqrt{k(G - k)}/G}
+            = \sqrt{\frac{G - k}{k}} > 0.
+        - type: paragraph
+          text: 'Observe que $\hat{A}_{\text{hack}}$ é estritamente decrescente em $k$: quando a imagem é difícil e apenas $k = 1$ entre $G = 8$ *rollouts* acerta (por exemplo, chutando uma das $4$ alternativas), essa trajetória infiel recebe $\hat{A}_{\text{hack}} = \sqrt{7} \approx +2{,}646$, contra $+1{,}000$ quando $k = 4$!'
+        - type: paragraph
+          text: '**Parte 2 (Fração esperada de gradiente contaminado):** Condicionado ao número total de acertos $k \in \{1, \dots, G - 1\}$, todas as $k$ trajetórias vencedoras compartilham exatamente a mesma vantagem positiva $\hat{A}_+ = \sqrt{(G - k)/k}$. Como as $G$ trajetórias são amostradas de forma independente e identicamente distribuída de $\pi_{\theta_{\text{old}}}(\cdot \mid \mathbf{I}, x)$, cada trajetória condicional a $E_r$ é visualmente infiel ($\neg E_p$) com probabilidade dada pelo Teorema de Bayes:'
+        - type: formula
+          latex: |
+            P(\neg E_p \mid E_r)
+            = \frac{P(E_r \mid \neg E_p)\,P(\neg E_p)}{P(E_r)}
+            = \frac{(1 - p_{\text{perc}})\,p_{\text{atalho}}}{p_{\text{perc}}\,p_{\text{simb}} + (1 - p_{\text{perc}})\,p_{\text{atalho}}}.
+        - type: paragraph
+          text: 'Logo, $\mathbb{E}[k_{\text{hack}} / k \mid k] = P(\neg E_p \mid E_r)$, independente de $k$. Tomando a esperança sobre todos os grupos não degenerados ($1 \le k \le G - 1$), a fração esperada da massa positiva de gradiente reforçando raciocínios visualmente fabricados coincide exatamente com a Equação [(19.6)](#cap19-eq-posterior-hack).'
+
+  - type: paragraph
+    text: 'Os números da Proposição 19.1 servem de alerta concreto. Em uma questão visual difícil de múltipla escolha com $4$ opções ($p_{\text{atalho}} = 0{,}25$) onde a percepção ainda é fraca ($p_{\text{perc}} = 0{,}20$) e o raciocínio simbólico é bom ($p_{\text{simb}} = 0{,}80$), temos $P(E_r) = 0{,}20 \cdot 0{,}80 + 0{,}80 \cdot 0{,}25 = 0{,}36$ e $P(\neg E_p \mid E_r) = 0{,}20 / 0{,}36 = 5/9 \approx 55{,}56\%$: **mais da metade** de todas as atualizações positivas do *GRPO* reforçam cadeias que erraram a leitura visual! Em contraste, reformular a mesma tarefa como resposta aberta numérica ou simbólica (reduzindo $p_{\text{atalho}}$ para $0{,}01$) derruba a contaminação para $0{,}008 / 0{,}168 = 1/21 \approx 4{,}76\%$ — redução de mais de $11\times$! A segunda defesa estrutural é a **verificação em dois estágios**, premiando também a extração intermediária verificável ou a execução de código sobre a região recortada.'
+
+  - type: worked_example
+    id: cap19-ex-grpo-grupo
+    title: 'Exemplo 19.2: Vantagens *GRPO* e *clipping* em um grupo $G = 4$ de leitura de gráfico'
+    setup: 'Em uma questão aberta de leitura de gráfico com valor verdadeiro $v^* = 42{,}0$, adotamos o verificador composto [(19.3)](#cap19-eq-recompensa-composta) com tolerância relativa $\tau_{\text{rel}} = 0{,}05$ (aceitando $[39{,}9;\; 44{,}1]$) e peso de formato $w_{\text{fmt}} = 0{,}10$ (exigindo `<think>...</think>` e `<answer>...</answer>`). Para $G = 4$ *rollouts*, observamos: $o_1$ responde `42.0` com formato válido; $o_2$ responde `40.0` (erro relativo $2/42 \approx 4{,}76\% \le 5\%$) com formato válido; $o_3$ responde `<answer>41.5</answer>` (correto na tolerância, mas sem bloco `<think>`, logo $r_{\text{fmt}} = 0$); e $o_4$ segue o formato mas lê `48.0` (erro $14{,}29\% > 5\%$, logo $r_{\text{acc}} = 0$). Calcule $r_i$, $\mu_G$, $\sigma_G$, $\hat{A}_i$ e o termo recortado para um token de $o_1$ com razão $\rho = 1{,}30$ e $\epsilon = 0{,}20$.'
+    verified_by: "verification/cap19_verify.py::ex_19_2"
+    steps:
+      - label: 'Passo 1 — Recompensas compostas $r_i$ pela Equação (19.3)'
+        text: 'Avaliando $r_i = 0{,}9\,r_{\text{acc}} + 0{,}1\,r_{\text{fmt}}$ para cada trajetória do grupo:'
+        formula: |
+          r_1 = 0{,}9(1) + 0{,}1(1) = 1{,}0, \qquad
+          r_2 = 0{,}9(1) + 0{,}1(1) = 1{,}0, \qquad
+          r_3 = 0{,}9(1) + 0{,}1(0) = 0{,}9, \qquad
+          r_4 = 0{,}9(0) + 0{,}1(1) = 0{,}1
+      - label: 'Passo 2 — Média $\mu_G$, desvio-padrão $\sigma_G$ e vantagens $\hat{A}_i$'
+        text: 'Calculamos a média e a variância populacional do vetor $\mathbf{r} = (1{,}0;\; 1{,}0;\; 0{,}9;\; 0{,}1)$:'
+        formula: |
+          \begin{gathered}
+          \mu_G = \frac{1{,}0 + 1{,}0 + 0{,}9 + 0{,}1}{4} = 0{,}75 \\
+          \sigma_G^2 = \frac{0{,}25^2 + 0{,}25^2 + 0{,}15^2 + (-0{,}65)^2}{4}
+          = \frac{0{,}0625 + 0{,}0625 + 0{,}0225 + 0{,}4225}{4}
+          = 0{,}1425 \implies \sigma_G \approx 0{,}3775 \\
+          \hat{A}_1 = \hat{A}_2 \approx +0{,}6623,
+          \qquad
+          \hat{A}_3 \approx +0{,}3974,
+          \qquad
+          \hat{A}_4 \approx -1{,}7219
+          \end{gathered}
+      - label: 'Passo 3 — Objetivo recortado (*clipped surrogate*) para $o_1$ com $\rho = 1{,}30$'
+        faded: true
+        prompt: 'Com $\hat{A}_1 \approx +0{,}6623$, $\rho = 1{,}30$ e $\epsilon = 0{,}20$, calcule $\rho \hat{A}_1$, $\operatorname{clip}(\rho, 0{,}80, 1{,}20)\hat{A}_1$ e o mínimo entre ambos, explicando por que o gradiente dessa parcela se anula em relação a $\rho$.'
+        text: 'Como $\hat{A}_1 > 0$ e $\rho = 1{,}30 > 1 + \epsilon = 1{,}20$, o termo recortado limita o ganho:'
+        formula: |
+          \begin{gathered}
+          \rho \hat{A}_1 = 1{,}30 \times 0{,}6623 \approx 0{,}8609,
+          \qquad
+          \operatorname{clip}(1{,}30,\, 0{,}80,\, 1{,}20)\,\hat{A}_1 = 1{,}20 \times 0{,}6623 \approx 0{,}7947 \\
+          \min(0{,}8609,\; 0{,}7947) = 0{,}7947
+          \end{gathered}
+        
+    takeaway: 'O verificador composto preserva hierarquia clara ($\hat{A}_{1,2} = +0{,}6623 > \hat{A}_3 = +0{,}3974 \gg \hat{A}_4 = -1{,}7219$), e o recorte em $1 + \epsilon = 1{,}20$ bloqueia atualizações agressivas demais quando a política nova já elevou a probabilidade de $o_1$ em mais de $20\%$.'
+
+  - type: checkpoint
+    id: cap19-chk-variancia-nula-grpo
+    title: 'Colapso de gradiente sob variância nula no grupo'
+    prompt: 'Em uma tabela financeira com fonte minúscula ($6\text{ px}$), todos os $G = 8$ *rollouts* do VLM leem o dígito errado e obtêm $r_i = 0$ (ou todos os $8$ acertam $r_i = 1$ em uma imagem trivial). Quanto valem as vantagens $\hat{A}_i$ na Equação [(19.4)](#cap19-eq-grpo-adv) e qual é o efeito prático disso sobre o aprendizado de OCR fino no *RLVR*?'
+    answer:
+      - type: paragraph
+        text: 'Quando todos os $G$ *rollouts* obtêm a mesma recompensa ($r_1 = \dots = r_G$), temos $r_i - \mu_G = 0$ para todo $i$, logo $\hat{A}_i = 0$ e o gradiente de recompensa do *GRPO* é **identicamente nulo** (restando apenas o termo de regularização KL em direção a $\pi_{\text{ref}}$). Em imagens com OCR minúsculo abaixo do limite de resolução do codificador, o modelo nunca acerta nenhum dos $G$ *rollouts*, gerando zero sinal de aprendizado — exatamente por isso problemas visualmente ilegíveis exigem ferramentas ativas de recorte/*zoom* antes que o *RLVR* consiga explorar soluções bem-sucedidas.'
+      - type: paragraph
+        text: '*Critério de autoavaliação:* sua resposta é satisfatória se (i) demonstrou $\hat{A}_i = 0$ por $r_i - \mu_G = 0$, (ii) identificou que apenas a penalidade KL permanece ativa e (iii) ligou esse platô de exploração à incapacidade perceptual de ler detalhes finos sem *zoom*.'
+
+  - type: heading
+    id: cap19-thinking-with-images
+    level: 2
+    text: '*Thinking with images*: raciocínio visual ativo com recorte, *zoom* e código'
+
+  - type: paragraph
+    text: 'Tanto o Exemplo 19.1 quanto a análise de variância nula acima apontam para o mesmo gargalo físico: no *Chain-of-Thought* (CoT) textual clássico sobre uma imagem estática, o VLM realiza uma **única passada perceptual** no início da geração e depois raciocina apenas em palavras sobre tokens visuais congelados. Se o texto de um eixo ou uma nota de rodapé foi esmagado em $2 \times 2$ *patches* borrados durante o redimensionamento inicial, nenhuma quantidade de tokens em `<think>` consegue recuperar a informação perdida pela desigualdade de processamento de dados.'
+
+  - type: paragraph
+    text: 'O paradigma de ***thinking with images*** (raciocínio visual ativo com ferramentas) quebra essa barreira transformando a percepção de um evento estático de entrada em uma **sequência iterativa de ações no próprio processo de raciocínio**. No passo $m$, o contexto multimodal $\mathcal{H}_m = (\mathbf{I}_0, x, \tau_1, \mathbf{I}_1, \dots, \tau_m, \mathbf{I}_m)$ intercala pensamentos textuais $\tau_k$ com novas evidências visuais $\mathbf{I}_k$ produzidas por duas operações determinísticas:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Recorte e ampliação (`crop_zoom`)'
+        text: 'A política emite uma caixa delimitadora normalizada $\mathbf{b} = (x_1, y_1, x_2, y_2) \in [0, 1]^4$ apontando para a Região de Interesse (ROI) — como a legenda de um gráfico ou uma célula de tabela. O ambiente recorta essa região diretamente da imagem original em alta resolução $\mathbf{I}_{\text{orig}}$, redimensiona o recorte para a grade do codificador visual $(H_z, W_z)$ e reinsere os novos tokens visuais no *KV cache*.'
+      - title: 'Execução de código sobre a imagem (`run_python`)'
+        text: 'Quando a tarefa exige medição geométrica exata, rotação de documento invertido, realce de contraste ou aritmética sem erro de ponto flutuante, o modelo emite código Python determinístico executado em *sandbox*, reintroduzindo tanto a saída numérica quanto eventuais imagens anotadas no contexto antes da resposta final.'
+
+  - type: paragraph
+    text: 'Podemos quantificar exatamente o ganho informacional do recorte/*zoom*. Suponha que a imagem original seja inicialmente comprimida para a grade de entrada $(H_{\text{in}}, W_{\text{in}})$ com *patches* de lado $P$. Uma ROI que ocupa frações $f_h = y_2 - y_1$ da altura e $f_w = x_2 - x_1$ da largura recebe, na visão global, apenas $n_0 = \frac{f_h H_{\text{in}}}{P} \cdot \frac{f_w W_{\text{in}}}{P}$ *patches*. Ao recortar essa ROI da imagem original em alta resolução e recodificá-la em uma grade $(H_z, W_z)$, ela passa a dispor de $n_z = \frac{H_z}{P} \cdot \frac{W_z}{P}$ *patches*, resultando no **fator de ampliação efetiva de *patches***:'
+
+  - type: formula
+    id: cap19-eq-ganho-zoom
+    label: "(19.7)"
+    latex: |
+      M_{\text{patch}}
+      = \frac{n_z}{n_0}
+      = \frac{H_z\,W_z}{f_h\,f_w\,H_{\text{in}}\,W_{\text{in}}}
+      \;\xrightarrow{\;H_z = H_{\text{in}},\; W_z = W_{\text{in}}\;}\;
+      \frac{1}{f_h\,f_w}
+    annotations:
+      - symbol: 'f_h, f_w \in (0, 1]'
+        meaning: 'Frações de altura ($y_2 - y_1$) e largura ($x_2 - x_1$) ocupadas pela ROI na imagem original.'
+      - symbol: 'M_{\text{patch}}'
+        meaning: 'Multiplicador de densidade espacial de *patches* dedicado à ROI (ex.: uma ROI $1/4 \times 1/4$ recodificada na mesma grade ganha $M_{\text{patch}} = 16\times$, isto é, $4\times$ mais pixels por eixo!).'
+
+  - type: paragraph
+    text: 'O contraste com o *upscaling* uniforme é dramático. Sob o `perfil-vlm-7b` com grade $392 \times 392$ ($P = 14$, $28 \times 28 = 784$ *patches*, reduzidos a $196$ tokens após *spatial merge* $2 \times 2$ como no *Qwen2-VL*/*Qwen2.5-VL* [@wang2024qwen2vl; @bai2025qwen25vl]), ampliar uma legenda que ocupa $1/4 \times 1/4$ da imagem por $M_{\text{patch}} = 16\times$ via `crop_zoom` adiciona apenas $196$ tokens ao contexto ($196 + 196 = 392$ tokens totais). Obter essa mesma densidade de *patches* ampliando a imagem inteira em $4\times$ por eixo consumiria $16 \times 196 = 3\,136$ tokens — exatamente **$8\times$ mais tokens** e **$64\times$ mais FLOPs** na matriz quadrática de autoatenção!'
+
+  - type: diagram
+    id: cap19-diag-raciocinio-visual
+    title: 'Comparação entre resposta direta, CoT textual estático e ciclo ativo *thinking with images* sob *RLVR*'
+    engine: "mermaid"
+    source: |
+      flowchart TD
+        IMG["Imagem original em alta resolução I_orig + Pergunta x"] --> ENC0["Codificação visual global inicial (baixa densidade por ROI)"]
+        ENC0 --> PATH1["Caminho 1: Resposta direta sem passos intermediários"]
+        ENC0 --> PATH2["Caminho 2: CoT textual sobre tokens visuais fixos"]
+        ENC0 --> PATH3["Caminho 3: Thinking with images (raciocínio visual ativo)"]
+
+        PATH1 --> ERR1["Alto erro perceptual e simbólico"]
+        PATH2 --> ERR2["Deduz sobre tokens borrados (teto de p_perc)"]
+
+        PATH3 --> ACT["Emissão de ferramenta: crop_zoom(x1,y1,x2,y2) ou Python"]
+        ACT --> TOOL["Recorte de I_orig em alta resolução (ganho M_patch) ou cálculo exato"]
+        TOOL --> REENC["Recodificação visual e inserção dos novos tokens no KV cache"]
+        REENC --> CHECK{"Evidência visual suficiente?"}
+        CHECK -- "Não (novo detalhe)" --> ACT
+        CHECK -- "Sim" --> ANS["Resposta estruturada: think + answer"]
+        ANS --> VER["Verificador determinístico RLVR / GRPO (formato + equivalência/tolerância)"]
+    caption: 'Fluxo arquitetural contrastando percepção de passagem única (Caminhos 1 e 2) com o laço iterativo *thinking with images* (Caminho 3), no qual novas observações visuais de alta resolução realimentam o contexto antes da verificação determinística *RLVR*.'
+    alt: 'Fluxograma vertical de cima para baixo mostrando a imagem original entrando na codificação visual global inicial e bifurcando-se em três caminhos: resposta direta levando a alto erro, Chain-of-Thought textual limitado por tokens borrados e o ciclo thinking with images que emite coordenadas crop_zoom ou Python, recorta a imagem original com ganho M_patch, recodifica novos tokens no KV cache, repete a inspeção se necessário e culmina na resposta verificada por RLVR e GRPO.'
+
+  - type: callout
+    variant: pitfall
+    id: cap19-pitfall-crop-cegueira
+    title: 'Armadilha da “visão de túnel” e dependência crítica de *grounding* espacial'
+    blocks:
+      - type: paragraph
+        text: 'O ciclo *thinking with images* falha de duas formas características quando mal projetado. Primeiro, um recorte excessivamente fechado em uma barra do gráfico pode deixar de fora os rótulos do eixo $Y$ ou a unidade em bilhões — exigindo que o contexto sempre preserve a visão global $\mathbf{I}_0$ no *KV cache* ou que o modelo realize recortes complementares (eixo + barra).'
+      - type: paragraph
+        text: 'Segundo, se a política emitir coordenadas $(x_1, y_1, x_2, y_2)$ imprecisas, o recorte captura o fundo vazio em vez do texto pequeno, desperdiçando tokens e gerando erro perceptual ainda pior. Por essa razão, raciocínio visual ativo eficaz depende diretamente da capacidade de ***grounding* espacial preciso** — exatamente o objeto do [Capítulo 20](cap20).'
+
+  - type: checkpoint
+    id: cap19-chk-orcamento-zoom
+    title: 'Quando o *crop/zoom* vence o *upscaling* uniforme — e quando falha?'
+    prompt: 'Em uma imagem com $196$ tokens globais após *spatial merge* $2 \times 2$, compare o orçamento total de tokens para atingir $M_{\text{patch}} = 16\times$ usando (i) um único `crop_zoom` em uma ROI $1/4 \times 1/4$ versus (ii) *upscaling* uniforme $4 \times 4$ da imagem inteira. Em que tipo de tarefa visual (como leitura integral de uma página A4 cheia de texto miúdo) a vantagem do `crop_zoom` desaparece?'
+    answer:
+      - type: paragraph
+        text: 'Um único `crop_zoom` consome $196 + 196 = 392$ tokens contra $16 \times 196 = 3\,136$ tokens do *upscaling* uniforme (economia de $8\times$). Porém, se a tarefa exigir ler simultaneamente **todas** as $16$ sub-regiões de uma página A4 densa em texto miúdo, o modelo precisaria emitir $\sim 16$ chamadas sequenciais de `crop_zoom`, consumindo $196 + 16 \times 196 = 3\,332$ tokens — mais caro em tokens e latência do que o *tiling* paralelo *AnyRes* ([Capítulo 11](cap11))!'
+      - type: paragraph
+        text: '*Critério de autoavaliação:* sua resposta é satisfatória se (i) calculou $392$ vs. $3\,136$ tokens ($8\times$ de economia para evidência localizada) e (ii) identificou que tarefas de cobertura global densa (OCR de página inteira) saturam o número de recortes e favorecem resolução dinâmica paralela.'
+
+  - type: heading
+    id: cap19-implementacao-rlvr-zoom
+    level: 2
+    text: 'Implementação verificável em PyTorch: verificador multimodal, *GRPO* e `crop_and_zoom_tensor`'
+
+  - type: paragraph
+    text: 'O código executável a seguir em PyTorch puro integra os três blocos operacionais deste capítulo: (1) o verificador determinístico `multimodal_verifiable_reward` combinando formato *Extensible Markup Language* (XML) e tolerância numérica relativa; (2) o cálculo exato de vantagens normalizadas $\hat{A}_i$, objetivo *clipped surrogate* e penalidade KL de Schulman em `grpo_advantages_and_loss`; e (3) a ferramenta `crop_and_zoom_tensor`, demonstrando em uma imagem sintética $128 \times 128$ com listras finas de $2\text{ px}$ que o recorte ativo produz $M_{\text{patch}} = 16\times$ e preserva mais do que o dobro do contraste de alta frequência ($\sigma_{\text{zoom}} = 0{,}484$ vs. $\sigma_{\text{global}} = 0{,}218$) destruído pela redução global.'
+
+  - type: codewalk
+    id: cap19-code-rlvr-zoom
+    title: 'Verificador multimodal, perda *GRPO* e ferramenta `crop_and_zoom_tensor` em PyTorch puro'
+    language: "python"
+    executable: true
+    code: |
+      import math
+      import re
+      from typing import Dict, List, Tuple
+      import torch
+      import torch.nn.functional as F
+
+
+      def multimodal_verifiable_reward(
+          response: str,
+          target_value: float,
+          rel_tol: float = 0.05,
+          w_fmt: float = 0.1,
+      ) -> Tuple[float, Dict[str, float]]:
+          think_ok = bool(re.search(r"<think>.+?</think>", response, flags=re.DOTALL))
+          ans_match = re.search(r"<answer>\s*([^<]+?)\s*</answer>", response, flags=re.DOTALL)
+          r_fmt = 1.0 if (think_ok and ans_match is not None) else 0.0
+
+          r_acc = 0.0
+          if ans_match is not None:
+              raw = ans_match.group(1).strip().replace(",", ".")
+              try:
+                  pred = float(raw)
+                  denom = max(abs(target_value), 1e-8)
+                  if abs(pred - target_value) / denom <= rel_tol:
+                      r_acc = 1.0
+              except ValueError:
+                  r_acc = 0.0
+
+          total = (1.0 - w_fmt) * r_acc + w_fmt * r_fmt
+          return total, {"r_acc": r_acc, "r_fmt": r_fmt, "total": total}
+
+
+      def grpo_advantages_and_loss(
+          logp_new: torch.Tensor,
+          logp_old: torch.Tensor,
+          logp_ref: torch.Tensor,
+          rewards: torch.Tensor,
+          token_mask: torch.Tensor,
+          clip_eps: float = 0.2,
+          beta_kl: float = 0.04,
+      ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
+          mean_r = rewards.mean()
+          std_r = rewards.std(unbiased=False)
+          adv = (rewards - mean_r) / (std_r + 1e-8)
+
+          ratio = torch.exp(logp_new - logp_old)
+          clipped_ratio = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
+          adv_tok = adv.unsqueeze(-1)
+
+          pg_obj = torch.minimum(ratio * adv_tok, clipped_ratio * adv_tok)
+
+          log_r_ref = logp_ref - logp_new
+          kl_tok = torch.exp(log_r_ref) - log_r_ref - 1.0
+
+          tok_counts = token_mask.sum(dim=-1).clamp_min(1.0)
+          seq_obj = ((pg_obj - beta_kl * kl_tok) * token_mask).sum(dim=-1) / tok_counts
+          loss = -seq_obj.mean()
+
+          info = {
+              "loss": float(loss.detach()),
+              "mean_kl": float(((kl_tok * token_mask).sum(dim=-1) / tok_counts).mean().detach()),
+              "mean_reward": float(mean_r.detach()),
+          }
+          return loss, adv, info
+
+
+      def crop_and_zoom_tensor(
+          image: torch.Tensor,
+          bbox_norm: Tuple[float, float, float, float],
+          out_size: Tuple[int, int],
+          patch_size: int = 8,
+      ) -> Tuple[torch.Tensor, float]:
+          _, _, h_orig, w_orig = image.shape
+          x1, y1, x2, y2 = bbox_norm
+          assert 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0
+
+          r1 = int(round(y1 * h_orig))
+          r2 = max(r1 + 1, int(round(y2 * h_orig)))
+          c1 = int(round(x1 * w_orig))
+          c2 = max(c1 + 1, int(round(x2 * w_orig)))
+
+          roi = image[:, :, r1:r2, c1:c2]
+          zoomed = F.interpolate(roi, size=out_size, mode="bilinear", align_corners=False)
+
+          f_h = (r2 - r1) / float(h_orig)
+          f_w = (c2 - c1) / float(w_orig)
+          patches_zoom = (out_size[0] / float(patch_size)) * (out_size[1] / float(patch_size))
+          patches_global_roi = patches_zoom * f_h * f_w
+          m_patch = patches_zoom / patches_global_roi
+          return zoomed, m_patch
+
+
+      if __name__ == "__main__":
+          rollouts = [
+              "<think>Leio o eixo Y: 42,0.</think><answer>42.0</answer>",
+              "<think>A barra está próxima de 40.</think><answer>40,0</answer>",
+              "<answer>41.5</answer>",
+              "<think>Parece 48.</think><answer>48.0</answer>",
+          ]
+          r_vals: List[float] = [
+              multimodal_verifiable_reward(txt, target_value=42.0, rel_tol=0.05, w_fmt=0.1)[0]
+              for txt in rollouts
+          ]
+          rewards = torch.tensor(r_vals, dtype=torch.float32)
+          assert torch.allclose(rewards, torch.tensor([1.0, 1.0, 0.9, 0.1]), atol=1e-6)
+
+          G, T = 4, 6
+          logp_old = torch.full((G, T), -1.2)
+          logp_ref = torch.full((G, T), -1.25)
+          logp_new = logp_old.clone().detach().requires_grad_(True)
+          mask = torch.ones((G, T))
+          loss, adv, info = grpo_advantages_and_loss(logp_new, logp_old, logp_ref, rewards, mask)
+          loss.backward()
+          assert abs(float(adv.mean())) < 1e-6 and info["mean_kl"] >= 0.0
+          assert logp_new.grad is not None
+          assert float(logp_new.grad[0].mean()) < 0.0 and float(logp_new.grad[3].mean()) > 0.0
+
+          img = torch.zeros((1, 1, 128, 128), dtype=torch.float32)
+          for col in range(32, 64):
+              if ((col - 32) // 2) % 2 == 0:
+                  img[:, :, 36:60, col] = 1.0
+
+          global_down = F.interpolate(img, size=(32, 32), mode="bilinear", align_corners=False)
+          roi_global = global_down[:, :, 8:16, 8:16]
+          zoomed_roi, m_patch = crop_and_zoom_tensor(img, (0.25, 0.25, 0.50, 0.50), (32, 32), 8)
+          assert math.isclose(m_patch, 16.0, rel_tol=1e-6)
+          assert float(zoomed_roi.std()) > 2.0 * float(roi_global.std())
+          print("GRPO adv:", [round(float(x), 4) for x in adv])
+          print(f"M_patch={m_patch:.1f}x | std_global={roi_global.std():.4f} -> std_zoom={zoomed_roi.std():.4f}")
+    annotations:
+      - lines: "8-30"
+        note: 'Verificador determinístico composto: confere delimitadores `<think>`/`<answer>`, converte vírgula/ponto decimal e aplica tolerância relativa `rel_tol` para gráficos.'
+        eq_ref: "#cap19-eq-recompensa-composta"
+      - lines: "42-57"
+        note: 'Normaliza vantagens $\hat{A}_i$ no grupo de tamanho $G$, aplica *clipping* à razão $\rho_{i,t}$ e subtrai o estimador não negativo de KL de Schulman mascarado por comprimento.'
+        shape: "(G, T) -> escalar"
+        eq_ref: "#cap19-eq-grpo-mm"
+      - lines: "67-90"
+        note: 'Recorta a ROI em coordenadas normalizadas diretamente do tensor de alta resolução, redimensiona para `out_size` e retorna o ganho exato $M_{\text{patch}}$.'
+        shape: "(1, C, H_orig, W_orig) -> (1, C, H_z, W_z)"
+        eq_ref: "#cap19-eq-ganho-zoom"
+      - lines: "118-129"
+        note: 'Comprova em imagem sintética com listras finas de $2\text{ px}$ que o *zoom* entrega $M_{\text{patch}} = 16\times$ e preserva mais do que o dobro do contraste destruído no redimensionamento global.'
+
+  - type: heading
+    id: cap19-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap19-ex-01
+    number: 1
+    level: warmup
+    title: 'Decomposição perceptual–simbólica e taxa posterior de atalhos'
+    prompt:
+      - type: paragraph
+        text: 'Em um subconjunto de questões visuais de múltipla escolha com $4$ alternativas ($p_{\text{atalho}} = 0{,}25$), um VLM possui acurácia perceptual $p_{\text{perc}} = 0{,}70$ e acurácia simbólica condicional $p_{\text{simb}} = 0{,}80$. Calcule: (a) a acurácia observada $P(E_r)$; (b) a decomposição do erro total entre erro perceptual líquido e erro simbólico puro; e (c) a probabilidade posterior $P(\neg E_p \mid E_r)$ de que um acerto tenha ocorrido apesar de falha perceptual.'
+    hint:
+      - type: paragraph
+        text: 'Substitua diretamente nas Equações [(19.1)](#cap19-eq-prob-total), [(19.2)](#cap19-eq-erro-total) e [(19.6)](#cap19-eq-posterior-hack), lembrando que $e_{\text{perc}} = 1 - p_{\text{perc}} = 0{,}30$.'
+    solution:
+      strategy: 'Aplicamos a lei da probabilidade total para $P(E_r)$, particionamos $1 - P(E_r)$ nos termos da Equação (19.2) e aplicamos Bayes para $P(\neg E_p \mid E_r)$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Acurácia total $P(E_r)$:**'
+        - type: formula
+          latex: |
+            P(E_r) = 0{,}70 \times 0{,}80 + 0{,}30 \times 0{,}25 = 0{,}560 + 0{,}075 = 0{,}635\;(63{,}5\%)
+        - type: paragraph
+          text: '**(b) Decomposição do erro total ($E_{\text{tot}} = 0{,}365$):**'
+        - type: formula
+          latex: |
+            E_{\text{perc}} = 0{,}30 \times (1 - 0{,}25) = 0{,}225,
+            \qquad
+            E_{\text{simb}} = 0{,}70 \times (1 - 0{,}80) = 0{,}140
+        - type: paragraph
+          text: '**(c) Fração posterior de acertos por atalho:**'
+        - type: formula
+          latex: |
+            P(\neg E_p \mid E_r) = \frac{0{,}075}{0{,}635} = \frac{15}{127} \approx 11{,}81\%
+      sanity_check: 'Confirme que $E_{\text{perc}} + E_{\text{simb}} = 0{,}225 + 0{,}140 = 0{,}365 = 1 - 0{,}635$ exatos, e que $P(\neg E_p \mid E_r)$ é menor do que no exemplo da Proposição 19.1 ($55{,}56\%$) justamente porque $p_{\text{perc}} = 0{,}70$ é bem superior a $0{,}20$.'
+      insight: 'Mesmo com percepção razoável ($70\%$), quase $12\%$ dos acertos em múltipla escolha ainda são falsos positivos perceptuais — e $61{,}6\%$ do erro total ($0{,}225/0{,}365$) continua vindo da percepção.'
+      verified_by: "verification/cap19_verify.py::ex_19_exercise_1"
+
+  - type: exercise
+    id: cap19-ex-02
+    number: 2
+    level: fading
+    title: 'Completamento guiado: vantagens *GRPO* e *clipping* sob vantagem negativa'
+    prompt:
+      - type: paragraph
+        text: 'Considere um grupo *GRPO* com $G = 4$ *rollouts* e vetor de recompensas $\mathbf{r} = (1{,}0;\; 0{,}1;\; 0{,}1;\; 0{,}0)$. Já calculamos para você a média e a variância populacional:'
+      - type: list
+        style: bullet
+        items:
+          - text: '$\mu_G = (1{,}0 + 0{,}1 + 0{,}1 + 0{,}0)/4 = 0{,}30$.'
+          - text: '$\sigma_G^2 = \bigl(0{,}70^2 + (-0{,}20)^2 + (-0{,}20)^2 + (-0{,}30)^2\bigr)/4 = 0{,}66/4 = 0{,}165 \implies \sigma_G \approx 0{,}4062$.'
+      - type: paragraph
+        text: '**Complete a análise:** (a) calcule as quatro vantagens $\hat{A}_1, \hat{A}_2, \hat{A}_3, \hat{A}_4$ (com $\varepsilon \to 0$); (b) para um token da trajetória $o_4$ ($\hat{A}_4 < 0$) cuja razão de importância já caiu para $\rho = 0{,}65$ com $\epsilon = 0{,}20$, calcule $\rho \hat{A}_4$, $\operatorname{clip}(\rho, 0{,}80, 1{,}20)\hat{A}_4$ e o mínimo entre ambos; (c) explique o efeito do *clipping* sobre o gradiente dessa parcela.'
+    hint:
+      - type: paragraph
+        text: 'Atenção ao sinal negativo de $\hat{A}_4$! Ao multiplicar um número negativo por $0{,}80$ em vez de $0{,}65$, o resultado fica **mais negativo** — portanto vence no operador $\min(\cdot, \cdot)$.'
+    solution:
+      strategy: 'Padronizamos cada recompensa usando $\mu_G$ e $\sigma_G$ dados e avaliamos cuidadosamente ambos os argumentos do operador $\min$ para uma vantagem estritamente negativa.'
+      steps:
+        - type: paragraph
+          text: '**(a) Vantagens normalizadas no grupo:**'
+        - type: formula
+          latex: |
+            \hat{A}_1 = \frac{1{,}0 - 0{,}30}{0{,}4062} \approx +1{,}7233,
+            \qquad
+            \hat{A}_2 = \hat{A}_3 = \frac{0{,}1 - 0{,}30}{0{,}4062} \approx -0{,}4924,
+            \qquad
+            \hat{A}_4 = \frac{0{,}0 - 0{,}30}{0{,}4062} \approx -0{,}7385
+        - type: paragraph
+          text: '**(b) Avaliação do *clipped surrogate* em $o_4$ com $\rho = 0{,}65$ e $\epsilon = 0{,}20$:** como $\operatorname{clip}(0{,}65,\, 0{,}80,\, 1{,}20) = 0{,}80$:'
+        - type: formula
+          latex: |
+            \begin{gathered}
+            \rho \hat{A}_4 = 0{,}65 \times (-0{,}7385) \approx -0{,}4801,
+            \qquad
+            0{,}80 \times (-0{,}7385) \approx -0{,}5908 \\
+            \min(-0{,}4801,\; -0{,}5908) = -0{,}5908
+            \end{gathered}
+        - type: paragraph
+          text: '**(c) Interpretação do *clipping*:** como o ramo constante $0{,}80\,\hat{A}_4$ venceu no mínimo, sua derivada em relação a $\rho$ é **zero**. O objetivo *GRPO* recusa-se a continuar diminuindo a probabilidade de $o_4$ depois que ela já encolheu além do piso $1 - \epsilon = 0{,}80$, evitando colapso brusco de entropia na política.'
+      sanity_check: 'Confira a soma das vantagens: $1{,}7233 - 0{,}4924 - 0{,}4924 - 0{,}7385 = 0{,}0000$; e a média dos quadrados: $(1{,}7233^2 + 2 \cdot 0{,}4924^2 + 0{,}7385^2)/4 = (2{,}9697 + 0{,}4849 + 0{,}5454)/4 = 1{,}0000$.'
+      insight: 'O *clipping* é perfeitamente simétrico em propósito: bloqueia reforço excessivo acima de $1 + \epsilon$ quando $\hat{A}_i > 0$ e bloqueia punição excessiva abaixo de $1 - \epsilon$ quando $\hat{A}_i < 0$.'
+      verified_by: "verification/cap19_verify.py::ex_19_exercise_2"
+
+  - type: exercise
+    id: cap19-ex-03
+    number: 3
+    level: engineering
+    title: 'Projeto de orçamento de tokens para dois *zooms* ativos versus *upscaling* uniforme'
+    prompt:
+      - type: paragraph
+        text: 'Você está projetando um *pipeline* de *thinking with images* para gráficos científicos de alta resolução ($2240 \times 1120$ pixels). Seu codificador visual processa cada imagem ou recorte na grade $448 \times 448$ com *patch* $P = 14$ seguido de *spatial merge* $2 \times 2$. Para responder corretamente a uma pergunta, o modelo realiza uma passada global e depois dois recortes ativos: (1) a legenda, ocupando frações $f_h = 0{,}20$ e $f_w = 0{,}25$ da imagem original; e (2) o eixo vertical, ocupando $f_h = 0{,}80$ e $f_w = 0{,}125$.'
+      - type: paragraph
+        text: '(a) Quantos tokens visuais cada passada (global ou recorte) injeta no LLM após o *spatial merge* $2 \times 2$? (b) Calcule o fator de ampliação efetiva de *patches* $M_{\text{patch}}$ obtido na legenda e no eixo vertical; (c) compare o orçamento total de tokens visuais do ciclo com dois recortes contra um *upscaling* uniforme da imagem inteira suficiente para atingir a mesma densidade $M_{\text{patch}}$ da legenda.'
+    hint:
+      - type: paragraph
+        text: 'Calcule primeiro a grade de *patches* $448 / 14 = 32$ por lado ($32 \times 32 = 1024$ *patches*) e divida por $4$ pelo *spatial merge* $2 \times 2$. Depois aplique a Equação [(19.7)](#cap19-eq-ganho-zoom).'
+    solution:
+      strategy: 'Determinamos a contagem de tokens por visualização ($256$ após *spatial merge*), aplicamos $M_{\text{patch}} = 1/(f_h f_w)$ às duas ROIs e comparamos a soma linear de $3$ visualizações contra o fator multiplicativo global.'
+      steps:
+        - type: paragraph
+          text: '**(a) Tokens por visualização:** a grade $448 \times 448$ com $P = 14$ produz $32 \times 32 = 1\,024$ *patches*. Após *spatial merge* $2 \times 2$ (fator $4\times$), cada imagem ou recorte gera exatamente $1\,024 / 4 = 256$ tokens visuais.'
+        - type: paragraph
+          text: '**(b) Fatores de ampliação $M_{\text{patch}}$ pela Equação [(19.7)](#cap19-eq-ganho-zoom):** como $H_z = H_{\text{in}}$ e $W_z = W_{\text{in}}$:'
+        - type: formula
+          latex: |
+            M_{\text{legenda}} = \frac{1}{0{,}20 \times 0{,}25} = \frac{1}{0{,}05} = 20{,}0\times,
+            \qquad
+            M_{\text{eixo}} = \frac{1}{0{,}80 \times 0{,}125} = \frac{1}{0{,}10} = 10{,}0\times
+        - type: paragraph
+          text: '**(c) Comparação de orçamento de tokens:** o ciclo ativo usa $1$ visão global $+ 2$ recortes $= 3 \times 256 = 768$ tokens visuais. Para igualar $20\times$ de densidade de *patches* sobre toda a imagem via *upscaling* uniforme, seriam necessários $20 \times 256 = 5\,120$ tokens visuais:'
+        - type: formula
+          latex: |
+            \frac{N_{\text{uniforme}}}{N_{\text{2-zooms}}}
+            = \frac{5\,120}{768} = \frac{20}{3} \approx 6{,}67\times\;\text{menos tokens}
+      sanity_check: 'Verifique a área nativa da legenda em pixels na imagem original $2240 \times 1120$: $0{,}20 \times 1120 = 224\text{ px}$ de altura e $0{,}25 \times 2240 = 560\text{ px}$ de largura — suficientemente rica para alimentar o recorte $448 \times 448$ sem artefatos severos de superamostragem.'
+      insight: 'O raciocínio visual ativo troca complexidade proporcional à **área total da imagem** por complexidade proporcional ao **número de regiões informativas**, permitindo inspecionar simultaneamente múltiplos detalhes críticos (legenda + eixo) com quase $7\times$ menos tokens.'
+      verified_by: "verification/cap19_verify.py::ex_19_exercise_3"
+
+  - type: exercise
+    id: cap19-ex-04
+    number: 4
+    level: proof
+    title: 'Invariantes das vantagens *GRPO* binárias e *format hacking* sob erro total'
+    prompt:
+      - type: paragraph
+        text: 'Considere um grupo *GRPO* de tamanho $G \ge 2$ com $\varepsilon = 0$ na Equação [(19.4)](#cap19-eq-grpo-adv). **Prove rigorosamente:**'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para recompensas binárias $r_i \in \{0, 1\}$ com $k$ acertos ($1 \le k \le G - 1$), as vantagens normalizadas satisfazem $\sum_{i=1}^G \hat{A}_i = 0$, $\frac{1}{G}\sum_{i=1}^G \hat{A}_i^2 = 1$, e a soma das vantagens positivas é $\sum_{i:\, r_i = 1} \hat{A}_i = \sqrt{k(G - k)}$, atingindo máximo global em $k = G/2$ (para $G$ par).'
+          - text: 'Sob a recompensa composta [(19.3)](#cap19-eq-recompensa-composta) com $w_{\text{fmt}} > 0$, se **todos** os $G$ *rollouts* errarem a resposta ($r_{\text{acc}} = 0$), mas $k_{\text{fmt}}$ deles ($1 \le k_{\text{fmt}} \le G - 1$) respeitarem o formato XML ($r_{\text{fmt}} = 1$), o peso pequeno $w_{\text{fmt}}$ **cancela-se completamente** na padronização, atribuindo vantagem $\hat{A}_{\text{fmt}} = \sqrt{(G - k_{\text{fmt}})/k_{\text{fmt}}}$ idêntica à de uma resposta $100\%$ correta!'
+    hint:
+      - type: paragraph
+        text: 'No item (1), use $\hat{A}_+ = \sqrt{(G - k)/k}$ e $\hat{A}_- = -\sqrt{k/(G - k)}$ obtidos na Proposição 19.1. No item (2), escreva $r_i = w_{\text{fmt}}\,b_i$ com $b_i \in \{0, 1\}$ e observe a invariância de escala da padronização $(c\mathbf{b} - c\bar{b})/(c\sigma_b)$ para qualquer constante $c > 0$.'
+    solution:
+      strategy: 'Verificamos algebricamente os momentos de primeira e segunda ordem das vantagens binárias, maximizamos $k(G-k)$ por completamento de quadrado e exploramos a invariância positiva de escala do escore $z$ para provar o *format hacking*.'
+      steps:
+        - type: paragraph
+          text: '**(1) Invariantes e máximo da soma positiva:** pela Proposição 19.1, os $k$ itens com $r_i = 1$ recebem $\hat{A}_+ = \sqrt{\frac{G - k}{k}}$ e os $G - k$ itens com $r_i = 0$ recebem $\hat{A}_- = \frac{0 - k/G}{\sqrt{k(G-k)/G^2}} = -\sqrt{\frac{k}{G - k}}$. Logo:'
+        - type: formula
+          latex: |
+            \begin{gathered}
+            \sum_{i=1}^G \hat{A}_i
+            = k\sqrt{\frac{G - k}{k}} - (G - k)\sqrt{\frac{k}{G - k}}
+            = \sqrt{k(G - k)} - \sqrt{k(G - k)} = 0 \\
+            \frac{1}{G}\sum_{i=1}^G \hat{A}_i^2
+            = \frac{1}{G}\!\left(k\frac{G - k}{k} + (G - k)\frac{k}{G - k}\right)
+            = \frac{(G - k) + k}{G} = 1
+            \end{gathered}
+        - type: paragraph
+          text: 'A soma das vantagens positivas é portanto $S_+(k) = k \hat{A}_+ = \sqrt{k(G - k)}$. Escrevendo o radicando como $k(G - k) = \frac{G^2}{4} - \left(k - \frac{G}{2}\right)^2$, o máximo global ocorre exatamente em $k = G/2$, com valor $S_+(G/2) = G/2$ (por exemplo, $S_+(4) = 4{,}0$ para $G = 8$).'
+        - type: paragraph
+          text: '**(2) Cancelamento exato de $w_{\text{fmt}}$ (*format hacking*):** quando $r_{\text{acc},i} = 0$ para todo $i$, temos $r_i = w_{\text{fmt}}\,b_i$, onde $b_i = r_{\text{fmt}}(o_i) \in \{0, 1\}$. Como $w_{\text{fmt}} > 0$ é uma constante positiva comum ao grupo:'
+        - type: formula
+          latex: |
+            \mu_G = w_{\text{fmt}}\,\bar{b},
+            \qquad
+            \sigma_G = w_{\text{fmt}}\,\sigma_b
+            \quad \Longrightarrow \quad
+            \hat{A}_i = \frac{w_{\text{fmt}}(b_i - \bar{b})}{w_{\text{fmt}}\,\sigma_b}
+            = \frac{b_i - \bar{b}}{\sigma_b}
+            = \sqrt{\frac{G - k_{\text{fmt}}}{k_{\text{fmt}}}}
+            \quad (\text{para } b_i = 1).
+        - type: paragraph
+          text: 'O escalar $w_{\text{fmt}}$ cancela-se identicamente, independentemente de ser $0{,}10$ ou $0{,}001$! Assim, trajetórias visualmente erradas que apenas respeitam as *tags* XML recebem a mesma magnitude de gradiente positivo (por exemplo, $\sqrt{(8-2)/2} = \sqrt{3} \approx +1{,}732$) que respostas matematicamente perfeitas.'
+      sanity_check: 'Para $G = 8$, $k_{\text{fmt}} = 2$ e $w_{\text{fmt}} = 0{,}10$, temos $\mu_G = 0{,}025$, $\sigma_G = 0{,}10\sqrt{12/64} \approx 0{,}043301$ e $(0{,}10 - 0{,}025)/0{,}043301 = 1{,}73205 = \sqrt{3}$ exatos.'
+      insight: 'Esse resultado explica por que implementações modernas de *RLVR* multimodal evitam recompensas de formato aditivas livres quando $r_{\text{acc}} = 0$ — usando, por exemplo, recompensa multiplicativa $r_i = r_{\text{acc}} \cdot r_{\text{fmt}}$ ou removendo a divisão por $\sigma_G$ (*Dr. GRPO*) para não inflar sinais minúsculos de formato em questões onde o modelo ainda não enxerga a resposta.'
+      verified_by: "verification/cap19_verify.py::ex_19_exercise_4"
+
+  - type: exercise
+    id: cap19-ex-05
+    number: 5
+    level: interleaved
+    title: 'Síntese intercalada (Capítulos 11, 18 e 19): diagnosticando *RLVR* com atalhos de múltipla escolha'
+    prompt:
+      - type: paragraph
+        text: 'Após treinar um VLM com *RLVR* (*GRPO*) exclusivamente sobre questões de múltipla escolha ($4$ opções, $p_{\text{atalho}}^{\text{MC}} = 0{,}25$) de resolução fixa $336 \times 336$, a equipe comemora $44{,}5\%$ de acurácia em validação — mas descobre que, ao converter exatamente as mesmas questões para resposta aberta numérica ($p_{\text{atalho}}^{\text{ab}} = 0{,}01$), a acurácia despenca para $27{,}7\%$. Sabe-se por transcrição oráculo que o raciocínio simbólico do modelo é alto ($p_{\text{simb}} = 0{,}90$).'
+      - type: paragraph
+        text: '(a) Usando a Equação [(19.1)](#cap19-eq-prob-total), recupere a verdadeira acurácia perceptual $p_{\text{perc}}$ do modelo e calcule qual fração dos acertos em múltipla escolha eram falsos positivos por atalho ($P(\neg E_p \mid E_r^{\text{MC}})$); (b) explique por que esse modelo pode simultaneamente apresentar baixo ganho visual líquido $S_{\text{vis}}$ ([Capítulo 18](cap18)); (c) se integrarmos resolução dinâmica *AnyRes* ([Capítulo 11](cap11)) com `crop_zoom` e *RLVR* aberto elevando $p_{\text{perc}}$ para $0{,}75$ (mantendo $p_{\text{simb}} = 0{,}90$), qual será a nova acurácia aberta?'
+    hint:
+      - type: paragraph
+        text: 'Na Equação [(19.1)](#cap19-eq-prob-total), $P(E_r) = p_{\text{atalho}} + p_{\text{perc}}(p_{\text{simb}} - p_{\text{atalho}})$. Isole $p_{\text{perc}}$ a partir dos dados de múltipla escolha e confira que o mesmo valor reproduz $27{,}7\%$ no formato aberto.'
+    solution:
+      strategy: 'Invertemos linearmente a decomposição perceptual–simbólica para inferir $p_{\text{perc}}$, calculamos a contaminação posterior de atalhos, conectamos ao ganho visual $S_{\text{vis}}$ do [Capítulo 18](cap18) e projetamos o ganho sob percepção ativa.'
+      steps:
+        - type: paragraph
+          text: '**(a) Inferência de $p_{\text{perc}}$ e contaminação de atalhos:** isolando $p_{\text{perc}}$ na Equação [(19.1)](#cap19-eq-prob-total) com $P(E_r^{\text{MC}}) = 0{,}445$, $p_{\text{simb}} = 0{,}90$ e $p_{\text{atalho}}^{\text{MC}} = 0{,}25$:'
+        - type: formula
+          latex: |
+            p_{\text{perc}} = \frac{0{,}445 - 0{,}250}{0{,}900 - 0{,}250} = \frac{0{,}195}{0{,}650} = 0{,}30\;(30{,}0\%)
+        - type: paragraph
+          text: 'Verificação imediata no formato aberto: $0{,}30 \times 0{,}90 + 0{,}70 \times 0{,}01 = 0{,}270 + 0{,}007 = 0{,}277$ ($27{,}7\%$). Já a fração de acertos em múltipla escolha originados sob percepção falha é:'
+        - type: formula
+          latex: |
+            P(\neg E_p \mid E_r^{\text{MC}}) = \frac{0{,}70 \times 0{,}25}{0{,}445} = \frac{0{,}175}{0{,}445} \approx 39{,}33\%
+        - type: paragraph
+          text: '**(b) Conexão com o ganho visual $S_{\text{vis}}$ ([Capítulo 18](cap18)):** como quase $40\%$ das atualizações positivas do *GRPO* reforçaram cadeias geradas sob $\neg E_p$ (além da resolução fixa $336 \times 336$ destruir detalhes finos), a política passou a confiar no *prior* textual das alternativas para escolher entre `(A)`–`(D)`. Consequentemente, ao substituir $\mathbf{I}$ por $\mathbf{I}_{\text{corta}}$, $\log \pi_\theta(y_w \mid \mathbf{I}_{\text{corta}}, x)$ permanece quase tão alto quanto $\log \pi_\theta(y_w \mid \mathbf{I}, x)$, derrubando $S_{\text{vis}} \approx 0$.'
+        - type: paragraph
+          text: '**(c) Projeção com *AnyRes* + `crop_zoom` + *RLVR* aberto ($p_{\text{perc}} = 0{,}75$):**'
+        - type: formula
+          latex: |
+            P(E_r^{\text{ab, novo}}) = 0{,}75 \times 0{,}90 + 0{,}25 \times 0{,}01 = 0{,}675 + 0{,}0025 = 0{,}6775\;(67{,}75\%)
+      sanity_check: 'Observe que elevar $p_{\text{perc}}$ de $0{,}30$ para $0{,}75$ gera um salto de $+40{,}05\text{ p.p.}$ na acurácia aberta ($27{,}70\% \to 67{,}75\%$), e reduz a contaminação posterior de atalhos abertos para apenas $0{,}0025/0{,}6775 \approx 0{,}37\%$.'
+      insight: 'Treinar *RLVR* em múltipla escolha sobre imagens de baixa resolução é um amplificador de *blind shortcuts*: a combinação correta exige alta resolução seletiva (*AnyRes* + `crop_zoom`), verificadores abertos sem chute fácil e monitoramento explícito do ganho visual líquido $S_{\text{vis}}$.'
+      verified_by: "verification/cap19_verify.py::ex_19_exercise_5"
+
+  - type: paragraph
+    text: 'Encerramos aqui a **Parte V**, completando todo o ciclo de treinamento e pós-treino multimodal: estágios de pré-treino e *Visual Instruction Tuning* ([Capítulo 16](cap16)), adaptação eficiente com *CoOp*/*CoCoOp* e *LoRA* multimodal ([Capítulo 17](cap17)), alinhamento por preferências visuais em segmento com *RLHF-V* e contenção de *likelihood displacement* ([Capítulo 18](cap18)), e raciocínio multimodal verificável com *RLVR*/*GRPO* e *thinking with images* neste capítulo. Resta, porém, a peça geométrica sem a qual nenhum `crop_zoom` nem agente visual consegue operar com precisão: como ensinar um VLM a localizar objetos, ler texto denso com coordenadas exatas e clicar em elementos de Interface Gráfica de Usuário (*Graphical User Interface*, GUI)? Abrimos a **Parte VI** no [Capítulo 20](cap20) mergulhando em *grounding* espacial, *Pix2Seq*, *Grounding DINO*, derivação exata de IoU/GIoU/mAP e agentes GUI.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: lu2024mathvista
+        context: '*Benchmark* fundamental de raciocínio matemático visual em gráficos, diagramas e geometria, evidenciando a separação entre erro perceptual e dedução simbólica.'
+      - cite: yue2024mmmu
+        context: 'Avalia compreensão e raciocínio multimodal multidisciplinar em nível universitário, destacando gargalos de percepção especializada.'
+      - cite: shao2024deepseekmath
+        context: 'Introduz o algoritmo *GRPO* com vantagens normalizadas em grupo, base matemática do *RLVR* estendido ao domínio multimodal.'
+      - cite: deepseek2025r1
+        context: 'Consolida o treinamento por recompensas verificáveis determinísticas (*RLVR*) e discute o projeto cuidadoso de recompensas de formato e acurácia.'
+      - cite: bai2025qwen25vl
+        context: 'Referência moderna de percepção nativa de alta resolução, leitura densa de gráficos/OCR e coordenadas precisas para raciocínio visual.'
+      - cite: wang2024qwen2vl
+        context: 'Introduz resolução dinâmica nativa com *spatial merge* $2 \times 2$ utilizada nos cálculos de orçamento de tokens deste capítulo.'
+      - cite: yu2024rlhfv
+        context: 'Base de alinhamento visual do [Capítulo 18](cap18) que contrasta com a supervisão por verificadores determinísticos do *RLVR*.'
+      - cite: li2024llavaonevision
+        context: 'Integra resolução *Higher AnyRes* para transferência entre leitura de documentos, gráficos e raciocínio visual.'

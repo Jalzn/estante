@@ -1,0 +1,867 @@
+id: cap07
+kind: chapter
+number: "07"
+title: 'SigLIP: perda sigmoide par a par e desacoplamento do tamanho do lote'
+summary: 'Como a perda sigmoide par a par do SigLIP elimina a normalização global da *softmax* do CLIP, por que o viés inicial ótimo vale $b^\star = -\log(B - 1)$ e como o algoritmo *chunked* em anel reduz a memória de pico para $O(B^2/D)$.'
+status: revisado
+reading_time_min: 18
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 06](cap06), vimos como o *CLIP* alinha visão e linguagem por meio da *InfoNCE* simétrica em lotes de $B = 32\,768$ pares, pagando um custo severo de memória e comunicação sincronizada pela normalização global da *softmax*. Agora estudamos o *Sigmoid Loss for Language-Image Pre-Training* (SigLIP) [@zhai2023siglip], que substitui a *softmax* global por classificação binária par a par e desacopla o objetivo do tamanho do lote.'
+    prerequisites:
+      - 'Perda *InfoNCE* simétrica, hiperesfera unitária $\mathbb{S}^{d_c - 1}$ e papel da temperatura $\tau$ ([Capítulo 05](cap05)).'
+      - 'Arquitetura *dual-encoder* do CLIP, matriz de similaridade $B \times B$ e escalonamento com o tamanho do lote $B$ ([Capítulo 06](cap06)).'
+      - 'Otimização convexa elementar (derivadas de primeira e segunda ordem) e função sigmoide logística $\sigma(x) = (1 + e^{-x})^{-1}$ (Volume 01, `fundamentos-dl-mlp`).'
+    objectives:
+      - 'Diagnosticar o gargalo de memória $O(B^2)$ e de comunicação coletiva (*AllGather*) imposto pela *softmax* global bidirecional no pré-treino contrastivo estilo CLIP.'
+      - 'Formular a perda sigmoide par a par do SigLIP com escala *logit* $t = \exp(t^{\prime})$ e viés aprendível $b$, derivando seus gradientes exatos e sua separabilidade aditiva.'
+      - 'Provar formalmente (Teorema 7.1) que, na inicialização não correlacionada, o mínimo global exato da perda inicial ocorre em $b^\star = -\log(B - 1)$ e explicar a explosão de gradiente sob $b_0 = 0$.'
+      - 'Implementar e verificar em PyTorch puro o algoritmo *chunked* em anel, comprovando igualdade numérica exata de perda e gradientes em relação à formulação densa.'
+    key_terms:
+      - term: 'Perda sigmoide par a par (*SigLIP*)'
+        role: 'Objetivo binário logístico aplicado independentemente a cada entrada $(i, j)$ da matriz de similaridade, eliminando o denominador global da *softmax*.'
+      - term: 'Escala *logit* e viés aprendível ($t, b$)'
+        role: 'Parâmetros escalares $t = \exp(t^{\prime}) > 0$ e $b \in \mathbb{R}$ que calibram a inclinação e o deslocamento de decisão dos *logits* $s_{ij} = t\,\mathbf{u}_i^\top \mathbf{v}_j + b$.'
+      - term: 'Desbalanceamento inicial $1:(B - 1)$'
+        role: 'Assimetria estrutural entre $B$ pares positivos na diagonal e $B(B - 1)$ negativos fora dela, que exige viés inicial negativo $b_0 \approx -\log(B - 1)$.'
+      - term: 'Algoritmo *chunked* em anel'
+        role: 'Estratégia distribuída sobre $D$ aceleradores que computa blocos locais $(B/D) \times (B/D)$ permutando apenas um *chunk* de *embeddings* por passo, sem *AllGather* global.'
+
+  - type: paragraph
+    lead: true
+    text: 'Para sustentar um lote de $B = 32\,768$ pares imagem–texto no CLIP [@radford2021clip], a matriz de *logits* de tamanho $B \times B$ contém $1\,073\,741\,824$ entradas — exatamente $4{,}00\text{ GiB}$ em `FP32` apenas para armazenar os produtos internos antes da *softmax* bidirecional. Pior ainda: nenhum acelerador consegue calcular o denominador da *softmax* de uma linha ou coluna sem sincronizar todos os *embeddings* do lote inteiro. O *Sigmoid Loss for Language-Image Pre-Training* (SigLIP) [@zhai2023siglip] resolve esse gargalo com uma pergunta radicalmente simples: **por que normalizar cada par contra o lote inteiro se podemos tratá-lo como uma decisão binária independente?**'
+
+  - type: heading
+    id: cap07-gargalo-softmax-clip
+    level: 2
+    text: 'O gargalo de escalonamento da *softmax* global do CLIP'
+
+  - type: paragraph
+    text: 'No [Capítulo 05](cap05) e no [Capítulo 06](cap06), formulamos a perda *InfoNCE* simétrica do CLIP sobre *embeddings* normalizados $\mathbf{u}_i, \mathbf{v}_j \in \mathbb{S}^{d_c - 1}$. Embora o produto interno $\mathbf{u}_i^\top \mathbf{v}_j$ dependa apenas do par $(i, j)$, a função *softmax* acopla cada entrada à linha inteira (na direção imagem $\to$ texto) e à coluna inteira (na direção texto $\to$ imagem) por meio de duas funções de partição globais:'
+
+  - type: formula
+    id: cap07-eq-particoes-clip
+    label: "(7.1)"
+    latex: |
+      Z_i^{(I \to T)} = \sum_{j=1}^B \exp\!\bigl(t\,\mathbf{u}_i^\top \mathbf{v}_j\bigr),
+      \qquad
+      Z_j^{(T \to I)} = \sum_{i=1}^B \exp\!\bigl(t\,\mathbf{u}_i^\top \mathbf{v}_j\bigr),
+      \qquad
+      t = \frac{1}{\tau} > 0
+    annotations:
+      - symbol: 'Z_i^{(I \to T)}'
+        meaning: 'Denominador global da *softmax* sobre todas as $B$ legendas para a imagem $i$.'
+      - symbol: 'Z_j^{(T \to I)}'
+        meaning: 'Denominador global da *softmax* sobre todas as $B$ imagens para a legenda $j$.'
+
+  - type: paragraph
+    text: 'Em treinamento distribuído com $D$ aceleradores (*Graphics Processing Units*, GPUs, ou *Tensor Processing Units*, TPUs), cada dispositivo processa um lote local de tamanho $b_{\text{loc}} = B / D$, gerando apenas os vetores locais $\mathbf{U}^{(p)}, \mathbf{V}^{(p)} \in \mathbb{R}^{b_{\text{loc}} \times d_c}$. Entretanto, para avaliar a Equação (7.1) com estabilidade numérica — subtraindo o máximo de cada linha e cada coluna antes de exponenciar —, o esquema padrão do CLIP executa uma operação coletiva *AllGather* para reunir todos os $B$ *embeddings* de imagem e texto em cada dispositivo.'
+
+  - type: paragraph
+    text: 'Essa sincronização impõe três gargalos simultâneos ao escalar $B$: (1) o consumo de memória de pico da matriz de *logits* cresce como $O(B^2)$ globalmente (e exige materializar ao menos $(B/D) \times B$ por dispositivo, além de manter as ativações para a retropropagação nas duas direções); (2) a comunicação coletiva bloqueia o cômputo até que todos os $D$ aceleradores concluam o *AllGather*; e (3) a perda *InfoNCE* requer duas passadas de normalização distintas (por linhas e por colunas), pois a matriz de probabilidades resultantes não é simétrica.'
+
+  - type: callout
+    variant: intuition
+    title: 'Concurso com ranking global vs. crivo binário independente'
+    blocks:
+      - type: paragraph
+        text: 'Na *InfoNCE* do CLIP, avaliar se a imagem $i$ corresponde à legenda $j$ assemelha-se a um concurso com nota relativa: o jurado precisa reunir todos os $B$ candidatos na mesma sala, comparar todos entre si e só então atribuir a probabilidade normalizada de cada um. No SigLIP, o processo vira um crivo binário independente: o jurado recebe um par $(i, j)$ por vez e responde “compatível ($+1$) ou incompatível ($-1$)?”, sem precisar esperar a chegada dos outros $B - 1$ candidatos.'
+      - type: paragraph
+        text: '**Limite da analogia:** no SigLIP, os pares $(i, j)$ são independentes apenas **na expressão algébrica da perda** (separabilidade aditiva). Eles continuam acoplados estatisticamente durante a otimização porque a mesma imagem $\mathbf{u}_i$ aparece em $B$ termos (um positivo e $B - 1$ negativos) e seu gradiente total soma as forças exercidas por todas as $B$ legendas do lote.'
+
+  - type: heading
+    id: cap07-perda-sigmoide-siglip
+    level: 2
+    text: 'Formulação da perda sigmoide par a par (*SigLIP*)'
+
+  - type: paragraph
+    text: 'Zhai et al. [@zhai2023siglip] eliminam os denominadores $Z_i^{(I \to T)}$ e $Z_j^{(T \to I)}$ substituindo a entropia cruzada categórica sobre $B$ classes por $B^2$ problemas independentes de regressão logística binária sobre todos os pares do lote.'
+
+  - type: callout
+    variant: definition
+    id: cap07-def-siglip
+    title: 'Perda sigmoide par a par (*SigLIP*)'
+    blocks:
+      - type: paragraph
+        text: 'Considere $B$ pares alinhados de *embeddings* normalizados na hiperesfera unitária, $\mathbf{u}_i, \mathbf{v}_j \in \mathbb{S}^{d_c - 1}$ ($i, j \in \{1, \dots, B\}$), com rótulos binários $z_{ij} = +1$ se $i = j$ e $z_{ij} = -1$ se $i \neq j$. Introduzindo a escala *logit* positiva $t = \exp(t^{\prime}) > 0$ e o viés escalar aprendível $b \in \mathbb{R}$, definimos os *logits* afins $s_{ij} = t\,\mathbf{u}_i^\top \mathbf{v}_j + b$ e a perda **SigLIP** [@zhai2023siglip]:'
+      - type: formula
+        id: cap07-eq-siglip-loss
+        label: "(7.2)"
+        latex: |
+          \mathcal{L}_{\text{SigLIP}}
+          = -\frac{1}{B}\sum_{i=1}^B \sum_{j=1}^B \log \frac{1}{1 + \exp\!\bigl(-z_{ij}(t\,\mathbf{u}_i^\top \mathbf{v}_j + b)\bigr)}
+          = \frac{1}{B}\sum_{i=1}^B \sum_{j=1}^B \log\!\Bigl(1 + \exp\!\bigl(-z_{ij} s_{ij}\bigr)\Bigr)
+        annotations:
+          - symbol: 'z_{ij} \in \{-1, +1\}'
+            meaning: 'Rótulo par a par: $+1$ na diagonal (par positivo $i = j$) e $-1$ fora da diagonal (par negativo $i \neq j$).'
+          - symbol: 't = \exp(t^{\prime}) > 0'
+            meaning: 'Escala de temperatura inversa parametrizada exponencialmente para preservar positividade estrita.'
+          - symbol: 'b \in \mathbb{R}'
+            meaning: 'Viés escalar aprendível indispensável para compensar o desbalanceamento $1:(B - 1)$ entre positivos e negativos.'
+
+  - type: paragraph
+    text: 'Observe imediatamente duas consequências estruturais da Equação (7.2). Primeiro, a perda é **automaticamente simétrica** entre visão e linguagem: cada par $(i, j)$ contribui uma única vez para a soma dupla, dispensando a média explícita entre $\mathcal{L}_{I \to T}$ e $\mathcal{L}_{T \to I}$. Segundo, o fator externo é $1/B$ — a média pelo número de **pares positivos**, e não por $B^2$ — de modo que a contribuição do sinal positivo permaneça em escala $O(1)$ mesmo quando $B$ cresce para dezenas de milhares.'
+
+  - type: paragraph
+    text: 'Diferenciando a Equação (7.2) em relação a cada *logit* $s_{ij}$ e usando $\frac{\mathrm{d}}{\mathrm{d}x}\log(1 + e^{-x}) = -\sigma(-x) = -(1 - \sigma(x))$, obtemos uma forma compacta e reveladora para o gradiente:'
+
+  - type: formula
+    id: cap07-eq-siglip-grad
+    label: "(7.3)"
+    latex: |
+      \frac{\partial \mathcal{L}_{\text{SigLIP}}}{\partial s_{ij}}
+      = -\frac{z_{ij}}{B}\,\sigma(-z_{ij} s_{ij})
+      = \frac{1}{B}\Bigl(\sigma(s_{ij}) - \mathbb{I}[i = j]\Bigr)
+    annotations:
+      - symbol: '\sigma(s_{ij})'
+        meaning: 'Probabilidade binária predita de que a imagem $i$ e a legenda $j$ formem um par correspondente.'
+      - symbol: '\mathbb{I}[i = j]'
+        meaning: 'Indicadora que vale $1$ nos pares positivos ($z_{ij} = +1$) e $0$ nos negativos ($z_{ij} = -1$).'
+
+  - type: paragraph
+    text: 'A verificação da última igualdade na Equação (7.3) é direta: quando $i = j$ ($z_{ij} = +1$), temos $-\sigma(-s_{ij}) = -(1 - \sigma(s_{ij})) = \sigma(s_{ij}) - 1$; quando $i \neq j$ ($z_{ij} = -1$), temos $-(-1)\sigma(s_{ij}) = \sigma(s_{ij}) - 0$. Pela regra da cadeia, os gradientes em relação aos parâmetros e *embeddings* seguem imediatamente:'
+
+  - type: formula
+    id: cap07-eq-siglip-grads-params
+    label: "(7.4)"
+    latex: |
+      \frac{\partial \mathcal{L}_{\text{SigLIP}}}{\partial b}
+      = \frac{1}{B}\sum_{i=1}^B \sum_{j=1}^B \bigl(\sigma(s_{ij}) - \mathbb{I}[i = j]\bigr),
+      \qquad
+      \frac{\partial \mathcal{L}_{\text{SigLIP}}}{\partial \mathbf{u}_i}
+      = \frac{t}{B}\sum_{j=1}^B \bigl(\sigma(s_{ij}) - \mathbb{I}[i = j]\bigr)\mathbf{v}_j
+    annotations:
+      - symbol: '\partial \mathcal{L} / \partial b'
+        meaning: 'Desequilíbrio líquido entre a massa probabilística sigmoide total predita no lote e o número real $B$ de positivos.'
+      - symbol: '\partial \mathcal{L} / \partial \mathbf{u}_i'
+        meaning: 'Soma ponderada de atração pelo positivo $\mathbf{v}_i$ (peso $\sigma(s_{ii}) - 1 < 0$) e repulsão dos negativos $\mathbf{v}_j$ (peso $\sigma(s_{ij}) > 0$).'
+
+  - type: worked_example
+    id: cap07-ex-trab-siglip-micro
+    title: 'Exemplo 7.1: Rastreamento completo da perda SigLIP e dos gradientes para $B = 4$'
+    setup: 'Considere $B = 4$ pares em $\mathbb{S}^1$ com imagens nos eixos canônicos $\mathbf{u}_1 = (1, 0)$, $\mathbf{u}_2 = (0, 1)$, $\mathbf{u}_3 = (-1, 0)$, $\mathbf{u}_4 = (0, -1)$ e textos rotacionados pelo ângulo do triângulo pitagórico $3\text{–}4\text{–}5$ ($\cos\phi = 0{,}8$, $\sin\phi = 0{,}6$): $\mathbf{v}_1 = (0{,}8, 0{,}6)$, $\mathbf{v}_2 = (-0{,}6, 0{,}8)$, $\mathbf{v}_3 = (-0{,}8, -0{,}6)$, $\mathbf{v}_4 = (0{,}6, -0{,}8)$. Com escala $t = 2{,}0$, calcule a perda $\mathcal{L}_{\text{SigLIP}}$ e o gradiente $\partial \mathcal{L} / \partial b$ primeiro sob $b = 0$ e depois sob $b = -\log 3 \approx -1{,}0986$.'
+    steps:
+      - label: 'Passo 1 — Matriz de similaridade de cosseno (4 × 4)'
+        text: 'Pela simetria rotacional das quatro direções, todas as linhas têm o mesmo multiconjunto de produtos internos: $+0{,}8$ na diagonal (positivo) e $\{-0{,}6,\; -0{,}8,\; +0{,}6\}$ nos três negativos. Na linha $i = 1$:'
+        formula: |
+          (\mathbf{u}_1^\top \mathbf{v}_1,\; \mathbf{u}_1^\top \mathbf{v}_2,\; \mathbf{u}_1^\top \mathbf{v}_3,\; \mathbf{u}_1^\top \mathbf{v}_4)
+          = (0{,}8,\; -0{,}6,\; -0{,}8,\; 0{,}6)
+      - label: 'Passo 2 — Perda e gradiente sob viés nulo (b = 0)'
+        text: 'Com $t = 2{,}0$ e $b = 0$, os *logits* da linha $1$ são $\mathbf{s}_{1,\cdot} = (1{,}6,\; -1{,}2,\; -1{,}6,\; 1{,}2)$. Como todas as $4$ linhas contribuem igualmente e o fator $1/B = 1/4$ cancela o fator $4$, a perda total iguala a soma dos $4$ termos da linha $1$:'
+        formula: |
+          \begin{aligned}
+          \mathcal{L}_{\text{SigLIP}}(b = 0)
+          &= \log(1 + e^{-1{,}6}) + \log(1 + e^{-1{,}2}) + \log(1 + e^{-1{,}6}) + \log(1 + e^{1{,}2}) \\
+          &\approx 0{,}1839 + 0{,}2633 + 0{,}1839 + 1{,}4633 = 2{,}0944\text{ nats}
+          \end{aligned}
+      - label: 'Passo 3 — Probabilidades sigmoides e desequilíbrio de viés em b = 0'
+        text: 'As probabilidades na linha $1$ valem $\sigma(\mathbf{s}_{1,\cdot}) \approx (0{,}8320,\; 0{,}2315,\; 0{,}1680,\; 0{,}7685)$, cuja soma é exatamente $2{,}0000$ (note que $\sigma(x) + \sigma(-x) = 1$ cancela os pares opostos!). Pela Equação (7.4), somando sobre as $4$ linhas idênticas:'
+        formula: |
+          \frac{\partial \mathcal{L}_{\text{SigLIP}}}{\partial b}\bigg|_{b=0}
+          = \frac{1}{4} \cdot 4 \cdot (2{,}0000 - 1) = +1{,}0000
+      - label: 'Passo 4 — Efeito do viés negativo b = −log 3 ≈ −1,0986'
+        faded: true
+        prompt: 'Recalcule os *logits* da linha $1$, a perda total $\mathcal{L}_{\text{SigLIP}}$ e $\partial \mathcal{L} / \partial b$ quando substituímos $b = 0$ por $b = -\log(B - 1) = -\log 3 \approx -1{,}0986$. Qual termo sofreu a maior queda de perda?'
+        text: 'Subtraindo $1{,}0986$ de cada *logit* da linha $1$, obtemos $\mathbf{s}_{1,\cdot} \approx (0{,}5014,\; -2{,}2986,\; -2{,}6986,\; 0{,}1014)$. O negativo difícil $j = 4$ (com produto interno $+0{,}6$) cai de $1{,}4633$ para $0{,}7451$, reduzindo a perda total em $34{,}1\%$ e o gradiente de viés em quase $70\%$:'
+        formula: |
+          \begin{aligned}
+          \mathcal{L}_{\text{SigLIP}}(b = -\log 3)
+          &\approx 0{,}4736 + 0{,}0957 + 0{,}0651 + 0{,}7451 = 1{,}3795\text{ nats}, \\
+          \sigma(\mathbf{s}_{1,\cdot}) &\approx (0{,}6228,\; 0{,}0912,\; 0{,}0631,\; 0{,}5253)
+          \implies \frac{\partial \mathcal{L}_{\text{SigLIP}}}{\partial b} \approx +0{,}3024
+          \end{aligned}
+    takeaway: 'Mesmo em um lote minúsculo ($B = 4$), o viés $b = 0$ faz os $B - 1$ negativos dominarem a soma de probabilidades ($\sum_j \sigma(s_{ij}) = 2 > 1$), gerando um gradiente positivo forte em $b$ que empurra o viés imediatamente para a região negativa.'
+    verified_by: "verification/cap07_verify.py::verify_ex_7_1"
+
+  - type: heading
+    id: cap07-teorema-vies-inicial
+    level: 2
+    text: 'Por que o viés inicial precisa ser fortemente negativo: Teorema 7.1'
+
+  - type: paragraph
+    text: 'O desequilíbrio que observamos no Exemplo 7.1 para $B = 4$ torna-se dramático na escala real de pré-treino ($B = 32\,768$). No passo $0$, dois codificadores inicializados aleatoriamente produzem vetores unitários quase ortogonais em alta dimensão $d_c$ ($\mathbf{u}_i^\top \mathbf{v}_j \approx 0$, com variância $1/d_c$). Se inicializarmos o viés em $b_0 = 0$, cada um dos $B$ positivos e cada um dos $B(B - 1)$ negativos avalia $\sigma(0) = 0{,}5$ e contribui $\log 2 \approx 0{,}6931\text{ nats}$ para a perda — ou seja, os negativos superam os positivos em número por um fator $(B - 1) = 32\,767$!'
+
+  - type: paragraph
+    text: 'Sem um viés negativo calibrado, os primeiros passos do otimizador recebem um gradiente maciço dominado quase exclusivamente pela repulsão de negativos, desestabilizando os pesos recém-inicializados antes que qualquer alinhamento semântico possa se formar. O teorema a seguir determina exatamente o valor ótimo do viés inicial.'
+
+  - type: callout
+    variant: theorem
+    id: cap07-thm-vies-otimo
+    title: 'Viés inicial ótimo e convexidade estrita da perda SigLIP na inicialização'
+    blocks:
+      - type: paragraph
+        text: 'Seja $B \ge 2$ o tamanho do lote. Suponha a condição de inicialização não correlacionada $\mathbf{u}_i^\top \mathbf{v}_j = 0$ para todo $(i, j) \in \{1, \dots, B\}^2$, de modo que $s_{ij} = b$ em todas as entradas e a perda SigLIP da [Equação (7.2)](#cap07-eq-siglip-loss) reduz-se à função escalar:'
+      - type: formula
+        id: cap07-eq-fb-inicial
+        label: "(7.5)"
+        latex: |
+          f(b) = \log(1 + e^{-b}) + (B - 1)\log(1 + e^{b})
+        annotations:
+          - symbol: '\log(1 + e^{-b})'
+            meaning: 'Contribuição média dos $B$ pares positivos ($z_{ii} = +1$).'
+          - symbol: '(B - 1)\log(1 + e^{b})'
+            meaning: 'Contribuição acumulada dos $B - 1$ pares negativos por imagem ($z_{ij} = -1$).'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Convexidade estrita:** $f$ é infinitamente diferenciável e estritamente convexa em todo $\mathbb{R}$, satisfazendo $f^{\prime\prime}(b) = B\,\sigma(b)\bigl(1 - \sigma(b)\bigr) > 0$.'
+          - text: '**Mínimo global exato:** $f$ atinge seu único mínimo global em:'
+      - type: formula
+        id: cap07-eq-b-star
+        label: "(7.6)"
+        latex: |
+          b^\star = -\log(B - 1),
+          \qquad
+          \sigma(b^\star) = \frac{1}{B}
+        annotations:
+          - symbol: 'b^\star'
+            meaning: 'Viés ótimo de inicialização que zera exatamente o gradiente líquido $f^{\prime}(b^\star) = 0$.'
+          - symbol: '\sigma(b^\star) = 1/B'
+            meaning: 'A probabilidade binária inicial iguala a taxa base empírica de pares positivos na matriz $B \times B$.'
+      - type: paragraph
+        text: '**3. Valor mínimo vs. inicialização nula:** no ótimo, a perda vale $f(b^\star) = B\log B - (B - 1)\log(B - 1) = \log B + (B - 1)\log\bigl(1 + \frac{1}{B - 1}\bigr) \to \log B + 1$ quando $B \to \infty$ (apenas $+1\text{ nat}$ acima da perda inicial $\log B$ da *InfoNCE*). Em contraste, a inicialização ingênua $b = 0$ gera perda $f(0) = B\log 2$ e gradiente $f^{\prime}(0) = \frac{B - 2}{2} = \Theta(B)$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 (Redução a $f(b)$):** Substituindo $\mathbf{u}_i^\top \mathbf{v}_j = 0$ na Equação (7.2), temos $s_{ij} = b$ para todos os $B^2$ pares. Há exatamente $B$ termos na diagonal com $z_{ii} = +1$ e $B(B - 1)$ termos fora da diagonal com $z_{ij} = -1$. Dividindo a soma por $B$:'
+        - type: formula
+          latex: |
+            f(b) = \frac{1}{B}\Bigl[B\log(1 + e^{-b}) + B(B - 1)\log(1 + e^{b})\Bigr]
+            = \log(1 + e^{-b}) + (B - 1)\log(1 + e^{b})
+        - type: paragraph
+          text: '**Passo 2 (Derivada de primeira ordem):** Diferenciando termo a termo em relação a $b$ e usando as identidades $\frac{e^{-b}}{1 + e^{-b}} = 1 - \sigma(b)$ e $\frac{e^{b}}{1 + e^{b}} = \sigma(b)$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            f'(b)
+            &= \frac{-e^{-b}}{1 + e^{-b}} + (B - 1)\frac{e^{b}}{1 + e^{b}} \\
+            &= -\bigl(1 - \sigma(b)\bigr) + (B - 1)\sigma(b) \\
+            &= B\,\sigma(b) - 1
+            \end{aligned}
+        - type: paragraph
+          text: '**Passo 3 (Derivada de segunda ordem e convexidade estrita):** Derivando $f^{\prime}(b) = B\,\sigma(b) - 1$ novamente e lembrando que $\sigma^{\prime}(b) = \sigma(b)\bigl(1 - \sigma(b)\bigr)$:'
+        - type: formula
+          latex: |
+            f''(b) = B\,\sigma'(b) = B\,\sigma(b)\bigl(1 - \sigma(b)\bigr)
+        - type: paragraph
+          text: 'Como $0 < \sigma(b) < 1$ para todo $b \in \mathbb{R}$ e $B \ge 2 > 0$, segue que $f^{\prime\prime}(b) > 0$ em todo $\mathbb{R}$. Portanto, $f$ é estritamente convexa e qualquer ponto crítico é necessariamente o **único mínimo global**.'
+        - type: paragraph
+          text: '**Passo 4 (Ponto crítico exato):** Igualando a primeira derivada a zero:'
+        - type: formula
+          latex: |
+            f'(b^\star) = 0
+            \iff B\,\sigma(b^\star) = 1
+            \iff \frac{1}{1 + e^{-b^\star}} = \frac{1}{B}
+            \iff 1 + e^{-b^\star} = B
+            \iff e^{-b^\star} = B - 1
+            \iff b^\star = -\log(B - 1)
+        - type: paragraph
+          text: '**Passo 5 (Valor mínimo, assintótica e comparação com $b = 0$):** Substituindo $e^{-b^\star} = B - 1$ e $e^{b^\star} = \frac{1}{B - 1}$ na Equação (7.5):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            f(b^\star)
+            &= \log\!\bigl(1 + (B - 1)\bigr) + (B - 1)\log\!\left(1 + \frac{1}{B - 1}\right) \\
+            &= \log B + (B - 1)\log\!\left(\frac{B}{B - 1}\right) \\
+            &= B\log B - (B - 1)\log(B - 1)
+            \end{aligned}
+        - type: paragraph
+          text: 'Pelo limite fundamental $\lim_{m \to \infty}\bigl(1 + \frac{1}{m}\bigr)^m = e$ (com $m = B - 1$), obtemos $(B - 1)\log\bigl(1 + \frac{1}{B - 1}\bigr) = \log\bigl((1 + \frac{1}{B - 1})^{B - 1}\bigr) \to \log e = 1$, donde $f(b^\star) - \log B \to 1$. Finalmente, em $b = 0$ temos $\sigma(0) = \frac{1}{2}$, o que fornece diretamente $f(0) = \log 2 + (B - 1)\log 2 = B\log 2$ e $f^{\prime}(0) = B \cdot \frac{1}{2} - 1 = \frac{B - 2}{2}$.'
+
+  - type: paragraph
+    text: 'O Teorema 7.1 explica instantaneamente a escolha empírica de Zhai et al. [@zhai2023siglip]: para o tamanho de lote de referência $B = 32\,768$, o mínimo teórico exato vale $b^\star = -\log(32\,767) \approx -10{,}3972$ (com perda mínima $f(b^\star) \approx 11{,}40\text{ nats}$). Inicializar o modelo com $b_0 = -10$ e $t_0 = 10$ ($t^{\prime}_0 = \log 10 \approx 2{,}3026$) posiciona o passo $0$ a menos de $0{,}40$ do ótimo global ($f(-10) \approx 11{,}49\text{ nats}$), enquanto $b_0 = 0$ dispararia a perda inicial para $22\,713{,}05\text{ nats}$ — quase **duas mil vezes maior** — com um gradiente esmagador $f^{\prime}(0) = 16\,383{,}0$!'
+
+  - type: chart
+    id: cap07-chart-clip-vs-siglip
+    title: 'Perda inicial do SigLIP em escala logarítmica $\log_{10} f(b_0)$ em função do viés $b_0$'
+    kind: line
+    x_label: "Viés inicial b0"
+    y_label: "log10 f(b0) (nats em log10)"
+    y_min: 0.8
+    y_max: 4.6
+    labels: ["-14", "-12", "-10", "-8", "-6", "-4", "-2", "0"]
+    series:
+      - name: "B = 1 024 (b* = -6,93)"
+        values: [1.146, 1.079, 1.002, 0.921, 0.931, 1.354, 2.120, 2.851]
+        style: dotted
+      - name: "B = 8 192 (b* = -9,01)"
+        values: [1.146, 1.081, 1.016, 1.031, 1.420, 2.184, 3.018, 3.754]
+        style: dashed
+      - name: "B = 32 768 (b* = -10,40)"
+        values: [1.147, 1.086, 1.060, 1.279, 1.940, 2.777, 3.619, 4.356]
+        style: solid
+    annotations:
+      - axis: x
+        at: "-10"
+        label: "b0 = -10 (SigLIP)"
+      - axis: x
+        at: "0"
+        label: "b0 = 0 (explosão)"
+    caption: 'Evolução de $\log_{10} f(b_0)$ para três tamanhos de lote sob inicialização não correlacionada (Teorema 7.1). À esquerda do mínimo $b^\star = -\log(B - 1)$, a perda cresce lentamente ($\approx |b_0|$); à direita, explode exponencialmente como $(B - 1)e^{b_0}$ até atingir $f(0) = 22\,713\text{ nats}$ ($\log_{10} f(0) = 4{,}356$) em $B = 32\,768$.'
+    alt: 'Gráfico de linhas mostrando log10 f(b0) contra o viés inicial b0 variando de -14 a 0 para lotes B = 1024, 8192 e 32768. Cada curva apresenta um vale nítido perto de b* = -log(B - 1) (-6,93, -9,01 e -10,40), cresce suavemente à esquerda em torno de 1,15 e dispara linearmente em escala log10 à direita até 2,851, 3,754 e 4,356 em b0 = 0.'
+    source: 'Cálculo analítico exato da Equação (7.5), verificado em `verification/cap07_verify.py` [@zhai2023siglip].'
+
+  - type: checkpoint
+    id: cap07-chk-por-que-t-exp
+    title: 'Parametrização de $t$ e escolha de $b_0$ em lotes pequenos'
+    prompt: 'Responda antes de abrir: (1) por que o SigLIP otimiza $t^{\prime} \in \mathbb{R}$ e define $t = \exp(t^{\prime})$ em vez de otimizar $t$ diretamente? (2) Se um pesquisador rodar um experimento de bancada com lote pequeno $B = 32$, mas copiar literalmente $b_0 = -10$ do artigo original, o passo $0$ explodirá como em $b_0 = 0$ ou permanecerá estável? Estime $f(-10)$ e $f^{\prime}(-10)$ para $B = 32$.'
+    answer:
+      - type: paragraph
+        text: '**(1) Positividade estrita e dinâmica multiplicativa:** parametrizar $t = \exp(t^{\prime})$ garante $t > 0$ em todo passo do otimizador sem projeções artificiais (um $t < 0$ inverteria o objetivo, empurrando positivos para longe e negativos para perto) e torna cada atualização de $t^{\prime}$ um ajuste multiplicativo uniforme sobre a escala dos *logits*.'
+      - type: paragraph
+        text: '**(2) Estabilidade assimétrica em $B = 32$:** para $B = 32$, o ótimo teórico é $b^\star = -\log(31) \approx -3{,}4340$ ($f(b^\star) \approx 4{,}45\text{ nats}$). Usar $b_0 = -10$ posiciona o viés **abaixo** do ótimo ($\delta \approx -6{,}57$): obtemos $f(-10) = \log(1 + e^{10}) + 31\log(1 + e^{-10}) \approx 10{,}0015\text{ nats}$ e $f^{\prime}(-10) = 32\,\sigma(-10) - 1 \approx -0{,}9985$. O gradiente tem magnitude menor que $1$ e puxa $b$ suavemente para cima sem explosão — comportamento radicalmente mais seguro do que errar no sentido oposto ($b_0 = 0$ daria $f(0) = 22{,}18$ e $f^{\prime}(0) = +15$, e para $B = 32\,768$ daria $+16\,383$).'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta é satisfatória se explicou que $t = \exp(t^{\prime})$ impede inversão de sinal ($t \le 0$) e mostrou que errar $b_0$ para mais negativo produz crescimento apenas linear na perda e gradiente limitado em $[-1, 0)$.'
+
+  - type: heading
+    id: cap07-algoritmo-chunked-anel
+    level: 2
+    text: 'Algoritmo *chunked* de comunicação em anel e escalonamento'
+
+  - type: paragraph
+    text: 'O ganho algorítmico mais profundo do SigLIP surge quando exploramos a **separabilidade aditiva** da Equação (7.2) em um *cluster* de $D$ aceleradores. Particione os $B$ pares do lote em $D$ blocos (*chunks*) iguais de tamanho $b_{\text{loc}} = B / D$: o dispositivo $p \in \{0, \dots, D - 1\}$ computa localmente seus *embeddings* de imagem $\mathbf{U}^{(p)} \in \mathbb{R}^{b_{\text{loc}} \times d_c}$ e de texto $\mathbf{V}^{(p)} \in \mathbb{R}^{b_{\text{loc}} \times d_c}$. Como nenhum termo depende de somas sobre outras linhas ou colunas, a perda global decompõe-se exatamente em $D^2$ sub-blocos $b_{\text{loc}} \times b_{\text{loc}}$:'
+
+  - type: formula
+    id: cap07-eq-siglip-chunked
+    label: "(7.7)"
+    latex: |
+      \mathcal{L}_{\text{SigLIP}}
+      = \frac{1}{B}\sum_{p=0}^{D-1} \sum_{q=0}^{D-1} \mathcal{L}_{p,q},
+      \qquad
+      \mathcal{L}_{p,q}
+      = \sum_{a=1}^{b_{\text{loc}}} \sum_{c=1}^{b_{\text{loc}}}
+        \log\!\Bigl(1 + \exp\!\bigl(-z^{(p,q)}_{ac}\,(t\,{\mathbf{u}^{(p)}_a}^\top \mathbf{v}^{(q)}_c + b)\bigr)\Bigr)
+    annotations:
+      - symbol: '\mathcal{L}_{p,q}'
+        meaning: 'Perda acumulada do sub-bloco $b_{\text{loc}} \times b_{\text{loc}}$ entre imagens do dispositivo $p$ e textos do dispositivo $q$.'
+      - symbol: 'z^{(p,q)}_{ac}'
+        meaning: 'Vale $+1$ apenas quando $p = q$ e $a = c$ (bloco diagonal); em todos os $D - 1$ blocos fora da diagonal ($p \neq q$), $z^{(p,q)}_{ac} = -1$ uniformemente.'
+
+  - type: paragraph
+    text: 'A Equação (7.7) permite executar o treinamento distribuído em um **anel de $D$ passos** ($r = 0, 1, \dots, D - 1$) sem nunca invocar um *AllGather* global nem alocar a matriz $B \times B$:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Passo diagonal ($r = 0$)'
+        text: 'Cada dispositivo $p$ mantém $\mathbf{U}^{(p)}$ fixo em memória rápida, calcula a submatriz $b_{\text{loc}} \times b_{\text{loc}}$ contra seu próprio $\mathbf{V}^{(p)}$ com máscara $z_{ac} = 2\mathbb{I}[a = c] - 1$, acumula o escalar $\mathcal{L}_{p,p}/B$ e os gradientes locais sobre $\mathbf{U}^{(p)}$, $\mathbf{V}^{(p)}$, $t^{\prime}$ e $b$, e descarta imediatamente a submatriz de *logits*.'
+      - title: 'Passos em anel ($r = 1, \dots, D - 1$)'
+        text: 'Simultaneamente ao cômputo, cada dispositivo $p$ envia seu *chunk* atual de texto (e seus gradientes acumulados na volta) ao vizinho $(p + 1) \bmod D$ via operação coletiva ponto a ponto `permute` em anel e recebe o *chunk* $\mathbf{V}^{((p - r) \bmod D)}$. Como $q \neq p$, **todos** os $b_{\text{loc}}^2$ pares do bloco são negativos ($z_{ac} = -1$), a perda $\mathcal{L}_{p,q}/B$ e os gradientes são acumulados, e a submatriz é liberada antes do próximo passo.'
+      - title: 'Redução de memória de pico'
+        text: 'Em cada acelerador, a matriz de *logits* ativa ocupa apenas $(B/D)^2$ elementos — memória agregada $D \cdot (B/D)^2 = O(B^2 / D)$ em vez de $O(B^2)$ — e o *buffer* de comunicação de *embeddings* cai de $O(B d_c)$ para $O((B/D) d_c)$, reduzindo em $D\times$ tanto o pico de *logits* quanto o pico de memória de comunicação!'
+
+  - type: paragraph
+    text: 'Com essa implementação em anel, Zhai et al. [@zhai2023siglip] conseguiram escalar o treinamento de visão–linguagem até lotes de $B = 10^6$ pares usando apenas uma fração dos aceleradores necessários ao CLIP. Mais surpreendentemente, seus resultados empíricos revelam duas propriedades complementares: (a) em **lotes menores** ($B = 4\,096$ a $16\,384$), o SigLIP supera sistematicamente o CLIP em transferência *zero-shot*, porque o objetivo binário par a par sofre menos variância do que a estimativa da função de partição da *softmax* em lotes reduzidos; e (b) o desempenho prático satura próximo de $B = 32\,768$, acima do qual ganhos adicionais tornam-se marginais devido ao aumento de falsos negativos na web.'
+
+  - type: worked_example
+    id: cap07-ex-trab-memoria-chunked
+    title: 'Exemplo 7.2: Orçamento exato de memória de *logits* em `FP32` — CLIP vs. SigLIP *chunked*'
+    setup: 'Compare a memória de pico (em `FP32`, $4$ bytes por escalar) exigida apenas pelos tensores de *logits* em três esquemas: (a) matriz completa $B \times B$; (b) CLIP distribuído com *AllGather* mantendo a fatia $(B/D) \times B$ por acelerador; e (c) SigLIP *chunked* mantendo apenas $(B/D) \times (B/D)$ por acelerador. Avalie primeiro para o lote padrão $B = 32\,768$ em $D = 64$ aceleradores e depois para o lote extremo $B = 1\,048\,576$ ($2^{20}$) em $D = 1\,024$ aceleradores.'
+    steps:
+      - label: 'Passo 1 — Lote padrão (B = 32 768, D = 64, b_loc = 512)'
+        text: 'Para $B = 2^{15}$ e $D = 2^6$, cada acelerador possui $b_{\text{loc}} = 32\,768 / 64 = 512$ pares locais. Calculando os três volumes em `FP32` ($1\text{ MiB} = 2^{20}\text{ B}$, $1\text{ GiB} = 2^{30}\text{ B}$):'
+        formula: |
+          \begin{aligned}
+          M_{\text{full}} &= 32\,768^2 \times 4\text{ B} = 2^{32}\text{ B} = 4{,}00\text{ GiB}, \\
+          M_{\text{CLIP-dist}} &= (512 \times 32\,768) \times 4\text{ B} = 2^{26}\text{ B} = 64{,}00\text{ MiB/disp.}, \\
+          M_{\text{SigLIP-chunked}} &= (512 \times 512) \times 4\text{ B} = 2^{20}\text{ B} = 1{,}00\text{ MiB/disp.}
+          \end{aligned}
+      - label: 'Passo 2 — Fator de compressão por acelerador'
+        text: 'Em cada dispositivo, o esquema *chunked* reduz a memória de *logits* exatamente pelo fator $D = 64\times$ frente ao CLIP distribuído (de $64{,}00\text{ MiB}$ para $1{,}00\text{ MiB}$, cabendo inteiramente em memória *on-chip* rápida) e pelo fator $D^2 = 4\,096\times$ frente à matriz completa.'
+      - label: 'Passo 3 — Lote extremo (B = 1 048 576 = 2²⁰, D = 1 024)'
+        faded: true
+        prompt: 'Repita o cálculo em `FP32` para $B = 2^{20} = 1\,048\,576$ e $D = 2^{10} = 1\,024$ ($b_{\text{loc}} = 1\,024$). Por que o CLIP distribuído com fatia $(B/D) \times B$ esgota rapidamente a memória disponível quando incluímos os *buffers* de retropropagação?'
+        text: 'Com $b_{\text{loc}} = 2^{10} = 1\,024$, a matriz completa exigiria impraticáveis $4\,096{,}00\text{ GiB}$ ($4{,}00\text{ TiB}$); a fatia distribuída do CLIP ainda exige $4\,096{,}00\text{ MiB}$ ($4{,}00\text{ GiB}$) por acelerador apenas para os *logits* diretos (dobrando ou triplicando com probabilidades da *softmax* nas duas direções e gradientes); enquanto o bloco *chunked* do SigLIP consome somente $4{,}00\text{ MiB}$ por acelerador — redução exata de $1\,024\times$!'
+        formula: |
+          \begin{aligned}
+          M_{\text{full}} &= (2^{20})^2 \times 4\text{ B} = 2^{42}\text{ B} = 4\,096{,}00\text{ GiB} = 4{,}00\text{ TiB}, \\
+          M_{\text{CLIP-dist}} &= (2^{10} \times 2^{20}) \times 4\text{ B} = 2^{32}\text{ B} = 4\,096{,}00\text{ MiB} = 4{,}00\text{ GiB/disp.}, \\
+          M_{\text{SigLIP-chunked}} &= (2^{10} \times 2^{10}) \times 4\text{ B} = 2^{22}\text{ B} = 4{,}00\text{ MiB/disp.}
+          \end{aligned}
+    takeaway: 'Enquanto o CLIP distribuído ainda cresce linearmente em $B$ por acelerador (e quadraticamente no total), o SigLIP *chunked* depende apenas do lote local $b_{\text{loc}} = B/D$, desbloqueando lotes milionários com poucos megabytes de *logits* por chip.'
+    verified_by: "verification/cap07_verify.py::verify_ex_7_2"
+
+  - type: table
+    id: cap07-tab-clip-vs-siglip
+    caption: 'Comparação estrutural e de engenharia entre *CLIP* (*InfoNCE*) e *SigLIP* (perda sigmoide par a par).'
+    columns:
+      - 'Dimensão'
+      - 'CLIP (*InfoNCE* simétrica) [@radford2021clip]'
+      - 'SigLIP (sigmoide par a par) [@zhai2023siglip]'
+    align: ["left", "left", "left"]
+    rows:
+      - ['Tipo de perda', 'Entropia cruzada categórica sobre $B$ classes ($I \to T$ e $T \to I$)', 'Classificação binária logística independente nos $B^2$ pares']
+      - ['Normalização por par', 'Global: exige somatórios $Z_i^{(I\to T)}$ e $Z_j^{(T\to I)}$', 'Local: depende exclusivamente do escalar $s_{ij} = t\,\mathbf{u}_i^\top \mathbf{v}_j + b$']
+      - ['Parâmetros extras', 'Escala *logit* $t = \exp(t^{\prime})$ (ou temperatura $\tau = 1/t$)', 'Escala *logit* $t = \exp(t^{\prime})$ e viés aprendível $b$ ($b_0 \approx -10$)']
+      - ['Memória de *logits* por disp.', '$O(B^2 / D)$ (fatia $b_{\text{loc}} \times B$) após *AllGather*', '$O(B^2 / D^2) = O(b_{\text{loc}}^2)$ (bloco $b_{\text{loc}} \times b_{\text{loc}}$) em anel']
+      - ['Comunicação distribuída', '*AllGather* global sincronizado ($O(B d_c)$ em *buffer*)', 'Permutação ponto a ponto em anel ($O((B/D) d_c)$ por passo)']
+      - ['Regime de lote $B$', 'Degrada em lotes pequenos; custo explode em $B \gg 32\text{k}$', 'Superior já em $B = 4\text{k}\text{–}16\text{k}$; escala até $B = 10^6$ (satura $\approx 32\text{k}$)']
+
+  - type: callout
+    variant: pitfall
+    title: 'Armadilhas numéricas e falsos negativos em escala'
+    blocks:
+      - type: paragraph
+        text: '**1. Nunca implemente `torch.log(torch.sigmoid(z * logits))` ingenuamente:** em `FP16` ou `BF16`, quando $b_0 = -10$ e $z_{ii} = +1$, temos $\sigma(-10) \approx 4{,}54 \times 10^{-5}$; para *logits* um pouco mais negativos ($x = -20$), `sigmoid(x)` sofre *underflow* para `0.0` e `log(0.0)` retorna `-inf` / `NaN` nos gradientes! Utilize sempre `F.logsigmoid(z * logits)` (equivalente estável a $-\operatorname{softplus}(-z \cdot s)$), que aproxima diretamente $x$ quando $x \ll 0$ sem exponenciar valores grandes.'
+      - type: paragraph
+        text: '**2. Saturação por falsos negativos em $B \to 10^6$:** o algoritmo *chunked* torna $B = 10^6$ computacionalmente barato, mas em *datasets* da web um lote de um milhão de pares contém dezenas de legendas semanticamente idênticas (“um gato laranja dormindo no sofá”) tratadas forçadamente como negativos ($z_{ij} = -1$). Esse ruído de falsos negativos explica por que a acurácia *zero-shot* satura ao redor de $B = 32\,768$ [@zhai2023siglip].'
+
+  - type: checkpoint
+    id: cap07-chk-chunked-gradiente
+    title: 'Por que o anel do SigLIP é exato em uma única passagem?'
+    prompt: 'Explique por que somar as perdas e gradientes bloco a bloco nos $D$ passos em anel do SigLIP produz gradientes **matematicamente idênticos** à versão densa $B \times B$, enquanto tentar dividir a *InfoNCE* do CLIP em blocos $b_{\text{loc}} \times b_{\text{loc}}$ exigiria uma segunda passagem ou renormalização incremental (estilo *FlashAttention*).'
+    answer:
+      - type: paragraph
+        text: 'No SigLIP, cada termo $\log(1 + e^{-z_{ij} s_{ij}})$ e sua derivada $\frac{1}{B}(\sigma(s_{ij}) - \mathbb{I}[i = j])$ são **funções puramente locais** do par $(i, j)$ e de $(t, b)$. Pela linearidade do operador gradiente ($\nabla \sum_{p,q} \mathcal{L}_{p,q} = \sum_{p,q} \nabla \mathcal{L}_{p,q}$), acumular o gradiente de cada sub-bloco $b_{\text{loc}} \times b_{\text{loc}}$ em qualquer ordem fornece exatamente o gradiente denso em uma única passagem.'
+      - type: paragraph
+        text: 'Na *InfoNCE*, porém, o peso de cada negativo no gradiente é a probabilidade normalizada $p_{ij} = \exp(s_{ij}) / Z_i^{(I\to T)}$ (e analogamente $q_{ij} = \exp(s_{ij}) / Z_j^{(T\to I)}$ nas colunas). Enquanto todos os $D$ blocos daquela linha e daquela coluna não forem vistos, $Z_i^{(I\to T)}$ e $Z_j^{(T\to I)}$ são desconhecidos — logo não é possível computar o gradiente exato de um bloco isolado em uma passada simples sem armazenar estatísticas parciais de máximo e soma para reescalonamento posterior.'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta está completa se conectou a exatidão do SigLIP à ausência de função de partição global (linearidade da soma de termos independentes) e mostrou que a *InfoNCE* depende de $Z_i$ e $Z_j$ acoplando todos os blocos.'
+
+  - type: heading
+    id: cap07-implementacao-siglip
+    level: 2
+    text: 'Implementação em PyTorch: SigLIP denso, *chunked* em anel e teste do Teorema 7.1'
+
+  - type: paragraph
+    text: 'A implementação autocontida abaixo integra o alinhamento SigLIP ao ecossistema de `micro_vlm`: ela compara a perda densa da [Equação (7.2)](#cap07-eq-siglip-loss) contra o algoritmo *chunked* da [Equação (7.7)](#cap07-eq-siglip-chunked) simulando $D = 4$ dispositivos em anel, comprova igualdade exata ($< 10^{-6}$) tanto da perda quanto dos quatro gradientes ($\nabla_{\mathbf{U}}, \nabla_{\mathbf{V}}, \nabla_{t^{\prime}}, \nabla_b$), e confirma numericamente o ponto crítico $b^\star = -\log(B - 1)$ e a explosão de gradiente em $b = 0$ do Teorema 7.1.'
+
+  - type: codewalk
+    id: cap07-code-siglip-chunked
+    title: 'SigLIP denso vs. SigLIP *chunked* em anel e verificação numérica de $b^\star$'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Tuple
+      import torch
+      import torch.nn.functional as F
+
+
+      def siglip_loss_dense(
+          u: torch.Tensor, v: torch.Tensor, log_t: torch.Tensor, bias: torch.Tensor
+      ) -> torch.Tensor:
+          batch_size = u.shape[0]
+          t = log_t.exp()
+          logits = t * (u @ v.T) + bias  # (B, B)
+          labels = 2.0 * torch.eye(batch_size, device=u.device, dtype=u.dtype) - 1.0
+          return -F.logsigmoid(labels * logits).sum() / batch_size
+
+
+      def siglip_loss_chunked(
+          u: torch.Tensor,
+          v: torch.Tensor,
+          log_t: torch.Tensor,
+          bias: torch.Tensor,
+          num_devices: int,
+      ) -> torch.Tensor:
+          batch_size = u.shape[0]
+          assert batch_size % num_devices == 0
+          b_loc = batch_size // num_devices
+          t = log_t.exp()
+          u_chunks = u.chunk(num_devices, dim=0)
+          v_chunks = v.chunk(num_devices, dim=0)
+          diag_labels = 2.0 * torch.eye(b_loc, device=u.device, dtype=u.dtype) - 1.0
+          neg_labels = -torch.ones((b_loc, b_loc), device=u.device, dtype=u.dtype)
+
+          total_loss = torch.zeros((), device=u.device, dtype=u.dtype)
+          for step in range(num_devices):
+              for p in range(num_devices):
+                  q = (p - step) % num_devices
+                  logits_pq = t * (u_chunks[p] @ v_chunks[q].T) + bias  # (b_loc, b_loc)
+                  labels_pq = diag_labels if step == 0 else neg_labels
+                  total_loss = total_loss - F.logsigmoid(labels_pq * logits_pq).sum()
+          return total_loss / batch_size
+
+
+      def verify_theorem_7_1(batch_size: int) -> Tuple[float, float, float]:
+          b_star = -math.log(batch_size - 1)
+          b_param = torch.tensor(b_star, dtype=torch.float64, requires_grad=True)
+          loss_star = F.softplus(-b_param) + (batch_size - 1) * F.softplus(b_param)
+          loss_star.backward()
+          grad_star = float(b_param.grad.item())
+
+          b_zero = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+          loss_zero = F.softplus(-b_zero) + (batch_size - 1) * F.softplus(b_zero)
+          loss_zero.backward()
+          grad_zero = float(b_zero.grad.item())
+          return float(loss_star.item()), grad_star, grad_zero
+
+
+      def main() -> None:
+          torch.manual_seed(7)
+          batch_size, d_c, num_devices = 16, 32, 4
+          u_base = F.normalize(torch.randn(batch_size, d_c), p=2, dim=-1)
+          v_base = F.normalize(torch.randn(batch_size, d_c), p=2, dim=-1)
+
+          u1 = u_base.clone().detach().requires_grad_(True)
+          v1 = v_base.clone().detach().requires_grad_(True)
+          lt1 = torch.tensor(math.log(10.0), requires_grad=True)
+          b1 = torch.tensor(-math.log(batch_size - 1), requires_grad=True)
+          loss_dense = siglip_loss_dense(u1, v1, lt1, b1)
+          loss_dense.backward()
+
+          u2 = u_base.clone().detach().requires_grad_(True)
+          v2 = v_base.clone().detach().requires_grad_(True)
+          lt2 = torch.tensor(math.log(10.0), requires_grad=True)
+          b2 = torch.tensor(-math.log(batch_size - 1), requires_grad=True)
+          loss_chunked = siglip_loss_chunked(u2, v2, lt2, b2, num_devices=num_devices)
+          loss_chunked.backward()
+
+          max_diff = max(
+              float((loss_dense - loss_chunked).abs().item()),
+              float((u1.grad - u2.grad).abs().max().item()),
+              float((v1.grad - v2.grad).abs().max().item()),
+              float((lt1.grad - lt2.grad).abs().item()),
+              float((b1.grad - b2.grad).abs().item()),
+          )
+          assert max_diff < 1e-6, f"Divergencia acima da tolerancia: {max_diff}"
+
+          loss_star, grad_star, grad_zero = verify_theorem_7_1(batch_size=1024)
+          assert abs(grad_star) < 1e-12
+          assert abs(grad_zero - (1024 - 2) / 2.0) < 1e-12
+          print(
+              f"OK | max_diff={max_diff:.2e} | B=1024: f(b*)={loss_star:.4f}, "
+              f"f'(b*)={grad_star:.2e}, f'(0)={grad_zero:.1f}"
+          )
+
+
+      if __name__ == "__main__":
+          main()
+    annotations:
+      - lines: "12-14"
+        note: 'Formulação densa usando `F.logsigmoid` numericamente estável; a matriz de rótulos coloca `+1` na diagonal e `-1` fora dela.'
+        shape: "(B, B) -> ()"
+        eq_ref: "#cap07-eq-siglip-loss"
+      - lines: "32-38"
+        note: 'Laço em anel de $D$ passos: no passo $0$ usa máscara diagonal; nos $D - 1$ passos seguintes todos os $b_{\text{loc}}^2$ pares são negativos puros.'
+        shape: "(b_loc, d_c) @ (d_c, b_loc) -> (b_loc, b_loc)"
+        eq_ref: "#cap07-eq-siglip-chunked"
+      - lines: "42-53"
+        note: 'Checagem por diferenciação automática de $f^{\prime}(b^\star) = 0$ e $f^{\prime}(0) = (B - 2)/2$ para $B = 1\,024$ via `F.softplus`.'
+        eq_ref: "#cap07-eq-b-star"
+      - lines: "74-81"
+        note: 'Comprova erro absoluto máximo $< 10^{-6}$ entre denso e *chunked* na perda escalar e em todos os quatro tensores de gradiente.'
+
+  - type: heading
+    id: cap07-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap07-ex-01
+    number: 1
+    level: warmup
+    title: 'Calibração do viés inicial em duas escalas de lote'
+    prompt:
+      - type: paragraph
+        text: 'Usando o [Teorema 7.1](#cap07-thm-vies-otimo), calcule para dois tamanhos de lote — $B = 256$ (protótipo em GPU única) e $B = 16\,384$ (pré-treino em larga escala) —: (a) o viés inicial ótimo $b^\star = -\log(B - 1)$; (b) a probabilidade sigmoide inicial $\sigma(b^\star)$; (c) o valor mínimo $f(b^\star)$ em *nats*; e (d) a razão $f(0) / f(b^\star)$ entre a perda inicial ingênua e a perda ótima.'
+    hint:
+      - type: paragraph
+        text: 'Use logaritmo natural ($\log = \ln$), confira $\sigma(b^\star) = 1/B$ e lembre que $f(0) = B\log 2$ enquanto $f(b^\star) = B\log B - (B - 1)\log(B - 1) \approx \log B + 1$.'
+    solution:
+      strategy: 'Aplicar diretamente as fórmulas fechadas do Teorema 7.1 para $B = 256$ e $B = 16\,384$, comparando o crescimento linear de $f(0)$ com o crescimento logarítmico de $f(b^\star)$.'
+      steps:
+        - type: paragraph
+          text: '**Para $B = 256$:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            b^\star &= -\log(255) \approx -5{,}5413, \qquad \sigma(b^\star) = \frac{1}{256} \approx 0{,}003906, \\
+            f(b^\star) &= 256\log 256 - 255\log 255 \approx 6{,}5432\text{ nats}, \\
+            f(0) &= 256\log 2 \approx 177{,}45\text{ nats} \implies \frac{f(0)}{f(b^\star)} \approx 27{,}12\times
+            \end{aligned}
+        - type: paragraph
+          text: '**Para $B = 16\,384$:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            b^\star &= -\log(16\,383) \approx -9{,}7040, \qquad \sigma(b^\star) = \frac{1}{16\,384} \approx 0{,}000061, \\
+            f(b^\star) &= 16\,384\log 16\,384 - 16\,383\log 16\,383 \approx 10{,}7040\text{ nats}, \\
+            f(0) &= 16\,384\log 2 \approx 11\,356{,}52\text{ nats} \implies \frac{f(0)}{f(b^\star)} \approx 1\,060{,}96\times
+            \end{aligned}
+      sanity_check: 'Em ambos os casos, $f(b^\star)$ supera $\log B$ em quase exatamente $1\text{ nat}$ ($\log 256 + 1 \approx 6{,}5452$; $\log 16\,384 + 1 \approx 10{,}7041$), confirmando a assintótica do Teorema 7.1.'
+      insight: 'Ao multiplicar $B$ por $64\times$ (de $256$ para $16\,384$), a perda ótima cresce apenas $4{,}16\text{ nats}$ (crescimento logarítmico), enquanto a penalidade de inicializar $b_0 = 0$ salta de $27\times$ para mais de $1\,060\times$.'
+      verified_by: "verification/cap07_verify.py::verify_ex_cap07_01"
+
+  - type: exercise
+    id: cap07-ex-02
+    number: 2
+    level: fading
+    title: 'Balanço vetorial de atração e repulsão no gradiente SigLIP'
+    prompt:
+      - type: paragraph
+        text: 'Considere $B = 3$ pares perfeitamente alinhados e igualmente espaçados na circunferência unitária $\mathbb{S}^1$ (vértices de um triângulo equilátero): $\mathbf{u}_1 = \mathbf{v}_1 = (1, 0)$, $\mathbf{u}_2 = \mathbf{v}_2 = (-\frac{1}{2}, \frac{\sqrt{3}}{2})$ e $\mathbf{u}_3 = \mathbf{v}_3 = (-\frac{1}{2}, -\frac{\sqrt{3}}{2})$, com $t = 2$ e $b = -1$.'
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Passo dado)* Os produtos internos da linha $1$ são $\mathbf{u}_1^\top \mathbf{v}_1 = 1$ e $\mathbf{u}_1^\top \mathbf{v}_2 = \mathbf{u}_1^\top \mathbf{v}_3 = -\frac{1}{2}$, gerando *logits* $\mathbf{s}_{1,\cdot} = (1, -2, -2)$ e probabilidades $\sigma(1) \approx 0{,}7311$ e $\sigma(-2) \approx 0{,}1192$.'
+          - text: '*(Complete)* Usando as Equações (7.3) e (7.4) e o fato geométrico de que $\mathbf{v}_2 + \mathbf{v}_3 = -\mathbf{v}_1 = (-1, 0)$, calcule numericamente os gradientes $\partial \mathcal{L}_{\text{SigLIP}} / \partial \mathbf{u}_1$ e $\partial \mathcal{L}_{\text{SigLIP}} / \partial b$. Interprete a direção do passo de descida $-\eta\,\partial \mathcal{L} / \partial \mathbf{u}_1$ e o sinal do passo $-\eta\,\partial \mathcal{L} / \partial b$.'
+    hint:
+      - type: paragraph
+        text: 'Calcule primeiro os pesos $\frac{1}{3}(\sigma(s_{1j}) - \mathbb{I}[j = 1])$ para $j \in \{1, 2, 3\}$; depois substitua $\mathbf{v}_2 + \mathbf{v}_3 = -\mathbf{v}_1$ na expressão de $\partial \mathcal{L} / \partial \mathbf{u}_1$ e use a simetria das $3$ linhas para $\partial \mathcal{L} / \partial b$.'
+    solution:
+      strategy: 'Substituir as probabilidades sigmoides na Equação (7.4) e explorar a simetria do triângulo equilátero ($\mathbf{v}_2 + \mathbf{v}_3 = -\mathbf{v}_1$) para reduzir o gradiente vetorial a um múltiplo escalar de $\mathbf{v}_1$.'
+      steps:
+        - type: paragraph
+          text: '**1. Gradientes em relação aos *logits* da linha $1$:** pela Equação (7.3) com $B = 3$:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial s_{11}} = \frac{0{,}7311 - 1}{3} \approx -0{,}0896,
+            \qquad
+            \frac{\partial \mathcal{L}}{\partial s_{12}} = \frac{\partial \mathcal{L}}{\partial s_{13}} = \frac{0{,}1192}{3} \approx +0{,}0397
+        - type: paragraph
+          text: '**2. Gradiente em relação a $\mathbf{u}_1$:** aplicando a Equação (7.4) com $t = 2$ e $\mathbf{v}_2 + \mathbf{v}_3 = -\mathbf{v}_1$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \frac{\partial \mathcal{L}}{\partial \mathbf{u}_1}
+            &= 2\Bigl((-0{,}0896)\mathbf{v}_1 + 0{,}0397(\mathbf{v}_2 + \mathbf{v}_3)\Bigr) \\
+            &= 2(-0{,}0896 - 0{,}0397)\mathbf{v}_1
+            \approx (-0{,}2588,\; 0{,}0000)
+            \end{aligned}
+        - type: paragraph
+          text: '**3. Gradiente em relação ao viés $b$:** como as $3$ linhas têm *logits* idênticos $(1, -2, -2)$:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial b}
+            = \frac{1}{3} \cdot 3 \cdot \bigl(0{,}7311 + 2 \times 0{,}1192 - 1\bigr)
+            \approx 0{,}9695 - 1 = -0{,}0305
+        - type: paragraph
+          text: '**4. Interpretação física:** o passo de descida $-\eta\,\partial \mathcal{L} / \partial \mathbf{u}_1 \approx +0{,}2588\,\eta\,\mathbf{v}_1$ aponta radialmente na direção de $\mathbf{v}_1$ (como $\mathbf{u}_1$ já está alinhado a $\mathbf{v}_1$ na hiperesfera, a projeção tangencial a $\mathbb{S}^1$ anula-se, indicando equilíbrio angular!). Já $-\eta\,\partial \mathcal{L} / \partial b \approx +0{,}0305\,\eta > 0$ aumenta ligeiramente o viés $b$, porque a soma de probabilidades $0{,}9695$ ficou levemente abaixo de $1$.'
+      sanity_check: 'Observe que $\frac{\partial \mathcal{L}}{\partial \mathbf{u}_1}$ tem componente $y$ exatamente nula pela simetria vertical entre $\mathbf{v}_2$ e $\mathbf{v}_3$, e que a soma das probabilidades da linha ($0{,}9695$) fica muito próxima de $1$ porque $b = -1$ está próximo do equilíbrio para essa configuração.'
+      insight: 'Mesmo com pares positivos e negativos perfeitamente separados em $\mathbb{S}^1$, a perda logística nunca anula o gradiente radial nem o gradiente de $t$: ela continua incentivando o aumento de $t$ (escala *logit*), razão pela qual implementações práticas limitam ou regularizam $\log t$.'
+      verified_by: "verification/cap07_verify.py::verify_ex_cap07_02"
+
+  - type: exercise
+    id: cap07-ex-03
+    number: 3
+    level: engineering
+    title: 'Acumulação explícita de gradientes por *chunk* liberando o grafo a cada passo'
+    prompt:
+      - type: paragraph
+        text: 'No bloco de código deste capítulo, a função `siglip_loss_chunked` somou os *chunks* no mesmo grafo de autograd antes de chamar `.backward()` uma única vez — o que didaticamente prova a igualdade algébrica, mas mantém na memória todos os $D^2$ blocos intermediários até o final do laço.'
+      - type: paragraph
+        text: 'Escreva uma função em PyTorch puro `siglip_chunked_streaming_grads(u, v, log_t, bias, num_devices)` que execute **um `.backward()` por sub-bloco $(p, q)$** sobre cópias destacadas (*detached*) `u_p`, `v_q`, `lt_local`, `b_local` e acumule manualmente os gradientes em `grad_u`, `grad_v`, `grad_log_t` e `grad_bias`, garantindo que o grafo de autograd retenha no máximo **um único bloco $b_{\text{loc}} \times b_{\text{loc}}$** em memória a qualquer instante. Verifique em um teste com $B = 24$, $d_c = 16$ e $D = 6$ que o erro máximo contra a versão densa é $< 10^{-6}$.'
+    hint:
+      - type: paragraph
+        text: 'Dentro do laço duplo sobre `step` e `p`, crie folhas locais `u_p = u_slices[p].detach().requires_grad_(True)` e `v_q = v_slices[q].detach().requires_grad_(True)`, calcule `loss_pq = -F.logsigmoid(labels_pq * logits_pq).sum() / batch_size`, chame `loss_pq.backward()` e some `u_p.grad` na fatia correspondente de `grad_u` (e analogamente para `v_q`, `lt_local` e `b_local`).'
+    solution:
+      strategy: 'Desacoplar o grafo de autograd por sub-bloco $(p, q)$ chamando `.backward()` incrementalmente e somando os gradientes parciais em acumuladores pré-alocados, espelhando exatamente o padrão de economia de memória em aceleradores reais.'
+      steps:
+        - type: codewalk
+          id: cap07-sol-ex03-streaming
+          title: 'Acumulação de gradientes em *streaming* bloco a bloco ($O(b_{\text{loc}}^2)$ de pico)'
+          language: python
+          executable: true
+          code: |
+            import math
+            from typing import Tuple
+            import torch
+            import torch.nn.functional as F
+
+
+            def siglip_chunked_streaming_grads(
+                u: torch.Tensor,
+                v: torch.Tensor,
+                log_t: torch.Tensor,
+                bias: torch.Tensor,
+                num_devices: int,
+            ) -> Tuple[float, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                batch_size = u.shape[0]
+                assert batch_size % num_devices == 0
+                b_loc = batch_size // num_devices
+
+                grad_u = torch.zeros_like(u)
+                grad_v = torch.zeros_like(v)
+                grad_lt = torch.zeros_like(log_t)
+                grad_b = torch.zeros_like(bias)
+                total_loss = 0.0
+
+                diag_labels = 2.0 * torch.eye(b_loc, device=u.device, dtype=u.dtype) - 1.0
+                neg_labels = -torch.ones((b_loc, b_loc), device=u.device, dtype=u.dtype)
+
+                for step in range(num_devices):
+                    for p in range(num_devices):
+                        q = (p - step) % num_devices
+                        p0, p1 = p * b_loc, (p + 1) * b_loc
+                        q0, q1 = q * b_loc, (q + 1) * b_loc
+
+                        u_p = u[p0:p1].detach().requires_grad_(True)
+                        v_q = v[q0:q1].detach().requires_grad_(True)
+                        lt_loc = log_t.detach().requires_grad_(True)
+                        b_loc_param = bias.detach().requires_grad_(True)
+
+                        logits_pq = lt_loc.exp() * (u_p @ v_q.T) + b_loc_param
+                        labels_pq = diag_labels if step == 0 else neg_labels
+                        loss_pq = -F.logsigmoid(labels_pq * logits_pq).sum() / batch_size
+                        loss_pq.backward()
+
+                        total_loss += float(loss_pq.item())
+                        grad_u[p0:p1] += u_p.grad
+                        grad_v[q0:q1] += v_q.grad
+                        grad_lt += lt_loc.grad
+                        grad_b += b_loc_param.grad
+                return total_loss, grad_u, grad_v, grad_lt, grad_b
+
+
+            def main() -> None:
+                torch.manual_seed(17)
+                batch_size, d_c, num_devices = 24, 16, 6
+                u = F.normalize(torch.randn(batch_size, d_c, dtype=torch.float64), p=2, dim=-1).requires_grad_(True)
+                v = F.normalize(torch.randn(batch_size, d_c, dtype=torch.float64), p=2, dim=-1).requires_grad_(True)
+                lt = torch.tensor(math.log(10.0), dtype=torch.float64, requires_grad=True)
+                b = torch.tensor(-math.log(batch_size - 1), dtype=torch.float64, requires_grad=True)
+
+                logits = lt.exp() * (u @ v.T) + b
+                labels = 2.0 * torch.eye(batch_size, dtype=torch.float64) - 1.0
+                loss_ref = -F.logsigmoid(labels * logits).sum() / batch_size
+                loss_ref.backward()
+
+                loss_s, gu, gv, glt, gb = siglip_chunked_streaming_grads(
+                    u.detach(), v.detach(), lt.detach(), b.detach(), num_devices
+                )
+                err = max(
+                    abs(float(loss_ref.item()) - loss_s),
+                    float((u.grad - gu).abs().max().item()),
+                    float((v.grad - gv).abs().max().item()),
+                    float((lt.grad - glt).abs().item()),
+                    float((b.grad - gb).abs().item()),
+                )
+                assert err < 1e-6, f"Erro inesperado: {err}"
+                print(f"OK | streaming err={err:.2e}")
+
+
+            if __name__ == "__main__":
+                main()
+      sanity_check: 'Cada chamada a `loss_pq.backward()` libera imediatamente o grafo da submatriz `4 × 4` (`b_loc = 24 / 6 = 4`), mantendo pico de apenas $16$ elementos de *logits* em vez de $576$ ($36\times$ menos), com erro máximo $< 10^{-12}$ em `FP64` (bem abaixo da tolerância $10^{-6}$).'
+      insight: 'Em treinamento real com `torch.autograd.Function` ou *checkpointing* de gradiente, exatamente esse padrão de retropropagação por bloco permite que a memória do objetivo contrastivo deixe de ser o gargalo do pré-treino multimodal.'
+      verified_by: "verification/cap07_verify.py::verify_ex_cap07_03"
+
+  - type: exercise
+    id: cap07-ex-04
+    number: 4
+    level: proof
+    title: 'Assimetria exata da perda inicial ao redor de $b^\star$'
+    prompt:
+      - type: paragraph
+        text: 'Seja $f(b) = \log(1 + e^{-b}) + (B - 1)\log(1 + e^{b})$ a perda inicial do SigLIP sob inicialização não correlacionada (Equação (7.5)), com mínimo global $b^\star = -\log(B - 1)$. Escrevendo um desvio arbitrário como $b_0 = b^\star + \delta$ ($\delta \in \mathbb{R}$), demonstre rigorosamente que:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para $|\delta|$ pequeno, a expansão de Taylor de segunda ordem em torno de $b^\star$ satisfaz $f(b^\star + \delta) - f(b^\star) = \frac{1}{2}\bigl(1 - \frac{1}{B}\bigr)\delta^2 + O(\delta^3)$.'
+          - text: 'Para qualquer $\delta \in \mathbb{R}$ fixo, no limite de lotes grandes ($B \to \infty$), o excesso de perda converge exatamente para:'
+      - type: formula
+        latex: |
+          \lim_{B \to \infty}\Bigl[f(b^\star + \delta) - f(b^\star)\Bigr] = e^{\delta} - \delta - 1
+      - type: paragraph
+        text: 'Use esse limite para explicar quantitativamente (comparando $\delta = -4$ e $\delta = +4$) por que inicializar $b_0$ abaixo de $b^\star$ é inofensivo, enquanto inicializar acima de $b^\star$ causa explosão exponencial.'
+    hint:
+      - type: paragraph
+        text: 'Na Parte 1, avalie $f^{\prime}(b^\star) = 0$ e $f^{\prime\prime}(b^\star) = B\,\sigma(b^\star)(1 - \sigma(b^\star))$ usando $\sigma(b^\star) = 1/B$. Na Parte 2, substitua $e^{-b^\star} = B - 1$ em ambos os logaritmos e aplique $\lim_{m \to \infty} m\log(1 + c/m) = c$.'
+    solution:
+      strategy: 'Combinar a fórmula exata da segunda derivada do Teorema 7.1 para a expansão local com substituições algébricas elementares de $e^{-b^\star} = B - 1$ para obter o limite exato em $B \to \infty$.'
+      steps:
+        - type: paragraph
+          text: '**Parte 1 (Expansão de segunda ordem):** Pelo Teorema 7.1, $f^{\prime}(b^\star) = 0$ e $\sigma(b^\star) = \frac{1}{B}$. Substituindo na expressão de $f^{\prime\prime}(b) = B\,\sigma(b)\bigl(1 - \sigma(b)\bigr)$:'
+        - type: formula
+          latex: |
+            f''(b^\star) = B \cdot \frac{1}{B}\left(1 - \frac{1}{B}\right) = 1 - \frac{1}{B}
+        - type: paragraph
+          text: 'Como $f$ é $C^\infty$, a fórmula de Taylor em torno de $b^\star$ fornece imediatamente:'
+        - type: formula
+          latex: |
+            f(b^\star + \delta) - f(b^\star)
+            = f'(b^\star)\delta + \frac{1}{2}f''(b^\star)\delta^2 + O(\delta^3)
+            = \frac{1}{2}\left(1 - \frac{1}{B}\right)\delta^2 + O(\delta^3)
+        - type: paragraph
+          text: '**Parte 2 (Limite exato em $B \to \infty$):** Escreva $m = B - 1 \to \infty$, de modo que $e^{-b^\star} = m$ e $e^{b^\star} = 1/m$. Então:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            f(b^\star + \delta)
+            &= \log\!\bigl(1 + m e^{-\delta}\bigr) + m\log\!\left(1 + \frac{e^{\delta}}{m}\right) \\
+            &= \log m - \delta + \log\!\left(1 + \frac{e^{\delta}}{m}\right) + m\log\!\left(1 + \frac{e^{\delta}}{m}\right)
+            \end{aligned}
+        - type: paragraph
+          text: 'Por outro lado, $f(b^\star) = \log(m + 1) + m\log\bigl(1 + \frac{1}{m}\bigr) = \log m + \log\bigl(1 + \frac{1}{m}\bigr) + m\log\bigl(1 + \frac{1}{m}\bigr)$. Subtraindo as duas expressões, os termos $\log m$ cancelam-se exatamente:'
+        - type: formula
+          latex: |
+            f(b^\star + \delta) - f(b^\star)
+            = -\delta + \log\!\left(\frac{1 + e^{\delta}/m}{1 + 1/m}\right)
+              + m\log\!\left(1 + \frac{e^{\delta}}{m}\right)
+              - m\log\!\left(1 + \frac{1}{m}\right)
+        - type: paragraph
+          text: 'Quando $m \to \infty$: $\log\bigl(\frac{1 + e^{\delta}/m}{1 + 1/m}\bigr) \to \log 1 = 0$, $m\log(1 + e^{\delta}/m) \to e^{\delta}$ e $m\log(1 + 1/m) \to 1$. Logo:'
+        - type: formula
+          latex: |
+            \lim_{B \to \infty}\Bigl[f(b^\star + \delta) - f(b^\star)\Bigr] = e^{\delta} - \delta - 1
+        - type: paragraph
+          text: '**Parte 3 (Comparação numérica $\delta = -4$ vs. $\delta = +4$):** para $\delta = -4$ (viés $4$ unidades mais negativo que o ótimo), o excesso assintótico vale $e^{-4} + 4 - 1 \approx 3{,}0183\text{ nats}$ (crescimento linear $|\delta| - 1$). Para $\delta = +4$ (viés $4$ unidades menos negativo), o excesso salta para $e^{4} - 4 - 1 \approx 49{,}5982\text{ nats}$ ($16{,}4\times$ maior; para $B = 32\,768$, o valor exato é $49{,}5544\text{ nats}$ vs. $3{,}0183\text{ nats}$).'
+      sanity_check: 'Para $|\delta| \ll 1$, a série de Taylor $e^{\delta} - \delta - 1 = \frac{1}{2}\delta^2 + \frac{1}{6}\delta^3 + \dots$ recupera exatamente o limite $B \to \infty$ da Parte 1 ($\frac{1}{2}(1 - 1/B)\delta^2 \to \frac{1}{2}\delta^2$), e $e^{\delta} - \delta - 1 \ge 0$ com igualdade apenas em $\delta = 0$.'
+      insight: 'Essa função universal $e^{\delta} - \delta - 1$ (divergência de Bregman da exponencial!) explica por que a constante prática $b_0 = -10$ de Zhai et al. [@zhai2023siglip] funciona bem em toda uma faixa de lotes abaixo de $32\,768$, mas falharia se fosse mantida fixa sem reajuste ao escalar para $B = 10^6$ ($b^\star \approx -13{,}82$, $\delta \approx +3{,}82$, excesso $\approx 40{,}8\text{ nats}$).'
+      verified_by: "verification/cap07_verify.py::verify_ex_cap07_04"
+
+  - type: exercise
+    id: cap07-ex-05
+    number: 5
+    level: interleaved
+    title: 'Pré-treino distribuído do codificador visual `perfil-vlm-7b` (SigLIP-SO400M)'
+    prompt:
+      - type: paragraph
+        text: 'Conectando o [Capítulo 02](cap02) (*Vision Transformer*), o [Capítulo 06](cap06) (*CLIP*) e este capítulo, considere o pré-treino contrastivo do codificador visual de referência `perfil-vlm-7b` (estilo SigLIP-SO400M usado em *PaliGemma* [@beyer2024paligemma]): resolução $384 \times 384$, *patch* $P = 14$ ($N_v = 729$ *patches*), dimensão de *embedding* contrastivo $d_c = 1\,152$, tamanho de lote global $B = 32\,768$ distribuído em $D = 128$ aceleradores ($b_{\text{loc}} = 256$), com *embeddings* comunicados em `BF16` ($2$ bytes) e *logits* computados em `FP32` ($4$ bytes).'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule, por acelerador, o tamanho do *buffer* de comunicação de *embeddings* de texto no *AllGather* do CLIP (recebendo os outros $D - 1$ *chunks*) versus o *buffer* de um único *chunk* no anel do SigLIP (em `MiB`).'
+          - text: 'Calcule, por acelerador, a memória da matriz de *logits* em `FP32` no CLIP distribuído ($(B/D) \times B$) versus no SigLIP *chunked* ($(B/D) \times (B/D)$) e o fator exato de redução.'
+          - text: 'Determine o viés inicial teórico $b^\star$ para $B = 32\,768$ e discuta por que a resolução $384 \times 384$ ($N_v = 729$) do codificador SigLIP-SO400M favorece tarefas de *Optical Character Recognition* (OCR) quando conectado a um VLM, ao mesmo tempo em que exige cuidado com o orçamento quadrático $O(N_v^2 d_v)$ do ViT.'
+    hint:
+      - type: paragraph
+        text: 'Calcule $b_{\text{loc}} = 32\,768 / 128 = 256$. No *AllGather*, cada acelerador recebe $(B - b_{\text{loc}}) \cdot d_c \cdot 2$ bytes; no anel do SigLIP, mantém apenas um *chunk* de $b_{\text{loc}} \cdot d_c \cdot 2$ bytes por passo. Para os *logits* em `FP32`, multiplique por $4$ bytes e divida por $2^{20}$ para `MiB`.'
+    solution:
+      strategy: 'Quantificar separadamente o *buffer* de comunicação de *embeddings* (`BF16`), o tensor de *logits* (`FP32`) e o viés inicial $b^\star$, integrando o custo do objetivo contrastivo ao custo de *patches* $N_v$ do ViT.'
+      steps:
+        - type: paragraph
+          text: '**1. *Buffer* de comunicação de *embeddings* (`BF16`, $2\text{ B}$):** com $b_{\text{loc}} = 32\,768 / 128 = 256$ e $d_c = 1\,152$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            M_{\text{AllGather}} &= (32\,768 - 256) \times 1\,152 \times 2\text{ B} = 74\,907\,648\text{ B} \approx 71{,}44\text{ MiB}, \\
+            M_{\text{1-chunk}} &= 256 \times 1\,152 \times 2\text{ B} = 589\,824\text{ B} \approx 0{,}56\text{ MiB}
+            \end{aligned}
+        - type: paragraph
+          text: 'O *buffer* de comunicação em cada passo do anel do SigLIP é $127\times$ menor do que o *buffer* de recepção do *AllGather* (e ainda pode ser sobreposto ao cômputo da multiplicação de matrizes do passo anterior).'
+        - type: paragraph
+          text: '**2. Memória de *logits* em `FP32` ($4\text{ B}$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            M_{\text{logits, CLIP}} &= 256 \times 32\,768 \times 4\text{ B} = 33\,554\,432\text{ B} = 32{,}00\text{ MiB}, \\
+            M_{\text{logits, SigLIP}} &= 256 \times 256 \times 4\text{ B} = 262\,144\text{ B} = 0{,}250\text{ MiB}
+            \end{aligned}
+        - type: paragraph
+          text: 'A redução exata na memória de *logits* é $32{,}00 / 0{,}250 = 128{,}0\times$ (igual ao número de aceleradores $D$).'
+        - type: paragraph
+          text: '**3. Viés ótimo e *trade-off* de resolução:** para $B = 32\,768$, $b^\star = -\log(32\,767) \approx -10{,}3972$ (explicando $b_0 = -10$). Quanto à resolução espacial, elevar o ViT de $224 \times 224$ ($P = 14$, $N_v = 256$) para $384 \times 384$ ($N_v = 729$) multiplica o número de *patches* por $2{,}85\times$ e o custo quadrático da autoatenção por $(729/256)^2 \approx 8{,}11\times$ ([Capítulo 02](cap02)), mas preserva glifos pequenos e rótulos finos essenciais para OCR e leitura de gráficos em VLMs — razão pela qual o SigLIP-SO400M tornou-se um dos codificadores visuais mais adotados em arquiteturas como *PaliGemma* [@beyer2024paligemma].'
+      sanity_check: 'Confira a razão dos *buffers* de comunicação: $71{,}4375 / 0{,}5625 = 127 = D - 1$, e a razão dos *logits*: $32{,}00 / 0{,}250 = 128 = D$, exatamente como previsto teoricamente.'
+      insight: 'O ganho real do SigLIP no pré-treino de VLMs é duplo: ele reduz drasticamente a memória do objetivo contrastivo (liberando espaço na GPU para codificadores maiores e resoluções como $384 \times 384$) e melhora a qualidade de representação já em lotes moderados.'
+      verified_by: "verification/cap07_verify.py::verify_ex_cap07_05"
+
+  - type: paragraph
+    text: 'Dominamos agora como o SigLIP desacopla o alinhamento visão–linguagem da normalização global da *softmax*, estabiliza o passo $0$ via $b^\star = -\log(B - 1)$ e escala a lotes gigantescos em memória $O(B^2/D)$ via comunicação em anel. Ainda resta, porém, um mistério geométrico fundamental que atravessa tanto o CLIP quanto o SigLIP: mesmo após milhões de passos de otimização, os *embeddings* de imagem e texto **jamais ocupam a mesma região da hiperesfera** — eles permanecem confinados em dois cones disjuntos. No [Capítulo 08](cap08), provamos a origem desse *modality gap* e descobrimos por que VLMs modernos combinam codificadores contrastivos com *DINOv2* e *ConvNeXt* em arquiteturas visuais híbridas.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: zhai2023siglip
+        context: 'Artigo original do SigLIP: deriva a perda sigmoide par a par, justifica a inicialização negativa $b_0 = -10$ e apresenta o algoritmo *chunked* distribuído em anel.'
+      - cite: radford2021clip
+        context: 'Referência de comparação da *InfoNCE* simétrica em lote de $32\,768$ pares e base do paradigma *dual-encoder* contrastivo.'
+      - cite: oord2018cpc
+        context: 'Formalização original da perda *InfoNCE* e de sua função de partição global contrastada neste capítulo.'
+      - cite: wang2020alignment
+        context: 'Análise geométrica da hiperesfera unitária que fundamenta a normalização $\ell_2$ dos *embeddings* no CLIP e no SigLIP.'
+      - cite: beyer2024paligemma
+        context: 'Mostra a adoção prática do codificador visual SigLIP-SO400M em $384 \times 384$ como base de um VLM moderno.'

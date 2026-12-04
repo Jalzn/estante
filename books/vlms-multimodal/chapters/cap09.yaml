@@ -1,0 +1,858 @@
+id: cap09
+kind: chapter
+number: "09"
+title: 'Conectores visão–linguagem: projetor MLP (*LLaVA*) vs. atenção cruzada (*Flamingo*)'
+summary: 'Como acoplar um codificador visual a um Grande Modelo de Linguagem: fusão por prefixo com projetor linear, MLP de duas camadas e máscara *Prefix-LM* (*LLaVA* e *PaliGemma*) frente à atenção cruzada intercalada com portão $\tanh(\alpha)$ zerado (*Flamingo*), incluindo prova formal do fluxo de gradiente e análise completa de FLOPs e *KV cache*.'
+status: revisado
+reading_time_min: 18
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 08](cap08), demonstramos que mesmo após o alinhamento contrastivo em escala (*CLIP* e *SigLIP*), representações visuais e textuais habitam cones disjuntos na hiperesfera (*modality gap*), e vimos como codificadores híbridos combinam sinais geométricos complementares. Abrimos agora a Parte III projetando a ponte arquitetural que conecta esses vetores visuais ao fluxo residual de um *Large Language Model* (LLM) generativo.'
+    prerequisites:
+      - '*Vision Transformer* (ViT) e saída matricial de *patches* $\mathbf{Z}_v \in \mathbb{R}^{N_v \times d_v}$ ([Capítulo 02](cap02)).'
+      - '*SigLIP*, geometria do *modality gap* e codificadores híbridos ([Capítulos 07](cap07) e [08](cap08)).'
+      - 'Arquitetura *Transformer Decoder-Only* (*Grouped-Query Attention* — GQA, *SwiGLU*, contagem de FLOPs e *KV cache*, Volume 03 `transformers-llms`).'
+      - 'Regra da cadeia matricial, produto interno de Frobenius e derivadas de funções hiperbólicas (Volume 01 `fundamentos-dl-mlp`).'
+    objectives:
+      - 'Formular a fusão por prefixo com projetor linear (*LLaVA 1.0*), *Multilayer Perceptron* (MLP) de duas camadas (*LLaVA-1.5*) e máscara *Prefix-LM* (*PaliGemma*), explicando o ganho geométrico da não linearidade e da atenção bidirecional no prefixo visual.'
+      - 'Demonstrar formalmente (Teorema 9.1) que o portão $\tanh(\alpha)$ inicializado em $\alpha = 0$ no *Flamingo* preserva a identidade exata do LLM congelado no passo $0$ enquanto mantém $\partial \mathcal{L}/\partial \alpha\big|_{\alpha=0} \neq 0$, despertando os pesos da atenção cruzada no passo seguinte.'
+      - 'Derivar e comparar quantitativamente parâmetros, operações em ponto flutuante (*Floating-Point Operations*, FLOPs) de *prefill* e memória de *KV cache* entre fusão por prefixo e atenção cruzada no `perfil-vlm-7b` e em `micro-vlm-config`.'
+      - 'Implementar e verificar em PyTorch puro um projetor MLP, uma máscara *Prefix-LM* e um bloco *Gated Cross-Attention* com checagens exatas de identidade e gradiente.'
+    key_terms:
+      - term: 'Fusão por prefixo (*Prefix Fusion*)'
+        role: 'Paradigma em que os $N_v$ *patches* visuais são projetados para a dimensão $d$ do LLM e concatenados diretamente antes dos $N_t$ tokens de texto na camada de entrada.'
+      - term: 'Projetor MLP de duas camadas'
+        role: 'Conector ponto a ponto $\mathbb{R}^{d_v} \to \mathbb{R}^{d}$ com ativação não linear *Gaussian Error Linear Unit* (GELU) adotado pelo *LLaVA-1.5* para traduzir a variedade visual ao fluxo residual do LLM.'
+      - term: 'Máscara *Prefix-LM*'
+        role: 'Máscara de atenção mista (*PaliGemma*) que permite atenção bidirecional irrestrita dentro do prefixo (imagem e instrução) e impõe causalidade estrita apenas nos tokens gerados da resposta.'
+      - term: 'Atenção cruzada com portão (*Gated Cross-Attention*)'
+        role: 'Camada treinável intercalada entre blocos congelados do LLM (*Flamingo*) na qual consultas textuais atendem a chaves e valores visuais modulados por $\tanh(\alpha)$.'
+      - term: 'Orçamento de *KV cache* multimodal'
+        role: 'Memória de chaves e valores armazenada durante a decodificação autorregressiva, que escala com $L(N_v + N_t)$ na fusão por prefixo e com $L N_t + L_x M$ na atenção cruzada.'
+
+  - type: paragraph
+    lead: true
+    text: 'Temos nas mãos duas máquinas poderosas, mas geometricamente incompatíveis: um codificador visual *SigLIP* que converte uma imagem $384 \times 384$ em $N_v = 729$ vetores em $\mathbb{R}^{1152}$, e um LLM *Decoder-Only* de $7$ bilhões de parâmetros que espera sequências de *embeddings* linguísticos em $\mathbb{R}^{4096}$. Como injetar esses $729$ vetores no modelo de linguagem sem destruir o conhecimento linguístico acumulado em trilhões de tokens de pré-treino — e sem tornar a inferência proibitiva em memória e latência? A literatura consolidou duas grandes famílias de conectores visão–linguagem: **fusão por prefixo** (*LLaVA* [@liu2023llava; @liu2023llava15] e *PaliGemma* [@beyer2024paligemma]) e **atenção cruzada intercalada com portão** (*Flamingo* [@alayrac2022flamingo]).'
+
+  - type: heading
+    id: cap09-fusao-prefixo-llava-paligemma
+    level: 2
+    text: 'Fusão por prefixo: projetor linear, MLP de duas camadas e máscara *Prefix-LM*'
+
+  - type: paragraph
+    text: 'A estratégia arquitetural mais direta para transformar um LLM em um Modelo Visão-Linguagem (*Vision-Language Model*, VLM) consiste em **não alterar nenhuma camada interna do modelo de linguagem**. Em vez disso, treinamos um módulo leve $g_\phi : \mathbb{R}^{d_v} \to \mathbb{R}^{d}$ que mapeia cada vetor de *patch* visual produzido pelo ViT para a mesma dimensão $d$ da tabela de *embeddings* de palavras, concatenando o resultado como um prefixo visual antes do texto do usuário.'
+
+  - type: callout
+    variant: intuition
+    title: 'O projetor como tradutor simultâneo de “pseudopalavras” contínuas'
+    blocks:
+      - type: paragraph
+        text: 'Pense no fluxo residual do LLM como uma sala de conferências onde só se fala um idioma de vetores em $\mathbb{R}^{d}$. O codificador visual fala outro idioma, concentrado em um cone estreito de $\mathbb{R}^{d_v}$ ([Capítulo 08](cap08)). O projetor $g_\phi$ atua como um tradutor simultâneo aplicado token a token: cada *patch* visual vira uma “pseudopalavra” contínua posicionada no mesmo espaço geométrico onde o LLM já sabe raciocinar, comparar entidades e compor frases.'
+      - type: paragraph
+        text: '**Limite da analogia:** ao contrário de palavras reais vindas de um vocabulário finito $V$, as saídas $\mathbf{h}_{v,i} = g_\phi(\mathbf{z}_{v,i})$ não pertencem ao conjunto discreto de linhas da matriz de *embedding* do LLM. Suas normas e correlações espaciais vizinhas diferem das estatísticas textuais naturais; por isso, um projetor mal escalonado — ou puramente linear sem viés — pode injetar vetores fora da distribuição esperada pelas primeiras camadas de autoatenção do modelo de linguagem.'
+
+  - type: callout
+    variant: definition
+    id: cap09-def-fusao-prefixo
+    title: 'Fusão por prefixo (*LLaVA 1.0* e *LLaVA-1.5*)'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{Z}_v \in \mathbb{R}^{N_v \times d_v}$ a matriz de características visuais extraídas pelo ViT (adotando a convenção de vetores-linha do livro) e seja $\mathbf{H}_t \in \mathbb{R}^{N_t \times d}$ a matriz de *embeddings* dos $N_t$ tokens de texto. Na **fusão por prefixo**, o conector $g_\phi$ produz os tokens visuais projetados $\mathbf{H}_v \in \mathbb{R}^{N_v \times d}$:'
+      - type: formula
+        id: cap09-eq-projetores-llava
+        label: "(9.1)"
+        latex: |
+          \begin{aligned}
+          \text{LLaVA 1.0 (afim):} \qquad \mathbf{H}_v &= \mathbf{Z}_v \mathbf{W}_1^\top + \mathbf{1}_{N_v}\mathbf{b}_1^\top, \\[4pt]
+          \text{LLaVA-1.5 (MLP-2):} \qquad \mathbf{H}_v &= \operatorname{GELU}\!\left(\mathbf{Z}_v \mathbf{W}_1^\top + \mathbf{1}_{N_v}\mathbf{b}_1^\top\right)\mathbf{W}_2^\top + \mathbf{1}_{N_v}\mathbf{b}_2^\top
+          \end{aligned}
+        annotations:
+          - symbol: '\mathbf{W}_1 \in \mathbb{R}^{d \times d_v},\; \mathbf{b}_1 \in \mathbb{R}^{d}'
+            meaning: 'Pesos e viés da primeira projeção, que expande a dimensão visual $d_v$ para a largura residual $d$ do LLM.'
+          - symbol: '\mathbf{W}_2 \in \mathbb{R}^{d \times d},\; \mathbf{b}_2 \in \mathbb{R}^{d}'
+            meaning: 'Segunda camada afim do MLP do *LLaVA-1.5*, aplicada após a ativação não linear $\operatorname{GELU}$ elemento a elemento.'
+          - symbol: '\mathbf{1}_{N_v} \in \mathbb{R}^{N_v}'
+            meaning: 'Vetor coluna de uns que difunde o viés igualmente sobre todos os $N_v$ *patches*.'
+      - type: paragraph
+        text: 'A entrada da primeira camada do LLM *Decoder-Only* é obtida pela concatenação no eixo da sequência:'
+      - type: formula
+        id: cap09-eq-concat-prefixo
+        label: "(9.2)"
+        latex: |
+          \mathbf{H}^{(0)} = \begin{bmatrix} \mathbf{H}_v \\ \mathbf{H}_t \end{bmatrix} \in \mathbb{R}^{(N_v + N_t) \times d}
+        annotations:
+          - symbol: '\mathbf{H}^{(0)}'
+            meaning: 'Sequência multimodal de comprimento total $S = N_v + N_t$ processada por todas as $L$ camadas do LLM.'
+
+  - type: paragraph
+    text: 'Por que substituir a projeção linear do *LLaVA 1.0* [@liu2023llava] por um MLP de duas camadas com GELU no *LLaVA-1.5* [@liu2023llava15] trouxe ganhos empíricos consistentes em praticamente todos os *benchmarks* multimodais? A resposta está na geometria da variedade visual. Um mapa afim único só consegue rotacionar, escalonar, cisalhar e transladar o cone de características do codificador visual; ele não consegue desdobrar correlações não lineares entre atributos visuais (por exemplo, separar cor, textura e posição espacial que chegam entrelaçadas na saída penúltima do ViT) antes da primeira camada de atenção do LLM. Ao adicionar uma única camada oculta com ativação GELU, o projetor torna-se um aproximador universal ponto a ponto de $\mathbb{R}^{d_v} \to \mathbb{R}^{d}$ com custo paramétrico quase desprezível: no `perfil-vlm-7b` ($d_v = 1\,152$, $d = 4\,096$), saltamos de $4{,}72\text{ M}$ para $21{,}50\text{ M}$ de parâmetros — apenas cerca de $0{,}3\%$ dos $7$ bilhões de parâmetros do LLM.'
+
+  - type: heading
+    id: cap09-mascara-prefix-lm-paligemma
+    level: 3
+    text: 'Máscara causal pura vs. máscara *Prefix-LM* (*PaliGemma*)'
+
+  - type: paragraph
+    text: 'Apesar da elegância do *LLaVA*, usar a máscara puramente causal do LLM sobre a sequência concatenada $[\mathbf{H}_v;\; \mathbf{H}_t]$ introduz uma assimetria geométrica indesejada dentro da imagem: o *patch* $1$ (canto superior esquerdo) não pode atender ao *patch* $729$ (canto inferior direito) em nenhuma das $L$ camadas do modelo de linguagem! O *PaliGemma* [@beyer2024paligemma] corrige essa limitação adotando atenção ***Prefix-LM***: todos os tokens do prefixo — os $N_v$ tokens visuais e os $N_p$ tokens do *prompt* de entrada ($N_{\text{pref}} = N_v + N_p$) — interagem com atenção **bidirecional completa**, enquanto os $N_r$ tokens da resposta seguem atenção **estritamente causal**.'
+
+  - type: formula
+    id: cap09-eq-mascara-prefix-lm
+    label: "(9.3)"
+    latex: |
+      \mathbf{M}_{\text{Prefix-LM}}
+      = \begin{pmatrix}
+        \mathbf{1}_{N_{\text{pref}} \times N_{\text{pref}}} & \mathbf{0}_{N_{\text{pref}} \times N_r} \\
+        \mathbf{1}_{N_r \times N_{\text{pref}}} & \mathbf{L}_{N_r \times N_r}
+      \end{pmatrix}
+      \in \{0, 1\}^{(N_{\text{pref}} + N_r) \times (N_{\text{pref}} + N_r)}
+    annotations:
+      - symbol: '\mathbf{1}_{N_{\text{pref}} \times N_{\text{pref}}}'
+        meaning: 'Bloco bidirecional completo: todo *patch* visual enxerga todos os outros *patches* e toda a pergunta simultaneamente.'
+      - symbol: '\mathbf{0}_{N_{\text{pref}} \times N_r}'
+        meaning: 'Bloqueio estrito da resposta para o prefixo: garante que o *KV cache* do prefixo não dependa dos tokens gerados e possa ser pré-computado uma única vez.'
+      - symbol: '\mathbf{L}_{N_r \times N_r}'
+        meaning: 'Matriz triangular inferior ($L_{ij} = 1$ se $i \ge j$, $0$ caso contrário), preservando geração autorregressiva exata na resposta.'
+
+  - type: paragraph
+    text: 'Observe a consequência prática do bloco superior direito $\mathbf{0}_{N_{\text{pref}} \times N_r}$ na [Equação (9.3)](#cap09-eq-mascara-prefix-lm): como nenhum token do prefixo atende aos tokens futuros da resposta, as chaves e valores de todo o prefixo visual e textual podem ser calculados em um único passo paralelo de *prefill* e reaproveitados sem recálculo durante toda a decodificação autorregressiva (ou compartilhados entre múltiplas gerações candidatas).'
+
+  - type: diagram
+    id: cap09-diag-conectores-vlm
+    title: 'Fusão por prefixo (*LLaVA*/*PaliGemma*) vs. atenção cruzada intercalada com portão (*Flamingo*)'
+    engine: "svg_asset"
+    src: "assets/diagrams/arquiteturas-vlm-conectores.svg"
+    caption: 'Contraste arquitetural entre os dois paradigmas de conexão visão–linguagem: (a) fusão por prefixo projeta os $N_v$ *patches* via MLP e concatena $[\mathbf{H}_v; \mathbf{H}_t]$ na entrada de um LLM *Decoder-Only* inalterado; (b) atenção cruzada intercalada mantém os blocos do LLM congelados e injeta $M$ latentes visuais em camadas dedicadas moduladas pelo portão $\tanh(\alpha)$ inicializado em zero.'
+    alt: 'Diagrama vetorial de dois painéis lado a lado comparando fusão por prefixo e atenção cruzada intercalada. No painel esquerdo (a), o codificador visual ViT produz N_v vetores em R^{d_v}, o projetor MLP treinável converte para d, os tokens visuais v_1 até v_{Nv} são concatenados aos tokens de texto t_1 até t_{Nt} e entram nas L camadas de um LLM Decoder-Only padrão, com destaque de gradientes diretos e KV cache de comprimento N_v + N_t. No painel direito (b), um ViT congelado alimenta um Perceiver Resampler treinável que produz M = 64 vetores X_v, projetados em chaves e valores K, V injetados em camadas Gated Cross-Attention treináveis com atualização h <- h + tanh(alpha) * XAttn(Q_t, X_v) e init alpha = 0, intercaladas entre blocos do LLM congelados cuja autoatenção opera apenas sobre os N_t tokens de texto.'
+
+  - type: heading
+    id: cap09-atencao-cruzada-flamingo
+    level: 2
+    text: 'Atenção cruzada intercalada com portão $\tanh(\alpha)$ zerado (*Flamingo*)'
+
+  - type: paragraph
+    text: 'A fusão por prefixo brilha quando podemos ajustar o LLM junto ao projetor em uma única imagem ou poucas imagens. Porém, suponha dois cenários desafiadores: (1) desejamos manter um LLM proprietário de $70\text{ B}$ parâmetros **estritamente congelado**, garantindo matematicamente zero degradação nas tarefas puramente textuais; ou (2) o usuário intercala $16$ imagens em uma conversa *few-shot* longa, onde concatenar $16 \times 729 = 11\,664$ tokens visuais na autoatenção do LLM esgotaria a memória de *KV cache*. Para resolver ambos os problemas, Alayrac et al. [@alayrac2022flamingo] introduziram no *Flamingo* o paradigma de **atenção cruzada intercalada com portão** (*GATED XATTN-DENSE*), ilustrado no painel (b) do diagrama acima.'
+
+  - type: callout
+    variant: definition
+    id: cap09-def-gated-xattn
+    title: 'Bloco *Gated Cross-Attention-Dense* (*Flamingo*)'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{H} \in \mathbb{R}^{N_t \times d}$ o estado oculto dos tokens textuais na entrada de uma camada intercalada e seja $\mathbf{X}_v \in \mathbb{R}^{M \times d_x}$ a sequência de $M$ vetores visuais compactos (extraídos por um reamostrador como o *Perceiver Resampler*, estudado no [Capítulo 10](cap10)). O bloco *GATED XATTN-DENSE* aplica duas atualizações residuais moduladas por portões hiperbólicos escalares $\alpha_{\text{attn}}, \alpha_{\text{ffn}} \in \mathbb{R}$:'
+      - type: formula
+        id: cap09-eq-gated-xattn
+        label: "(9.4)"
+        latex: |
+          \begin{aligned}
+          \tilde{\mathbf{H}} &= \mathbf{H} + \tanh(\alpha_{\text{attn}})\,\operatorname{CrossAttn}\!\bigl(\operatorname{LN}_1(\mathbf{H}),\, \mathbf{X}_v\bigr), \\[4pt]
+          \mathbf{H}^{\prime} &= \tilde{\mathbf{H}} + \tanh(\alpha_{\text{ffn}})\,\operatorname{FFN}\!\bigl(\operatorname{LN}_2(\tilde{\mathbf{H}})\bigr)
+          \end{aligned}
+        annotations:
+          - symbol: '\operatorname{CrossAttn}(\mathbf{U}, \mathbf{X}_v)'
+            meaning: 'Atenção multicabeça onde consultas vêm do texto ($\mathbf{Q}_t = \mathbf{U}\mathbf{W}_Q^\top$) e chaves/valores vêm da visão ($\mathbf{K}_v = \mathbf{X}_v \mathbf{W}_K^\top$, $\mathbf{V}_v = \mathbf{X}_v \mathbf{W}_V^\top$).'
+          - symbol: '\alpha_{\text{attn}}, \alpha_{\text{ffn}}'
+            meaning: 'Parâmetros escalares aprendíveis por camada intercalada, inicializados estritamente em $\alpha_{\text{attn}}^{(0)} = \alpha_{\text{ffn}}^{(0)} = 0$.'
+          - symbol: '\mathbf{H}^{\prime} \in \mathbb{R}^{N_t \times d}'
+            meaning: 'Estado textual enriquecido com informação visual, entregue ao próximo bloco congelado do LLM sem alterar o comprimento $N_t$.'
+
+  - type: paragraph
+    text: 'Quando múltiplas imagens aparecem intercaladas no texto (por exemplo, `<img1> legenda 1 <img2> legenda 2`), o *Flamingo* aplica uma máscara de atenção cruzada bloco-causal (*media-to-text masking*): cada token textual atende apenas aos $M$ vetores da **última imagem precedente** (enquanto a autoatenção congelada do LLM continua permitindo que o texto veja indiretamente as descrições das imagens anteriores). Isso mantém o custo da atenção cruzada proporcional a $N_t M$, independente do número total de imagens na conversa.'
+
+  - type: paragraph
+    text: 'À primeira vista, inicializar $\alpha_{\text{attn}} = \alpha_{\text{ffn}} = 0$ parece perigoso: se multiplicarmos a saída de uma camada inteira por $\tanh(0) = 0$, não estaríamos matando o gradiente e condenando o conector a permanecer desligado para sempre? O teorema a seguir demonstra rigorosamente por que isso **não** ocorre — e revela o mecanismo exato de dois passos pelo qual a inicialização zerada acorda a atenção cruzada de maneira suave e estável.'
+
+  - type: callout
+    variant: theorem
+    id: cap09-thm-portao-tanh-identidade-gradiente
+    title: 'Identidade exata em $\alpha = 0$ e fluxo de gradiente não nulo no portão $\tanh(\alpha)$'
+    blocks:
+      - type: paragraph
+        text: 'Considere uma subcamada residual com portão hiperbólico $\mathbf{Y} = \mathbf{X} + \tanh(\alpha)\,\mathbf{F}(\mathbf{X}; \boldsymbol{\theta})$, onde $\mathbf{X}, \mathbf{Y} \in \mathbb{R}^{N_t \times d}$, $\mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) \in \mathbb{R}^{N_t \times d}$ é diferenciável nos seus parâmetros $\boldsymbol{\theta}$ (por exemplo, $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$) e $\alpha \in \mathbb{R}$ é um escalar aprendível. Seja $\mathcal{L}(\mathbf{Y})$ uma perda diferenciável com gradiente *upstream* $\mathbf{G} = \frac{\partial \mathcal{L}}{\partial \mathbf{Y}} \in \mathbb{R}^{N_t \times d}$. Então, na inicialização $\alpha^{(0)} = 0$:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Preservação exata da identidade no passo $0$'
+            text: '$\mathbf{Y}\big|_{\alpha=0} = \mathbf{X}$ e $\left.\frac{\partial \mathcal{L}}{\partial \mathbf{X}}\right|_{\alpha=0} = \mathbf{G}$, preservando de forma exata todas as ativações, *logits* e gradientes do LLM pré-treinado congelado.'
+          - title: 'Gradiente não nulo no portão $\alpha$'
+            text: '$\left.\frac{\partial \mathcal{L}}{\partial \alpha}\right|_{\alpha=0} = \langle \mathbf{G},\, \mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) \rangle_F = \sum_{i=1}^{N_t}\sum_{j=1}^{d} G_{ij}\,F_{ij}(\mathbf{X}; \boldsymbol{\theta})$, que é genericamente não nulo sempre que $\mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) \not\perp \mathbf{G}$.'
+          - title: 'Despertar em dois passos dos pesos internos $\boldsymbol{\theta}$'
+            text: 'No passo $t = 0$, $\left.\frac{\partial \mathcal{L}}{\partial \boldsymbol{\theta}}\right|_{\alpha=0} = \mathbf{0}$; porém, após uma única atualização de gradiente descendente com taxa $\eta > 0$, $\alpha^{(1)} = -\eta\,\langle \mathbf{G}, \mathbf{F} \rangle_F \neq 0$, de modo que no passo $t = 1$ o fator $\tanh(\alpha^{(1)}) \neq 0$ desbloqueia gradientes não nulos em todo $\boldsymbol{\theta}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Identidade e propagação de $\mathbf{X}$):** Como $\tanh(0) = \frac{e^0 - e^0}{e^0 + e^0} = 0$, substituindo $\alpha = 0$ na definição da subcamada obtemos imediatamente $\mathbf{Y}\big|_{\alpha=0} = \mathbf{X} + 0 \cdot \mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) = \mathbf{X}$. Diferenciando componente a componente em relação a $X_{pq}$ pela regra da cadeia:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial X_{pq}}
+            = \sum_{i=1}^{N_t}\sum_{j=1}^{d} \frac{\partial \mathcal{L}}{\partial Y_{ij}}\frac{\partial Y_{ij}}{\partial X_{pq}}
+            = \sum_{i,j} G_{ij}\left(\delta_{ip}\delta_{jq} + \tanh(\alpha)\,\frac{\partial F_{ij}}{\partial X_{pq}}\right)
+            = G_{pq} + \tanh(\alpha)\sum_{i,j} G_{ij}\frac{\partial F_{ij}}{\partial X_{pq}}
+        - type: paragraph
+          text: 'Avaliando em $\alpha = 0$, o segundo termo anula-se identicamente, produzindo $\left.\frac{\partial \mathcal{L}}{\partial \mathbf{X}}\right|_{\alpha=0} = \mathbf{G}$. Assim, nenhuma perturbação aleatória das camadas recém-inseridas contamina os blocos congelados do LLM no início do treinamento.'
+        - type: paragraph
+          text: '**Parte 2 (Derivada em relação a $\alpha$):** Recordemos a derivada da tangente hiperbólica:'
+        - type: formula
+          latex: |
+            \frac{d}{d\alpha}\tanh(\alpha) = \operatorname{sech}^2(\alpha) = 1 - \tanh^2(\alpha)
+            \quad\Longrightarrow\quad
+            \left.\frac{d}{d\alpha}\tanh(\alpha)\right|_{\alpha=0} = 1 - 0^2 = 1
+        - type: paragraph
+          text: 'Aplicando a regra da cadeia matricial a $\mathcal{L}(\mathbf{Y})$ com $\frac{\partial Y_{ij}}{\partial \alpha} = \operatorname{sech}^2(\alpha)\,F_{ij}(\mathbf{X}; \boldsymbol{\theta})$:'
+        - type: formula
+          id: cap09-eq-grad-alpha
+          label: "(9.5)"
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial \alpha}
+            = \sum_{i=1}^{N_t}\sum_{j=1}^{d} G_{ij}\,\frac{\partial Y_{ij}}{\partial \alpha}
+            = \bigl(1 - \tanh^2(\alpha)\bigr)\sum_{i=1}^{N_t}\sum_{j=1}^{d} G_{ij}\,F_{ij}(\mathbf{X}; \boldsymbol{\theta})
+            = \operatorname{sech}^2(\alpha)\,\langle \mathbf{G},\, \mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) \rangle_F
+        - type: paragraph
+          text: 'Em $\alpha = 0$, $\operatorname{sech}^2(0) = 1$ atinge justamente seu **valor máximo global**, resultando em $\left.\frac{\partial \mathcal{L}}{\partial \alpha}\right|_{\alpha=0} = \langle \mathbf{G},\, \mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) \rangle_F$. Como $\mathbf{F}(\mathbf{X}; \boldsymbol{\theta})$ é computada com pesos aleatórios não nulos ($\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O \neq \mathbf{0}$), o vetor $\mathbf{F}$ é não nulo em $\mathbb{R}^{N_t \times d}$ e possui probabilidade zero de ser exatamente ortogonal ao gradiente $\mathbf{G}$ da perda de predição de próximo token.'
+        - type: paragraph
+          text: '**Parte 3 (Gradiente em $\boldsymbol{\theta}$ nos passos $t = 0$ e $t = 1$):** Para qualquer peso escalar $\theta_k \in \boldsymbol{\theta}$, a regra da cadeia fornece:'
+        - type: formula
+          id: cap09-eq-grad-theta
+          label: "(9.6)"
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial \theta_k}
+            = \sum_{i=1}^{N_t}\sum_{j=1}^{d} G_{ij}\,\frac{\partial Y_{ij}}{\partial \theta_k}
+            = \tanh(\alpha)\,\left\langle \mathbf{G},\, \frac{\partial \mathbf{F}(\mathbf{X}; \boldsymbol{\theta})}{\partial \theta_k} \right\rangle_F
+        - type: paragraph
+          text: 'Em $t = 0$ ($\alpha^{(0)} = 0$), temos $\tanh(0) = 0 \implies \frac{\partial \mathcal{L}}{\partial \theta_k}\big|_{t=0} = 0$, logo $\boldsymbol{\theta}^{(1)} = \boldsymbol{\theta}^{(0)}$. Contudo, pela Parte 2, a atualização de $\alpha$ produz $\alpha^{(1)} = 0 - \eta\,\langle \mathbf{G}^{(0)}, \mathbf{F}^{(0)} \rangle_F \neq 0$. No passo seguinte ($t = 1$), $\tanh(\alpha^{(1)}) \approx \alpha^{(1)} \neq 0$ multiplica a [Equação (9.6)](#cap09-eq-grad-theta), liberando gradientes suaves e proporcionais a $|\alpha^{(1)}|$ para todas as projeções da atenção cruzada.'
+
+  - type: checkpoint
+    id: cap09-chk-portao-zero-vs-pesos-zero
+    title: 'Previsão falsificável: zerar $\alpha$ E a matriz de saída $\mathbf{W}_O$'
+    prompt: 'Suponha que, ao implementar o bloco *Gated Cross-Attention* do *Flamingo*, você inicialize $\alpha_{\text{attn}} = 0$ **e também** inicialize a matriz de projeção de saída da atenção cruzada $\mathbf{W}_O = \mathbf{0}$ (sem viés), acreditando garantir “dupla estabilidade”. Preveja exatamente o que acontecerá com $\frac{\partial \mathcal{L}}{\partial \alpha_{\text{attn}}}$ e com $\frac{\partial \mathcal{L}}{\partial \mathbf{W}_O}$ nos passos $t = 0, 1, 2, \dots$'
+    answer:
+      - type: paragraph
+        text: 'O bloco fica **permanentemente travado em um ponto estacionário** ($\alpha_{\text{attn}}^{(t)} = 0$ e $\mathbf{W}_O^{(t)} = \mathbf{0}$ para todo $t \ge 0$). De fato, como $\mathbf{W}_O = \mathbf{0}$, a saída da atenção cruzada vale identicamente $\mathbf{F}(\mathbf{X}; \boldsymbol{\theta}) = \mathbf{0}$, o que anula $\frac{\partial \mathcal{L}}{\partial \alpha_{\text{attn}}} = \langle \mathbf{G}, \mathbf{0} \rangle_F = 0$ pela [Equação (9.5)](#cap09-eq-grad-alpha). Simultaneamente, $\tanh(0) = 0$ anula $\frac{\partial \mathcal{L}}{\partial \mathbf{W}_O} = \mathbf{0}$ pela [Equação (9.6)](#cap09-eq-grad-theta). Sem perturbação externa, nenhum dos dois parâmetros jamais sai de zero!'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está completa se você identificou o travamento mútuo (dois fatores nulos em produto: $\tanh(\alpha) \cdot \mathbf{F} = 0 \cdot 0$), mostrou explicitamente que **ambos** os gradientes se anulam em $t = 0$ e concluiu que o bloco nunca desperta nos passos $t \ge 1$.'
+
+  - type: callout
+    variant: pitfall
+    title: 'Por que $\tanh(\alpha)$ e não $\sigma(\alpha)$ nem um escalar linear $\alpha$?'
+    blocks:
+      - type: paragraph
+        text: 'Três propriedades matemáticas explicam a escolha exata de $\tanh(\alpha)$ em Alayrac et al. [@alayrac2022flamingo]: (1) a sigmoide logística $\sigma(0) = 0{,}5 \neq 0$ **viola** a identidade no passo $0$, injetando ruído de amplitude $0{,}5$ nas ativações do LLM congelado logo no primeiro minilote (e exigir $\alpha \to -\infty$ para aproximar zero causaria gradiente evanescente $\sigma^{\prime}(\alpha) \to 0$); (2) um escalar linear sem cota $\alpha$ preserva $\alpha = 0$ e $\frac{d}{d\alpha}\alpha = 1$, mas não limita a amplitude do resíduo visual, podendo amplificar picos de gradiente durante o treinamento; (3) $\tanh(\alpha)$ reúne simultaneamente $\tanh(0) = 0$, derivada máxima unitária na origem ($\tanh^{\prime}(0) = 1$), simetria de sinal (permite tanto reforçar quanto suprimir direções residuais) e saturação suave em $(-1, 1)$.'
+
+  - type: heading
+    id: cap09-analise-flops-kv-gradientes
+    level: 2
+    text: 'Análise formal de FLOPs, fluxo de gradientes e orçamento de *KV cache*'
+
+  - type: paragraph
+    text: 'Escolher entre fusão por prefixo e atenção cruzada intercalada não é questão de gosto estético: é uma decisão quantitativa governada por quatro grandezas mensuráveis — **FLOPs de *prefill***, **memória de *KV cache***, **parâmetros adicionais** e **alcance do fluxo de gradientes**. Vamos derivar expressões fechadas exatas sob o `perfil-vlm-7b` ($L = 32$, $d = 4\,096$, $H = 32$, $H_{\text{kv}} = 8$, $d_k = 128$, $d_{\text{kv}} = 1\,024$, $d_{\text{ff}} = 14\,336$, $d_v = 1\,152$, $N_v = 729$).'
+
+  - type: paragraph
+    text: 'Recordemos do Volume 03 (`transformers-llms`) que cada multiplicação matricial $(m \times k) \cdot (k \times n)$ requer $2mkn$ FLOPs. Em uma camada *Decoder-Only* com GQA ($d_{\text{kv}} = H_{\text{kv}} d_k$) e FFN *SwiGLU* (três projeções de largura $d_{\text{ff}}$), o custo de *prefill* para uma sequência de comprimento $S$ (adotando a convenção densa $4 S^2 d$ para os produtos $\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{A}\mathbf{V}$, que cai à metade sob *kernel* estritamente causal) é dado por:'
+
+  - type: formula
+    id: cap09-eq-flops-llm-camada
+    label: "(9.7)"
+    latex: |
+      \operatorname{FLOPs}_{\text{LLM}}(S)
+      = L \Bigl[\,
+        \underbrace{S\bigl(4d(d + d_{\text{kv}}) + 6d\,d_{\text{ff}}\bigr)}_{\text{Projeções QKVO + SwiGLU FFN}}
+        \;+\;
+        \underbrace{4 S^2 d}_{\text{Atenção } \mathbf{Q}\mathbf{K}^\top \text{ e } \mathbf{A}\mathbf{V}}
+      \,\Bigr]
+    annotations:
+      - symbol: '4d(d + d_{\text{kv}})'
+        meaning: 'Projeções lineares $\mathbf{W}_Q, \mathbf{W}_O \in \mathbb{R}^{d\times d}$ e $\mathbf{W}_K, \mathbf{W}_V \in \mathbb{R}^{d_{\text{kv}}\times d}$ por token.'
+      - symbol: '6d\,d_{\text{ff}}'
+        meaning: 'Três projeções lineares da FFN *SwiGLU* (`gate`, `up`, `down`) por token.'
+      - symbol: '4 S^2 d'
+        meaning: 'Termo quadrático das multiplicações $\mathbf{Q}\mathbf{K}^\top$ ($2S^2 d$) e $\mathbf{A}\mathbf{V}$ ($2S^2 d$) por camada.'
+
+  - type: paragraph
+    text: 'Na **fusão por prefixo**, o LLM processa todos os $S = N_v + N_t$ tokens em todas as $L$ camadas, somando-se o custo do projetor MLP de duas camadas $\operatorname{FLOPs}_{\text{proj}} = 2 N_v (d_v d + d^2)$. Na **atenção cruzada intercalada** com $L_x$ camadas *GATED XATTN-DENSE* (usando GQA com dimensão de chave/valor $d_{\text{kv}}$ e FFN *SwiGLU* sobre os $N_t$ tokens de texto) e $M$ tokens visuais compactos, o LLM base processa apenas $S = N_t$, e cada camada cruzada adiciona:'
+
+  - type: formula
+    id: cap09-eq-flops-xattn
+    label: "(9.8)"
+    latex: |
+      \operatorname{FLOPs}_{\text{xattn}}(N_t, M)
+      = L_x \Bigl[
+        4 N_t d^2 + 4 M d\,d_{\text{kv}} + 4 N_t M d + 6 N_t d\,d_{\text{ff}}
+      \Bigr]
+    annotations:
+      - symbol: '4 N_t d^2 + 4 M d\,d_{\text{kv}}'
+        meaning: 'Projeções $\mathbf{Q}_t, \mathbf{W}_O$ sobre o texto ($N_t$) e $\mathbf{K}_v, \mathbf{V}_v$ sobre os latentes visuais ($M$).'
+      - symbol: '4 N_t M d'
+        meaning: 'Atenção cruzada bilinear texto $\to$ visão: elimina o termo quadrático $N_v^2$ dentro do LLM.'
+      - symbol: '6 N_t d\,d_{\text{ff}}'
+        meaning: 'FFN densa aplicada exclusivamente aos $N_t$ tokens textuais (jamais aos $N_v$ *patches* visuais!).'
+
+  - type: paragraph
+    text: 'O contraste torna-se ainda mais dramático no **orçamento de memória do *KV cache*** em `BF16` ($b_{\text{elem}} = 2\text{ bytes}$ por escalar). Cada token armazenado em todas as $L$ camadas do LLM exige $2 L d_{\text{kv}} b_{\text{elem}}$ bytes (fator $2$ para chaves e valores). Logo:'
+
+  - type: formula
+    id: cap09-eq-kv-cache-conectores
+    label: "(9.9)"
+    latex: |
+      \begin{aligned}
+      \operatorname{Mem}_{\text{KV}}^{\text{prefixo}} &= 2\,L\,(N_v + N_t)\,d_{\text{kv}}\,b_{\text{elem}}, \\[4pt]
+      \operatorname{Mem}_{\text{KV}}^{\text{xattn}} &= 2\,L\,N_t\,d_{\text{kv}}\,b_{\text{elem}} \;+\; 2\,L_x\,M\,d_{\text{kv}}\,b_{\text{elem}}
+      \end{aligned}
+    annotations:
+      - symbol: '2\,L\,d_{\text{kv}}\,b_{\text{elem}}'
+        meaning: 'Custo por token no LLM completo: no `perfil-vlm-7b`, vale $2 \times 32 \times 1\,024 \times 2 = 131\,072\text{ bytes} = 128\text{ KiB/token}$.'
+      - symbol: '2\,L_x\,M\,d_{\text{kv}}\,b_{\text{elem}}'
+        meaning: 'Cache fixo das chaves e valores visuais apenas nas $L_x$ camadas cruzadas, constante ao longo de toda a geração.'
+
+  - type: worked_example
+    id: cap09-ex-trab-custo-conectores
+    title: 'Exemplo 9.1: Prefill, *KV cache* e parâmetros no `perfil-vlm-7b` (Prefixo vs. Atenção Cruzada)'
+    setup: 'Considere o `perfil-vlm-7b` ($L = 32$, $d = 4\,096$, $d_{\text{kv}} = 1\,024$, $d_{\text{ff}} = 14\,336$, $d_v = 1\,152$) recebendo $1$ imagem de $N_v = 729$ *patches* e um *prompt* de $N_t = 128$ tokens de texto. Vamos comparar (a) fusão por prefixo com projetor MLP de duas camadas (*LLaVA-1.5*) e (b) atenção cruzada intercalada (*Flamingo*) com $L_x = 8$ camadas cruzadas (uma a cada $4$ camadas do LLM) e $M = 64$ latentes visuais.'
+    steps:
+      - label: 'Passo 1 — Custo linear e quadrático por camada do LLM'
+        text: 'Substituindo os parâmetros do `perfil-vlm-7b` na [Equação (9.7)](#cap09-eq-flops-llm-camada), o custo linear por token por camada é $4d(d+d_{\text{kv}}) + 6d\,d_{\text{ff}}$ e o coeficiente quadrático é $4d$:'
+        formula: |
+          \begin{aligned}
+          c_{\text{lin}} &= 4(4\,096)(5\,120) + 6(4\,096)(14\,336) = 83\,886\,080 + 352\,321\,536 = 436\,207\,616\text{ FLOPs/tok/camada}, \\
+          c_{\text{quad}} &= 4(4\,096) = 16\,384\text{ FLOPs/tok}^2\text{/camada}
+          \end{aligned}
+      - label: 'Passo 2 — Prefill total na fusão por prefixo ($S = 729 + 128 = 857$)'
+        text: 'Nas $L = 32$ camadas do LLM, os termos linear e quadrático somam $12\,347{,}62\text{ GFLOPs}$; adicionando o projetor MLP ($2 \times 729 \times (1\,152 \times 4\,096 + 4\,096^2) = 31{,}34\text{ GFLOPs}$, apenas $0{,}25\%$ do total), obtemos:'
+        formula: |
+          \operatorname{FLOPs}_{\text{LLM}}(857)
+          = 32\bigl(857 \times 436\,207\,616 + 857^2 \times 16\,384\bigr)
+          = 11\,962{,}56 + 385{,}06 = 12\,347{,}62\text{ GFLOPs}
+      - label: 'Passo 3 — Prefill total na atenção cruzada ($N_t = 128$, $L_x = 8$, $M = 64$)'
+        text: 'O LLM congelado processa apenas $S = 128$ tokens ($1\,795{,}30\text{ GFLOPs}$). Pelas $L_x = 8$ camadas da [Equação (9.8)](#cap09-eq-flops-xattn), cada camada cruzada custa $8{,}590\text{ GFLOPs}$ ($\mathbf{Q}_t,\mathbf{W}_O$) $+ 1{,}074\text{ GFLOPs}$ ($\mathbf{K}_v,\mathbf{V}_v$) $+ 0{,}134\text{ GFLOPs}$ (atenção $N_t \times M$) $+ 45{,}097\text{ GFLOPs}$ (FFN), totalizando $54{,}895\text{ GFLOPs}$ por camada:'
+        formula: |
+          \operatorname{FLOPs}_{\text{total}}^{\text{xattn}}
+          = 1\,795{,}30 + 8 \times 54{,}895
+          = 1\,795{,}30 + 439{,}16 = 2\,234{,}46\text{ GFLOPs}
+      - label: 'Passo 4 — Comparação de *KV cache* em `BF16` e parâmetros extras'
+        faded: true
+        prompt: 'Usando a [Equação (9.9)](#cap09-eq-kv-cache-conectores) ($128\text{ KiB/token}$ no LLM completo), calcule a memória total de *KV cache* em MiB para cada arquitetura e compare o número de parâmetros novos introduzidos pelo projetor MLP ($21{,}50\text{ M}$) frente às $8$ camadas *GATED XATTN-DENSE*.'
+        text: 'Na fusão por prefixo, o *KV cache* exige $857 \times 128\text{ KiB} = 109\,696\text{ KiB} = 107{,}125\text{ MiB}$ (dos quais $91{,}125\text{ MiB}$, ou $85{,}1\%$, pertencem aos $729$ tokens visuais). Na atenção cruzada, o texto ocupa $128 \times 128\text{ KiB} = 16{,}00\text{ MiB}$ e o cache visual nas $L_x = 8$ camadas ocupa $2 \times 8 \times 64 \times 1\,024 \times 2 = 2\,097\,152\text{ bytes} = 2{,}00\text{ MiB}$, somando $18{,}00\text{ MiB}$ ($5{,}95\times$ menos no total e $45{,}56\times$ menos na parcela visual). Em contrapartida, cada camada *GATED XATTN-DENSE* adiciona $2d^2 + 2d\,d_{\text{kv}} + 3d\,d_{\text{ff}} \approx 218{,}10\text{ M}$ parâmetros — $1{,}745\text{ B}$ em $8$ camadas, isto é, **$81\times$ mais parâmetros novos** do que o projetor MLP!'
+        formula: |
+          \frac{\operatorname{FLOPs}_{\text{LLM}}^{\text{prefixo}}}{\operatorname{FLOPs}_{\text{total}}^{\text{xattn}}}
+          = \frac{12\,347{,}62}{2\,234{,}46} \approx 5{,}53\times,
+          \qquad
+          \frac{\operatorname{Mem}_{\text{KV}}^{\text{prefixo}}}{\operatorname{Mem}_{\text{KV}}^{\text{xattn}}}
+          = \frac{107{,}125}{18{,}000} \approx 5{,}95\times
+    takeaway: 'A atenção cruzada reduz drasticamente o *prefill* ($5{,}53\times$) e o *KV cache* ($5{,}95\times$) mantendo o LLM congelado, mas paga o preço em $1{,}745\text{ B}$ parâmetros adicionais e em um gargalo fixo de $M = 64$ tokens visuais.'
+    verified_by: "verification/cap09_verify.py::verify_worked_example_9_1"
+
+  - type: paragraph
+    text: 'Um detalhe quantitativo do Passo 2 merece destaque especial: para $S = 857$ tokens no `perfil-vlm-7b`, a atenção quadrática responde por apenas $385{,}06 / 12\,347{,}62 = 3{,}12\%$ dos FLOPs do LLM, enquanto as projeções lineares e a FFN *SwiGLU* respondem por **$96{,}88\%$**! O ponto de cruzamento em que o termo quadrático iguala o termo linear ocorre apenas em $S^* = c_{\text{lin}} / c_{\text{quad}} = 436\,207\,616 / 16\,384 = 26\,624$ tokens. Portanto, na fusão por prefixo, o custo dominante para uma imagem única vem de empurrar $N_v$ vetores visuais através da FFN *SwiGLU* de todas as $32$ camadas — exatamente o que a atenção cruzada evita ao processar apenas os $N_t$ tokens textuais nas FFNs.'
+
+  - type: table
+    id: cap09-tab-comparacao-conectores
+    caption: 'Comparação estrutural e computacional entre os principais conectores visão–linguagem (referência: `perfil-vlm-7b`, $N_v = 729$, $N_t = 128$).'
+    columns:
+      - 'Arquitetura'
+      - 'Mecanismo conector'
+      - 'Máscara sobre visão'
+      - 'Parâmetros novos'
+      - '*KV cache* total (`BF16`)'
+      - 'Força principal e limite'
+    align: ["left", "left", "center", "right", "right", "left"]
+    rows:
+      - - '*LLaVA 1.0* [@liu2023llava]'
+        - 'Projeção afim única ($d_v \to d$)'
+        - 'Causal'
+        - '$4{,}72\text{ M}$'
+        - '$107{,}13\text{ MiB}$'
+        - 'Mínima complexidade; expressividade linear limitada.'
+      - - '*LLaVA-1.5* [@liu2023llava15]'
+        - 'MLP 2 camadas + GELU'
+        - 'Causal'
+        - '$21{,}50\text{ M}$'
+        - '$107{,}13\text{ MiB}$'
+        - 'Alta fidelidade espacial/OCR; $N_v$ pesa no *KV cache*.'
+      - - '*PaliGemma* [@beyer2024paligemma]'
+        - 'Projetor linear + *Prefix-LM*'
+        - 'Bidirecional'
+        - '$4{,}72\text{ M}$*'
+        - '$107{,}13\text{ MiB}$*'
+        - 'Elimina assimetria causal na imagem; requer *tuning* conjunto.'
+      - - '*Flamingo* [@alayrac2022flamingo]'
+        - 'Atenção cruzada + $\tanh(\alpha)$ ($L_x=8, M=64$)'
+        - 'Cruzada ($N_t \to M$)'
+        - '$1{,}745\text{ B}$'
+        - '$18{,}00\text{ MiB}$'
+        - 'LLM $100\%$ congelado e escalável a muitas imagens; gargalo $M$ restringe OCR denso.'
+
+  - type: paragraph
+    text: '*Nota sobre a tabela:* os valores marcados com asterisco na linha do *PaliGemma* correspondem à parametrização equivalente no `perfil-vlm-7b` ($d_v = 1\,152$, $d = 4\,096$) para comparação controlada; o modelo publicado *PaliGemma 3B* [@beyer2024paligemma] utiliza *Gemma 2B* ($d = 2\,048$) como base linguística.'
+
+  - type: checkpoint
+    id: cap09-chk-escolha-conector
+    title: 'Escolha arquitetural sob restrições opostas'
+    prompt: 'Você precisa projetar dois sistemas distintos sobre o mesmo LLM 7B: **(A)** um extrator de tabelas financeiras e notas fiscais escaneadas em alta densidade textual (*Optical Character Recognition*, OCR); **(B)** um assistente de triagem que precisa manter inalterada a certificação de conformidade do LLM textual (pesos estritamente congelados) e receber até $12$ fotografias intercaladas por conversa. Associe cada sistema ao paradigma conector adequado e justifique com ao menos dois critérios quantitativos desta seção.'
+    answer:
+      - type: paragraph
+        text: '**Sistema (A) $\to$ Fusão por prefixo com projetor MLP (e máscara *Prefix-LM*):** extração de tabelas e OCR exigem preservar correspondência espacial fina entre centenas de *patches* e permitir interação profunda entre todos os *patches* visuais e as camadas de raciocínio do LLM (sem comprimir a página inteira em $M = 64$ latentes); além disso, a atenção bidirecional do *Prefix-LM* permite que cada célula da tabela atenda a cabeçalhos tanto acima quanto abaixo.'
+      - type: paragraph
+        text: '**Sistema (B) $\to$ Atenção cruzada intercalada com portão $\tanh(\alpha)$ zerado (*Flamingo*):** o requisito de manter o LLM textual estritamente congelado (garantindo identidade exata quando não há imagem) é satisfeito por construção pelo portão $\tanh(0) = 0$; além disso, com $12$ imagens, a fusão por prefixo consumiria $12 \times 91{,}125 = 1\,093{,}5\text{ MiB}$ só de *KV cache* visual por requisição, contra $12 \times 2{,}00 = 24{,}0\text{ MiB}$ na atenção cruzada ($45{,}56\times$ menos memória).'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está rigorosa se vinculou (A) à preservação espacial sem gargalo fixo $M$ + atenção bidirecional, e vinculou (B) simultaneamente à invariância garantida do LLM congelado e à redução de memória de *KV cache* em contexto multi-imagem.'
+
+  - type: heading
+    id: cap09-implementacao-pytorch
+    level: 2
+    text: 'Implementação verificável: projetor MLP, máscara *Prefix-LM* e bloco *Gated Cross-Attention*'
+
+  - type: paragraph
+    text: 'A implementação em PyTorch puro a seguir instancia ambos os paradigmas sobre `micro-vlm-config` ($N_v = 16$, $d_v = 16$, $d = 32$, $H = 4$, $d_k = 8$) e verifica numericamente todas as previsões teóricas do capítulo: a identidade bit a bit em $\alpha = 0$, a igualdade entre o gradiente automático `alpha_attn.grad` e a fórmula fechada $\langle \mathbf{G}, \mathbf{F} \rangle_F$ da [Equação (9.5)](#cap09-eq-grad-alpha), o gradiente nulo de $\mathbf{W}_O$ no passo $0$ e seu despertar imediato no passo $1$.'
+
+  - type: codewalk
+    id: cap09-cw-conectores
+    title: 'Projetor MLP (*LLaVA-1.5*), máscara *Prefix-LM* (*PaliGemma*) e *Gated Cross-Attention* (*Flamingo*)'
+    language: "python"
+    executable: true
+    code: |
+      import math
+      from typing import Tuple
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      class MLPProjector(nn.Module):
+          """Conector de fusao por prefixo (LLaVA-1.5): Linear -> GELU -> Linear."""
+
+          def __init__(self, d_v: int, d_model: int) -> None:
+              super().__init__()
+              self.fc1 = nn.Linear(d_v, d_model)
+              self.fc2 = nn.Linear(d_model, d_model)
+
+          def forward(self, z_vis: torch.Tensor) -> torch.Tensor:
+              return self.fc2(F.gelu(self.fc1(z_vis)))
+
+
+      def build_prefix_lm_mask(n_prefix: int, n_resp: int) -> torch.Tensor:
+          """Mascara booleana Prefix-LM (True = permitido): bidirecional no prefixo, causal na resposta."""
+          total = n_prefix + n_resp
+          mask = torch.zeros((total, total), dtype=torch.bool)
+          mask[:n_prefix, :n_prefix] = True
+          mask[n_prefix:, :n_prefix] = True
+          mask[n_prefix:, n_prefix:] = torch.tril(torch.ones((n_resp, n_resp), dtype=torch.bool))
+          return mask
+
+
+      class GatedCrossAttentionBlock(nn.Module):
+          """Bloco GATED XATTN-DENSE do Flamingo com portoes tanh inicializados em zero."""
+
+          def __init__(self, d_model: int, d_vis: int, num_heads: int, d_ff: int) -> None:
+              super().__init__()
+              assert d_model % num_heads == 0
+              self.num_heads = num_heads
+              self.d_k = d_model // num_heads
+
+              self.ln1 = nn.LayerNorm(d_model)
+              self.w_q = nn.Linear(d_model, d_model, bias=False)
+              self.w_k = nn.Linear(d_vis, d_model, bias=False)
+              self.w_v = nn.Linear(d_vis, d_model, bias=False)
+              self.w_o = nn.Linear(d_model, d_model, bias=False)
+              self.alpha_attn = nn.Parameter(torch.zeros(1))
+
+              self.ln2 = nn.LayerNorm(d_model)
+              self.ffn_in = nn.Linear(d_model, d_ff)
+              self.ffn_out = nn.Linear(d_ff, d_model)
+              self.alpha_ffn = nn.Parameter(torch.zeros(1))
+
+          def cross_attention(self, h_norm: torch.Tensor, x_vis: torch.Tensor) -> torch.Tensor:
+              bsz, n_t, d_model = h_norm.shape
+              m_vis = x_vis.shape[1]
+              q = self.w_q(h_norm).view(bsz, n_t, self.num_heads, self.d_k).transpose(1, 2)
+              k = self.w_k(x_vis).view(bsz, m_vis, self.num_heads, self.d_k).transpose(1, 2)
+              v = self.w_v(x_vis).view(bsz, m_vis, self.num_heads, self.d_k).transpose(1, 2)
+              scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
+              attn = F.softmax(scores, dim=-1)
+              out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, n_t, d_model)
+              return self.w_o(out)
+
+          def forward(self, h_text: torch.Tensor, x_vis: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+              f_attn = self.cross_attention(self.ln1(h_text), x_vis)
+              h_mid = h_text + torch.tanh(self.alpha_attn) * f_attn
+              f_ffn = self.ffn_out(F.gelu(self.ffn_in(self.ln2(h_mid))))
+              h_out = h_mid + torch.tanh(self.alpha_ffn) * f_ffn
+              return h_out, f_attn
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(42)
+          bsz, n_v, n_t, d_v, d_model, num_heads = 2, 16, 8, 16, 32, 4
+          z_vis = torch.randn(bsz, n_v, d_v)
+          h_text = torch.randn(bsz, n_t, d_model, requires_grad=True)
+
+          # 1) Fusao por prefixo (LLaVA-1.5) + mascara Prefix-LM (PaliGemma)
+          proj = MLPProjector(d_v=d_v, d_model=d_model)
+          h_vis = proj(z_vis)
+          h_concat = torch.cat([h_vis, h_text.detach()], dim=1)
+          assert h_vis.shape == (bsz, n_v, d_model)
+          assert h_concat.shape == (bsz, n_v + n_t, d_model)
+
+          mask = build_prefix_lm_mask(n_prefix=n_v + 4, n_resp=4)
+          assert mask[:20, :20].all() and not mask[:20, 20:].any()
+          assert mask[20:, :20].all() and mask[20, 20] and not mask[20, 21]
+
+          # 2) Flamingo: identidade exata em alpha = 0 e gradiente analitico no passo 0
+          block = GatedCrossAttentionBlock(d_model=d_model, d_vis=d_v, num_heads=num_heads, d_ff=64)
+          x_vis = torch.randn(bsz, 6, d_v)
+          g_up = torch.randn(bsz, n_t, d_model)
+
+          h_out, f_attn = block(h_text, x_vis)
+          assert torch.equal(h_out, h_text), "Identidade exata falhou em alpha = 0!"
+
+          loss = (h_out * g_up).sum()
+          loss.backward()
+
+          expected_grad_alpha = (g_up * f_attn.detach()).sum()
+          assert torch.allclose(block.alpha_attn.grad.squeeze(), expected_grad_alpha, atol=1e-5)
+          assert abs(block.alpha_attn.grad.item()) > 1e-3, "Gradiente de alpha deveria ser nao nulo!"
+          assert torch.equal(block.w_o.weight.grad, torch.zeros_like(block.w_o.weight)), "w_o.weight.grad deve ser 0 no passo 0!"
+          assert torch.allclose(h_text.grad, g_up, atol=1e-6), "Gradiente upstream no LLM alterado!"
+
+          # 3) Passo 1: apos atualizar alpha, w_o desperta com gradiente nao nulo
+          with torch.no_grad():
+              block.alpha_attn -= 0.05 * block.alpha_attn.grad
+          block.zero_grad()
+          h_out_step1, _ = block(h_text.detach(), x_vis)
+          ((h_out_step1 * g_up).sum()).backward()
+          assert block.w_o.weight.grad.abs().max().item() > 1e-4, "w_o deveria despertar no passo 1!"
+
+          # 4) Verificacao de KV cache em BF16 (2 bytes) no perfil-vlm-7b
+          kv_prefix_mib = (2 * 32 * (729 + 128) * 1024 * 2) / (1024 ** 2)
+          kv_xattn_mib = (2 * 32 * 128 * 1024 * 2 + 2 * 8 * 64 * 1024 * 2) / (1024 ** 2)
+          assert kv_prefix_mib == 107.125 and kv_xattn_mib == 18.0
+          print("cap09 verificacao OK: shapes, Prefix-LM, identidade alpha=0, passo 0->1 e KV cache.")
+    annotations:
+      - lines: "8-17"
+        note: 'Projetor MLP de duas camadas (*LLaVA-1.5*): aplica a transformação não linear independentemente em cada *patch*.'
+        shape: "(B, N_v, d_v) -> (B, N_v, d)"
+        eq_ref: "#cap09-eq-projetores-llava"
+      - lines: "20-27"
+        note: 'Construção da máscara *Prefix-LM* (*PaliGemma*): bloco superior esquerdo totalmente verdadeiro e bloco superior direito totalmente falso.'
+        shape: "(N_pref + N_r, N_pref + N_r)"
+        eq_ref: "#cap09-eq-mascara-prefix-lm"
+      - lines: "44,49"
+        note: 'Portões escalares `alpha_attn` e `alpha_ffn` inicializados estritamente em `0.0`, preservando o LLM congelado no passo $0$.'
+        shape: "(1,)"
+        eq_ref: "#cap09-eq-gated-xattn"
+      - lines: "51-60"
+        note: 'Atenção cruzada multicabeça: consultas vêm do fluxo textual `h_norm` ($N_t$), enquanto chaves e valores vêm dos latentes visuais `x_vis` ($M$).'
+        shape: "Q:(B, H, N_t, d_k), K/V:(B, H, M, d_k)"
+      - lines: "92-102"
+        note: 'Verificação exata do Teorema 9.1: igualdade bit a bit `h_out == h_text`, conferência de `alpha_attn.grad` contra $\langle \mathbf{G}, \mathbf{F} \rangle_F$ e nulidade exata de `w_o.weight.grad` no passo $0$.'
+        eq_ref: "#cap09-eq-grad-alpha"
+      - lines: "105-110"
+        note: 'Passo $1$: após um único passo de gradiente em `alpha_attn`, $\tanh(\alpha^{(1)}) \neq 0$ desbloqueia gradientes não nulos em `w_o`.'
+        eq_ref: "#cap09-eq-grad-theta"
+      - lines: "113-115"
+        note: 'Checagem exata do orçamento de *KV cache* em `BF16` no `perfil-vlm-7b` ($107{,}125\text{ MiB}$ vs. $18{,}0\text{ MiB}$).'
+        eq_ref: "#cap09-eq-kv-cache-conectores"
+
+  - type: heading
+    id: cap09-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap09-ex-01
+    number: 1
+    level: warmup
+    title: 'Parâmetros e FLOPs dos projetores *LLaVA 1.0* vs. *LLaVA-1.5*'
+    prompt:
+      - type: paragraph
+        text: 'Considere a [Equação (9.1)](#cap09-eq-projetores-llava) com termos de viés incluídos tanto na projeção afim (*LLaVA 1.0*) quanto no MLP de duas camadas (*LLaVA-1.5*, largura oculta $d$). Calcule o número exato de parâmetros treináveis e os FLOPs das multiplicações matriciais (desprezando os termos $O(N_v d)$ de soma de viés e GELU) para:'
+      - type: list
+        style: numbered
+        items:
+          - text: '`micro-vlm-config`: $N_v = 16$, $d_v = 16$, $d = 32$.'
+          - text: '`perfil-vlm-7b`: $N_v = 729$, $d_v = 1\,152$, $d = 4\,096$.'
+    hint:
+      - type: paragraph
+        text: 'Uma camada `nn.Linear(in_f, out_f)` com viés possui $\text{in\_f} \cdot \text{out\_f} + \text{out\_f}$ parâmetros e custa $2 N_v \cdot \text{in\_f} \cdot \text{out\_f}$ FLOPs para processar $N_v$ tokens.'
+    solution:
+      strategy: 'Somar os parâmetros (matriz + viés) e os FLOPs ($2 N_v \cdot \text{in} \cdot \text{out}$) de cada camada linear nos dois perfis de referência.'
+      steps:
+        - type: paragraph
+          text: '**1. Em `micro-vlm-config` ($N_v = 16$, $d_v = 16$, $d = 32$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            P_{\text{lin}} &= 16 \times 32 + 32 = 544\text{ parâmetros},
+            &\operatorname{FLOPs}_{\text{lin}} &= 2 \times 16 \times 16 \times 32 = 16\,384\text{ FLOPs}, \\
+            P_{\text{MLP}} &= 544 + (32 \times 32 + 32) = 1\,600\text{ parâmetros},
+            &\operatorname{FLOPs}_{\text{MLP}} &= 16\,384 + 2 \times 16 \times 32 \times 32 = 49\,152\text{ FLOPs}
+            \end{aligned}
+        - type: paragraph
+          text: '**2. No `perfil-vlm-7b` ($N_v = 729$, $d_v = 1\,152$, $d = 4\,096$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            P_{\text{lin}} &= 1\,152 \times 4\,096 + 4\,096 = 4\,722\,688 \approx 4{,}723\text{ M}, \\
+            \operatorname{FLOPs}_{\text{lin}} &= 2 \times 729 \times 1\,152 \times 4\,096 = 6\,879\,707\,136 \approx 6{,}880\text{ GFLOPs}, \\
+            P_{\text{MLP}} &= 4\,722\,688 + (4\,096^2 + 4\,096) = 21\,504\,000 = 21{,}504\text{ M}, \\
+            \operatorname{FLOPs}_{\text{MLP}} &= 2 \times 729 \times (1\,152 \times 4\,096 + 4\,096^2) = 31\,340\,888\,064 \approx 31{,}341\text{ GFLOPs}
+            \end{aligned}
+      sanity_check: 'Como $d = 2 d_v$ em `micro-vlm-config`, a segunda camada tem exatamente $2\times$ os FLOPs da primeira, logo $\operatorname{FLOPs}_{\text{MLP}} / \operatorname{FLOPs}_{\text{lin}} = 3{,}0\times$ ($49\,152 / 16\,384 = 3$). No `perfil-vlm-7b`, $d / d_v = 4\,096 / 1\,152 = 32/9 \approx 3{,}556$, logo a razão de FLOPs vale $1 + 32/9 = 41/9 \approx 4{,}556\times$ ($31{,}341 / 6{,}880 \approx 4{,}555$).'
+      insight: 'Mesmo quadruplicando os FLOPs do projetor, $31{,}34\text{ GFLOPs}$ representam apenas $0{,}25\%$ dos $12\,347{,}62\text{ GFLOPs}$ do *prefill* no LLM 7B — tornando o ganho expressivo do MLP de duas camadas praticamente gratuito em latência.'
+      verified_by: "verification/cap09_verify.py::verify_ex_cap09_01"
+
+  - type: exercise
+    id: cap09-ex-02
+    number: 2
+    level: fading
+    title: 'Memória de *KV cache* em diálogo multi-imagem ($K = 4$ imagens)'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma sessão multi-imagem no `perfil-vlm-7b` ($L = 32$, $d_{\text{kv}} = 1\,024$, precisão `BF16` com $b_{\text{elem}} = 2\text{ bytes}$) contendo $K = 4$ imagens (cada uma com $N_v = 729$ *patches* brutos) e um diálogo de $N_t = 256$ tokens de texto. Os primeiros passos estão fornecidos abaixo:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Dado (Passo 1):** no LLM completo ($L = 32$), cada token ocupa $2 \times 32 \times 1\,024 \times 2 = 131\,072\text{ bytes} = 128\text{ KiB} = 0{,}125\text{ MiB}$.'
+          - text: '**Dado (Passo 2):** na atenção cruzada *Flamingo* com $L_x = 8$ camadas cruzadas e $M = 64$ latentes por imagem, cada imagem ocupa $2 \times 8 \times 64 \times 1\,024 \times 2 = 2\,097\,152\text{ bytes} = 2{,}00\text{ MiB}$ de *KV cache* visual.'
+          - text: '**Complete (Passo 3):** calcule o *KV cache* visual, textual e total (em MiB) sob fusão por prefixo vs. atenção cruzada *Flamingo* para $K = 4$ imagens e $N_t = 256$, determine a razão de economia total e explique o que acontece à razão se aumentarmos $K$ mantendo $N_t$ fixo.'
+    hint:
+      - type: paragraph
+        text: 'Multiplique $K \cdot N_v = 4 \times 729$ por $0{,}125\text{ MiB}$ na fusão por prefixo e $K \cdot 2{,}00\text{ MiB}$ na atenção cruzada, somando a ambos a parcela textual comum $256 \times 0{,}125\text{ MiB}$.'
+    solution:
+      strategy: 'Somar separadamente as parcelas visual e textual pela Equação (9.9) e analisar o comportamento assintótico da razão quando $K \to \infty$.'
+      steps:
+        - type: paragraph
+          text: '**Parcela textual comum ($N_t = 256$ em $L = 32$ camadas):**'
+        - type: formula
+          latex: |
+            \operatorname{Mem}_{\text{KV}}^{\text{texto}} = 256 \times 0{,}125\text{ MiB} = 32{,}000\text{ MiB}
+        - type: paragraph
+          text: '**Fusão por prefixo ($K \cdot N_v = 4 \times 729 = 2\,916$ tokens visuais):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \operatorname{Mem}_{\text{KV}}^{\text{vis, prefixo}} &= 2\,916 \times 0{,}125\text{ MiB} = 364{,}500\text{ MiB}, \\
+            \operatorname{Mem}_{\text{KV}}^{\text{total, prefixo}} &= 364{,}500 + 32{,}000 = 396{,}500\text{ MiB}
+            \end{aligned}
+        - type: paragraph
+          text: '**Atenção cruzada *Flamingo* ($K = 4$ imagens, $L_x = 8$, $M = 64$):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \operatorname{Mem}_{\text{KV}}^{\text{vis, xattn}} &= 4 \times 2{,}000\text{ MiB} = 8{,}000\text{ MiB}, \\
+            \operatorname{Mem}_{\text{KV}}^{\text{total, xattn}} &= 8{,}000 + 32{,}000 = 40{,}000\text{ MiB}
+            \end{aligned}
+        - type: paragraph
+          text: '**Razão de economia e comportamento assintótico:** a economia total é $396{,}500 / 40{,}000 = 9{,}9125\times$ (quase uma ordem de grandeza!). À medida que $K$ cresce com $N_t$ fixo, a parcela textual constante de $32\text{ MiB}$ torna-se negligenciável e a razão de economia converge monotonicamente para o teto puramente visual $(L N_v)/(L_x M) = (32 \times 729)/(8 \times 64) = 45{,}5625\times$.'
+      sanity_check: 'Para $K = 1$ e $N_t = 128$ (Exemplo 9.1), a razão era $5{,}95\times$; com $K = 4$ e $N_t = 256$ (a razão visual/texto dobrou), a economia sobe para $9{,}91\times$, rigorosamente abaixo do limite assintótico $45{,}56\times$.'
+      insight: 'Em conversas multi-imagem ou vídeo sem compressão visual, o *KV cache* da fusão por prefixo rapidamente satura a memória de alta largura de banda da GPU, motivando diretamente os reamostradores visuais do [Capítulo 10](cap10).'
+      verified_by: "verification/cap09_verify.py::verify_ex_cap09_02"
+
+  - type: exercise
+    id: cap09-ex-03
+    number: 3
+    level: diagnosis
+    title: 'Diagnóstico de duas inicializações defeituosas no bloco *Gated Cross-Attention*'
+    prompt:
+      - type: paragraph
+        text: 'Um engenheiro implementa o bloco da [Equação (9.4)](#cap09-eq-gated-xattn) para acoplar um codificador visual a um LLM congelado e testa duas variantes alternativas:'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Variante A (portão sigmoide)'
+            text: 'Troca $\tanh(\alpha_{\text{attn}})$ pela função logística $\sigma(\alpha_{\text{attn}}) = (1 + e^{-\alpha_{\text{attn}}})^{-1}$, mantendo $\alpha_{\text{attn}}^{(0)} = 0$ e pesos aleatórios em $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$.'
+          - title: 'Variante B (duplo zero estilo *LoRA*)'
+            text: 'Mantém $\tanh(\alpha_{\text{attn}})$ com $\alpha_{\text{attn}}^{(0)} = 0$, mas também inicializa $\mathbf{W}_O = \mathbf{0}$ (sem viés), justificando que no *LoRA* zerar a matriz final estabiliza o treinamento.'
+      - type: paragraph
+        text: 'Para cada variante, diagnostique matematicamente: (i) a perturbação no passo $t = 0$ sobre o LLM congelado; (ii) os gradientes $\partial \mathcal{L}/\partial \alpha_{\text{attn}}$ e $\partial \mathcal{L}/\partial \mathbf{W}_O$ em $t = 0$ e $t = 1$; e (iii) qual é o reparo mínimo correto.'
+    hint:
+      - type: paragraph
+        text: 'Calcule o valor da função de portão e de sua derivada em $\alpha = 0$ na Variante A, e avalie $\mathbf{F}(\mathbf{X}; \boldsymbol{\theta})$ na [Equação (9.5)](#cap09-eq-grad-alpha) e $\tanh(\alpha)$ na [Equação (9.6)](#cap09-eq-grad-theta) na Variante B.'
+    solution:
+      strategy: 'Substituir cada variante diretamente nas equações *forward* e *backward* do Teorema 9.1 para separar violações de identidade de pontos de sela que travam o gradiente.'
+      steps:
+        - type: paragraph
+          text: '**1. Diagnóstico da Variante A ($\sigma(\alpha)$ com $\alpha^{(0)} = 0$):**'
+        - type: formula
+          latex: |
+            \sigma(0) = \frac{1}{1 + e^0} = 0{,}5 \neq 0,
+            \qquad
+            \sigma^{\prime}(0) = \sigma(0)\bigl(1 - \sigma(0)\bigr) = 0{,}25
+        - type: paragraph
+          text: 'No passo $t = 0$, a saída torna-se $\tilde{\mathbf{H}} = \mathbf{H} + 0{,}5\,\mathbf{F}(\mathbf{H}, \mathbf{X}_v)$: **a identidade do LLM congelado é violada imediatamente**, injetando ruído aleatório com peso $0{,}5$ em todas as $L_x$ camadas intercaladas e explodindo a perplexidade inicial. Os gradientes em $\alpha$ ($0{,}25\,\langle \mathbf{G}, \mathbf{F} \rangle_F$) e em $\mathbf{W}_O$ ($0{,}5\,\partial \mathcal{L}/\partial \mathbf{F} \cdot \partial \mathbf{F}/\partial \mathbf{W}_O$) são não nulos, mas corrompidos pela saída ruidosa. Além disso, mesmo tentando compensar com $\alpha^{(0)} = -10$ ($\sigma(-10) \approx 4{,}54 \times 10^{-5}$), a derivada despenca para $\sigma^{\prime}(-10) \approx 4{,}54 \times 10^{-5}$, quase congelando o portão! **Reparo:** restaurar $\tanh(\alpha)$ com $\alpha^{(0)} = 0$ (que dá valor $0$ e derivada $1$ simultaneamente).'
+        - type: paragraph
+          text: '**2. Diagnóstico da Variante B ($\tanh(0)$ com $\mathbf{W}_O^{(0)} = \mathbf{0}$):**'
+        - type: paragraph
+          text: 'Em $t = 0$, a identidade $\tilde{\mathbf{H}} = \mathbf{H}$ é preservada, **mas o bloco fica morto para sempre**. Se $\mathbf{C} = \operatorname{Attn}(\mathbf{Q}_t, \mathbf{K}_v, \mathbf{V}_v)$, então $\mathbf{F} = \mathbf{C}\mathbf{W}_O^\top = \mathbf{0}$. Substituindo nas [Equações (9.5)](#cap09-eq-grad-alpha) e [(9.6)](#cap09-eq-grad-theta):'
+        - type: formula
+          latex: |
+            \left.\frac{\partial \mathcal{L}}{\partial \alpha_{\text{attn}}}\right|_{t=0}
+            = \langle \mathbf{G},\, \mathbf{0} \rangle_F = 0,
+            \qquad
+            \left.\frac{\partial \mathcal{L}}{\partial \mathbf{W}_O}\right|_{t=0}
+            = \tanh(0)\,\mathbf{G}^\top \mathbf{C} = \mathbf{0}
+        - type: paragraph
+          text: 'Como ambos os gradientes valem exatamente zero, $\alpha_{\text{attn}}^{(1)} = 0$ e $\mathbf{W}_O^{(1)} = \mathbf{0}$; por indução, nenhum peso da subcamada jamais é atualizado para qualquer $t \ge 1$! No *LoRA* ($\mathbf{B}\mathbf{A}\mathbf{x}$), apenas $\mathbf{B}$ começa em zero enquanto $\mathbf{A}$ é aleatória — há **um único** fator nulo no produto, não dois. **Reparo:** manter apenas **um** fator zerado — no *Flamingo*, inicialize $\alpha_{\text{attn}}^{(0)} = 0$ e use inicialização aleatória padrão (Xavier/Kaiming) em $\mathbf{W}_O$ (ou, alternativamente, remova o portão $\alpha$ e zere somente $\mathbf{W}_O$).'
+      sanity_check: 'Para um escalar $y = x + ab$ com perda $\mathcal{L}(y) = \frac{1}{2}(y - 1)^2$ em $x = 0$: se $a = 0, b = 1$, então $\partial \mathcal{L}/\partial a = -1 \neq 0$; mas se $a = 0, b = 0$, então $\partial \mathcal{L}/\partial a = \partial \mathcal{L}/\partial b = 0$ (sela exata em $(0,0)$).'
+      insight: 'Zerar uma ramificação residual só preserva fluxo de gradiente quando exatamente **um** fator multiplicativo da ramificação é inicializado em zero; dois zeros em série criam uma sela estacionária que paralisa o treinamento.'
+      verified_by: "verification/cap09_verify.py::verify_ex_cap09_03"
+
+  - type: exercise
+    id: cap09-ex-04
+    number: 4
+    level: proof
+    title: 'Gradientes simultâneos e Hessiana cruzada no bloco completo de duas subcamadas do *Flamingo*'
+    prompt:
+      - type: paragraph
+        text: 'Estenda o [Teorema 9.1](#cap09-thm-portao-tanh-identidade-gradiente) para o bloco completo de **duas subcamadas** da [Equação (9.4)](#cap09-eq-gated-xattn):'
+      - type: formula
+        latex: |
+          \tilde{\mathbf{H}} = \mathbf{H} + \tanh(\alpha_1)\,\mathbf{F}_1(\mathbf{H}, \mathbf{X}_v; \boldsymbol{\theta}_1),
+          \qquad
+          \mathbf{H}^{\prime} = \tilde{\mathbf{H}} + \tanh(\alpha_2)\,\mathbf{F}_2(\tilde{\mathbf{H}}; \boldsymbol{\theta}_2)
+      - type: paragraph
+        text: 'Sendo $\mathbf{G} = \frac{\partial \mathcal{L}}{\partial \mathbf{H}^{\prime}}$ o gradiente *upstream* no topo do bloco, demonstre formalmente que em $\alpha_1 = \alpha_2 = 0$:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Ambos os portões recebem gradientes simultaneamente não nulos no passo $0$: $\left.\frac{\partial \mathcal{L}}{\partial \alpha_1}\right|_{0,0} = \langle \mathbf{G},\, \mathbf{F}_1(\mathbf{H}, \mathbf{X}_v; \boldsymbol{\theta}_1) \rangle_F$ e $\left.\frac{\partial \mathcal{L}}{\partial \alpha_2}\right|_{0,0} = \langle \mathbf{G},\, \mathbf{F}_2(\mathbf{H}; \boldsymbol{\theta}_2) \rangle_F$.'
+          - text: 'A derivada parcial mista (elemento fora da diagonal da matriz Hessiana) entre o portão $\alpha_1$ e qualquer peso escalar $\theta_{1,k} \in \boldsymbol{\theta}_1$ avaliada em $\alpha_1 = \alpha_2 = 0$ é dada por $\left.\frac{\partial^2 \mathcal{L}}{\partial \alpha_1 \partial \theta_{1,k}}\right|_{0,0} = \left\langle \mathbf{G},\, \frac{\partial \mathbf{F}_1}{\partial \theta_{1,k}} \right\rangle_F$, explicando pela expansão de Taylor por que $\frac{\partial \mathcal{L}}{\partial \theta_{1,k}}$ cresce linearmente em $\alpha_1$ assim que $\alpha_1$ sai de zero.'
+    hint:
+      - type: paragraph
+        text: 'Na Parte 1, compute primeiro $\frac{\partial \mathcal{L}}{\partial \tilde{\mathbf{H}}}$ e avalie em $\alpha_2 = 0$ antes de propagar para $\alpha_1$. Na Parte 2, diferencie a Equação (9.6) em relação a $\alpha_1$ usando a regra do produto e lembre que $\mathbf{G} = \frac{\partial \mathcal{L}}{\partial \mathbf{H}^{\prime}}$ também depende de $\mathbf{H}^{\prime}(\alpha_1)$, mas o termo contendo $\frac{\partial \mathbf{G}}{\partial \alpha_1}$ fica multiplicado por $\tanh(0) = 0$.'
+    solution:
+      strategy: 'Propagar o gradiente de trás para frente através das duas subcamadas em $\alpha_1 = \alpha_2 = 0$, e aplicar a regra do produto sobre a Equação (9.6) para obter a derivada mista exata.'
+      steps:
+        - type: paragraph
+          text: '**1. Gradientes de $\alpha_2$ e $\alpha_1$ em $(0, 0)$:** para a segunda subcamada, $\mathbf{H}^{\prime} = \tilde{\mathbf{H}} + \tanh(\alpha_2)\mathbf{F}_2(\tilde{\mathbf{H}}; \boldsymbol{\theta}_2)$. Em $\alpha_1 = 0$, temos $\tilde{\mathbf{H}} = \mathbf{H}$, logo:'
+        - type: formula
+          latex: |
+            \left.\frac{\partial \mathcal{L}}{\partial \alpha_2}\right|_{0,0}
+            = \operatorname{sech}^2(0)\,\langle \mathbf{G},\, \mathbf{F}_2(\tilde{\mathbf{H}}; \boldsymbol{\theta}_2) \rangle_F\Big|_{\tilde{\mathbf{H}}=\mathbf{H}}
+            = \langle \mathbf{G},\, \mathbf{F}_2(\mathbf{H}; \boldsymbol{\theta}_2) \rangle_F
+        - type: paragraph
+          text: 'Em seguida, propagamos o gradiente para o estado intermediário $\tilde{\mathbf{H}}$:'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}}{\partial \tilde{H}_{pq}}
+            = G_{pq} + \tanh(\alpha_2)\sum_{i,j} G_{ij}\frac{\partial F_{2,ij}}{\partial \tilde{H}_{pq}}
+            \;\xrightarrow{\;\alpha_2 = 0\;}\;
+            \left.\frac{\partial \mathcal{L}}{\partial \tilde{\mathbf{H}}}\right|_{\alpha_2 = 0} = \mathbf{G}
+        - type: paragraph
+          text: 'Como $\tilde{\mathbf{H}}$ recebe o gradiente $\mathbf{G}$ intacto sem distorção da FFN, a derivada em relação a $\alpha_1$ em $(0, 0)$ segue diretamente:'
+        - type: formula
+          latex: |
+            \left.\frac{\partial \mathcal{L}}{\partial \alpha_1}\right|_{0,0}
+            = \left\langle \left.\frac{\partial \mathcal{L}}{\partial \tilde{\mathbf{H}}}\right|_{\alpha_2=0},\, \operatorname{sech}^2(0)\,\mathbf{F}_1(\mathbf{H}, \mathbf{X}_v; \boldsymbol{\theta}_1) \right\rangle_F
+            = \langle \mathbf{G},\, \mathbf{F}_1(\mathbf{H}, \mathbf{X}_v; \boldsymbol{\theta}_1) \rangle_F
+        - type: paragraph
+          text: '**2. Derivada parcial mista da Hessiana em $(0, 0)$:** para $\alpha_2 = 0$ fixado, temos $\mathbf{H}^{\prime} = \tilde{\mathbf{H}}$, logo para qualquer $\theta_{1,k} \in \boldsymbol{\theta}_1$ vale a [Equação (9.6)](#cap09-eq-grad-theta):'
+        - type: formula
+          latex: |
+            \left.\frac{\partial \mathcal{L}}{\partial \theta_{1,k}}\right|_{\alpha_2=0}
+            = \tanh(\alpha_1)\,\left\langle \mathbf{G}(\mathbf{H}^{\prime}(\alpha_1)),\, \frac{\partial \mathbf{F}_1}{\partial \theta_{1,k}} \right\rangle_F
+        - type: paragraph
+          text: 'Diferenciando em relação a $\alpha_1$ pela regra do produto (notando que $\mathbf{F}_1$ não depende de $\alpha_1$):'
+        - type: formula
+          latex: |
+            \frac{\partial^2 \mathcal{L}}{\partial \alpha_1 \partial \theta_{1,k}}\Bigg|_{\alpha_2=0}
+            = \operatorname{sech}^2(\alpha_1)\,\left\langle \mathbf{G},\, \frac{\partial \mathbf{F}_1}{\partial \theta_{1,k}} \right\rangle_F
+            \;+\;
+            \tanh(\alpha_1)\,\left\langle \frac{\partial \mathbf{G}}{\partial \alpha_1},\, \frac{\partial \mathbf{F}_1}{\partial \theta_{1,k}} \right\rangle_F
+        - type: paragraph
+          text: 'Avaliando em $\alpha_1 = 0$, $\operatorname{sech}^2(0) = 1$ e $\tanh(0) = 0$ cancela o segundo termo, produzindo exatamente:'
+        - type: formula
+          latex: |
+            \left.\frac{\partial^2 \mathcal{L}}{\partial \alpha_1 \partial \theta_{1,k}}\right|_{0,0}
+            = \left\langle \mathbf{G},\, \frac{\partial \mathbf{F}_1}{\partial \theta_{1,k}} \right\rangle_F
+        - type: paragraph
+          text: 'Pela expansão de Taylor de 1.ª ordem em torno de $\alpha_1 = 0$, $\frac{\partial \mathcal{L}}{\partial \theta_{1,k}}(\alpha_1) = 0 + \alpha_1 \langle \mathbf{G}, \frac{\partial \mathbf{F}_1}{\partial \theta_{1,k}} \rangle_F + O(\alpha_1^2)$, demonstrando o acoplamento linear imediato assim que $\alpha_1$ deixa a origem.'
+      sanity_check: 'Pelo Teorema de Schwarz, derivar primeiro em $\alpha_1$ ($\langle \mathbf{G}, \mathbf{F}_1 \rangle_F$ em $\alpha_1=0$) e depois em $\theta_{1,k}$ produz o mesmo resultado $\langle \mathbf{G}, \partial \mathbf{F}_1/\partial \theta_{1,k} \rangle_F$, já que $\mathbf{H}^{\prime}|_{\alpha_1=0} = \mathbf{H}$ não depende de $\theta_{1,k}$ (portanto $\partial \mathbf{G}/\partial \theta_{1,k}|_{\alpha_1=0} = \mathbf{0}$).'
+      insight: 'Em pilhas profundas de $L_x$ blocos *GATED XATTN-DENSE* empilhados, a mesma propagação indutiva garante que **todos os $2 L_x$ portões** ($\alpha_{\text{attn},\ell}, \alpha_{\text{ffn},\ell}$) em todas as profundidades acordam simultaneamente já no passo $0$, sem atenuação exponencial pela profundidade!'
+      verified_by: "verification/cap09_verify.py::verify_ex_cap09_04"
+
+  - type: exercise
+    id: cap09-ex-05
+    number: 5
+    level: interleaved
+    title: 'Fechando o *modality gap* com o projetor: por que o viés e a não linearidade importam'
+    prompt:
+      - type: paragraph
+        text: 'Conectando a geometria do *modality gap* ([Capítulo 08](cap08)) aos projetores de fusão por prefixo deste capítulo, suponha que um codificador contrastivo produza três *embeddings* visuais unitários confinados em um cone estreito de $\mathbb{S}^1 \subset \mathbb{R}^2$ (com centroide $\bar{\mathbf{u}} \neq \mathbf{0}$):'
+      - type: formula
+        latex: |
+          \mathbf{u}_1 = (0{,}8,\; 0{,}6), \qquad \mathbf{u}_2 = (0{,}8,\; -0{,}6), \qquad \mathbf{u}_3 = (1{,}0,\; 0{,}0)
+      - type: paragraph
+        text: 'Suponha que o espaço residual do LLM exija mapear esses três vetores visuais nos alvos centrados $\mathbf{y}_1 = (1, 0)$, $\mathbf{y}_2 = (-1, 0)$ e $\mathbf{y}_3 = (0, 1)$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Mostre, para um projetor puramente linear **sem viés** ($\mathbf{h} = \mathbf{W}\mathbf{u}$), que o centroide projetado vale $\bar{\mathbf{h}} = \mathbf{W}\bar{\mathbf{u}}$ — portanto, remover o deslocamento do cone visual ($\bar{\mathbf{h}} = \mathbf{0}$) sem viés exige necessariamente $\bar{\mathbf{u}} \in \ker(\mathbf{W})$, colapsando toda a informação na direção do centroide!'
+          - text: 'Calcule a matriz ótima de mínimos quadrados $\mathbf{W}^*$ **sem viés** e o erro quadrático residual irredutível $E_{\text{sem viés}} = \sum_{i=1}^3 \|\mathbf{W}^*\mathbf{u}_i - \mathbf{y}_i\|_2^2$.'
+          - text: 'Repita o ajuste permitindo um **termo de viés** ($\mathbf{h} = \mathbf{W}\mathbf{u} + \mathbf{b}$, como na [Equação (9.1)](#cap09-eq-projetores-llava) do *LLaVA 1.0*), obtenha $(\mathbf{W}_{\text{afim}}, \mathbf{b}_{\text{afim}})$ e explique por que o viés — potencializado pela camada não linear do *LLaVA-1.5* — resolve o deslocamento do cone sem destruir dimensões semânticas.'
+    hint:
+      - type: paragraph
+        text: 'Na Parte 2, resolva as duas coordenadas de saída separadamente por mínimos quadrados ordinários ($\mathbf{U}^\top \mathbf{U} \mathbf{w}_j = \mathbf{U}^\top \mathbf{y}_{:,j}$): observe que a matriz $\mathbf{U}^\top \mathbf{U}$ é diagonal!'
+    solution:
+      strategy: 'Explorar a ortogonalidade das colunas de $\mathbf{U}$ para resolver os mínimos quadrados de forma fechada por frações exatas, contrastando a restrição de passar pela origem (sem viés) com a translação livre (com viés).'
+      steps:
+        - type: paragraph
+          text: '**1. Centroide sob mapa linear sem viés:** pela linearidade de $\mathbf{W}$, $\bar{\mathbf{h}} = \frac{1}{N}\sum_{i=1}^N \mathbf{W}\mathbf{u}_i = \mathbf{W}\left(\frac{1}{N}\sum_{i=1}^N \mathbf{u}_i\right) = \mathbf{W}\bar{\mathbf{u}}$. Logo, $\bar{\mathbf{h}} = \mathbf{0} \iff \bar{\mathbf{u}} \in \ker(\mathbf{W})$, o que obriga a anular toda a projeção de qualquer amostra ao longo do eixo do centroide $\bar{\mathbf{u}}$.'
+        - type: paragraph
+          text: '**2. Mínimos quadrados sem viés:** empilhando as linhas em $\mathbf{U} = \begin{pmatrix} 0{,}8 & 0{,}6 \\ 0{,}8 & -0{,}6 \\ 1{,}0 & 0 \end{pmatrix}$ e $\mathbf{Y} = \begin{pmatrix} 1 & 0 \\ -1 & 0 \\ 0 & 1 \end{pmatrix}$, a matriz de Gram $\mathbf{U}^\top \mathbf{U}$ é diagonal:'
+        - type: formula
+          latex: |
+            \mathbf{U}^\top \mathbf{U}
+            = \begin{pmatrix} 0{,}8^2 + 0{,}8^2 + 1{,}0^2 & 0 \\ 0 & 0{,}6^2 + (-0{,}6)^2 \end{pmatrix}
+            = \begin{pmatrix} 2{,}28 & 0 \\ 0 & 0{,}72 \end{pmatrix},
+            \qquad
+            \mathbf{U}^\top \mathbf{Y}
+            = \begin{pmatrix} 0 & 1{,}0 \\ 1{,}2 & 0 \end{pmatrix}
+        - type: paragraph
+          text: 'Invertendo a diagonal, obtemos os pesos exatos (lembrando que $\mathbf{H} = \mathbf{U}\mathbf{W}^{*\top}$):'
+        - type: formula
+          latex: |
+            \mathbf{W}^*
+            = \begin{pmatrix} 0 & \frac{1{,}2}{0{,}72} \\ \frac{1{,}0}{2{,}28} & 0 \end{pmatrix}
+            = \begin{pmatrix} 0 & \frac{5}{3} \\ \frac{25}{57} & 0 \end{pmatrix}
+            \approx \begin{pmatrix} 0 & 1{,}6667 \\ 0{,}4386 & 0 \end{pmatrix}
+        - type: paragraph
+          text: 'A 1.ª coordenada acerta exatamente $(1, -1, 0)$, mas a 2.ª coordenada prediz $(\frac{20}{57}, \frac{20}{57}, \frac{25}{57}) \approx (0{,}3509, 0{,}3509, 0{,}4386)$ em vez de $(0, 0, 1)$, gerando erro irredutível:'
+        - type: formula
+          latex: |
+            E_{\text{sem viés}}
+            = 2\left(\frac{20}{57}\right)^2 + \left(1 - \frac{25}{57}\right)^2
+            = \frac{800 + 1\,024}{3\,249}
+            = \frac{1\,824}{3\,249}
+            = \frac{32}{57} \approx 0{,}5614
+        - type: paragraph
+          text: '**3. Mapa afim com viés ($\mathbf{h} = \mathbf{W}_{\text{afim}}\mathbf{u} + \mathbf{b}_{\text{afim}}$):** mantendo $h_1 = \frac{5}{3} u^{(2)}$ e resolvendo $w_{21}(0{,}8) + b_2 = 0$ com $w_{21}(1{,}0) + b_2 = 1$, obtemos $0{,}2\,w_{21} = 1 \implies w_{21} = 5$ e $b_2 = -4$:'
+        - type: formula
+          latex: |
+            \mathbf{W}_{\text{afim}} = \begin{pmatrix} 0 & \frac{5}{3} \\ 5 & 0 \end{pmatrix},
+            \qquad
+            \mathbf{b}_{\text{afim}} = \begin{pmatrix} 0 \\ -4 \end{pmatrix},
+            \qquad
+            E_{\text{afim}} = 0
+        - type: paragraph
+          text: 'O viés $b_2 = -4$ cancela exatamente o deslocamento basal $0{,}8$ do cone visual (equivalente a fechar o *modality gap* de translação) permitindo amplificar em $5\times$ a variação radial $0{,}8 \to 1{,}0$ sem colapsar a direção $\bar{\mathbf{u}}$. Em cones curvos de alta dimensão ($\mathbb{S}^{d_v - 1}$), o MLP de duas camadas com GELU do *LLaVA-1.5* generaliza esse desdobramento também para curvaturas não lineares.'
+      sanity_check: 'Conferindo os três pontos no mapa afim: $\mathbf{u}_1 = (0{,}8, 0{,}6) \mapsto (\frac{5}{3}\cdot 0{,}6,\; 5\cdot 0{,}8 - 4) = (1, 0)$; $\mathbf{u}_2 = (0{,}8, -0{,}6) \mapsto (-1, 0)$; $\mathbf{u}_3 = (1{,}0, 0) \mapsto (0, 5 - 4) = (0, 1)$ — erro rigorosamente zero.'
+      insight: 'Projetores multimodais devem sempre incluir viés (ou normalização prévia com deslocamento aprendível) e não linearidade: mapas lineares centrados na origem lutam diretamente contra o *cone effect* herdado dos codificadores contrastivos do [Capítulo 08](cap08).'
+      verified_by: "verification/cap09_verify.py::verify_ex_cap09_05"
+
+  - type: paragraph
+    text: 'Neste capítulo formalizamos e comparamos os dois grandes paradigmas de conexão visão–linguagem: a fusão por prefixo com projetor MLP e máscara *Prefix-LM* (*LLaVA* e *PaliGemma*) e a atenção cruzada intercalada com portão $\tanh(\alpha)$ zerado (*Flamingo*). Vimos que a fusão por prefixo domina em fidelidade espacial e simplicidade paramétrica, mas sofre com o crescimento linear-quadrático de FLOPs e de *KV cache* à medida que $N_v$ aumenta — especialmente em altas resoluções ou múltiplas imagens. Essa constatação abre diretamente o problema do [Capítulo 10](cap10): como comprimir o orçamento visual $N_v$ **antes** do LLM por meio de reamostradores visuais (*Q-Former*, *Perceiver Resampler* e *pixel unshuffle* $2 \times 2$) sem destruir a geometria espacial da cena?'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: liu2023llava
+        context: 'Introduz o *LLaVA* e o paradigma de fusão por prefixo conectando um ViT a um LLM por projeção linear treinável.'
+      - cite: liu2023llava15
+        context: 'Demonstra empiricamente a superioridade do projetor MLP de duas camadas com ativação GELU (*LLaVA-1.5*) com custo paramétrico mínimo.'
+      - cite: beyer2024paligemma
+        context: 'Formaliza o *PaliGemma*, conectando *SigLIP-SO400M* a um LLM com máscara *Prefix-LM* bidirecional sobre imagem e *prompt* e causal na resposta.'
+      - cite: alayrac2022flamingo
+        context: 'Propõe o *Flamingo*, as camadas intercaladas *GATED XATTN-DENSE* com portão $\tanh(\alpha)$ inicializado em zero e o mascaramento multi-imagem intercalado.'
+      - cite: liang2022modalitygap
+        context: 'Caracteriza o *cone effect* e o *modality gap* que explicam geometricamente por que projetores precisam de viés e expressividade não linear.'
+      - cite: vaswani2017attention
+        context: 'Referência fundacional da atenção escalonada multicabeça e da atenção cruzada codificador–decodificador.'

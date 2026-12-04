@@ -1,0 +1,764 @@
+id: cap04
+kind: chapter
+number: "04"
+title: 'Autodestilação visual e geometria semântica: DINO e DINOv2'
+summary: 'Como a autodestilação aluno–professor com *multi-crop*, o equilíbrio formal entre *centering* e *sharpening*, o objetivo latente *iBOT* e a regularização KoLeo fazem emergir segmentação e geometria densa sem rótulos.'
+status: revisado
+reading_time_min: 17
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 03](cap03), o MAE mostrou que reconstruir pixels produz forte geometria local para *fine-tuning*, mas representações pouco separáveis linearmente. Agora trocamos a reconstrução de pixels pela autodestilação no espaço latente: DINO e DINOv2.'
+    prerequisites:
+      - '*Vision Transformer* (ViT), token `[CLS]`, mapas de autoatenção e *register tokens* ([Capítulo 02](cap02)).'
+      - 'Mascaramento de *patches* e limites da reconstrução em espaço de pixels ([Capítulo 03](cap03)).'
+      - 'Função *softmax* com temperatura, entropia de Shannon, entropia cruzada e divergência de Kullback–Leibler (KL) (Volume 01, `fundamentos-dl-mlp`).'
+    objectives:
+      - 'Formular a autodestilação visual aluno–professor por Média Móvel Exponencial (EMA) com *stop-gradient* e explicar por que a estratégia *multi-crop* induz correspondência parte $\to$ todo.'
+      - 'Demonstrar formalmente por que *centering* impede o colapso em modo único e por que *sharpening* impede o colapso uniforme via monotonicidade estrita da entropia em função da temperatura.'
+      - 'Articular os pilares do DINOv2: objetivo global em `[CLS]`, modelagem mascarada latente *iBOT* em *patches* e regularização de entropia de Kozachenko–Leonenko (KoLeo).'
+      - 'Simular em PyTorch puro EMA, *centering*, *sharpening* e perda KoLeo, diagnosticando os modos de colapso e as fronteiras semânticas do DINOv2 antes do alinhamento com linguagem.'
+    key_terms:
+      - term: 'Autodestilação via EMA'
+        role: 'Esquema aluno–professor em que o aluno atualiza pesos por gradiente e o professor evolui como média móvel exponencial dos pesos do aluno, sem retropropagação.'
+      - term: 'Estratégia *multi-crop*'
+        role: 'Recortes globais amplos vistos por professor e aluno combinados a recortes locais pequenos vistos apenas pelo aluno, forçando inferência do todo a partir das partes.'
+      - term: '*Centering* e *sharpening*'
+        role: 'Operações antagônicas sobre os *logits* do professor — subtração de centro móvel e redução de temperatura — cujo equilíbrio impede os dois modos de colapso trivial.'
+      - term: 'Objetivo *iBOT*'
+        role: 'Modelagem mascarada em nível de *patch* no espaço latente, alinhando *patches* mascarados do aluno aos *patches* visíveis do professor.'
+      - term: 'Regularização KoLeo'
+        role: 'Termo de entropia de vizinho mais próximo na hiperesfera que afasta *embeddings* redundantes no lote e melhora recuperação e sondagem linear.'
+
+  - type: paragraph
+    lead: true
+    text: 'No [Capítulo 03](cap03), constatamos que exigir a reconstrução de pixels obriga o modelo a codificar detalhes fotométricos que dificultam a separação linear de categorias semânticas. E se abandonarmos completamente os pixels como alvo e treinarmos um *Vision Transformer* (ViT) para **prever as representações latentes de uma cópia suavizada de si mesmo** diante de diferentes recortes da mesma fotografia — sem rótulos humanos e sem pares negativos? Essa ideia, que à primeira vista parece condenada a soluções constantes triviais, dá origem ao *Self-Distillation with No Labels* (DINO) [@caron2021dino] e à família DINOv2 [@oquab2023dinov2].'
+
+  - type: heading
+    id: cap04-autodestilacao-ema-multicrop
+    level: 2
+    text: 'Autodestilação aluno–professor, EMA e estratégia *multi-crop*'
+
+  - type: paragraph
+    text: 'Na destilação de conhecimento clássica, uma rede pequena (aluno) imita as distribuições de probabilidade produzidas por uma rede grande já treinada (professor). O DINO [@caron2021dino] subverte essa receita ao eliminar o professor pré-treinado: aluno $g_{\boldsymbol{\theta}_s}$ e professor $g_{\boldsymbol{\theta}_t}$ compartilham **exatamente a mesma arquitetura** (um ViT seguido de uma cabeça projetora de $K$ protótipos latentes, com $K = 65\,536$ no DINO original), mas diferem nos parâmetros e nas visões recebidas.'
+
+  - type: paragraph
+    text: 'Dada uma imagem de entrada, a estratégia ***multi-crop*** gera um conjunto $\mathcal{V}$ de recortes com aumentos de dados fotométricos e geométricos: duas **visões globais** $\mathcal{V}_g = \{\mathbf{x}_1^g, \mathbf{x}_2^g\}$ (cobrindo mais de $50\%$ da área original, ex.: $224 \times 224$) e várias **visões locais** menores (cobrindo menos de $50\%$ da área, ex.: $96 \times 96$). O ponto crucial é assimétrico: **todas** as visões atravessam o aluno, enquanto **somente as visões globais** atravessam o professor.'
+
+  - type: callout
+    variant: intuition
+    title: 'Quebra-cabeça sem caixa: inferindo o todo a partir de uma única peça'
+    blocks:
+      - type: paragraph
+        text: 'Imagine o professor observando a fotografia inteira de um pássaro sobre um galho e resumindo a cena em uma distribuição de probabilidade sobre $K$ conceitos latentes. O aluno recebe apenas um recorte pequeno contendo o bico ou a asa e precisa produzir a **mesma distribuição global** que o professor emitiu para a cena inteira. Para acertar de forma consistente ao longo de milhões de imagens, o aluno é compelido a mapear partes semânticas para o conceito global correspondente.'
+      - type: paragraph
+        text: '**Limite da analogia:** se um recorte local cair integralmente sobre um trecho homogêneo de céu ou asfalto sem ligação causal com o objeto central, o alvo global do professor funciona como ruído de supervisão — o que limita quão pequenos os recortes locais podem ser e exige lotes grandes para diluir tais falsos positivos.'
+
+  - type: paragraph
+    text: 'Formalmente, tanto o aluno quanto o professor convertem seus vetores de *logits* de dimensão $K$ em distribuições categóricas por meio de *softmax* com temperaturas distintas $\tau_s > 0$ e $\tau_t > 0$, incorporando no professor o vetor de centro móvel $\mathbf{c} \in \mathbb{R}^K$:'
+
+  - type: formula
+    id: cap04-eq-prob-dino
+    label: "(4.1)"
+    latex: |
+      P_s(\mathbf{x})^{(k)} = \frac{\exp\!\bigl(g_{\boldsymbol{\theta}_s}(\mathbf{x})^{(k)} / \tau_s\bigr)}{\sum_{j=1}^K \exp\!\bigl(g_{\boldsymbol{\theta}_s}(\mathbf{x})^{(j)} / \tau_s\bigr)},
+      \qquad
+      P_t(\mathbf{x})^{(k)} = \frac{\exp\!\bigl((g_{\boldsymbol{\theta}_t}(\mathbf{x})^{(k)} - c^{(k)}) / \tau_t\bigr)}{\sum_{j=1}^K \exp\!\bigl((g_{\boldsymbol{\theta}_t}(\mathbf{x})^{(j)} - c^{(j)}) / \tau_t\bigr)},
+    annotations:
+      - symbol: '\tau_s, \tau_t'
+        meaning: 'Temperaturas do aluno e do professor, sempre escolhidas com $0 < \tau_t \ll \tau_s$ (ex.: $\tau_t = 0{,}04$, $\tau_s = 0{,}1$).'
+      - symbol: '\mathbf{c} \in \mathbb{R}^K'
+        meaning: 'Vetor de *centering* mantido por média móvel sobre os *logits* brutos do professor.'
+
+  - type: paragraph
+    text: 'O aluno é treinado minimizando a entropia cruzada entre a saída do professor em cada visão global $\mathbf{x}_g \in \mathcal{V}_g$ e a saída do aluno em todas as demais visões $\mathbf{x}_l \in \mathcal{V} \setminus \{\mathbf{x}_g\}$, aplicando o operador de interrupção de gradiente (*stop-gradient*, $\operatorname{sg}$) sobre o professor:'
+
+  - type: formula
+    id: cap04-eq-loss-dino
+    label: "(4.2)"
+    latex: |
+      \mathcal{L}_{\text{DINO}}
+      = \sum_{\mathbf{x}_g \in \mathcal{V}_g} \sum_{\substack{\mathbf{x}_l \in \mathcal{V} \\ \mathbf{x}_l \neq \mathbf{x}_g}}
+        H\!\Bigl(\operatorname{sg}\bigl(P_t(\mathbf{x}_g)\bigr),\; P_s(\mathbf{x}_l)\Bigr),
+      \qquad
+      H(p, q) = -\sum_{k=1}^K p^{(k)} \log q^{(k)}.
+    annotations:
+      - symbol: '\operatorname{sg}(\cdot)'
+        meaning: 'Trata a saída do professor como alvo fixo na etapa de retropropagação; nenhum gradiente atualiza $\boldsymbol{\theta}_t$.'
+      - symbol: '\mathbf{x}_l \neq \mathbf{x}_g'
+        meaning: 'Exclui comparar uma visão global consigo mesma, exigindo invariância entre recortes distintos.'
+
+  - type: paragraph
+    text: 'Como nenhum gradiente flui para o professor, seus parâmetros $\boldsymbol{\theta}_t$ são atualizados ao final de cada passo de otimização por **Média Móvel Exponencial** (*Exponential Moving Average*, EMA) dos pesos do aluno:'
+
+  - type: formula
+    id: cap04-eq-ema
+    label: "(4.3)"
+    latex: |
+      \boldsymbol{\theta}_t \leftarrow \lambda \boldsymbol{\theta}_t + (1 - \lambda)\boldsymbol{\theta}_s,
+      \qquad \lambda \in [0{,}996,\; 1).
+    annotations:
+      - symbol: '\lambda'
+        meaning: 'Coeficiente de momento da EMA, geralmente agendado em cosseno de $0{,}996$ até $1{,}0$ ao longo do pré-treino [@caron2021dino].'
+
+  - type: paragraph
+    text: 'Na prática, Caron et al. [@caron2021dino] observam um fenômeno notável: ao longo de todo o treinamento, o professor EMA alcança acurácia superior à do próprio aluno que o alimenta — efeito análogo à média temporal de pesos (*Polyak–Ruppert averaging*), que reduz a variância estocástica dos gradientes e produz alvos consistentemente mais nítidos para guiar os passos seguintes.'
+
+  - type: heading
+    id: cap04-colapso-centering-sharpening
+    level: 2
+    text: 'Os dois modos de colapso e o equilíbrio entre *centering* e *sharpening*'
+
+  - type: paragraph
+    text: 'Métodos contrastivos clássicos impedem representações constantes empurrando imagens diferentes para longe (pares negativos). No DINO não existem pares negativos: se aluno e professor ignorarem completamente a imagem de entrada e emitirem uma saída constante idêntica, a perda de entropia cruzada pode atingir extremos triviais sem aprender nada útil. Existem exatamente **dois modos degenerados de colapso**:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Colapso em modo único (dominância de 1 dimensão)'
+        text: 'Para toda imagem $\mathbf{x}$, o professor e o aluno concentram toda a massa em uma única coordenada fixa $k^\star$: $P_t(\mathbf{x})^{(k^\star)} = P_s(\mathbf{x})^{(k^\star)} = 1$. A entropia cruzada zera ($H(P_t, P_s) = 0$) independentemente do conteúdo visual.'
+      - title: 'Colapso uniforme'
+        text: 'Para toda imagem $\mathbf{x}$, ambos emitem a distribuição uniforme exata $P_t(\mathbf{x})^{(k)} = P_s(\mathbf{x})^{(k)} = 1/K$. A divergência KL anula-se ($D_{\text{KL}}(P_t \| P_s) = 0$), os gradientes de distinção entre imagens secam e o modelo estaciona em entropia constante $\log K$.'
+
+  - type: diagram
+    id: cap04-diag-dino-colapso
+    title: 'Ciclo aluno–professor EMA do DINO e equilíbrio anticolapso entre *centering* e *sharpening*'
+    engine: svg_asset
+    src: "assets/diagrams/dino-centering-sharpening.svg"
+    caption: 'Fluxo de visões globais e locais no DINO/DINOv2 com atualização EMA (*stop-gradient* no professor) e as forças antagônicas de *centering* (bloqueando colapso em modo único) e *sharpening* (bloqueando colapso uniforme).'
+    alt: 'Diagrama arquitetural do ciclo DINO mostrando visões globais alimentando o professor EMA com stop-gradient e visões globais mais locais alimentando o aluno; no bloco do professor, a subtração do centro móvel c empurra a distribuição para longe do colapso em um único protótipo, enquanto a divisão pela temperatura baixa tau_t reduz a entropia e afasta a distribuição do colapso uniforme.'
+
+  - type: paragraph
+    text: 'Para neutralizar simultaneamente os dois extremos sem recorrer a pares negativos, o DINO aplica **duas operações simples e antagônicas** apenas nos *logits* do professor. A primeira é o ***centering***, que mantém uma média móvel do vetor médio de *logits* do professor no lote (com momento $m_c \in (0, 1)$, tipicamente $m_c = 0{,}9$) e a subtrai antes da *softmax*:'
+
+  - type: formula
+    id: cap04-eq-centering
+    label: "(4.4)"
+    latex: |
+      \mathbf{c} \leftarrow m_c \mathbf{c} + (1 - m_c) \frac{1}{B} \sum_{i=1}^B g_{\boldsymbol{\theta}_t}(\mathbf{x}_i),
+      \qquad
+      \tilde{\mathbf{z}}_t(\mathbf{x}_i) = g_{\boldsymbol{\theta}_t}(\mathbf{x}_i) - \mathbf{c}.
+    annotations:
+      - symbol: 'm_c \in (0, 1)'
+        meaning: 'Taxa de decaimento do centro móvel $\mathbf{c}$ (valor padrão $m_c = 0{,}9$).'
+      - symbol: '\tilde{\mathbf{z}}_t(\mathbf{x}_i)'
+        meaning: '*Logits* centrados do professor submetidos à *softmax* com temperatura baixa $\tau_t$.'
+
+  - type: paragraph
+    text: 'A segunda operação é o ***sharpening***: escolher uma temperatura do professor $\tau_t$ muito menor do que a do aluno ($\tau_t \ll \tau_s$). O teorema a seguir formaliza o mecanismo exato pelo qual cada operação bloqueia um modo de colapso distinto.'
+
+  - type: callout
+    variant: theorem
+    id: cap04-thm-centering-sharpening
+    title: 'Ação anticolapso do *centering* e monotonicidade da entropia sob *sharpening*'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{z}_i = g_{\boldsymbol{\theta}_t}(\mathbf{x}_i) \in \mathbb{R}^K$ o vetor de *logits* brutos do professor para um lote de $B$ imagens e defina a distribuição de Gibbs $p_\tau(\tilde{\mathbf{z}}) = \operatorname{softmax}(\tilde{\mathbf{z}}/\tau)$ para $\tau > 0$. Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Bloqueio do colapso em modo único pelo *centering*:** se o professor colapsar para um vetor constante $\mathbf{z}_i = \mathbf{v}$ independente da imagem $i$, a recorrência da [Equação (4.4)](#cap04-eq-centering) converge geometricamente para $\mathbf{c}^\star = \mathbf{v}$. No ponto fixo, $\tilde{\mathbf{z}}_i = \mathbf{0}$ para todo $i$ e $P_t(\mathbf{x}_i)$ degenera para a distribuição uniforme $1/K$ (entropia máxima $\log K$), inviabilizando qualquer colapso em uma única dimensão.'
+          - text: '**Bloqueio do colapso uniforme pelo *sharpening*:** para qualquer vetor não constante $\tilde{\mathbf{z}} \in \mathbb{R}^K$ (isto é, nem todas as suas coordenadas são iguais), a entropia de Shannon $H\bigl(p_\tau(\tilde{\mathbf{z}})\bigr)$ é estritamente crescente em $\tau > 0$, com derivada exata:'
+      - type: formula
+        id: cap04-eq-dh-dtau
+        label: "(4.5)"
+        latex: |
+          \frac{\mathrm{d}}{\mathrm{d}\tau} H\!\bigl(p_\tau(\tilde{\mathbf{z}})\bigr)
+          = \frac{1}{\tau^3} \operatorname{Var}_{k \sim p_\tau}\!\bigl(\tilde{z}^{(k)}\bigr) > 0.
+        annotations:
+          - symbol: '\operatorname{Var}_{k \sim p_\tau}(\tilde{z}^{(k)})'
+            meaning: 'Variância das coordenadas de $\tilde{\mathbf{z}}$ ponderada pela própria distribuição $p_\tau$, estritamente positiva quando $\tilde{\mathbf{z}}$ não é constante.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Ponto fixo do *centering*):** Suponha que $\mathbf{z}_i = \mathbf{v}$ para todo $i \in \{1, \dots, B\}$ em cada passo $t \ge 0$. A média do lote vale $\frac{1}{B}\sum_{i=1}^B \mathbf{z}_i = \mathbf{v}$, logo a recorrência de *centering* satisfaz:'
+        - type: formula
+          latex: |
+            \mathbf{c}_{t+1} - \mathbf{v}
+            = m_c \mathbf{c}_t + (1 - m_c)\mathbf{v} - \mathbf{v}
+            = m_c (\mathbf{c}_t - \mathbf{v}).
+        - type: paragraph
+          text: 'Por indução em $t$, obtemos $\|\mathbf{c}_t - \mathbf{v}\|_2 = m_c^t \|\mathbf{c}_0 - \mathbf{v}\|_2 \to 0$ quando $t \to \infty$, pois $0 < m_c < 1$. Portanto, o único ponto fixo é $\mathbf{c}^\star = \mathbf{v}$. Subtraindo $\mathbf{c}^\star$, resulta $\tilde{\mathbf{z}}_i = \mathbf{v} - \mathbf{v} = \mathbf{0}$, de modo que $P_t(\mathbf{x}_i)^{(k)} = e^0 / \sum_{j=1}^K e^0 = 1/K$ para todo $k$. Além disso, pela decomposição $H(P_t, P_s) = H(P_t) + D_{\text{KL}}(P_t \| P_s)$, a perda sob colapso constante passa a ter piso $\log K$ em vez de $0$, destruindo o atrator de modo único.'
+        - type: paragraph
+          text: '**Parte 2 (Monotonicidade da entropia em $\tau$):** Introduza a temperatura inversa $\beta = 1/\tau > 0$ e a função de partição $Z(\beta) = \sum_{k=1}^K e^{\beta \tilde{z}^{(k)}}$. Escrevendo $p_k(\beta) = e^{\beta \tilde{z}^{(k)}} / Z(\beta)$, temos $\log p_k(\beta) = \beta \tilde{z}^{(k)} - \log Z(\beta)$, e a entropia escreve-se como:'
+        - type: formula
+          latex: |
+            H(\beta)
+            = -\sum_{k=1}^K p_k \log p_k
+            = \log Z(\beta) - \beta \sum_{k=1}^K p_k \tilde{z}^{(k)}
+            = \log Z(\beta) - \beta \mathbb{E}_p[\tilde{z}].
+        - type: paragraph
+          text: 'Derivamos em relação a $\beta$. Primeiro, $\frac{\mathrm{d}}{\mathrm{d}\beta}\log Z(\beta) = \frac{1}{Z(\beta)} \sum_{k=1}^K \tilde{z}^{(k)} e^{\beta \tilde{z}^{(k)}} = \mathbb{E}_p[\tilde{z}]$. Segundo, pela regra do quociente aplicada a $p_k(\beta)$:'
+        - type: formula
+          latex: |
+            \frac{\mathrm{d} p_k}{\mathrm{d}\beta}
+            = \frac{\tilde{z}^{(k)} e^{\beta \tilde{z}^{(k)}} Z(\beta) - e^{\beta \tilde{z}^{(k)}} \sum_{j=1}^K \tilde{z}^{(j)} e^{\beta \tilde{z}^{(j)}}}{Z(\beta)^2}
+            = p_k \bigl(\tilde{z}^{(k)} - \mathbb{E}_p[\tilde{z}]\bigr).
+        - type: paragraph
+          text: 'Substituindo ambos os resultados na derivada de $H(\beta)$ pela regra do produto, os termos $\mathbb{E}_p[\tilde{z}]$ cancelam-se:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \frac{\mathrm{d} H}{\mathrm{d}\beta}
+            &= \mathbb{E}_p[\tilde{z}] - \mathbb{E}_p[\tilde{z}]
+               - \beta \sum_{k=1}^K \tilde{z}^{(k)} p_k \bigl(\tilde{z}^{(k)} - \mathbb{E}_p[\tilde{z}]\bigr) \\
+            &= -\beta \Bigl(\mathbb{E}_p[\tilde{z}^2] - \bigl(\mathbb{E}_p[\tilde{z}]\bigr)^2\Bigr)
+            = -\beta \operatorname{Var}_{p}(\tilde{z}).
+            \end{aligned}
+        - type: paragraph
+          text: 'Aplicando a regra da cadeia com $\frac{\mathrm{d}\beta}{\mathrm{d}\tau} = -\frac{1}{\tau^2}$:'
+        - type: formula
+          latex: |
+            \frac{\mathrm{d} H}{\mathrm{d}\tau}
+            = \frac{\mathrm{d} H}{\mathrm{d}\beta} \cdot \left(-\frac{1}{\tau^2}\right)
+            = \frac{\beta}{\tau^2} \operatorname{Var}_p(\tilde{z})
+            = \frac{1}{\tau^3} \operatorname{Var}_p(\tilde{z}).
+        - type: paragraph
+          text: 'Como $\tau > 0$, toda probabilidade $p_k(\beta)$ é estritamente positiva e $\tilde{\mathbf{z}}$ possui ao menos duas coordenadas distintas, a variância $\operatorname{Var}_p(\tilde{z})$ é estritamente positiva; logo $\frac{\mathrm{d}H}{\mathrm{d}\tau} > 0$. Reduzir $\tau_t$ diminui estritamente $H(P_t)$, afastando o alvo do colapso uniforme.'
+
+  - type: paragraph
+    text: 'O segredo do DINO está na **composição dinâmica** das duas forças do [Teorema 4.1](#cap04-thm-centering-sharpening): o *centering* remove qualquer viés médio compartilhado pelo lote inteiro (impedindo que um único protótipo vença sempre), enquanto o *sharpening* amplifica as diferenças residuais específicas de cada imagem (impedindo que as previsões fiquem uniformes). O resultado é uma distribuição **marginalmente diversa** entre imagens ($H(\bar{P}_t)$ alto) e **condicionalmente confiante** por imagem ($H(P_t(\mathbf{x}_i))$ baixo).'
+
+  - type: worked_example
+    id: cap04-ex-centering-sharpening
+    title: 'Exemplo 4.1: Desarmando um colapso de modo único com *centering* e *sharpening*'
+    setup: 'Considere um minilote sintético de $B = 2$ imagens sobre $K = 4$ protótipos cujos *logits* brutos do professor exibem forte viés na primeira coordenada: $\mathbf{z}_1 = (5{,}0,\; 1{,}0,\; 0{,}2,\; 0{,}0)^\top$ e $\mathbf{z}_2 = (4{,}8,\; 0{,}0,\; 1{,}2,\; 0{,}2)^\top$. Acompanhe o efeito de desligar o *centering*, ligar apenas o *centering* ($\tau_t = 1{,}0$) e combinar *centering* + *sharpening* ($\tau_t = 0{,}2$).'
+    verified_by: 'verification/cap04_verify.py::verify_ex_4_1'
+    steps:
+      - label: 'Passo 1 — Sem *centering* ($\tau_t = 0{,}5$): colapso em modo único'
+        text: 'Aplicando $\operatorname{softmax}(\mathbf{z}_i / 0{,}5)$ diretamente aos *logits* brutos, a coordenada $1$ domina ambas as imagens:'
+        formula: |
+          P_t^{\text{bruto}}(\mathbf{x}_1) \approx (0{,}9996,\; 0{,}0003,\; 0{,}0001,\; 0{,}0000),
+          \quad
+          P_t^{\text{bruto}}(\mathbf{x}_2) \approx (0{,}9991,\; 0{,}0001,\; 0{,}0007,\; 0{,}0001).
+      - label: 'Passo 2 — *Centering* estacionário sem *sharpening* ($\tau_t = 1{,}0$)'
+        text: 'No ponto fixo do lote, $\mathbf{c}^\star = \frac{1}{2}(\mathbf{z}_1 + \mathbf{z}_2) = (4{,}9,\; 0{,}5,\; 0{,}7,\; 0{,}1)^\top$. Subtraindo $\mathbf{c}^\star$, obtemos *logits* centrados antissimétricos $\tilde{\mathbf{z}}_1 = (0{,}1,\; 0{,}5,\; -0{,}5,\; -0{,}1)^\top$ e $\tilde{\mathbf{z}}_2 = (-0{,}1,\; -0{,}5,\; 0{,}5,\; 0{,}1)^\top$. Com $\tau_t = 1{,}0$, o colapso na coordenada $1$ desaparece, mas a distribuição fica muito próxima da uniforme ($\log 4 \approx 1{,}3863\text{ nats}$):'
+        formula: |
+          P_t^{(1{,}0)}(\mathbf{x}_1) \approx (0{,}2591,\; 0{,}3865,\; 0{,}1422,\; 0{,}2121),
+          \qquad
+          H\bigl(P_t^{(1{,}0)}(\mathbf{x}_1)\bigr) \approx 1{,}3236\text{ nats}.
+      - label: 'Passo 3 — *Centering* + *sharpening* ($\tau_t = 0{,}2$) e checagem da derivada'
+        faded: true
+        prompt: 'Agora aplique $\tau_t = 0{,}2$ sobre $\tilde{\mathbf{z}}_1 = (0{,}1,\; 0{,}5,\; -0{,}5,\; -0{,}1)^\top$ para calcular $P_t^{(0{,}2)}(\mathbf{x}_1)$, sua entropia $H$ e o valor exato de $\frac{\mathrm{d}H}{\mathrm{d}\tau}$ pela [Equação (4.5)](#cap04-eq-dh-dtau).'
+        text: 'Dividindo $\tilde{\mathbf{z}}_1$ por $0{,}2$ obtemos $(0{,}5,\; 2{,}5,\; -2{,}5,\; -0{,}5)^\top$, cujas exponenciais somam $Z \approx 14{,}5179$. Portanto:'
+        formula: |
+          \begin{aligned}
+          P_t^{(0{,}2)}(\mathbf{x}_1) &\approx (0{,}1135,\; 0{,}8390,\; 0{,}0057,\; 0{,}0418), \qquad H \approx 0{,}5562\text{ nats}, \\
+          P_t^{(0{,}2)}(\mathbf{x}_2) &\approx (0{,}0418,\; 0{,}0057,\; 0{,}8390,\; 0{,}1135), \qquad H(\bar{P}_t) \approx 1{,}1250\text{ nats}.
+          \end{aligned}
+        # Nota: Var_p(zt1) = 0.033063 -> dH/dtau = 0.033063 / 0.008 = 4.1328
+    takeaway: 'O *centering* apagou o viés global na coordenada $1$, revelando que $\mathbf{x}_1$ favorece o protótipo $2$ e $\mathbf{x}_2$ favorece o protótipo $3$; o *sharpening* ($\tau_t = 0{,}2$) reduziu a entropia individual de $1{,}3236$ para $0{,}5562\text{ nats}$ (com $\operatorname{Var}_{p}(\tilde{z}_1) \approx 0{,}0331$ e $\frac{\mathrm{d}H}{\mathrm{d}\tau} \approx 4{,}13\text{ nats}$ por unidade de $\tau$) mantendo a diversidade marginal elevada ($1{,}1250\text{ nats}$).'
+
+  - type: checkpoint
+    id: cap04-chk-centering-sem-sharpening
+    title: 'Diagnóstico: desligando uma metade do par anticolapso'
+    prompt: 'Com base no [Teorema 4.1](#cap04-thm-centering-sharpening), preveja exatamente qual dos dois modos de colapso ocorre se treinarmos o DINO em dois experimentos de ablação: (A) mantendo *centering* ativo mas usando $\tau_t = \tau_s = 1{,}0$ (sem *sharpening*); e (B) mantendo $\tau_t = 0{,}04$ (com *sharpening*) mas desligando o *centering* ($\mathbf{c} = \mathbf{0}$).'
+    answer:
+      - type: paragraph
+        text: 'No experimento (A), o *centering* remove qualquer desbalanceamento entre protótipos enquanto a temperatura alta não pune entropia elevada: os *logits* do professor encolhem em direção a zero e a rede converge para o **colapso uniforme** ($P_t(k) \approx 1/K$, $H \approx \log K$). No experimento (B), a baixa temperatura amplifica qualquer vantagem inicial aleatória de uma coordenada $k^\star$ sobre as demais; sem *centering* para cancelá-la, essa coordenada vence em todas as imagens e o sistema cai rapidamente no **colapso em modo único** ($P_t(k^\star) \approx 1$, $H \approx 0$).'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se associou (A) ao colapso uniforme e (B) ao colapso em modo único — reproduzindo exatamente os resultados empíricos da ablação de Caron et al. [@caron2021dino].'
+
+  - type: heading
+    id: cap04-dinov2-ibot-koleo
+    level: 2
+    text: 'Evolução para o DINOv2: objetivo *iBOT* em *patches* e regularização KoLeo'
+
+  - type: paragraph
+    text: 'O DINO original supervisiona exclusivamente o token global `[CLS]`. Essa escolha produz excelentes características para classificação em nível de imagem, mas não impõe supervisão direta sobre os $N_v$ tokens de *patch* individuais — limitando o desempenho em tarefas geométricas densas como estimação de profundidade monocular, correspondência ponto a ponto e segmentação semântica. O **DINOv2** [@oquab2023dinov2] resolve essa lacuna escalando o pré-treino sobre um conjunto curado automaticamente de $142$ milhões de imagens e combinando o objetivo global do DINO com **dois novos componentes matemáticos** (além da posterior incorporação de *register tokens* [@darcet2023registers] discutidos no [Capítulo 02](cap02)).'
+
+  - type: heading
+    id: cap04-sub-ibot
+    level: 3
+    text: 'Modelagem mascarada no espaço latente (*iBOT*)'
+
+  - type: paragraph
+    text: 'O primeiro pilar combina a intuição de mascaramento de *patches* do [Capítulo 03](cap03) com a autodestilação aluno–professor. Um subconjunto aleatório $\mathcal{M}$ de *patches* de uma visão global é substituído por um token aprendível `[MASK]` na entrada do **aluno**, enquanto o **professor** processa a mesma imagem completa sem nenhuma máscara. Em vez de regredir pixels brutos como o MAE, o aluno passa cada token de *patch* mascarado $i \in \mathcal{M}$ por uma cabeça projetora de *patches* e minimiza a entropia cruzada em relação à distribuição latente produzida pelo professor na mesma posição espacial $i$:'
+
+  - type: formula
+    id: cap04-eq-ibot
+    label: "(4.6)"
+    latex: |
+      \mathcal{L}_{\text{iBOT}}
+      = -\frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}} \sum_{k=1}^K
+        \operatorname{sg}\!\bigl(P_t^{(i,k)}\bigr) \log P_s^{(i,k)}.
+    annotations:
+      - symbol: 'P_t^{(i, \cdot)}'
+        meaning: 'Distribuição prototípica do professor no *patch* $i$ (visto sem máscara, após *centering* ou normalização *Sinkhorn–Knopp*).'
+      - symbol: 'P_s^{(i, \cdot)}'
+        meaning: 'Distribuição prevista pelo aluno para o mesmo *patch* $i$, mascarado na entrada do aluno.'
+
+  - type: paragraph
+    text: 'O contraste com o MAE é revelador: enquanto o MAE pede ao decodificador que reconstrua valores de pixels (carregando ruído fotométrico), o ramo *iBOT* do DINOv2 pede ao aluno que infira o **conceito latente do professor** para cada *patch* oculto. Na prática, Oquab et al. [@oquab2023dinov2] mantêm cabeças projetoras separadas para `[CLS]` (DINO) e para *patches* (*iBOT*), permitindo que ambos os objetivos cooperem sem competição de capacidade.'
+
+  - type: heading
+    id: cap04-sub-koleo
+    level: 3
+    text: 'Regularização de entropia de Kozachenko–Leonenko (KoLeo)'
+
+  - type: paragraph
+    text: 'Mesmo evitando o colapso total, representações treinadas sem pares negativos tendem a formar agrupamentos excessivamente concentrados em poucas direções da hiperesfera unitária $\mathbb{S}^{d_v - 1}$, prejudicando a recuperação por vizinhos mais próximos. O DINOv2 introduz a **regularização de Kozachenko–Leonenko (KoLeo)** [@oquab2023dinov2], derivada de um estimador não paramétrico de entropia diferencial baseado na distância ao vizinho mais próximo dentro de um lote de $n$ vetores `[CLS]` normalizados em norma $L_2$ ($\|\mathbf{z}_i\|_2 = 1$):'
+
+  - type: formula
+    id: cap04-eq-koleo
+    label: "(4.7)"
+    latex: |
+      d_{n,i} = \min_{j \neq i} \|\mathbf{z}_i - \mathbf{z}_j\|_2,
+      \qquad
+      \mathcal{L}_{\text{KoLeo}} = -\frac{1}{n} \sum_{i=1}^n \log(d_{n,i} + \varepsilon).
+    annotations:
+      - symbol: '\mathbf{z}_i \in \mathbb{S}^{d_v - 1}'
+        meaning: 'Vetor `[CLS]` normalizado em norma unitária ($\|\mathbf{z}_i\|_2 = 1$) para a $i$-ésima imagem distinta do lote.'
+      - symbol: 'd_{n,i}'
+        meaning: 'Distância euclidiana do exemplo $i$ ao seu vizinho mais próximo dentro do lote.'
+
+  - type: paragraph
+    text: 'A interpretação geométrica é imediata: sempre que dois vetores distintos $\mathbf{z}_i$ e $\mathbf{z}_j$ aproximam-se demais ($d_{n,i} \to 0^+$), o termo $-\log(d_{n,i} + \varepsilon)$ cresce rapidamente em direção a $+\infty$, aplicando uma força repulsiva local precisamente sobre o par mais congestionado e espalhando uniformemente os *embeddings* sobre a hiperesfera.'
+
+  - type: worked_example
+    id: cap04-ex-koleo
+    title: 'Exemplo 4.2: Penalidade KoLeo sob espalhamento uniforme vs. colapso parcial em $\mathbb{S}^1$'
+    setup: 'Considere $n = 4$ vetores unitários em $\mathbb{S}^1$ ($\varepsilon = 10^{-8}$) em duas configurações: (A) perfeitamente espalhados nos eixos ortogonais $\mathbf{z}_1 = (1, 0)$, $\mathbf{z}_2 = (0, 1)$, $\mathbf{z}_3 = (-1, 0)$, $\mathbf{z}_4 = (0, -1)$; e (B) colapso parcial em que $\mathbf{z}_2$ gira para ficar a apenas $\theta = 0{,}05\text{ rad}$ de $\mathbf{z}_1$, ou seja, $\mathbf{z}_2 = (\cos 0{,}05,\; \sin 0{,}05)$.'
+    verified_by: 'verification/cap04_verify.py::verify_ex_4_2'
+    steps:
+      - label: 'Passo 1 — Configuração (A): espalhamento uniforme'
+        text: 'Cada vértice do quadrado inscrito em $\mathbb{S}^1$ dista $\sqrt{(1 - 0)^2 + (0 - 1)^2} = \sqrt{2} \approx 1{,}4142$ de seus dois vizinhos mais próximos. Logo $d_{4,i} = \sqrt{2}$ para todo $i \in \{1, 2, 3, 4\}$:'
+        formula: |
+          \mathcal{L}_{\text{KoLeo}}^{(A)}
+          = -\frac{1}{4} \cdot 4 \log(\sqrt{2} + 10^{-8})
+          = -\frac{1}{2}\log 2
+          \approx -0{,}3466.
+      - label: 'Passo 2 — Distâncias mínimas na configuração (B)'
+        text: 'A distância de corda entre $\mathbf{z}_1 = (1, 0)$ e $\mathbf{z}_2 = (\cos 0{,}05,\; \sin 0{,}05)$ vale $2\sin(0{,}05/2) \approx 0{,}049995$. Já $\mathbf{z}_3 = (-1, 0)$ e $\mathbf{z}_4 = (0, -1)$ continuam tendo vizinho mais próximo à distância $\sqrt{2} \approx 1{,}414214$.'
+      - label: 'Passo 3 — Cálculo de $\mathcal{L}_{\text{KoLeo}}^{(B)}$ e comparação'
+        faded: true
+        prompt: 'Substitua $d_{4,1} = d_{4,2} \approx 0{,}049995$ e $d_{4,3} = d_{4,4} = \sqrt{2}$ na [Equação (4.7)](#cap04-eq-koleo) para calcular $\mathcal{L}_{\text{KoLeo}}^{(B)}$ e o aumento líquido de perda causado pelo colapso de apenas um par.'
+        text: 'Calculando a média dos logaritmos negativos sobre os $4$ exemplos:'
+        formula: |
+          \mathcal{L}_{\text{KoLeo}}^{(B)}
+          = -\frac{1}{4}\bigl(2\log(0{,}049995) + 2\log(\sqrt{2})\bigr)
+          \approx -\frac{1}{4}(-5{,}9917 + 0{,}6931)
+          \approx +1{,}3246.
+    takeaway: 'O colapso de apenas um par de vetores em um lote de $4$ exemplos eleva a perda KoLeo de $-0{,}3466$ para $+1{,}3246$ (um salto de $+1{,}6712\text{ nats}$), fornecendo um sinal repulsivo imediato que restaura o espalhamento sobre a hiperesfera.'
+
+  - type: callout
+    variant: pitfall
+    title: 'Dois cuidados indispensáveis ao implementar o KoLeo'
+    blocks:
+      - type: paragraph
+        text: 'Primeiro, a normalização $L_2$ ($\mathbf{z}_i \leftarrow \mathbf{z}_i / \|\mathbf{z}_i\|_2$) **antes** de calcular as distâncias é estritamente obrigatória: sem projetar os vetores na esfera unitária, o otimizador minimizaria $-\log\|\mathbf{z}_i - \mathbf{z}_j\|_2$ apenas inflando a norma $\|\mathbf{z}_i\|_2 \to \infty$ sem alterar os ângulos entre exemplos. Segundo, a perda KoLeo deve atuar apenas entre **imagens distintas** do lote (por exemplo, sobre a primeira visão global de cada imagem) — jamais entre dois recortes da mesma fotografia, o que contrariaria a invariância imposta pela perda DINO.'
+
+  - type: heading
+    id: cap04-implementacao-dino-koleo
+    level: 2
+    text: 'Simulando EMA, *centering*, *sharpening* e KoLeo em PyTorch puro'
+
+  - type: paragraph
+    text: 'Para inspecionar diretamente o equilíbrio anticolapso e o papel do regularizador KoLeo, o código executável a seguir implementa uma célula mínima de aluno–professor EMA em PyTorch puro, testa numericamente os três regimes (sem *centering*, sem *sharpening* e equilibrado) por meio da informação mútua empírica $I(X; K) = H(\bar{P}_t) - \bar{H}_{\text{cond}}$, e verifica o salto da perda KoLeo sob colapso de dois vetores.'
+
+  - type: codewalk
+    id: cap04-code-dino-koleo
+    title: 'Simulação de EMA, *centering* + *sharpening* e regularização KoLeo em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from typing import Tuple
+      import math
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      @torch.no_grad()
+      def ema_update(student: nn.Module, teacher: nn.Module, lam: float = 0.996) -> None:
+          """Atualiza pesos do professor por EMA sem gradiente."""
+          for ps, pt in zip(student.parameters(), teacher.parameters()):
+              pt.data.mul_(lam).add_(ps.data, alpha=1.0 - lam)
+
+
+      @torch.no_grad()
+      def update_center(
+          center: torch.Tensor, teacher_logits: torch.Tensor, momentum: float = 0.9
+      ) -> torch.Tensor:
+          """Atualiza o vetor de centering com a media do lote do professor."""
+          batch_mean = teacher_logits.mean(dim=0, keepdim=True)
+          return momentum * center + (1.0 - momentum) * batch_mean
+
+
+      def dino_cross_entropy(
+          student_logits: torch.Tensor,
+          teacher_logits: torch.Tensor,
+          center: torch.Tensor,
+          tau_s: float = 0.1,
+          tau_t: float = 0.04,
+      ) -> Tuple[torch.Tensor, torch.Tensor]:
+          """Calcula H(sg(P_t), P_s) retornando (perda, distribuicao P_t)."""
+          with torch.no_grad():
+              p_t = F.softmax((teacher_logits - center) / tau_t, dim=-1)
+          log_p_s = F.log_softmax(student_logits / tau_s, dim=-1)
+          loss = -(p_t * log_p_s).sum(dim=-1).mean()
+          return loss, p_t
+
+
+      def collapse_metrics(p_t: torch.Tensor) -> Tuple[float, float, float]:
+          """Retorna (H_cond_media, H_marginal, informacao_mutua_empirica)."""
+          eps = 1e-12
+          h_cond = -(p_t * (p_t + eps).log()).sum(dim=-1).mean().item()
+          p_bar = p_t.mean(dim=0)
+          h_marg = -(p_bar * (p_bar + eps).log()).sum().item()
+          return h_cond, h_marg, h_marg - h_cond
+
+
+      def koleo_loss(z: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+          """Regularizacao de entropia de Kozachenko-Leonenko na hiperesfera."""
+          z_norm = F.normalize(z, p=2, dim=-1)
+          dists = torch.cdist(z_norm, z_norm, p=2)
+          eye_mask = torch.eye(z.shape[0], device=z.device, dtype=torch.bool)
+          dists = dists.masked_fill(eye_mask, float("inf"))
+          min_dists = dists.min(dim=-1).values
+          return -torch.log(min_dists + eps).mean()
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(7)
+          b, d_in, k = 32, 16, 8
+          student = nn.Linear(d_in, k)
+          teacher = nn.Linear(d_in, k)
+          teacher.load_state_dict(student.state_dict())
+
+          # Lote sintetico com forte vies inicial no prototipo 0 (simulando risco de colapso)
+          x_g = torch.randn(b, d_in)
+          x_l = x_g + 0.1 * torch.randn(b, d_in)
+          with torch.no_grad():
+              teacher.bias.zero_()
+              teacher.bias[0] = 6.0
+
+          z_t = teacher(x_g)
+          z_s = student(x_l)
+          zero_center = torch.zeros(1, k)
+
+          # 1) Sem centering (tau_t=0.04): colapso em modo unico (MI ~ 0, H_cond ~ 0)
+          _, p_mode = dino_cross_entropy(z_s, z_t, zero_center, tau_s=0.1, tau_t=0.04)
+          hc1, hm1, mi1 = collapse_metrics(p_mode)
+
+          # 2) Com centering estacionario e sem sharpening (tau_t=3.0): quase uniforme
+          c_eq = z_t.mean(dim=0, keepdim=True)
+          _, p_unif = dino_cross_entropy(z_s, z_t, c_eq, tau_s=0.1, tau_t=3.0)
+          hc2, hm2, mi2 = collapse_metrics(p_unif)
+
+          # 3) Equilibrio: centering + sharpening (tau_t=0.08)
+          loss_eq, p_bal = dino_cross_entropy(z_s, z_t, c_eq, tau_s=0.1, tau_t=0.08)
+          hc3, hm3, mi3 = collapse_metrics(p_bal)
+          loss_eq.backward()
+          ema_update(student, teacher, lam=0.996)
+          c_next = update_center(zero_center, z_t, momentum=0.9)
+
+          assert mi1 < 0.05 and hc1 < 0.05
+          assert hc2 > 0.95 * math.log(k) and mi2 < 0.05
+          assert mi3 > 1.4 and hm3 > 1.8 and hc3 < 0.5 and c_next.shape == (1, k)
+
+          # 4) Verificacao KoLeo: perda cresce fortemente quando dois vetores colapsam
+          z_spread = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+          z_col = torch.tensor([[1.0, 0.0], [math.cos(0.05), math.sin(0.05)], [-1.0, 0.0], [0.0, -1.0]])
+          kl_spread = koleo_loss(z_spread).item()
+          kl_col = koleo_loss(z_col).item()
+          assert kl_col > kl_spread + 1.5
+          print(f"OK | MI: sem_c={mi1:.3f}, sem_sh={mi2:.3f}, eq={mi3:.3f} | KoLeo: {kl_spread:.3f}->{kl_col:.3f}")
+    annotations:
+      - lines: "8-12"
+        note: 'Atualização EMA *in-place* do professor sem rastreamento de gradiente.'
+        eq_ref: '#cap04-eq-ema'
+      - lines: "15-21"
+        note: 'Atualiza o vetor de *centering* $\mathbf{c}$ com a média de *logits* brutos do lote.'
+        eq_ref: '#cap04-eq-centering'
+      - lines: "24-36"
+        note: 'Entropia cruzada DINO com `torch.no_grad()` implementando o operador *stop-gradient* $\operatorname{sg}(P_t)$.'
+        eq_ref: '#cap04-eq-loss-dino'
+      - lines: "39-45"
+        note: 'Quantifica ambos os modos de colapso via informação mútua empírica $I(X; K) = H(\bar{P}_t) - \bar{H}_{\text{cond}}$.'
+      - lines: "48-55"
+        note: 'Normaliza na hiperesfera $\mathbb{S}^{d-1}$, mascara a diagonal de autovizinhos com $+\infty$ e computa $-\frac{1}{n}\sum_i \log(d_{n,i} + \varepsilon)$.'
+        shape: '(n, d) -> scalar'
+        eq_ref: '#cap04-eq-koleo'
+
+  - type: heading
+    id: cap04-propriedades-emergentes-fronteira
+    level: 2
+    text: 'Propriedades emergentes, *registers* e a fronteira antes da linguagem'
+
+  - type: paragraph
+    text: 'Quando um ViT é pré-treinado com DINO ou DINOv2, emergem duas propriedades geométricas que não aparecem com a mesma nitidez nem em ViTs supervisionados em ImageNet nem no MAE puro [@caron2021dino; @oquab2023dinov2]:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Segmentação emergente nos mapas de atenção'
+        text: 'As cabeças de autoatenção do token `[CLS]` na última camada concentram massa espontaneamente sobre os contornos dos objetos em primeiro plano, separando figura e fundo sem que uma única máscara de segmentação tenha sido usada no treinamento. Em modelos supervisionados, o classificador pode explorar texturas de fundo correlacionadas à classe; no DINO, a correspondência *multi-crop* obriga as cabeças a rastrear o objeto através de escalas e posições.'
+      - title: 'Correspondência geométrica densa entre instâncias distintas'
+        text: 'Com o objetivo *iBOT* e a regularização KoLeo, os *embeddings* de *patches* do DINOv2 organizam-se por semântica de partes: o vetor do *patch* “asa” de um pássaro alinha-se por cosseno ao *patch* “asa” de outro pássaro em ângulo distinto, viabilizando estimação de profundidade, segmentação linear e correspondência 3D com codificador totalmente congelado.'
+
+  - type: paragraph
+    text: 'Um achado crucial ao escalar o DINOv2 para modelos maiores foi identificado por Darcet et al. [@darcet2023registers] — e já encontrado por nós no [Capítulo 02](cap02): em ViTs grandes treinados com DINOv2, *patches* redundantes de fundo acumulam normas anômalas gigantescas porque o modelo os sequestra como memória de rascunho global, poluindo os mapas de atenção. A adição de $R$ *register tokens* dedicados absorve esses *outliers* e restaura mapas de atenção espacialmente limpos e coerentes.'
+
+  - type: table
+    id: cap04-tab-mae-vs-dinov2
+    caption: 'Comparação estrutural dos paradigmas de pré-treino visual da Parte I'
+    columns:
+      - 'Paradigma'
+      - 'Supervisão e espaço da perda'
+      - '*Linear probing* e $k$-NN'
+      - '*Fine-tuning* e geometria densa'
+      - 'Vocabulário aberto de linguagem'
+    align:
+      - left
+      - left
+      - center
+      - center
+      - center
+    rows:
+      - - 'ViT supervisionado [@dosovitskiy2021vit]'
+        - 'Rótulos humanos discretos (entropia cruzada)'
+        - 'Alto (em classes do domínio)'
+        - 'Bom, porém propenso a atalhos de fundo'
+        - 'Não (classes fechadas)'
+      - - 'MAE [@he2022mae]'
+        - 'Autossupervisionado em **pixels normalizados** ($\mathcal{M}$)'
+        - 'Moderado / fraco'
+        - 'Excelente após *fine-tuning*'
+        - 'Não'
+      - - 'DINO / DINOv2 [@caron2021dino; @oquab2023dinov2]'
+        - 'Autodestilação **latente** (`[CLS]` + *iBOT* em *patches* + KoLeo)'
+        - 'Excelente (estado da arte visual)'
+        - 'Excelente mesmo congelado'
+        - 'Não'
+
+  - type: checkpoint
+    id: cap04-chk-dinov2-vs-mae-e-linguagem
+    title: 'Escolha de codificador e fronteira semântica da Parte I'
+    prompt: 'Suponha que você precisa construir dois sistemas: (1) um módulo de correspondência densa de partes entre imagens médicas com codificador visual congelado; e (2) um buscador de imagens por descrições inéditas em português (por exemplo, “uma ponte pênsil coberta de neblina ao amanhecer”). Qual codificador da Parte I você escolheria para (1) e por que **nenhum** deles resolve (2) diretamente?'
+    answer:
+      - type: paragraph
+        text: 'Para (1), **DINOv2** (com *register tokens*) é a escolha natural porque o objetivo *iBOT* e a regularização KoLeo produzem representações de *patches* geometricamente coerentes e linearmente separáveis mesmo com pesos congelados — ao passo que o MAE exige *fine-tuning* para desenrolar suas representações. Para (2), nenhum codificador da Parte I (ViT supervisionado, MAE ou DINOv2) foi alinhado a texto: mesmo que o DINOv2 agrupe fotografias de pontes em neblina em uma região compacta do espaço latente, ele não possui um codificador textual mapeando a frase do usuário para essa mesma região.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está correta se selecionou DINOv2 para (1) citando correspondência densa de *patches* sem *fine-tuning*, e identificou que (2) exige uma ponte entre o espaço visual e um espaço de linguagem aberta.'
+
+  - type: heading
+    id: cap04-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap04-ex-01
+    number: 1
+    level: warmup
+    title: 'Meia-vida da memória do professor na atualização EMA'
+    prompt:
+      - type: paragraph
+        text: 'Na [Equação (4.3)](#cap04-eq-ema), após $T$ passos de treinamento com coeficiente constante $\lambda \in (0, 1)$, o peso remanescente do estado inicial $\boldsymbol{\theta}_t^{(0)}$ na combinação convexa é $\lambda^T$. Calcule a **meia-vida** $T_{1/2}$ — número de passos para que $\lambda^T = 0{,}5$ — nos dois regimes usuais do DINO: (a) $\lambda = 0{,}996$ (início do pré-treino) e (b) $\lambda = 0{,}999$ (fase avançada).'
+    hint:
+      - type: paragraph
+        text: 'Aplique o logaritmo natural nos dois lados de $\lambda^{T_{1/2}} = 0{,}5$ para isolar $T_{1/2} = \frac{\log(0{,}5)}{\log \lambda}$.'
+    solution:
+      strategy: 'Resolver diretamente a equação exponencial $\lambda^{T_{1/2}} = 0{,}5$ via logaritmo natural.'
+      steps:
+        - type: formula
+          latex: |
+            T_{1/2}(\lambda) = \frac{\log(0{,}5)}{\log \lambda} = \frac{-\log 2}{\log \lambda}.
+        - type: paragraph
+          text: '**(a) $\lambda = 0{,}996$:** como $\log(0{,}996) \approx -0{,}004008$ e $-\log 2 \approx -0{,}693147$, obtemos $T_{1/2} \approx 172{,}94$ passos (cerca de $173$ iterações).'
+        - type: paragraph
+          text: '**(b) $\lambda = 0{,}999$:** como $\log(0{,}999) \approx -0{,}0010005$, obtemos $T_{1/2} \approx 692{,}80$ passos (cerca de $693$ iterações).'
+      sanity_check: 'Usando a aproximação de primeira ordem $\log(1 - \delta) \approx -\delta$, espera-se $T_{1/2} \approx \frac{\log 2}{\delta} \approx \frac{0{,}693}{0{,}004} = 173{,}3$ e $\frac{0{,}693}{0{,}001} = 693{,}1$ — em excelente concordância com os valores exatos.'
+      insight: 'Agendar $\lambda$ crescendo de $0{,}996$ até $1{,}0$ faz o professor adaptar-se rápido no início (quando os pesos ainda são aleatórios) e tornar-se um conjunto temporal cada vez mais estável no final do pré-treino.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_cap04_01'
+
+  - type: exercise
+    id: cap04-ex-02
+    number: 2
+    level: fading
+    title: 'Informação mútua empírica como detector de colapso no DINO'
+    prompt:
+      - type: paragraph
+        text: 'Para um lote de $B$ imagens com distribuições do professor $P_t(\mathbf{x}_1), \dots, P_t(\mathbf{x}_B)$, defina a distribuição marginal $\bar{P}_t = \frac{1}{B}\sum_{i=1}^B P_t(\mathbf{x}_i)$ e a informação mútua empírica entre imagem e protótipo:'
+      - type: formula
+        latex: |
+          I(X; K) = H(\bar{P}_t) - \frac{1}{B}\sum_{i=1}^B H\bigl(P_t(\mathbf{x}_i)\bigr).
+      - type: paragraph
+        text: 'Retome os vetores do Exemplo 4.1 ($\mathbf{z}_1 = (5{,}0,\; 1{,}0,\; 0{,}2,\; 0{,}0)^\top$ e $\mathbf{z}_2 = (4{,}8,\; 0{,}0,\; 1{,}2,\; 0{,}2)^\top$).'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Passo dado (sem *centering*, $\tau_t = 0{,}5$):** $\bar{H}_{\text{cond}} = 0{,}0060\text{ nats}$, $H(\bar{P}_t) = 0{,}0063\text{ nats}$ e $I(X; K) = 0{,}0002\text{ nats} \approx 0$.'
+          - text: '**Passo dado (com *centering*, $\tau_t = 1{,}0$):** $\bar{H}_{\text{cond}} = 1{,}3236\text{ nats}$, $H(\bar{P}_t) = 1{,}3846\text{ nats}$ e $I(X; K) = 0{,}0610\text{ nats}$.'
+          - text: '**Complete agora:** para o regime com *centering* e $\tau_t = 0{,}1$ (onde $\tilde{\mathbf{z}}_1 / 0{,}1 = (1,\; 5,\; -5,\; -1)^\top$ e $\tilde{\mathbf{z}}_2 / 0{,}1 = (-1,\; -5,\; 5,\; 1)^\top$), calcule $P_t(\mathbf{x}_1)$, $P_t(\mathbf{x}_2)$, $\bar{P}_t$, $\bar{H}_{\text{cond}}$, $H(\bar{P}_t)$ e $I(X; K)$, e compare com o teto teórico $\log B = \log 2 \approx 0{,}6931\text{ nats}$.'
+    hint:
+      - type: paragraph
+        text: 'Note que $P_t(\mathbf{x}_2)$ é simplesmente a permutação reversa das coordenadas de $P_t(\mathbf{x}_1)$, logo $H(P_t(\mathbf{x}_2)) = H(P_t(\mathbf{x}_1))$ e $\bar{P}_t$ tem coordenadas simétricas duas a duas.'
+    solution:
+      strategy: 'Calcular a *softmax* de $\tilde{\mathbf{z}}_1 / 0{,}1$, explorar a simetria entre $\mathbf{x}_1$ e $\mathbf{x}_2$ para obter $\bar{P}_t$ e avaliar $I(X; K) = H(\bar{P}_t) - \bar{H}_{\text{cond}}$.'
+      steps:
+        - type: paragraph
+          text: 'Para $\tilde{\mathbf{z}}_1 / 0{,}1 = (1,\; 5,\; -5,\; -1)^\top$, temos $e^1 \approx 2{,}7183$, $e^5 \approx 148{,}4132$, $e^{-5} \approx 0{,}0067$ e $e^{-1} \approx 0{,}3679$, somando $Z \approx 151{,}5061$. Assim:'
+        - type: formula
+          latex: |
+            P_t(\mathbf{x}_1) \approx (0{,}0179,\; 0{,}9796,\; 0{,}0000,\; 0{,}0024),
+            \qquad
+            P_t(\mathbf{x}_2) \approx (0{,}0024,\; 0{,}0000,\; 0{,}9796,\; 0{,}0179).
+        - type: paragraph
+          text: 'A entropia condicional de cada imagem vale $H(P_t(\mathbf{x}_1)) = H(P_t(\mathbf{x}_2)) = \bar{H}_{\text{cond}} \approx 0{,}1074\text{ nats}$. A distribuição marginal média é $\bar{P}_t = \frac{1}{2}(P_t(\mathbf{x}_1) + P_t(\mathbf{x}_2)) \approx (0{,}0102,\; 0{,}4898,\; 0{,}4898,\; 0{,}0102)$, cuja entropia vale:'
+        - type: formula
+          latex: |
+            H(\bar{P}_t) \approx 0{,}7926\text{ nats},
+            \qquad
+            I(X; K) = H(\bar{P}_t) - \bar{H}_{\text{cond}} \approx 0{,}7926 - 0{,}1074 = 0{,}6852\text{ nats}.
+        - type: paragraph
+          text: 'Esse valor atinge $98{,}9\%$ do limite máximo possível para $B = 2$ imagens ($\log 2 \approx 0{,}6931\text{ nats}$), demonstrando discriminação quase perfeita sem colapso.'
+      sanity_check: 'Pela desigualdade de Jensen, $I(X; K) \ge 0$ sempre, anulando-se exatamente quando $P_t(\mathbf{x}_1) = \dots = P_t(\mathbf{x}_B)$ (ambos os modos de colapso), e jamais podendo exceder $\min(\log B, \log K) = \log 2 \approx 0{,}6931\text{ nats}$ — cota rigorosamente respeitada por $0{,}6852 < 0{,}6931$.'
+      insight: 'Monitorar conjuntamente $\bar{H}_{\text{cond}}$ e $H(\bar{P}_t)$ (ou sua diferença $I(X; K)$) fornece um termômetro imediato em treinamento real de DINO/DINOv2 para detectar colapso antes que a perda estagne.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_cap04_02'
+
+  - type: exercise
+    id: cap04-ex-03
+    number: 3
+    level: engineering
+    title: 'Regularizador KoLeo com proteção para múltiplos recortes da mesma imagem'
+    prompt:
+      - type: paragraph
+        text: 'Em um lote de treinamento do DINOv2 contendo $B$ imagens distintas com $V = 2$ visões globais cada (tensor `z` de *shape* `(B * V, d)` com identificadores inteiros `img_ids` de *shape* `(B * V,)`), uma implementação ingênua do KoLeo repulsaria os dois recortes da **mesma** imagem entre si. Projete e implemente em Python/PyTorch uma função `koleo_loss_grouped(z, img_ids, eps=1e-8)` que mascare **todos** os pares que compartilham o mesmo `img_id` ao procurar o vizinho mais próximo, e verifique que dois recortes idênticos da mesma imagem não elevam a perda enquanto duas imagens distintas próximas são fortemente penalizadas.'
+    hint:
+      - type: paragraph
+        text: 'Substitua a máscara diagonal `torch.eye(n)` por uma máscara booleana de bloco `same_img = img_ids.unsqueeze(1) == img_ids.unsqueeze(0)` antes de preencher com `float("inf")`.'
+    solution:
+      strategy: 'Generalizar a máscara de exclusão da matriz de distâncias par a par de `i == j` para `img_ids[i] == img_ids[j]`.'
+      steps:
+        - type: codewalk
+          title: 'KoLeo com máscara de grupo por imagem de origem'
+          language: python
+          executable: false
+          code: |
+            import torch
+            import torch.nn.functional as F
+
+            def koleo_loss_grouped(
+                z: torch.Tensor, img_ids: torch.Tensor, eps: float = 1e-8
+            ) -> torch.Tensor:
+                z_norm = F.normalize(z, p=2, dim=-1)
+                dists = torch.cdist(z_norm, z_norm, p=2)
+                same_img = img_ids.unsqueeze(1) == img_ids.unsqueeze(0)
+                dists = dists.masked_fill(same_img, float("inf"))
+                min_dists = dists.min(dim=-1).values
+                return -torch.log(min_dists + eps).mean()
+        - type: paragraph
+          text: 'Considere $B = 2$ imagens distintas com $2$ visões idênticas cada: imagem $0$ em $(1, 0)$ (duas vezes) e imagem $1$ em $(-1, 0)$ (duas vezes), com `img_ids = [0, 0, 1, 1]`. Na versão ingênua (máscara apenas na diagonal), $d_{n,i} = 0$ para todas as $4$ entradas e a perda explode para $-\log(10^{-8}) \approx 18{,}42$! Na versão agrupada `koleo_loss_grouped`, os pares com mesmo `img_id` são mascarados, a menor distância a outra imagem vale $2{,}0$ e a perda vale exatamente $-\log 2 \approx -0{,}6931$.'
+        - type: paragraph
+          text: 'Por outro lado, se a imagem $1$ colapsar para ângulo $0{,}05\text{ rad}$ da imagem $0$, todas as entradas enxergam vizinho de outro grupo à distância $\approx 0{,}0500$ e a perda salta para $\approx +2{,}9958$, aplicando forte gradiente repulsivo exclusivamente entre imagens distintas.'
+      sanity_check: 'Quando cada entrada do lote pertence a uma imagem diferente (`img_ids = torch.arange(n)`), a máscara `same_img` reduz-se exatamente à matriz identidade `torch.eye(n)` e recupera a [Equação (4.7)](#cap04-eq-koleo).'
+      insight: 'Alinhar a máscara de termos repulsivos com a invariância do objetivo positivo evita que gradientes do regularizador lutem diretamente contra a perda de autodestilação.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_cap04_03'
+
+  - type: exercise
+    id: cap04-ex-04
+    number: 4
+    level: proof
+    title: 'Invariância a deslocamentos uniformes na *softmax* e gradiente repulsivo do KoLeo'
+    prompt:
+      - type: paragraph
+        text: 'Prove formalmente os dois resultados abaixo:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Mostre que a distribuição $p_\tau(\tilde{\mathbf{z}}) = \operatorname{softmax}(\tilde{\mathbf{z}}/\tau)$ é invariante a qualquer deslocamento uniforme de todas as coordenadas $\tilde{\mathbf{z}} \mapsto \tilde{\mathbf{z}} + \alpha \mathbf{1}$ ($\alpha \in \mathbb{R}$), e explique por que isso implica que o *centering* atua sobre o desbalanceamento **entre coordenadas** ao longo do lote, não sobre uma constante global igual em todos os protótipos.'
+          - text: 'Para um ponto $\mathbf{z}_i \in \mathbb{S}^{d-1}$ cujo vizinho mais próximo no lote $j^\star = \arg\min_{j \neq i} \|\mathbf{z}_i - \mathbf{z}_j\|_2$ é único e satisfaz $\mathbf{z}_i \neq \mathbf{z}_{j^\star}$, derive o gradiente exato de $\ell_i = -\log\|\mathbf{z}_i - \mathbf{z}_{j^\star}\|_2$ em relação a $\mathbf{z}_i$ (com $\varepsilon = 0$) e mostre que o passo de descida de gradiente $-\eta \nabla_{\mathbf{z}_i} \ell_i$ aponta na direção que **afasta** $\mathbf{z}_i$ de $\mathbf{z}_{j^\star}$ com magnitude inversamente proporcional à distância entre eles.'
+    hint:
+      - type: paragraph
+        text: 'Na parte (1), fatore $e^{\alpha/\tau}$ no numerador e no denominador da *softmax*. Na parte (2), reescreva $-\log\|\mathbf{u}\|_2 = -\frac{1}{2}\log(\|\mathbf{u}\|_2^2)$ com $\mathbf{u} = \mathbf{z}_i - \mathbf{z}_{j^\star}$ antes de diferenciar.'
+    solution:
+      strategy: 'Usar a propriedade multiplicativa da exponencial na parte (1) e a regra da cadeia sobre a norma euclidiana quadrática na parte (2).'
+      steps:
+        - type: paragraph
+          text: '**Parte 1 (Invariância a deslocamento uniforme):** Para qualquer $\alpha \in \mathbb{R}$ e toda coordenada $k \in \{1, \dots, K\}$:'
+        - type: formula
+          latex: |
+            p_\tau(\tilde{\mathbf{z}} + \alpha \mathbf{1})^{(k)}
+            = \frac{\exp\bigl((\tilde{z}^{(k)} + \alpha)/\tau\bigr)}{\sum_{j=1}^K \exp\bigl((\tilde{z}^{(j)} + \alpha)/\tau\bigr)}
+            = \frac{e^{\alpha/\tau}\exp(\tilde{z}^{(k)}/\tau)}{e^{\alpha/\tau}\sum_{j=1}^K \exp(\tilde{z}^{(j)}/\tau)}
+            = p_\tau(\tilde{\mathbf{z}})^{(k)}.
+        - type: paragraph
+          text: 'Se todos os componentes de $\mathbf{c}$ fossem iguais ($\mathbf{c} = \alpha\mathbf{1}$), subtrair $\mathbf{c}$ não alteraria $P_t$. O *centering* funciona justamente porque **coordenadas diferentes** acumulam médias diferentes $c^{(k)}$ quando algum protótipo começa a dominar o lote, reduzindo seletivamente os *logits* dos protótipos super-representados.'
+        - type: paragraph
+          text: '**Parte 2 (Gradiente repulsivo do KoLeo):** Seja $\mathbf{u} = \mathbf{z}_i - \mathbf{z}_{j^\star} \neq \mathbf{0}$. Como o mínimo é estrito, existe uma vizinhança aberta de $\mathbf{z}_i$ onde $j^\star$ permanece o único vizinho mais próximo. Reescrevendo $\ell_i = -\frac{1}{2}\log(\mathbf{u}^\top \mathbf{u})$ e aplicando a regra da cadeia:'
+        - type: formula
+          latex: |
+            \nabla_{\mathbf{z}_i} \ell_i
+            = -\frac{1}{2} \cdot \frac{2\mathbf{u}}{\|\mathbf{u}\|_2^2}
+            = -\frac{\mathbf{z}_i - \mathbf{z}_{j^\star}}{\|\mathbf{z}_i - \mathbf{z}_{j^\star}\|_2^2}.
+        - type: paragraph
+          text: 'Logo, o passo de descida de gradiente $-\eta \nabla_{\mathbf{z}_i} \ell_i$ (com taxa de aprendizado $\eta > 0$) vale:'
+        - type: formula
+          latex: |
+            -\eta \nabla_{\mathbf{z}_i} \ell_i
+            = +\frac{\eta}{\|\mathbf{z}_i - \mathbf{z}_{j^\star}\|_2} \cdot \frac{\mathbf{z}_i - \mathbf{z}_{j^\star}}{\|\mathbf{z}_i - \mathbf{z}_{j^\star}\|_2}.
+        - type: paragraph
+          text: 'O vetor unitário $\frac{\mathbf{z}_i - \mathbf{z}_{j^\star}}{\|\mathbf{z}_i - \mathbf{z}_{j^\star}\|_2}$ aponta diretamente **para fora** de $\mathbf{z}_{j^\star}$ (repulsão), e sua intensidade $\eta / \|\mathbf{z}_i - \mathbf{z}_{j^\star}\|_2$ diverge como $1/d$ quando os dois vetores se aproximam, impedindo o colapso.'
+      sanity_check: 'Note que, ao tomar o produto interno do deslocamento com $\mathbf{u} = \mathbf{z}_i - \mathbf{z}_{j^\star}$, obtemos $(-\eta \nabla_{\mathbf{z}_i}\ell_i)^\top \mathbf{u} = +\eta > 0$ — estritamente positivo, garantindo aumento imediato da distância euclidiana entre $\mathbf{z}_i$ e $\mathbf{z}_{j^\star}$ para $\eta$ pequeno.'
+      insight: 'A força repulsiva $1/d$ do KoLeo é análoga a um potencial eletrostático logarítmico atuando apenas sobre o vizinho mais próximo: custa apenas uma multiplicação matricial no lote e evita que representações semânticas se amontoem em subespaços estreitos.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_cap04_04'
+
+  - type: exercise
+    id: cap04-ex-05
+    number: 5
+    level: interleaved
+    title: 'Custo computacional e semântica: *iBOT* (DINOv2) vs. MAE com *register tokens*'
+    prompt:
+      - type: paragraph
+        text: 'Integre o ViT com *register tokens* ([Capítulo 02](cap02)), a contagem de FLOPs do MAE ([Capítulo 03](cap03)) e o objetivo *iBOT* do DINOv2 (este capítulo). Considere um *backbone* ViT-Base ($L = 12$, $d_v = 768$, $N_v = 196$ *patches* de $16 \times 16$ em imagens $224 \times 224$) equipado com $R = 4$ *register tokens*.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Por que, no ramo *iBOT* do DINOv2, o aluno processa **todos** os $N_v + R = 200$ tokens (substituindo *patches* de $\mathcal{M}$ por `[MASK]` na entrada do codificador), enquanto no MAE o codificador descarta fisicamente $\mathcal{M}$ e processa apenas $(1 - m)N_v$ *patches*?'
+          - text: 'Calcule os FLOPs de uma passada *forward* do aluno no *iBOT* ($N = 200$) versus os FLOPs do codificador do MAE sob $m = 0{,}75$ sem *registers* ($N = 49$), e encontre a razão exata entre ambos.'
+          - text: 'Qual ganho representacional compensa esse custo extra de pré-treino no DINOv2?'
+    hint:
+      - type: paragraph
+        text: 'Use $F_{\text{enc}}(N) = L (24 N d_v^2 + 4 N^2 d_v)$ do [Capítulo 03](cap03) para $L = 12$, $d_v = 768$, $N = 200$ e $N = 49$, e lembre que o *iBOT* não emprega um decodificador separado após o *backbone* para prever os *patches* mascarados.'
+    solution:
+      strategy: 'Relacionar a ausência de decodificador separado no *iBOT* ao comprimento da sequência de entrada e avaliar exatamente os FLOPs de ambos os codificadores.'
+      steps:
+        - type: paragraph
+          text: '**(1) Por que o aluno *iBOT* mantém os tokens `[MASK]`:** No DINOv2 não há decodificador separado de reconstrução de pixels; as previsões de *patches* mascarados $P_s^{(i, \cdot)}$ saem diretamente da última camada do próprio *backbone* ViT do aluno (via cabeça projetora leve). Para que cada posição $i \in \mathcal{M}$ gere um vetor de saída contextualizado na última camada, os tokens `[MASK]` precisam percorrer o codificador junto aos *patches* visíveis e aos $R = 4$ *register tokens*.'
+        - type: paragraph
+          text: '**(2) Comparação exata de FLOPs ($L = 12$, $d_v = 768$):** Aplicando $F_{\text{enc}}(N) = 12(24 N \cdot 768^2 + 4 N^2 \cdot 768)$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            F_{\text{iBOT-aluno}}(200)
+            &= 12 \bigl(24 \cdot 200 \cdot 768^2 + 4 \cdot 200^2 \cdot 768\bigr)
+            \approx 35{,}448\text{ GFLOPs}, \\
+            F_{\text{MAE-enc}}(49)
+            &= 12 \bigl(24 \cdot 49 \cdot 768^2 + 4 \cdot 49^2 \cdot 768\bigr)
+            \approx 8{,}412\text{ GFLOPs}.
+            \end{aligned}
+        - type: paragraph
+          text: 'A razão exata entre uma passada *forward* do aluno *iBOT* ($200$ tokens) e a do codificador do MAE ($49$ tokens) é $35{,}448 / 8{,}412 \approx 4{,}214\times$ (sem contar ainda a passada *forward* sem gradiente do professor e as múltiplas visões locais do *multi-crop*).'
+        - type: paragraph
+          text: '**(3) Ganho representacional:** Em troca desse custo de pré-treino mais alto por época, o DINOv2 produz representações de `[CLS]` e de *patches* imediatamente utilizáveis em *linear probing*, $k$-NN, segmentação densa e profundidade monocular **com o codificador congelado** — propriedade valiosíssima quando o codificador visual é acoplado a um LLM em arquiteturas multimodais.'
+      sanity_check: 'Como $200 / 49 \approx 4{,}082$, a razão de FLOPs ($4{,}214\times$) supera ligeiramente $4{,}082\times$ por causa do termo quadrático $4 N^2 d_v$ — verificando a coerência dimensional e algébrica.'
+      insight: 'MAE e DINOv2 ocupam pontos distintos na fronteira custo–semântica: MAE maximiza eficiência de pré-treino para *fine-tuning* completo, enquanto DINOv2 investe mais computação no espaço latente para entregar características visuais congeladas de altíssima geometria semântica.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_cap04_05'
+
+  - type: paragraph
+    text: 'Encerramos a Parte I com um repertório completo de representações visuais modernas: das convoluções equivariantes aos *Vision Transformers* com *register tokens*, da reconstrução assimétrica de pixels (MAE) à autodestilação geométrica latente (DINOv2). Contudo, todos esses codificadores operam em um universo estritamente visual — eles agrupam objetos semelhantes e delineiam contornos com precisão, mas não associam suas representações ao vocabulário aberto da linguagem humana. Na Parte II, atravessamos essa fronteira introduzindo o alinhamento contrastivo visão–linguagem, começando no [Capítulo 05](cap05) pelos fundamentos teóricos da perda *InfoNCE* e da geometria de alinhamento e uniformidade na hiperesfera.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: caron2021dino
+        context: 'Artigo original do DINO: autodestilação aluno–professor por EMA, *multi-crop*, ablações de *centering* e *sharpening* e segmentação emergente nos mapas de atenção.'
+      - cite: oquab2023dinov2
+        context: 'Apresenta o DINOv2 em escala, integrando objetivo global `[CLS]`, modelagem mascarada latente *iBOT*, regularização de entropia KoLeo e curadoria automática de dados.'
+      - cite: darcet2023registers
+        context: 'Diagnostica os *outliers* de norma em *patches* de fundo do DINOv2 e demonstra como *register tokens* produzem mapas de atenção limpos.'
+      - cite: dosovitskiy2021vit
+        context: 'Arquitetura *Vision Transformer* (ViT) que serve de *backbone* para o aluno e o professor em DINO e DINOv2.'
+      - cite: he2022mae
+        context: 'Referência de reconstrução mascarada em espaço de pixels contrastada diretamente com o objetivo mascarado latente *iBOT* do DINOv2.'

@@ -1,0 +1,736 @@
+id: cap08
+kind: chapter
+number: "08"
+title: 'A geometria do *modality gap* e codificadores visuais híbridos'
+summary: 'Por que representações de imagem e texto no CLIP e no SigLIP permanecem em dois cones disjuntos (*modality gap*), a prova formal das duas causas do fenômeno e como o *Cambrian-1* combina *SigLIP*, *DINOv2* e *ConvNeXt* via *Spatial Vision Aggregator*.'
+status: revisado
+reading_time_min: 18
+blocks:
+  - type: chapter_contract
+    context: 'Nos [Capítulos 05](cap05) a [07](cap07), construímos o alinhamento contrastivo (*InfoNCE*, *CLIP* e *SigLIP*) sob a imagem intuitiva de que pares positivos convergiriam para os mesmos pontos na hiperesfera $\mathbb{S}^{d_c - 1}$. Neste capítulo final da Parte II, descobrimos por que isso não ocorre — o ***modality gap*** [@liang2022modalitygap] — e por que VLMs de fronteira combinam múltiplos codificadores visuais complementares [@tong2024cambrian1].'
+    prerequisites:
+      - '*ConvNeXt* e viés indutivo convolucional ([Capítulo 01](cap01)); *Vision Transformer* ([Capítulo 02](cap02)); *DINOv2* e geometria densa ([Capítulo 04](cap04)).'
+      - 'Perda *InfoNCE* e hiperesfera $\mathbb{S}^{d_c - 1}$ ([Capítulo 05](cap05)); *CLIP* e pares *CLIP-blind* ([Capítulo 06](cap06)); *SigLIP* ([Capítulo 07](cap07)).'
+      - 'Produto interno, norma euclidiana, Teorema do Valor Intermediário e derivação em uma variável (Volume 01, `fundamentos-dl-mlp`).'
+    objectives:
+      - 'Definir quantitativamente o *modality gap* ($\Delta_{\text{gap}} = \|\bar{\mathbf{u}} - \bar{\mathbf{v}}\|_2$) e explicar por que a distância intramodal é sistematicamente menor que a intermodal em modelos contrastivos treinados.'
+      - 'Demonstrar formalmente (Teorema 8.1) como a combinação do *cone effect* na inicialização com a baixa temperatura $\tau$ na *InfoNCE* cria uma barreira de energia e um mínimo local que preserva o hiato.'
+      - 'Classificar as forças e cegueiras complementares de codificadores contrastivos (*SigLIP*/*CLIP*), autossupervisionados (*DINOv2*) e convolucionais (*ConvNeXt*).'
+      - 'Formular e quantificar o *Spatial Vision Aggregator* (SVA) do *Cambrian-1*, preparando a transição da Parte II para os conectores multimodais da Parte III.'
+    key_terms:
+      - term: '*Modality gap* ($\Delta_{\text{gap}}$)'
+        role: 'Separação geométrica persistente entre os cones ocupados por *embeddings* de imagem e de texto na hiperesfera unitária, medida por $\|\bar{\mathbf{u}} - \bar{\mathbf{v}}\|_2$.'
+      - term: '*Cone effect*'
+        role: 'Concentração espontânea das saídas de uma rede neural profunda com pesos aleatórios em um cone estreito de $\mathbb{S}^{d_c - 1}$ já no passo $0$.'
+      - term: 'Barreira de temperatura $\tau$'
+        role: 'Mecanismo pelo qual uma temperatura baixa na *InfoNCE* gera um máximo local entre o estado separado e o estado sobreposto, aprisionando o gradiente em um hiato não nulo.'
+      - term: 'Codificadores visuais híbridos'
+        role: 'Combinação coordenada de codificadores de famílias distintas (ex.: *SigLIP* + *DINOv2* + *ConvNeXt*) para superar as cegueiras geométricas de cada paradigma isolado.'
+      - term: '*Spatial Vision Aggregator* (SVA)'
+        role: 'Mecanismo de atenção cruzada espacialmente restrita do *Cambrian-1* que funde múltiplas grades visuais de resoluções heterogêneas em um conjunto compacto de consultas 2D.'
+
+  - type: paragraph
+    lead: true
+    text: 'Depois de otimizar o CLIP sobre $400$ milhões de pares imagem–legenda com a perda *InfoNCE* ([Capítulo 06](cap06)), parece natural esperar que a fotografia de um cão e a frase “um cão correndo na grama” ocupem essencialmente o mesmo ponto da hiperesfera unitária $\mathbb{S}^{d_c - 1}$. Ao projetar os *embeddings* reais do CLIP, porém, Liang et al. [@liang2022modalitygap] revelaram uma surpresa geométrica: **imagens e textos jamais se sobrepõem**. Todas as imagens vivem confinadas em um cone estreito, todos os textos vivem em outro cone estreito completamente separado, com distância entre centroides $\|\bar{\mathbf{u}} - \bar{\mathbf{v}}\|_2 \approx 0{,}82$ (tipicamente $0{,}8$–$1{,}2$ em modelos multimodais contrastivos) e similaridade de cosseno de pares positivos concentrada perto de $0{,}25$–$0{,}35$, muito aquém de $1{,}0$.'
+
+  - type: heading
+    id: cap08-dois-cones-hiperesfera
+    level: 2
+    text: 'Dois cones disjuntos na hiperesfera $\mathbb{S}^{d_c - 1}$'
+
+  - type: paragraph
+    text: 'Para analisar rigorosamente esse fenômeno — batizado de ***modality gap*** [@liang2022modalitygap] —, precisamos distinguir duas estatísticas geométricas sobre a hiperesfera: a proximidade entre amostras da **mesma modalidade** (duas fotografias distintas entre si, ou duas legendas distintas entre si) e a proximidade **entre modalidades** (mesmo para uma imagem e sua própria legenda verdadeira).'
+
+  - type: callout
+    variant: definition
+    id: cap08-def-modality-gap
+    title: 'Vetor de *modality gap* e distâncias intramodal vs. intermodal'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\{\mathbf{u}_i\}_{i=1}^N \subset \mathbb{S}^{d_c - 1}$ e $\{\mathbf{v}_i\}_{i=1}^N \subset \mathbb{S}^{d_c - 1}$ conjuntos pareados de *embeddings* unitários de imagem e texto. Definimos seus centroides empíricos $\bar{\mathbf{u}} = \frac{1}{N}\sum_{i=1}^N \mathbf{u}_i$ e $\bar{\mathbf{v}} = \frac{1}{N}\sum_{i=1}^N \mathbf{v}_i$, o **vetor de *modality gap*** $\boldsymbol{\Delta}_{\text{gap}}$ e sua magnitude $\Delta_{\text{gap}}$ por:'
+      - type: formula
+        id: cap08-eq-delta-gap
+        label: "(8.1)"
+        latex: |
+          \boldsymbol{\Delta}_{\text{gap}} = \bar{\mathbf{u}} - \bar{\mathbf{v}},
+          \qquad
+          \Delta_{\text{gap}} = \|\bar{\mathbf{u}} - \bar{\mathbf{v}}\|_2
+        annotations:
+          - symbol: '\bar{\mathbf{u}}, \bar{\mathbf{v}}'
+            meaning: 'Centroides euclidianos das duas modalidades (em geral com $\|\bar{\mathbf{u}}\|_2, \|\bar{\mathbf{v}}\|_2 < 1$, mas estritamente positivos quando há concentração em cones).'
+          - symbol: '\Delta_{\text{gap}}'
+            meaning: 'Distância euclidiana entre os centroides de imagem e texto; vale $0$ apenas quando os cones coincidem ou ambos são centrados na origem.'
+      - type: paragraph
+        text: 'Definimos ainda a **distância média intramodal** (entre pares distintos na mesma modalidade) e a **distância média intermodal de pares positivos**:'
+      - type: formula
+        id: cap08-eq-dist-intra-inter
+        label: "(8.2)"
+        latex: |
+          d_{\text{intra}} = \frac{1}{N(N-1)}\sum_{i \neq j} \|\mathbf{u}_i - \mathbf{u}_j\|_2,
+          \qquad
+          d_{\text{inter}} = \frac{1}{N}\sum_{i=1}^N \|\mathbf{u}_i - \mathbf{v}_i\|_2
+        annotations:
+          - symbol: 'd_{\text{intra}}'
+            meaning: 'Dispersão típica dentro do cone visual (análogo para o cone textual).'
+          - symbol: 'd_{\text{inter}}'
+            meaning: 'Distância média entre uma imagem e sua legenda correspondente; no regime de *modality gap*, observa-se $d_{\text{intra}} < d_{\text{inter}}$.'
+
+  - type: callout
+    variant: intuition
+    title: 'Duas ilhas espelhadas separadas por um canal'
+    blocks:
+      - type: paragraph
+        text: 'Imagine o espaço de representação como um oceano contendo duas ilhas distintas: a ilha das imagens e a ilha dos textos. Na ilha das imagens, cães ficam ao norte e navios ao sul; na ilha dos textos, “cão” também fica ao norte e “navio” ao sul. Quando uma consulta visual busca a legenda mais próxima no cone textual, o *ranking* relativo funciona perfeitamente porque a direção norte–sul é preservada — ainda que a fotografia de um cão esteja geometricamente mais próxima da fotografia de um navio (na mesma ilha) do que da palavra “cão” (na ilha oposta).'
+      - type: paragraph
+        text: '**Limite da analogia:** em alta dimensão ($\mathbb{S}^{d_c - 1}$ com $d_c \ge 512$), os dois cones não são superfícies planas bidimensionais; as direções semânticas ocupam centenas de eixos aproximadamente ortogonais a $\boldsymbol{\Delta}_{\text{gap}}$, de modo que uma simples translação de centroides aproxima os cones sem corrigir automaticamente omissões de informação fina dentro de cada cone.'
+
+  - type: interactive_lab
+    id: cap08-lab-modality-gap
+    title: 'Geometria dos dois cones e efeito da centralização pós-hoc em $\mathbb{S}^1$'
+    widget: "modality-gap-lab"
+    props:
+      gapAngleDeg: 48
+      temperature: 0.07
+      shiftAlign: false
+    predict_prompt: 'Antes de mover os controles, preveja: com o ângulo de separação em $48^\circ$ e $\tau = 0{,}07$, a distância média intramodal será menor ou maior do que a distância intermodal dos pares positivos? E o que ocorrerá com $\Delta_{\text{gap}}$ e com a recuperação *top-1* ao ativar a centralização pós-hoc?'
+    instructions: 'Varie o ângulo do *modality gap* e a temperatura $\tau$ para observar a separação dos cones na circunferência unitária; em seguida ative o deslocamento de centralização pós-hoc e compare $d_{\text{intra}}$, $d_{\text{inter}}$ e a acurácia *top-1*.'
+    fallback_summary: 'No estado inicial (ângulo de 48 graus, temperatura 0,07, sem centralização), os embeddings de imagem e texto ocupam dois arcos disjuntos na circunferência unitária com distância intramodal menor que a intermodal; aumentar o ângulo amplia Delta_gap, e ativar a centralização pós-hoc aproxima os centroides reduzindo d_inter e alterando as margens de recuperação.'
+
+  - type: heading
+    id: cap08-duas-causas-prova
+    level: 2
+    text: 'As duas causas do *modality gap*: *cone effect* e barreira de temperatura'
+
+  - type: paragraph
+    text: 'Por que um fenômeno tão contraintuitivo sobrevive a bilhões de atualizações de gradiente? Liang et al. [@liang2022modalitygap] demonstraram que o *modality gap* resulta da **conjunção de duas causas complementares**, nenhuma das quais bastaria sozinha:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Causa 1 — O *cone effect* na inicialização'
+        text: 'Mesmo no passo $0$, antes de qualquer treinamento, redes neurais profundas com pesos aleatórios e ativações não lineares (ReLU ou GELU) não espalham entradas distintas uniformemente sobre $\mathbb{S}^{d_c - 1}$: cada camada contrai os ângulos entre vetores diferentes (porque ativações não lineares assimétricas injetam uma componente positiva compartilhada que cresce com a profundidade). Como o codificador de imagem e o codificador de texto possuem arquiteturas e pesos iniciais independentes, suas saídas nascem concentradas em **dois cones estreitos disjuntos** com $\Delta_{\text{gap}} > 0$.'
+      - title: 'Causa 2 — Preservação do hiato pela *InfoNCE* sob temperatura baixa $\tau$'
+        text: 'Durante o treinamento contrastivo com temperatura baixa (como $\tau = 0{,}07$ no CLIP), a paisagem da perda *InfoNCE* desenvolve uma **barreira de energia** e um **mínimo local preso com hiato não nulo** sempre que os cones são estreitos. Assim, o gradiente descendente melhora o alinhamento relativo dentro dos cones sem nunca dispor de força suficiente para transpor a barreira e fechar $\Delta_{\text{gap}} \to 0$.'
+
+  - type: paragraph
+    text: 'Para enxergar com total transparência matemática como essas duas causas interagem — e comprovar que o mínimo local desaparece se **qualquer uma delas** for removida —, analisamos um modelo geométrico exato de dois pares simétricos sobre a circunferência unitária $\mathbb{S}^1$.'
+
+  - type: callout
+    variant: theorem
+    id: cap08-thm-modality-gap-barreira
+    title: 'Barreira de energia e mínimo local preservador de hiato na *InfoNCE* em $\mathbb{S}^1$'
+    blocks:
+      - type: paragraph
+        text: 'Considere dois pares alinhados de *embeddings* na circunferência unitária $\mathbb{S}^1$ formando dois cones simétricos de semiabertura $\alpha \in (0, \pi/2)$ separados por um ângulo de hiato $\theta \in [0, \pi]$:'
+      - type: formula
+        id: cap08-eq-modelo-s1
+        label: "(8.3)"
+        latex: |
+          \mathbf{u}_1 = (\cos\alpha,\; \sin\alpha),
+          \quad
+          \mathbf{u}_2 = (\cos\alpha,\; -\sin\alpha),
+          \qquad
+          \mathbf{v}_1 = \bigl(\cos(\theta + \alpha),\; \sin(\theta + \alpha)\bigr),
+          \quad
+          \mathbf{v}_2 = \bigl(\cos(\theta - \alpha),\; \sin(\theta - \alpha)\bigr)
+        annotations:
+          - symbol: '2\alpha'
+            meaning: 'Abertura angular de cada cone modal; cones estreitos (*cone effect*) correspondem a $\alpha < \pi/4$ ($2\alpha < 90^\circ$).'
+          - symbol: '\theta \in [0, \pi]'
+            meaning: 'Ângulo de separação entre os eixos centrais dos dois cones ($\theta = 0$ indica sobreposição exata).'
+      - type: paragraph
+        text: 'Sob perda *InfoNCE* simétrica com temperatura $\tau > 0$, valem as seguintes propriedades:'
+      - type: paragraph
+        text: '**1. Forma fechada e derivada exata:** definindo as margens $m_1(\theta) = 2\sin(\theta - \alpha)\sin\alpha$ e $m_2(\theta) = -2\sin(\theta + \alpha)\sin\alpha$, a perda e sua derivada em relação a $\theta$ escrevem-se exatamente como:'
+      - type: formula
+        id: cap08-eq-infonce-s1
+        label: "(8.4)"
+        latex: |
+          \mathcal{L}(\theta) = \frac{1}{2}\Bigl[\log\!\bigl(1 + e^{m_1(\theta)/\tau}\bigr) + \log\!\bigl(1 + e^{m_2(\theta)/\tau}\bigr)\Bigr],
+          \qquad
+          \mathcal{L}'(\theta) = \frac{\sin\alpha}{\tau}\Bigl[\sigma\!\bigl(m_1(\theta)/\tau\bigr)\cos(\theta - \alpha) - \sigma\!\bigl(m_2(\theta)/\tau\bigr)\cos(\theta + \alpha)\Bigr]
+        annotations:
+          - symbol: 'm_1(\theta), m_2(\theta)'
+            meaning: 'Diferenças entre similaridade negativa e positiva nas linhas $1$ e $2$: $m_1 = \mathbf{u}_1^\top\mathbf{v}_2 - \mathbf{u}_1^\top\mathbf{v}_1$ e $m_2 = \mathbf{u}_2^\top\mathbf{v}_1 - \mathbf{u}_2^\top\mathbf{v}_2$.'
+      - type: list
+        style: bullet
+        items:
+          - text: '**2. Ausência de barreira sob alta temperatura:** no regime $\tau \to \infty$, temos $\lim_{\tau \to \infty} \tau\,\mathcal{L}^{\prime}(\theta) = \sin^2\alpha\,\sin\theta > 0$ para todo $\theta \in (0, \pi)$; logo $\mathcal{L}(\theta)$ é estritamente crescente e o único mínimo ocorre em $\theta = 0$ (hiato completamente fechado).'
+          - text: '**3. Emergência de barreira e mínimo local sob *cone effect* + baixa temperatura:** se $\alpha \in (0, \pi/4)$ (cones estreitos), então para $\tau > 0$ suficientemente pequeno existem uma **barreira de energia** (máximo local) $\theta_{\text{bar}} \in \bigl(\frac{\pi}{2}, \frac{3\pi}{4}\bigr)$ (tendendo a $\frac{\pi}{2} + \alpha$ quando $\tau \to 0^+$) e um **mínimo local preso com hiato não nulo** $\theta^\star \in \bigl(\frac{3\pi}{4}, \pi - \frac{\alpha}{2}\bigr)$ (tendendo a $\pi - \alpha$ quando $\tau \to 0^+$), no qual $\mathcal{L}^{\prime}(\theta^\star) = 0$ e a distância intramodal é estritamente menor que a intermodal: $d_{\text{intra}} = 2\sin\alpha < 2\sin(\theta^\star / 2) = d_{\text{inter}}(\theta^\star)$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Forma fechada e derivada):** Pela identidade $\cos(A - B) = \cos A \cos B + \sin A \sin B$, os quatro produtos internos da matriz $2 \times 2$ de similaridade são $\mathbf{u}_1^\top \mathbf{v}_1 = \mathbf{u}_2^\top \mathbf{v}_2 = \cos\theta$, $\mathbf{u}_1^\top \mathbf{v}_2 = \cos(\theta - 2\alpha)$ e $\mathbf{u}_2^\top \mathbf{v}_1 = \cos(\theta + 2\alpha)$. Portanto, nas duas linhas da direção imagem $\to$ texto, as diferenças entre o negativo e o positivo valem:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            m_1(\theta) &= \cos(\theta - 2\alpha) - \cos\theta = -2\sin(\theta - \alpha)\sin(-\alpha) = 2\sin(\theta - \alpha)\sin\alpha, \\
+            m_2(\theta) &= \cos(\theta + 2\alpha) - \cos\theta = -2\sin(\theta + \alpha)\sin\alpha
+            \end{aligned}
+        - type: paragraph
+          text: 'Na direção texto $\to$ imagem (colunas da matriz), a coluna $1$ tem diferença $\mathbf{u}_2^\top \mathbf{v}_1 - \mathbf{u}_1^\top \mathbf{v}_1 = m_2(\theta)$ e a coluna $2$ tem diferença $\mathbf{u}_1^\top \mathbf{v}_2 - \mathbf{u}_2^\top \mathbf{v}_2 = m_1(\theta)$. Como a perda de entropia cruzada binária por linha é $-\log\frac{e^{s_{ii}/\tau}}{e^{s_{ii}/\tau} + e^{s_{ij}/\tau}} = \log\bigl(1 + e^{(s_{ij} - s_{ii})/\tau}\bigr)$, a média das duas direções resulta exatamente em $\mathcal{L}(\theta) = \frac{1}{2}\bigl[\log(1 + e^{m_1/\tau}) + \log(1 + e^{m_2/\tau})\bigr]$. Derivando com $\frac{\mathrm{d}}{\mathrm{d}x}\log(1 + e^x) = \sigma(x)$, $m_1^{\prime}(\theta) = 2\cos(\theta - \alpha)\sin\alpha$ e $m_2^{\prime}(\theta) = -2\cos(\theta + \alpha)\sin\alpha$, obtemos diretamente a Equação (8.4).'
+        - type: paragraph
+          text: '**Parte 2 (Regime de alta temperatura $\tau \to \infty$):** Quando $\tau \to \infty$, tanto $m_1(\theta)/\tau \to 0$ quanto $m_2(\theta)/\tau \to 0$, de modo que $\sigma(m_1/\tau) \to \frac{1}{2}$ e $\sigma(m_2/\tau) \to \frac{1}{2}$ uniformemente em $[0, \pi]$. Multiplicando a Equação (8.4) por $\tau$ e passando ao limite:'
+        - type: formula
+          latex: |
+            \lim_{\tau \to \infty} \tau\,\mathcal{L}'(\theta)
+            = \frac{\sin\alpha}{2}\bigl[\cos(\theta - \alpha) - \cos(\theta + \alpha)\bigr]
+            = \frac{\sin\alpha}{2}\bigl[2\sin\theta\sin\alpha\bigr]
+            = \sin^2\alpha\,\sin\theta > 0
+            \quad \forall\,\theta \in (0, \pi)
+        - type: paragraph
+          text: 'Logo, para $\tau$ suficientemente grande, $\mathcal{L}^{\prime}(\theta) > 0$ em todo $(0, \pi)$ e não existe qualquer barreira ou mínimo local fora de $\theta = 0$.'
+        - type: paragraph
+          text: '**Parte 3 (Existência de barreira e mínimo local para $\alpha \in (0, \pi/4)$ e $\tau$ pequeno):** Avaliamos o sinal da função contínua $\mathcal{L}^{\prime}(\theta)$ em três pontos de $(0, \pi)$:'
+        - type: list
+          style: bullet
+          items:
+            - text: '**Em $\theta_1 = \frac{\pi}{2}$:** temos $\cos(\frac{\pi}{2} - \alpha) = \sin\alpha > 0$ e $-\cos(\frac{\pi}{2} + \alpha) = +\sin\alpha > 0$. Como $\sigma(\cdot) > 0$, segue que $\mathcal{L}^{\prime}(\frac{\pi}{2}) = \frac{\sin^2\alpha}{\tau}\bigl[\sigma(m_1/\tau) + \sigma(m_2/\tau)\bigr] > 0$ para **todo** $\tau > 0$.'
+            - text: '**Em $\theta_2 = \frac{3\pi}{4}$:** como $0 < \alpha < \frac{\pi}{4}$, temos $\theta_2 - \alpha \in (\frac{\pi}{2}, \frac{3\pi}{4})$ e $\theta_2 + \alpha \in (\frac{3\pi}{4}, \pi)$. Logo $\sin(\theta_2 - \alpha) > 0 \implies m_1(\theta_2) > 0$, $\sin(\theta_2 + \alpha) > 0 \implies m_2(\theta_2) < 0$, e $\cos(\theta_2 - \alpha) < 0$. Portanto, quando $\tau \to 0^+$, $\sigma(m_1(\theta_2)/\tau) \to 1$ e $\sigma(m_2(\theta_2)/\tau) \to 0$, donde $\tau\,\mathcal{L}^{\prime}(\frac{3\pi}{4}) \to \sin\alpha\,\cos(\frac{3\pi}{4} - \alpha) < 0$. Assim, para $\tau$ suficientemente pequeno, $\mathcal{L}^{\prime}(\frac{3\pi}{4}) < 0$.'
+            - text: '**Em $\theta_3 = \pi - \frac{\alpha}{2}$:** como $\theta_3 - \alpha = \pi - \frac{3\alpha}{2} \in (\frac{5\pi}{8}, \pi)$ e $\theta_3 + \alpha = \pi + \frac{\alpha}{2} \in (\pi, \frac{9\pi}{8})$, temos $\sin(\theta_3 - \alpha) > 0 \implies m_1(\theta_3) > 0$ e $\sin(\theta_3 + \alpha) < 0 \implies m_2(\theta_3) > 0$. Quando $\tau \to 0^+$, ambas as sigmoides convergem para $1$, e $\tau\,\mathcal{L}^{\prime}(\theta_3) \to \sin\alpha[\cos(\theta_3 - \alpha) - \cos(\theta_3 + \alpha)] = 2\sin^2\alpha\,\sin(\pi - \frac{\alpha}{2}) = 2\sin^2\alpha\,\sin(\frac{\alpha}{2}) > 0$. Logo, para $\tau$ suficientemente pequeno, $\mathcal{L}^{\prime}(\theta_3) > 0$.'
+        - type: paragraph
+          text: 'Pelo **Teorema do Valor Intermediário**, a mudança de sinal $+\to -$ em $(\frac{\pi}{2}, \frac{3\pi}{4})$ garante a existência de um ponto crítico de **máximo local (barreira de energia)** $\theta_{\text{bar}}$ (que converge para a raiz de $\cos(\theta - \alpha) = 0$, ou seja, $\frac{\pi}{2} + \alpha$), e a mudança de sinal $-\to +$ em $(\frac{3\pi}{4}, \pi - \frac{\alpha}{2})$ garante um **mínimo local** $\theta^\star$ com hiato não nulo (que converge para a transição $m_2(\theta) = 0$, isto é, $\pi - \alpha$). Finalmente, pela fórmula da corda em $\mathbb{S}^1$, $d_{\text{intra}} = \|\mathbf{u}_1 - \mathbf{u}_2\|_2 = 2\sin\alpha$ e $d_{\text{inter}}(\theta^\star) = \|\mathbf{u}_1 - \mathbf{v}_1\|_2 = 2\sin(\theta^\star / 2)$. Como $\alpha < \frac{\pi}{4}$ implica $2\alpha < \frac{\pi}{2} < \frac{3\pi}{4} < \theta^\star$, concluímos $\alpha < \theta^\star / 2 \le \frac{\pi}{2}$ e, pela monotonicidade estrita do seno em $[0, \pi/2]$, $d_{\text{intra}} < d_{\text{inter}}(\theta^\star)$.'
+
+  - type: callout
+    variant: note
+    title: 'Extensão para alta dimensão $\mathbb{S}^{d_c - 1}$: invariância aditiva ortogonal'
+    blocks:
+      - type: paragraph
+        text: 'Em dimensão $d_c \ge 3$ (como $d_c = 512$ no CLIP), um segundo mecanismo geométrico reforça ainda mais a preservação de hiatos moderados (como $\theta \approx 48^\circ$–$60^\circ$). Suponha que o deslocamento entre modalidades ocorra ao longo de um eixo unitário $\mathbf{e}_{\perp}$ **ortogonal** ao subespaço semântico das representações $\tilde{\mathbf{u}}_i, \tilde{\mathbf{v}}_j$: escrevendo $\mathbf{u}_i = \bigl(\cos\frac{\theta}{2}\,\tilde{\mathbf{u}}_i,\; \sin\frac{\theta}{2}\bigr)$ e $\mathbf{v}_j = \bigl(\cos\frac{\theta}{2}\,\tilde{\mathbf{v}}_j,\; -\sin\frac{\theta}{2}\bigr)$, o produto interno vale $\mathbf{u}_i^\top \mathbf{v}_j = \cos^2(\frac{\theta}{2})\,\tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j - \sin^2(\frac{\theta}{2})$.'
+      - type: paragraph
+        text: 'Como a constante aditiva $-\sin^2(\frac{\theta}{2})$ é idêntica em toda linha e coluna da *softmax*, ela **cancela-se exatamente** na perda *InfoNCE*! O único efeito residual é encolher as margens por $\cos^2(\frac{\theta}{2})$, o que o modelo compensa trivialmente elevando a escala aprendível $t = 1/\tau$ pelo fator $1 / \cos^2(\frac{\theta}{2})$. Uma vez que $t$ cresce e satura a *softmax*, o gradiente de fechamento do hiato cai exponencialmente rápido — congelando $\Delta_{\text{gap}}$ em valores entre $0{,}8$ e $1{,}2$ pelo resto do treinamento.'
+
+  - type: worked_example
+    id: cap08-ex-trab-paisagem-gap
+    title: 'Exemplo 8.1: Barreira de energia em $\alpha = 30^\circ$ sob $\tau = 0{,}07$ vs. $\tau = 1{,}0$'
+    setup: 'Aplique a Equação (8.4) do [Teorema 8.1](#cap08-thm-modality-gap-barreira) ao caso $\alpha = 30^\circ$ ($\pi/6$, cone de abertura $60^\circ$, com $\sin\alpha = 0{,}5$) avaliando a perda $\mathcal{L}(\theta)$ e a derivada $\mathcal{L}^{\prime}(\theta)$ em $\theta \in \{0^\circ,\; 120^\circ,\; 135^\circ,\; 150^\circ\}$ sob temperatura do CLIP ($\tau = 0{,}07$) versus temperatura alta ($\tau = 1{,}0$).'
+    steps:
+      - label: 'Passo 1 — Margens exatas m₁(θ) e m₂(θ) para α = 30°'
+        text: 'Como $2\sin(30^\circ) = 1$, as margens simplificam-se para $m_1(\theta) = \sin(\theta - 30^\circ)$ e $m_2(\theta) = -\sin(\theta + 30^\circ)$:'
+        formula: |
+          \begin{aligned}
+          \theta = 0^\circ: &\quad m_1 = -0{,}5000,\;\; m_2 = -0{,}5000 \\
+          \theta = 120^\circ: &\quad m_1 = +1{,}0000,\;\; m_2 = -0{,}5000 \\
+          \theta = 135^\circ: &\quad m_1 = +0{,}9659,\;\; m_2 = -0{,}2588 \\
+          \theta = 150^\circ: &\quad m_1 = +0{,}8660,\;\; m_2 = 0{,}0000
+          \end{aligned}
+      - label: 'Passo 2 — Paisagem sob temperatura baixa (τ = 0,07)'
+        text: 'Substituindo na Equação (8.4) com $\tau = 0{,}07$, note a inversão de sinal da derivada entre $120^\circ$ e $135^\circ$, e o anulamento em $150^\circ$ (onde $\cos(120^\circ) = -0{,}5$ equilibra $\sigma(0)\cos(180^\circ) = -0{,}5$):'
+        formula: |
+          \begin{aligned}
+          \theta = 0^\circ: &\quad \mathcal{L} = 0{,}0008,\;\; \mathcal{L}' = 0{,}0000 \quad (\text{mínimo global}) \\
+          \theta = 120^\circ: &\quad \mathcal{L} = 7{,}1433,\;\; \mathcal{L}' = +0{,}0049 \quad (\text{topo da barreira em } 120{,}04^\circ) \\
+          \theta = 135^\circ: &\quad \mathcal{L} = 6{,}9117,\;\; \mathcal{L}' = -1{,}6818 \quad (\text{empurra } \theta \text{ para LONGE de } 0^\circ!) \\
+          \theta = 150^\circ: &\quad \mathcal{L} = 6{,}5325,\;\; \mathcal{L}' \approx 0{,}0000 \quad (\text{mínimo local com } \mathcal{L}'' = +19{,}32 > 0)
+          \end{aligned}
+      - label: 'Passo 3 — Paisagem sob temperatura alta (τ = 1,0) e comparação de distâncias'
+        faded: true
+        prompt: 'Avalie $\mathcal{L}(\theta)$ e $\mathcal{L}^{\prime}(\theta)$ nos mesmos quatro ângulos para $\tau = 1{,}0$, verificando que a barreira desaparece completamente. Em seguida, calcule $d_{\text{intra}}$, $d_{\text{inter}}(150^\circ)$ e $\Delta_{\text{gap}}(150^\circ) = 2\cos\alpha\sin(\theta/2)$ no mínimo local preso.'
+        text: 'Com $\tau = 1{,}0$, a derivada permanece estritamente positiva em todos os ângulos positivos ($\mathcal{L}^{\prime} = +0{,}1635$ em $120^\circ$, $+0{,}1167$ em $135^\circ$, $+0{,}0740$ em $150^\circ$), elevando a perda monotonicamente de $0{,}4741$ ($0^\circ$) até $0{,}9551$ ($150^\circ$) sem qualquer mínimo local. No mínimo local preso sob $\tau = 0{,}07$ ($\theta^\star = 150^\circ$), as distâncias confirmam a separação severa dos cones:'
+        formula: |
+          \begin{aligned}
+          d_{\text{intra}} &= 2\sin(30^\circ) = 1{,}0000, \\
+          d_{\text{inter}}(150^\circ) &= 2\sin(75^\circ) \approx 1{,}9319 > d_{\text{intra}}, \\
+          \Delta_{\text{gap}}(150^\circ) &= 2\cos(30^\circ)\sin(75^\circ) \approx 1{,}6730
+          \end{aligned}
+    takeaway: 'Sob $\tau = 0{,}07$, qualquer inicialização com $\theta > 120{,}04^\circ$ sofre um gradiente negativo ($\mathcal{L}^{\prime} < 0$) que empurra os cones **para longe da sobreposição**, estacionando no mínimo local $\theta^\star = 150^\circ$; elevar $\tau$ para $1{,}0$ apaga a barreira inteira.'
+    verified_by: "verification/cap08_verify.py::verify_ex_8_1"
+
+  - type: checkpoint
+    id: cap08-chk-fechar-gap-melhora-zero-shot
+    title: 'Fechar o *modality gap* pós-hoc sempre melhora a classificação *zero-shot*?'
+    prompt: 'Suponha que, após treinar o CLIP, calculemos $\boldsymbol{\Delta}_{\text{gap}} = \bar{\mathbf{u}} - \bar{\mathbf{v}}$ no conjunto de validação e apliquemos uma translação de centralização pós-hoc: $\mathbf{u}_i^{\prime} = \mathbf{u}_i - \frac{1}{2}\boldsymbol{\Delta}_{\text{gap}}$ e $\mathbf{v}_j^{\prime} = \mathbf{v}_j + \frac{1}{2}\boldsymbol{\Delta}_{\text{gap}}$. Compare o efeito sobre o *ranking* $\arg\max_j (\mathbf{u}_i^{\prime})^\top \mathbf{v}_j^{\prime}$ **antes** e **depois** de renormalizar $\mathbf{u}_i^{\prime}$ e $\mathbf{v}_j^{\prime}$ para a hiperesfera $\mathbb{S}^{d_c - 1}$. Fechar o hiato pós-hoc melhora *zero-shot* necessariamente?'
+    answer:
+      - type: paragraph
+        text: '**Não necessariamente — o efeito depende da renormalização e da tarefa.** Observe primeiro o caso **sem renormalização** para uma imagem fixa $\mathbf{u}_i^{\prime}$: o produto interno $(\mathbf{u}_i^{\prime})^\top (\mathbf{v}_j + \mathbf{c}) = (\mathbf{u}_i^{\prime})^\top \mathbf{v}_j + (\mathbf{u}_i^{\prime})^\top \mathbf{c}$ adiciona a **mesma** constante $(\mathbf{u}_i^{\prime})^\top \mathbf{c}$ a todas as classes $j$, logo deslocar apenas $\mathbf{v}_j$ sem renormalizar **não altera o `argmax`**! Porém, deslocar $\mathbf{u}_i$ adiciona $-\frac{1}{2}\boldsymbol{\Delta}_{\text{gap}}^\top \mathbf{v}_j$ (que varia com $j$), e **renormalizar** para $\mathbb{S}^{d_c - 1}$ divide cada vetor por $\|\mathbf{v}_j + \mathbf{c}\|_2$, alterando as margens relativas entre classes de forma não linear.'
+      - type: paragraph
+        text: 'Empiricamente, Liang et al. [@liang2022modalitygap] mostram que variar o *gap* pós-hoc produz curvas não monótonas: um fechamento parcial pode melhorar a calibração ou mitigar vieses em certos *benchmarks*, mas fechar o hiato completamente pode degradar a acurácia *zero-shot* quando a renormalização amplifica ruído em classes cujos vetores tinham projeção pequena na direção original.'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta é satisfatória se separou o efeito de adicionar uma constante aos vetores (sem renormalizar) do efeito não linear da renormalização $\ell_2$ sobre $\mathbb{S}^{d_c - 1}$, e concluiu que o impacto em *zero-shot* não é monotonicamente positivo.'
+
+  - type: heading
+    id: cap08-consequencias-vlms-hibridos
+    level: 2
+    text: 'Consequências para VLMs e codificadores visuais híbridos (*Cambrian-1*)'
+
+  - type: paragraph
+    text: 'O *modality gap* e as limitações do pré-treino contrastivo trazem **duas consequências arquiteturais diretas** para o projeto de Modelos Visão-Linguagem (*Vision-Language Models*, VLMs) generativos:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Necessidade de um conector multimodal dedicado (ponte para a Parte III)'
+        text: 'Mesmo em um codificador alinhado à linguagem como o CLIP ou o SigLIP, os descritores de *patches* visuais vivem em uma variedade geométrica separada da variedade dos *embeddings* textuais — e ainda mais distante do espaço interno de entrada de um Grande Modelo de Linguagem (*Large Language Model*, LLM) pré-treinado isoladamente. Injetar *features* visuais no fluxo residual de um LLM exige, portanto, um **módulo conector treinável** (projetores MLP, reamostradores ou camadas de atenção cruzada) que aprenda o mapeamento não linear entre essas duas variedades — exatamente o objeto central da Parte III.'
+      - title: 'Cegueira geométrica fina de codificadores contrastivos isolados'
+        text: 'Como vimos no [Capítulo 06](cap06) com os pares *CLIP-blind* do *benchmark* MMVP [@tong2024mmvp], o pré-treino contrastivo global otimiza apenas o que costuma ser verbalizado em legendas curtas da web (identidade de objeto, cena geral, texto visível). Ele descarta sistematicamente detalhes geométricos finos — orientação esquerda/direita, contagem exata, profundidade relativa, estado de oclusão e correspondência densa entre partes — porque raramente precisa deles para distinguir duas legendas aleatórias no lote.'
+
+  - type: paragraph
+    text: 'Essa segunda constatação motivou um estudo sistemático centrado em visão conduzido por Tong et al. no projeto ***Cambrian-1*** [@tong2024cambrian1], comparando mais de vinte codificadores visuais sob o mesmo LLM e o mesmo orçamento de dados. A conclusão central é inequívoca: **não existe hoje um único paradigma de codificador visual que domine simultaneamente semântica/OCR, geometria densa 3D e alta resolução**.'
+
+  - type: table
+    id: cap08-tab-familias-codificadores
+    caption: 'Taxonomia empírica das três famílias complementares de codificadores visuais combinadas em VLMs híbridos [@tong2024cambrian1].'
+    columns:
+      - 'Família de codificador'
+      - 'Referências principais'
+      - 'Pontos fortes dominantes'
+      - 'Limitações estruturais'
+    align: ["left", "left", "left", "left"]
+    rows:
+      - ['Contrastivo visão–linguagem', '*SigLIP* [@zhai2023siglip], *CLIP* [@radford2021clip]', 'Semântica de vocabulário aberto, *Optical Character Recognition* (OCR), leitura de gráficos e conhecimento de mundo', 'Cegueira geométrica fina (*CLIP-blind pairs*), resolução limitada em ViTs globais']
+      - ['Autossupervisionado latente', '*DINOv2* [@oquab2023dinov2] ([Capítulo 04](cap04))', 'Geometria 3D, profundidade, segmentação de contornos e correspondência espacial densa entre partes', 'Sem supervisão textual nativa; fraco em OCR e reconhecimento de entidades nomeadas']
+      - ['Convolucional moderno', '*ConvNeXt* [@liu2022convnext] ([Capítulo 01](cap01))', 'Custo linear $O(HW)$ permitindo alta resolução ($1024 \times 1024$) e viés indutivo local forte para detalhes minúsculos', 'Menor alcance semântico global imediato que ViTs contrastivos na primeira camada']
+
+  - type: paragraph
+    text: 'Se *SigLIP*, *DINOv2* e *ConvNeXt* são complementares, como fundi-los sem explodir o número de tokens entregues ao LLM? A abordagem ingênua — concatenar ao longo da sequência todos os *patches* de três codificadores de resoluções heterogêneas (por exemplo, $16\times 16$, $32\times 32$ e $48\times 48$) — soma milhares de tokens redundantes e dispara o custo quadrático de *prefill* do LLM. Por outro lado, redimensionar todos os mapas para a menor grade descarta justamente os detalhes finos do codificador de alta resolução.'
+
+  - type: paragraph
+    text: 'Para resolver esse dilema, o *Cambrian-1* [@tong2024cambrian1] introduz o ***Spatial Vision Aggregator* (SVA)**. A ideia é fixar uma grade latente compacta de $L_{\text{sva}} \times L_{\text{sva}}$ consultas aprendíveis $\mathbf{Q} \in \mathbb{R}^{L_{\text{sva}}^2 \times d}$ (ex.: $24 \times 24 = 576$ consultas) e exigir que cada consulta na coordenada espacial $(r, c)$ realize **atenção cruzada espacialmente restrita** apenas sobre sua sub-região correspondente em cada um dos $K_{\text{enc}}$ codificadores visuais:'
+
+  - type: formula
+    id: cap08-eq-sva
+    label: "(8.5)"
+    latex: |
+      \mathbf{o}_{r,c}
+      = \operatorname{softmax}\!\left(\frac{\mathbf{q}_{r,c}\,\mathbf{K}_{\mathcal{N}(r,c)}^\top}{\sqrt{d_k}}\right)\mathbf{V}_{\mathcal{N}(r,c)},
+      \qquad
+      \mathcal{N}(r, c) = \bigcup_{k=1}^{K_{\text{enc}}} \Bigl\{(k, u, v) : m_k r \le u < m_k(r + 1),\; m_k c \le v < m_k(c + 1)\Bigr\}
+    annotations:
+      - symbol: '\mathbf{q}_{r,c} \in \mathbb{R}^{1 \times d_k}'
+        meaning: 'Consulta latente associada à célula $(r, c)$ da grade de saída $L_{\text{sva}} \times L_{\text{sva}}$.'
+      - symbol: 'm_k = L_k / L_{\text{sva}}'
+        meaning: 'Fator inteiro de escala espacial do $k$-ésimo codificador (de grade $L_k \times L_k$); cada consulta agrega exatamente $m_k^2$ *patches* locais daquele codificador.'
+      - symbol: '\mathcal{N}(r, c)'
+        meaning: 'Vizinhança espacial alinhada reunindo $\sum_{k=1}^{K_{\text{enc}}} m_k^2$ chaves/valores locais dos $K_{\text{enc}}$ codificadores.'
+
+  - type: paragraph
+    text: 'A Equação (8.5) realiza uma proeza elegante: cada consulta $(r, c)$ funde dinamicamente semântica (*SigLIP*), geometria 3D (*DINOv2*) e alta resolução (*ConvNeXt*) **na mesma coordenada 2D da imagem**, sem jamais misturar *patches* de regiões distantes na agregação inicial e com total de interações consulta–chave igual a apenas $L_{\text{sva}}^2 \sum_{k=1}^{K_{\text{enc}}} m_k^2 = \sum_{k=1}^{K_{\text{enc}}} L_k^2$ — **linear** no total de *patches* dos codificadores, em vez de quadrático!'
+
+  - type: worked_example
+    id: cap08-ex-trab-sva-orcamento
+    title: 'Exemplo 8.2: Orçamento de interações do SVA vs. atenção cruzada global e concatenação'
+    setup: 'Considere um codificador visual híbrido com $K_{\text{enc}} = 3$ modelos cujas grades de saída têm resoluções $16 \times 16$ ($m_1 = 1$), $32 \times 32$ ($m_2 = 2$) e $48 \times 48$ ($m_3 = 3$), fundidos em uma grade SVA de $L_{\text{sva}} = 16$ ($Q = 16^2 = 256$ consultas). Compare: (a) o total de tokens concatenados $N_{\text{concat}}$; (b) o número de pares consulta–chave na atenção cruzada global ($Q \cdot N_{\text{concat}}$); e (c) o número de pares consulta–chave na atenção espacialmente restrita do SVA.'
+    steps:
+      - label: 'Passo 1 — Total de tokens das três grades heterogêneas'
+        text: 'Somando os *patches* das três grades ($N_k = L_k^2$):'
+        formula: |
+          N_{\text{concat}} = 16^2 + 32^2 + 48^2 = 256 + 1\,024 + 2\,304 = 3\,584\text{ tokens}
+      - label: 'Passo 2 — Pares consulta–chave na atenção cruzada global'
+        text: 'Se cada uma das $Q = 256$ consultas atendesse a todos os $N_{\text{concat}} = 3\,584$ tokens simultaneamente:'
+        formula: |
+          P_{\text{global}} = Q \cdot N_{\text{concat}} = 256 \times 3\,584 = 917\,504\text{ pares}
+      - label: 'Passo 3 — Pares consulta–chave no SVA espacialmente restrito'
+        faded: true
+        prompt: 'Calcule o número de chaves locais $|\mathcal{N}(r, c)| = m_1^2 + m_2^2 + m_3^2$ vistas por cada consulta do SVA, o total $P_{\text{SVA}} = Q \cdot |\mathcal{N}(r, c)|$ e o fator exato de redução frente à atenção cruzada global. Além disso, compare a atenção quadrática subsequente no LLM recebendo $Q = 256$ tokens contra $N_{\text{concat}} = 3\,584$ tokens.'
+        text: 'Cada consulta atende apenas a $1^2 + 2^2 + 3^2 = 14$ chaves locais (cobrindo exatamente a sua célula espacial nos três codificadores), totalizando $P_{\text{SVA}} = 256 \times 14 = 3\,584$ pares — uma redução exata de **$256\times$** (igual a $Q = L_{\text{sva}}^2$) frente à atenção cruzada global! Além disso, entregar $256$ tokens ao LLM em vez de $3\,584$ reduz a sequência visual em $14{,}0\times$ e o termo quadrático da autoatenção do LLM em $14^2 = 196{,}0\times$.'
+        formula: |
+          P_{\text{SVA}} = 256 \times (1^2 + 2^2 + 3^2) = 256 \times 14 = 3\,584,
+          \qquad
+          \frac{P_{\text{global}}}{P_{\text{SVA}}} = \frac{917\,504}{3\,584} = 256{,}0\times
+    takeaway: 'O SVA transforma a fusão multirresolução de $O(Q \cdot N_{\text{concat}})$ para exatamente $O(N_{\text{concat}})$ (cada *patch* de cada codificador é consultado uma única vez por sua célula correspondente), entregando ao LLM um mapa 2D denso, compacto e geometricamente alinhado.'
+    verified_by: "verification/cap08_verify.py::verify_ex_8_2"
+
+  - type: callout
+    variant: pitfall
+    title: 'Armadilhas na combinação de múltiplos codificadores visuais'
+    blocks:
+      - type: paragraph
+        text: '**1. Desequilíbrio de normas entre famílias:** *SigLIP*, *DINOv2* e *ConvNeXt* produzem ativações com normas médias e variâncias radicalmente diferentes (ex.: mapas pós-`LayerNorm` de ViTs vs. saídas convolucionais de *ConvNeXt*). Concatenar ou projetar suas *features* sem aplicar normalização independente (`LayerNorm` ou `RMSNorm`) a cada codificador antes do SVA faz os gradientes do conector serem dominados pelo codificador de maior norma, anulando o ganho dos demais.'
+      - type: paragraph
+        text: '**2. Custo de latência no *prefill* visual:** usar três ou quatro *backbones* visuais em paralelo multiplica a memória de pesos e o tempo de codificação de imagem antes do primeiro token gerado (*Time To First Token*, TTFT). Por isso, arquiteturas de produção frequentemente avaliam se um único codificador forte em resolução dinâmica já basta para o orçamento de latência da aplicação.'
+
+  - type: checkpoint
+    id: cap08-chk-sva-vs-concat
+    title: 'Por que restringir espacialmente a atenção cruzada no SVA?'
+    prompt: 'Além de reduzir o número de pares consulta–chave pelo fator $L_{\text{sva}}^2$ (Exemplo 8.2), qual vantagem **representacional e de viés indutivo** a restrição à vizinhança local $\mathcal{N}(r, c)$ do SVA oferece frente a uma atenção cruzada global irrestrita (como um reamostrador sem restrição espacial) ao fundir *SigLIP*, *DINOv2* e *ConvNeXt*?'
+    answer:
+      - type: paragraph
+        text: 'A restrição espacial a $\mathcal{N}(r, c)$ impõe **correspondência topológica 2D exata** entre os três codificadores: a consulta $(r, c)$ é obrigada a alinhar a semântica de *SigLIP*, a geometria local de *DINOv2* e os contornos finos de *ConvNeXt* pertencentes à **mesma região física da imagem**. Em uma atenção cruzada global irrestrita, as consultas precisam reaprender localidade espacial do zero durante o alinhamento multimodal e tendem a colapsar em estatísticas globais, perdendo precisão em OCR denso e localização espacial fina.'
+      - type: paragraph
+        text: 'Critério de autoavaliação: sua resposta é satisfatória se destacou que $\mathcal{N}(r, c)$ preserva o alinhamento espacial 2D entre mapas de resoluções distintas (viés indutivo geométrico) e evita diluição de detalhes locais em resumos globais.'
+
+  - type: heading
+    id: cap08-implementacao-gap-cone
+    level: 2
+    text: 'Simulação em PyTorch: *cone effect*, barreira da *InfoNCE* e centralização pós-hoc'
+
+  - type: paragraph
+    text: 'O bloco de código executável a seguir reúne os três experimentos centrais deste capítulo em PyTorch puro: (1) quantifica o *cone effect* comparando a similaridade intramodal média de uma rede aleatória rasa ($L = 1$) contra uma profunda ($L = 12$) e mede o hiato inicial $\Delta_{\text{gap}}$ entre dois codificadores aleatórios independentes; (2) traça a paisagem exata da Equação (8.4) para $\alpha = 30^\circ$, comprovando a barreira e o mínimo local sob $\tau = 0{,}07$ versus monotonicidade sob $\tau = 1{,}0$; e (3) testa a centralização pós-hoc em $N = 64$ pares em $\mathbb{S}^{31}$ com hiato constante.'
+
+  - type: codewalk
+    id: cap08-code-modality-gap
+    title: 'Simulação do *cone effect*, paisagem da *InfoNCE* em $\mathbb{S}^1$ e centralização pós-hoc'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Tuple
+      import torch
+      import torch.nn.functional as F
+
+
+      def random_deep_embeddings(
+          x: torch.Tensor, depth: int, seed: int
+      ) -> torch.Tensor:
+          gen = torch.Generator().manual_seed(seed)
+          h = x
+          d = x.shape[-1]
+          for _ in range(depth):
+              w = torch.randn((d, d), generator=gen) * math.sqrt(2.0 / d)
+              b = 0.1 * torch.randn((d,), generator=gen)
+              h = F.relu(h @ w + b)
+          return F.normalize(h, p=2, dim=-1)
+
+
+      def mean_intra_cosine(z: torch.Tensor) -> float:
+          n = z.shape[0]
+          sim = z @ z.T
+          mask = ~torch.eye(n, dtype=torch.bool, device=z.device)
+          return float(sim[mask].mean().item())
+
+
+      def infonce_s1_curve(
+          thetas: torch.Tensor, alpha: float, tau: float
+      ) -> Tuple[torch.Tensor, torch.Tensor]:
+          sin_a = math.sin(alpha)
+          m1 = 2.0 * torch.sin(thetas - alpha) * sin_a
+          m2 = -2.0 * torch.sin(thetas + alpha) * sin_a
+          loss = 0.5 * (F.softplus(m1 / tau) + F.softplus(m2 / tau))
+          dloss = (sin_a / tau) * (
+              torch.sigmoid(m1 / tau) * torch.cos(thetas - alpha)
+              - torch.sigmoid(m2 / tau) * torch.cos(thetas + alpha)
+          )
+          return loss, dloss
+
+
+      def top1_retrieval(u: torch.Tensor, v: torch.Tensor) -> float:
+          preds = (u @ v.T).argmax(dim=-1)
+          targets = torch.arange(u.shape[0], device=u.device)
+          return float((preds == targets).float().mean().item())
+
+
+      def main() -> None:
+          torch.manual_seed(8)
+          # 1) Cone effect em redes profundas aleatorias (L=1 vs L=12)
+          x_img = torch.randn(64, 64)
+          x_txt = torch.randn(64, 64)
+          u_shallow = random_deep_embeddings(x_img, depth=1, seed=101)
+          u_deep = random_deep_embeddings(x_img, depth=12, seed=101)
+          v_deep = random_deep_embeddings(x_txt, depth=12, seed=202)
+
+          cos_shallow = mean_intra_cosine(u_shallow)
+          cos_deep = mean_intra_cosine(u_deep)
+          delta_gap_init = float((u_deep.mean(0) - v_deep.mean(0)).norm().item())
+          assert cos_deep > cos_shallow + 0.3, "Cone effect nao observado"
+          assert delta_gap_init > 0.8, f"Gap inicial pequeno: {delta_gap_init}"
+
+          # 2) Paisagem InfoNCE em S^1 (alpha = 30 deg): tau = 0.07 vs tau = 1.0
+          alpha = math.pi / 6.0
+          thetas = torch.linspace(0.01, math.pi - 0.01, 360)
+          loss_low, dloss_low = infonce_s1_curve(thetas, alpha, tau=0.07)
+          _, dloss_high = infonce_s1_curve(thetas, alpha, tau=1.0)
+          assert float(dloss_low.min().item()) < -1.0  # regiao com gradiente negativo!
+          assert float(dloss_high.min().item()) > 0.0  # monotonicidade estrita em tau=1.0!
+
+          # 3) Centralizacao pos-hoc em S^31 com gap ortogonal + ruido leve
+          n_pairs, d_sem = 64, 31
+          base = F.normalize(torch.randn(n_pairs, d_sem), p=2, dim=-1)
+          u_sem = F.normalize(base + 0.20 * torch.randn(n_pairs, d_sem), p=2, dim=-1)
+          v_sem = F.normalize(base + 0.20 * torch.randn(n_pairs, d_sem), p=2, dim=-1)
+          half_th = math.radians(30.0)  # theta = 60 deg
+          u_gap = torch.cat(
+              [math.cos(half_th) * u_sem, torch.full((n_pairs, 1), math.sin(half_th))],
+              dim=-1,
+          )
+          v_gap = torch.cat(
+              [math.cos(half_th) * v_sem, torch.full((n_pairs, 1), -math.sin(half_th))],
+              dim=-1,
+          )
+          gap_before = float((u_gap.mean(0) - v_gap.mean(0)).norm().item())
+          d_inter_before = float((u_gap - v_gap).norm(dim=-1).mean().item())
+          acc_before = top1_retrieval(u_gap, v_gap)
+
+          u_centered = F.normalize(u_gap - u_gap.mean(0, keepdim=True), p=2, dim=-1)
+          v_centered = F.normalize(v_gap - v_gap.mean(0, keepdim=True), p=2, dim=-1)
+          gap_after = float((u_centered.mean(0) - v_centered.mean(0)).norm().item())
+          d_inter_after = float((u_centered - v_centered).norm(dim=-1).mean().item())
+          acc_after = top1_retrieval(u_centered, v_centered)
+
+          assert gap_after < 0.15 < gap_before
+          assert d_inter_after < d_inter_before
+          assert acc_after >= acc_before - 1e-6
+          print(
+              f"OK | cone: cos(L1)={cos_shallow:.3f} -> cos(L12)={cos_deep:.3f}, "
+              f"gap0={delta_gap_init:.3f} | S1 dL_min(0.07)={dloss_low.min():.2f} | "
+              f"shift: gap {gap_before:.2f}->{gap_after:.2f}, top1 {acc_before:.2f}->{acc_after:.2f}"
+          )
+
+
+      if __name__ == "__main__":
+          main()
+    annotations:
+      - lines: "7-17"
+        note: 'Constrói uma rede aleatória de profundidade `depth` com inicialização de Kaiming, ativações `ReLU` e normalização $\ell_2$ para medir o *cone effect* no passo $0$.'
+        shape: "(N, d) -> (N, d) em S^(d-1)"
+      - lines: "27-37"
+        note: 'Avalia analiticamente $\mathcal{L}(\theta)$ e $\mathcal{L}^{\prime}(\theta)$ da Equação (8.4) em toda a faixa $(0, \pi)$.'
+        eq_ref: "#cap08-eq-infonce-s1"
+      - lines: "62-67"
+        note: 'Confirma $\min \mathcal{L}^{\prime}(\theta) < -1{,}0$ sob $\tau = 0{,}07$ (barreira + mínimo local) contra $\min \mathcal{L}^{\prime}(\theta) > 0$ sob $\tau = 1{,}0$.'
+      - lines: "87-95"
+        note: 'Aplica centralização pós-hoc com renormalização em $\mathbb{S}^{31}$, fechando o hiato e reduzindo $d_{\text{inter}}$ sem degradar recuperação *top-1*.'
+        eq_ref: "#cap08-eq-delta-gap"
+
+  - type: heading
+    id: cap08-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap08-ex-01
+    number: 1
+    level: warmup
+    title: 'Centroides, $\Delta_{\text{gap}}$ e comparação $d_{\text{intra}}$ vs. $d_{\text{inter}}$ em $\mathbb{S}^1$'
+    prompt:
+      - type: paragraph
+        text: 'Considere o modelo da Equação (8.3) em $\mathbb{S}^1$ com cones estreitos de semiabertura $\alpha = 15^\circ$ (abertura total $30^\circ$) e ângulo de hiato $\theta = 48^\circ$ (o estado inicial do laboratório interativo deste capítulo). Calcule numericamente:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Os centroides empíricos $\bar{\mathbf{u}} = \frac{1}{2}(\mathbf{u}_1 + \mathbf{u}_2)$ e $\bar{\mathbf{v}} = \frac{1}{2}(\mathbf{v}_1 + \mathbf{v}_2)$ e a magnitude do hiato $\Delta_{\text{gap}} = \|\bar{\mathbf{u}} - \bar{\mathbf{v}}\|_2$.'
+          - text: 'A distância intramodal $d_{\text{intra}} = \|\mathbf{u}_1 - \mathbf{u}_2\|_2$ e a distância intermodal de pares positivos $d_{\text{inter}} = \|\mathbf{u}_1 - \mathbf{v}_1\|_2$, conferindo explicitamente que $d_{\text{intra}} < d_{\text{inter}}$.'
+    hint:
+      - type: paragraph
+        text: 'Use $\bar{\mathbf{u}} = (\cos\alpha, 0)$, $\bar{\mathbf{v}} = \cos\alpha(\cos\theta, \sin\theta)$ e a fórmula da corda $\|(\cos\phi_1, \sin\phi_1) - (\cos\phi_2, \sin\phi_2)\|_2 = 2\sin\bigl(|\phi_1 - \phi_2|/2\bigr)$.'
+    solution:
+      strategy: 'Explorar a simetria de cada par em torno de seu eixo central ($0^\circ$ para imagens e $48^\circ$ para textos) para escrever centroides e distâncias em forma fechada trigonométrica.'
+      steps:
+        - type: paragraph
+          text: '**1. Centroides e $\Delta_{\text{gap}}$:** como $\mathbf{u}_1$ e $\mathbf{u}_2$ são simétricos em $\pm 15^\circ$, e $\mathbf{v}_1, \mathbf{v}_2$ são simétricos em $48^\circ \pm 15^\circ$, temos $\cos(15^\circ) \approx 0{,}9659$, $\cos(48^\circ) \approx 0{,}6691$ e $\sin(48^\circ) \approx 0{,}7431$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \bar{\mathbf{u}} &= (\cos 15^\circ,\; 0) \approx (0{,}9659,\; 0{,}0000), \\
+            \bar{\mathbf{v}} &= \cos 15^\circ\,(\cos 48^\circ,\; \sin 48^\circ) \approx (0{,}6463,\; 0{,}7178), \\
+            \Delta_{\text{gap}} &= \|\bar{\mathbf{u}} - \bar{\mathbf{v}}\|_2 = 2\cos(15^\circ)\sin(24^\circ) \approx 0{,}7857
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Distância intramodal vs. intermodal:** pela fórmula da corda em $\mathbb{S}^1$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            d_{\text{intra}} &= \|\mathbf{u}_1 - \mathbf{u}_2\|_2 = 2\sin(15^\circ) \approx 0{,}5176 \quad (\cos 30^\circ \approx 0{,}8660), \\
+            d_{\text{inter}} &= \|\mathbf{u}_1 - \mathbf{v}_1\|_2 = 2\sin(24^\circ) \approx 0{,}8135 \quad (\cos 48^\circ \approx 0{,}6691)
+            \end{aligned}
+        - type: paragraph
+          text: 'Confirmamos $d_{\text{intra}} \approx 0{,}5176 < 0{,}8135 \approx d_{\text{inter}}$: as duas imagens distintas estão $36{,}4\%$ mais próximas entre si do que cada imagem está de sua própria legenda correta!'
+      sanity_check: 'Confira $\Delta_{\text{gap}} = \sqrt{(0{,}9659 - 0{,}6463)^2 + (-0{,}7178)^2} = \sqrt{0{,}1021 + 0{,}5152} \approx 0{,}7857$, idêntico a $2\cos(15^\circ)\sin(24^\circ)$, e note que $\Delta_{\text{gap}} < d_{\text{inter}}$ porque $\|\bar{\mathbf{u}}\|_2 = \cos(15^\circ) < 1$.'
+      insight: 'Sempre que a abertura do cone $2\alpha$ for menor que o ângulo de separação $\theta$ ($30^\circ < 48^\circ$), a geometria euclidiana garante automaticamente $d_{\text{intra}} < d_{\text{inter}}$ — uma assinatura numérica imediata do *modality gap*.'
+      verified_by: "verification/cap08_verify.py::verify_ex_cap08_01"
+
+  - type: exercise
+    id: cap08-ex-02
+    number: 2
+    level: fading
+    title: 'Invariância aditiva ortogonal e compensação exata pela escala $t$'
+    prompt:
+      - type: paragraph
+        text: 'Considere *embeddings* semânticos unitários $\tilde{\mathbf{u}}_i, \tilde{\mathbf{v}}_j \in \mathbb{S}^{d_c - 2}$ elevados à hiperesfera $\mathbb{S}^{d_c - 1}$ com um hiato ortogonal de ângulo $\theta = 60^\circ$:'
+      - type: formula
+        latex: |
+          \mathbf{u}_i = \Bigl(\cos\frac{\theta}{2}\,\tilde{\mathbf{u}}_i,\; \sin\frac{\theta}{2}\Bigr),
+          \qquad
+          \mathbf{v}_j = \Bigl(\cos\frac{\theta}{2}\,\tilde{\mathbf{v}}_j,\; -\sin\frac{\theta}{2}\Bigr)
+      - type: list
+        style: numbered
+        items:
+          - text: '*(Passo dado)* Verifique que $\|\mathbf{u}_i\|_2^2 = \cos^2(30^\circ)\|\tilde{\mathbf{u}}_i\|_2^2 + \sin^2(30^\circ) = 0{,}75 + 0{,}25 = 1$ (e analogamente $\|\mathbf{v}_j\|_2 = 1$), e que o produto interno vale $\mathbf{u}_i^\top \mathbf{v}_j = 0{,}75\,\tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j - 0{,}25$.'
+          - text: '*(Complete)* Demonstre que, na *InfoNCE* com escala $t_{\text{novo}}$, a constante aditiva $-0{,}25$ cancela-se exatamente na *softmax* de todas as linhas e colunas. Se o modelo sem hiato ($\theta = 0^\circ$) atingia uma dada distribuição *softmax* com $\tau_{\text{orig}} = 0{,}07$ ($t_{\text{orig}} = 1 / 0{,}07 \approx 14{,}2857$), qual nova escala $t_{\text{novo}}$ (e temperatura equivalente $\tau_{\text{novo}}$) reproduz **exatamente a mesma perda *InfoNCE*** sob o hiato $\theta = 60^\circ$?'
+    hint:
+      - type: paragraph
+        text: 'Substitua $s_{ij} = t_{\text{novo}}(0{,}75\,\tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j - 0{,}25)$ na razão $\exp(s_{ii}) / \sum_j \exp(s_{ij})$, coloque $\exp(-0{,}25\,t_{\text{novo}})$ em evidência no numerador e no denominador, e iguale o coeficiente de $\tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j$ a $t_{\text{orig}}$.'
+    solution:
+      strategy: 'Fatorar o termo constante $\exp(-t_{\text{novo}}\sin^2(\theta/2))$ fora da *softmax* para comprovar seu cancelamento exato e resolver $t_{\text{novo}}\cos^2(\theta/2) = t_{\text{orig}}$.'
+      steps:
+        - type: paragraph
+          text: '**1. Cancelamento exato na *softmax*:** para qualquer linha $i$ (e simetricamente para qualquer coluna $j$):'
+        - type: formula
+          latex: |
+            p_{ij}
+            = \frac{\exp\!\bigl(t_{\text{novo}}(0{,}75\,\tilde{\mathbf{u}}_i^\top\tilde{\mathbf{v}}_j - 0{,}25)\bigr)}{\sum_{k=1}^B \exp\!\bigl(t_{\text{novo}}(0{,}75\,\tilde{\mathbf{u}}_i^\top\tilde{\mathbf{v}}_k - 0{,}25)\bigr)}
+            = \frac{e^{-0{,}25\,t_{\text{novo}}}\,\exp\!\bigl(0{,}75\,t_{\text{novo}}\,\tilde{\mathbf{u}}_i^\top\tilde{\mathbf{v}}_j\bigr)}{e^{-0{,}25\,t_{\text{novo}}}\sum_{k=1}^B \exp\!\bigl(0{,}75\,t_{\text{novo}}\,\tilde{\mathbf{u}}_i^\top\tilde{\mathbf{v}}_k\bigr)}
+            = \frac{\exp\!\bigl(0{,}75\,t_{\text{novo}}\,\tilde{\mathbf{u}}_i^\top\tilde{\mathbf{v}}_j\bigr)}{\sum_{k=1}^B \exp\!\bigl(0{,}75\,t_{\text{novo}}\,\tilde{\mathbf{u}}_i^\top\tilde{\mathbf{v}}_k\bigr)}
+        - type: paragraph
+          text: '**2. Reescalonamento exato de $t$ e $\tau$:** para obter probabilidades e perda *InfoNCE* rigorosamente idênticas às do espaço sem hiato ($\theta = 0^\circ$, $t_{\text{orig}} = 1/0{,}07$):'
+        - type: formula
+          latex: |
+            0{,}75\,t_{\text{novo}} = t_{\text{orig}}
+            \implies
+            t_{\text{novo}} = \frac{t_{\text{orig}}}{\cos^2(30^\circ)} = \frac{14{,}2857}{0{,}75} \approx 19{,}0476,
+            \qquad
+            \tau_{\text{novo}} = \frac{1}{t_{\text{novo}}} = 0{,}75 \times 0{,}07 = 0{,}05250
+      sanity_check: 'Para $\theta = 0^\circ$, $\cos^2(0^\circ) = 1$ recupera $t_{\text{novo}} = t_{\text{orig}}$; para $\theta \to 180^\circ$, $\cos^2(90^\circ) \to 0$ e $t_{\text{novo}} \to \infty$ (os dois cones colapsam em polos antípodas sem sinal semântico remanescente).'
+      insight: 'Esse resultado revela por que tornar a temperatura $\tau$ aprendível na *InfoNCE* facilita a sobrevivência do *modality gap* em alta dimensão: o otimizador pode obter **exatamente a mesma perda** com $\theta = 60^\circ$ simplesmente aumentando $t$ em $33{,}3\%$, sem precisar deslocar os centroides de milhões de vetores.'
+      verified_by: "verification/cap08_verify.py::verify_ex_cap08_02"
+
+  - type: exercise
+    id: cap08-ex-03
+    number: 3
+    level: application
+    title: 'Projeto de *ensemble* visual híbrido com SVA para três domínios reais'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe está projetando um VLM único que precisará operar com alta precisão em três tarefas industriais distintas: (A) extração de códigos e tabelas minúsculas em notas fiscais digitalizadas; (B) estimação robótica de orientação 3D, profundidade relativa e oclusão de peças metálicas sem rótulos textuais; e (C) inspeção de anomalias finas em ortofotos de satélite de $1024 \times 1024$ pixels.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Justifique, com base na [Tabela de famílias de codificadores](#cap08-tab-familias-codificadores), qual papel específico cada membro do trio {*SigLIP*, *DINOv2*, *ConvNeXt*} cumpre nas tarefas (A), (B) e (C), e explique por que usar apenas *SigLIP* falharia em (B) e (C).'
+          - text: 'Suponha que os três codificadores produzam grades $24 \times 24$ (*SigLIP*), $36 \times 36$ (*DINOv2*) e $48 \times 48$ (*ConvNeXt*), agregadas por um *Spatial Vision Aggregator* (SVA) com $L_{\text{sva}} = 12$ ($Q = 144$ consultas). Calcule o número total de tokens concatenados $N_{\text{concat}}$, os pares consulta–chave na atenção cruzada global vs. SVA e o fator exato de redução.'
+          - text: 'Indique o cuidado de normalização indispensável antes de injetar as *features* das três famílias no SVA.'
+    hint:
+      - type: paragraph
+        text: 'Determine os fatores de escala $m_1 = 24/12$, $m_2 = 36/12$ e $m_3 = 48/12$, e aplique a Equação (8.5) lembrando que cada consulta atende a $m_1^2 + m_2^2 + m_3^2$ chaves locais.'
+    solution:
+      strategy: 'Alinhar cada requisito de tarefa ao viés indutivo da família correspondente e aplicar a contagem exata de pares do SVA (Equação (8.5)) para comprovar viabilidade computacional.'
+      steps:
+        - type: paragraph
+          text: '**1. Alocação das famílias por tarefa:**'
+        - type: list
+          style: bullet
+          items:
+            - text: '**Tarefa (A) — Notas fiscais / OCR:** liderada pelo **SigLIP**, cujo pré-treino contrastivo visão–linguagem em larga escala captura símbolos tipográficos, estrutura de tabelas e semântica textual; *DINOv2* sozinho não possui ancoragem lexical.'
+            - text: '**Tarefa (B) — Geometria 3D robótica:** liderada pelo **DINOv2**, cujo objetivo denso *iBOT* + autodestilação produz mapas de profundidade, pose e correspondência fina entre partes; *SigLIP* sozinho herda cegueira geométrica (*CLIP-blind pairs*) para orientações e oclusões sutis.'
+            - text: '**Tarefa (C) — Ortofotos $1024 \times 1024$:** liderada pelo **ConvNeXt**, cuja complexidade espacial linear $O(HW)$ processa diretamente alta resolução preservando anomalias de poucos pixels sem o estouro quadrático $O(N_v^2 d_v)$ de um ViT global.'
+        - type: paragraph
+          text: '**2. Contagem de tokens e redução do SVA ($L_{\text{sva}} = 12$, $Q = 144$):** os fatores inteiros são $m_1 = 2$, $m_2 = 3$ e $m_3 = 4$. Logo:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{concat}} &= 24^2 + 36^2 + 48^2 = 576 + 1\,296 + 2\,304 = 4\,176\text{ tokens}, \\
+            P_{\text{global}} &= Q \cdot N_{\text{concat}} = 144 \times 4\,176 = 601\,344\text{ pares}, \\
+            P_{\text{SVA}} &= 144 \times (2^2 + 3^2 + 4^2) = 144 \times 29 = 4\,176\text{ pares}
+            \end{aligned}
+        - type: paragraph
+          text: 'O SVA reduz os pares de atenção cruzada exatamente em $601\,344 / 4\,176 = 144{,}0\times$ (fator $Q = L_{\text{sva}}^2$) e compacta os $4\,176$ tokens brutos em apenas $144$ tokens alinhados espacialmente ($29{,}0\times$ menos tokens para o LLM).'
+        - type: paragraph
+          text: '**3. Balanceamento de normas:** aplicar uma normalização dedicada (`LayerNorm` ou `RMSNorm`) e uma projeção linear independente na saída de **cada** codificador antes do SVA, evitando que diferenças de magnitude entre ativações de ViT e *ConvNeXt* façam um único *backbone* dominar o gradiente.'
+      sanity_check: 'Note a invariante estrutural $P_{\text{SVA}} = L_{\text{sva}}^2 \sum_k (L_k / L_{\text{sva}})^2 = \sum_k L_k^2 = N_{\text{concat}} = 4\,176$: independentemente de $L_{\text{sva}}$, cada *patch* de cada codificador participa de exatamente $1$ par consulta–chave no SVA.'
+      insight: 'O projeto *Cambrian-1* demonstra que a escolha do codificador visual é uma decisão de engenharia dependente do domínio: combinar paradigmas ortogonais (contrastivo + autossupervisionado + convolucional) sob agregação local elimina cegueiras estruturais sem explodir o orçamento de contexto do LLM.'
+      verified_by: "verification/cap08_verify.py::verify_ex_cap08_03"
+
+  - type: exercise
+    id: cap08-ex-04
+    number: 4
+    level: proof
+    title: 'Necessidade do *cone effect*: sem cones estreitos ($\alpha = \pi/4$), a barreira nunca existe'
+    prompt:
+      - type: paragraph
+        text: 'No [Teorema 8.1](#cap08-thm-modality-gap-barreira), demonstramos que sob *cone effect* ($\alpha < \pi/4$) e baixa temperatura surge uma barreira de energia com mínimo local em $\theta^\star > 0$. Prove agora o resultado recíproco na fronteira $\alpha = \pi/4$ (cones de abertura $90^\circ$, sem concentração estreita): usando a Equação (8.4), demonstre rigorosamente que para **toda** temperatura $\tau > 0$ (por menor que seja!) e **todo** $\theta \in (0, \pi)$:'
+      - type: formula
+        latex: |
+          \mathcal{L}'(\theta) > 0
+      - type: paragraph
+        text: 'Conclua que, sem o *cone effect* na inicialização, a *InfoNCE* simétrica do modelo de 2 pares **nunca** cria barreira de energia nem mínimo local preso.'
+    hint:
+      - type: paragraph
+        text: 'Substitua $\alpha = \pi/4$ em $m_1, m_2$ e $\mathcal{L}^{\prime}(\theta)$ para obter $m_1 = \sin\theta - \cos\theta$, $m_2 = -(\sin\theta + \cos\theta)$ e $2\tau\mathcal{L}^{\prime}(\theta) = s_1(\sin\theta + \cos\theta) + s_2(\sin\theta - \cos\theta)$, onde $s_k = \sigma(m_k / \tau)$. Divida o intervalo $(0, \pi)$ em três casos: $\theta \in (0, \pi/2]$, $\theta \in (\pi/2, 3\pi/4]$ e $\theta \in (3\pi/4, \pi)$; no terceiro caso, mostre que $g(x) = \sigma(x)/x$ é estritamente decrescente para $x > 0$.'
+    solution:
+      strategy: 'Simplificar exatamente $\mathcal{L}^{\prime}(\theta)$ em $\alpha = \pi/4$ e analisar os sinais nos três subintervalos de $(0, \pi)$, usando a monotonicidade estrita de $g(x) = \sigma(x)/x$ em $(0, \infty)$ para fechar o único subintervalo onde há competição de sinais.'
+      steps:
+        - type: paragraph
+          text: '**Passo 1 (Redução trigonométrica em $\alpha = \pi/4$):** usando $\sin(\pi/4) = \cos(\pi/4) = \frac{\sqrt{2}}{2}$, $\sin(\theta \mp \pi/4) = \frac{\sqrt{2}}{2}(\sin\theta \mp \cos\theta)$ e $\cos(\theta \mp \pi/4) = \frac{\sqrt{2}}{2}(\cos\theta \pm \sin\theta)$:'
+        - type: formula
+          latex: |
+            m_1(\theta) = \sin\theta - \cos\theta,
+            \qquad
+            m_2(\theta) = -(\sin\theta + \cos\theta),
+            \qquad
+            2\tau\,\mathcal{L}'(\theta)
+            = s_1(\sin\theta + \cos\theta) + s_2(\sin\theta - \cos\theta)
+        - type: paragraph
+          text: 'onde $s_1 = \sigma(m_1(\theta)/\tau) > 0$ e $s_2 = \sigma(m_2(\theta)/\tau) > 0$. Note também que $m_1(\theta) - m_2(\theta) = 2\sin\theta > 0$ em todo $\theta \in (0, \pi)$; como $\sigma$ é estritamente crescente, temos $s_1 > s_2$ em todo $(0, \pi)$.'
+        - type: paragraph
+          text: '**Passo 2 (Caso 1 — $\theta \in (0, \pi/2]$):** reescrevemos $2\tau\,\mathcal{L}^{\prime}(\theta) = (s_1 + s_2)\sin\theta + (s_1 - s_2)\cos\theta$. Neste intervalo, $\sin\theta > 0$, $\cos\theta \ge 0$, $s_1 + s_2 > 0$ e $s_1 - s_2 > 0$. Logo $2\tau\,\mathcal{L}^{\prime}(\theta) > 0$.'
+        - type: paragraph
+          text: '**Passo 3 (Caso 2 — $\theta \in (\pi/2, 3\pi/4]$):** faça $\theta = \pi - \phi$ com $\phi \in [\pi/4, \pi/2)$. Então $\sin\theta = \sin\phi$, $\cos\theta = -\cos\phi$, $\sin\theta + \cos\theta = \sin\phi - \cos\phi \ge 0$ e $\sin\theta - \cos\theta = \sin\phi + \cos\phi > 0$. Como $s_1, s_2 > 0$, segue diretamente $2\tau\,\mathcal{L}^{\prime}(\theta) = s_1(\sin\phi - \cos\phi) + s_2(\sin\phi + \cos\phi) > 0$.'
+        - type: paragraph
+          text: '**Passo 4 (Caso 3 — $\theta \in (3\pi/4, \pi)$):** com $\theta = \pi - \phi$ e $\phi \in (0, \pi/4)$, ambos os parâmetros são positivos: $m_1 = \sin\phi + \cos\phi > 0$ e $m_2 = \cos\phi - \sin\phi > 0$, com $0 < m_2 < m_1$. Substituindo $\sin\theta + \cos\theta = -m_2$ e $\sin\theta - \cos\theta = m_1$:'
+        - type: formula
+          latex: |
+            2\tau\,\mathcal{L}'(\theta)
+            = s_2 m_1 - s_1 m_2
+            = \frac{m_1 m_2}{\tau}\left[\frac{\sigma(m_2 / \tau)}{m_2 / \tau} - \frac{\sigma(m_1 / \tau)}{m_1 / \tau}\right]
+        - type: paragraph
+          text: 'Considere $h(x) = x(1 + e^{-x})$ para $x > 0$, de modo que $\frac{\sigma(x)}{x} = \frac{1}{h(x)}$. Sua derivada vale:'
+        - type: formula
+          latex: |
+            h'(x) = 1 + e^{-x}(1 - x) = e^{-x}\bigl(e^x + 1 - x\bigr)
+        - type: paragraph
+          text: 'Como $e^x > 1 + x$ para todo $x > 0$, obtemos $e^x + 1 - x > 2 > 0$, logo $h^{\prime}(x) > 0$ em $(0, \infty)$. Portanto $h(x)$ é estritamente crescente e $g(x) = \sigma(x)/x = 1/h(x)$ é **estritamente decrescente** em $(0, \infty)$. Como $0 < m_2/\tau < m_1/\tau$, resulta $g(m_2/\tau) > g(m_1/\tau)$, e consequentemente $2\tau\,\mathcal{L}^{\prime}(\theta) > 0$ para todo $\theta \in (3\pi/4, \pi)$ e todo $\tau > 0$.'
+        - type: paragraph
+          text: 'Unindo os três casos, concluímos que $\mathcal{L}^{\prime}(\theta) > 0$ em todo $(0, \pi)$ para qualquer $\tau > 0$: sem *cone effect*, $\theta = 0$ é o único atrator global.'
+      sanity_check: 'Nos pontos de fronteira entre os casos, em $\theta = \pi/2$ temos $2\tau\mathcal{L}^{\prime}(\pi/2) = s_1 + s_2 > 0$ e em $\theta = 3\pi/4$ temos $m_2 = 0$, $s_2 = 1/2$, $2\tau\mathcal{L}^{\prime}(3\pi/4) = \frac{1}{2}\sqrt{2} > 0$, confirmando continuidade estritamente positiva.'
+      insight: 'Junto ao Teorema 8.1, esta prova fecha a caracterização bidirecional das causas do *modality gap*: a baixa temperatura $\tau$ só aprisiona o hiato quando atua **sobre** cones estreitos preexistentes ($\alpha < \pi/4$); removendo qualquer uma das duas causas, a barreira desaparece.'
+      verified_by: "verification/cap08_verify.py::verify_ex_cap08_04"
+
+  - type: exercise
+    id: cap08-ex-05
+    number: 5
+    level: interleaved
+    title: 'O SigLIP elimina o *modality gap* ortogonal? Conexão entre *DINOv2*, *SigLIP* e *modality gap*'
+    prompt:
+      - type: paragraph
+        text: 'Conectando o [Capítulo 04](cap04) (*DINOv2*), o [Capítulo 07](cap07) (*SigLIP*) e este capítulo, considere a pergunta natural: já que o SigLIP substitui a *softmax* da *InfoNCE* pela perda sigmoide par a par com viés aprendível $b$ ([Equação (7.2)](cap07#cap07-eq-siglip-loss)), ele elimina a invariância aditiva ortogonal do Exercício 2?'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Suponha que os *embeddings* semânticos $\tilde{\mathbf{u}}_i, \tilde{\mathbf{v}}_j \in \mathbb{S}^{d_c - 2}$ atinjam uma dada perda SigLIP com escala $t_{\text{orig}} = 10$ e viés $b_{\text{orig}} = -10$. Introduzindo agora o mesmo hiato ortogonal de $\theta = 60^\circ$ ($\mathbf{u}_i^\top \mathbf{v}_j = 0{,}75\,\tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j - 0{,}25$), determine quais valores exatos $(t_{\text{novo}}, b_{\text{novo}})$ reproduzem **todos os $B^2$ *logits* $s_{ij}$ e a perda SigLIP identicamente**.'
+          - text: 'Explique por que essa reparametrização mostra que o SigLIP também preserva o *modality gap* ortogonal — e por que, portanto, um VLM baseado em SigLIP (mesmo combinado a *DINOv2* via SVA) ainda necessita de um conector multimodal treinável na Parte III.'
+    hint:
+      - type: paragraph
+        text: 'Iguale $t_{\text{novo}}(0{,}75\,c_{ij} - 0{,}25) + b_{\text{novo}} = t_{\text{orig}}\,c_{ij} + b_{\text{orig}}$ identicamente para todo produto interno $c_{ij} = \tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j$, comparando o coeficiente de $c_{ij}$ e o termo independente.'
+    solution:
+      strategy: 'Usar a forma afim dos *logits* do SigLIP ($s_{ij} = t\,\mathbf{u}_i^\top \mathbf{v}_j + b$) para mostrar que os dois graus de liberdade escalares $(t, b)$ absorvem exatamente tanto a contração multiplicativa $\cos^2(\theta/2)$ quanto o deslocamento aditivo $-\sin^2(\theta/2)$.'
+      steps:
+        - type: paragraph
+          text: '**1. Identidade exata dos *logits* sob hiato ortogonal $\theta = 60^\circ$:** escrevendo $c_{ij} = \tilde{\mathbf{u}}_i^\top \tilde{\mathbf{v}}_j$, queremos que para todos os $(i, j)$:'
+        - type: formula
+          latex: |
+            t_{\text{novo}}\bigl(0{,}75\,c_{ij} - 0{,}25\bigr) + b_{\text{novo}}
+            = 0{,}75\,t_{\text{novo}}\,c_{ij} + \bigl(b_{\text{novo}} - 0{,}25\,t_{\text{novo}}\bigr)
+            \equiv 10\,c_{ij} - 10
+        - type: paragraph
+          text: 'Igualando o coeficiente de $c_{ij}$ e o termo constante:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            0{,}75\,t_{\text{novo}} = 10 &\implies t_{\text{novo}} = \frac{40}{3} \approx 13{,}3333, \\
+            b_{\text{novo}} - 0{,}25\,t_{\text{novo}} = -10 &\implies b_{\text{novo}} = -10 + \frac{10}{3} = -\frac{20}{3} \approx -6{,}6667
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Consequência arquitetural para VLMs:** embora a perda sigmoide não tenha *softmax* (logo uma constante aditiva em $s_{ij}$ **não** se cancela sozinha), o SigLIP possui o viés escalar aprendível $b$, que absorve perfeitamente o deslocamento $-t_{\text{novo}}\sin^2(\theta/2)$, enquanto $t$ absorve $\cos^2(\theta/2)$! Assim, o SigLIP preserva o *modality gap* ortogonal com a mesma facilidade que a *InfoNCE* — e, em um codificador híbrido *SigLIP* + *DINOv2* (em que *DINOv2* sequer foi treinado com linguagem), o espaço visual continua geometricamente desalinhado do espaço de entrada do LLM, tornando o conector multimodal indispensável.'
+      sanity_check: 'Teste com $c_{ij} = 1$ (par positivo) e $c_{ij} = 0$ (par ortogonal): no modelo original, $s_+ = 0$ e $s_0 = -10$. Com $\theta = 60^\circ$, $\mathbf{u}_i^\top \mathbf{v}_j$ vale $0{,}50$ (positivo) e $-0{,}25$ (ortogonal); aplicando $(t_{\text{novo}}, b_{\text{novo}}) = (\frac{40}{3}, -\frac{20}{3})$, obtemos $\frac{40}{3}(0{,}50) - \frac{20}{3} = 0$ e $\frac{40}{3}(-0{,}25) - \frac{20}{3} = -10$ — igualdade absoluta!'
+      insight: 'A troca de *InfoNCE* por *SigLIP* resolve o gargalo computacional da *softmax* global ([Capítulo 07](cap07)), mas não anula a geometria dos cones na hiperesfera; alinhar um codificador visual (isolado ou híbrido) a um LLM generativo exige uma camada dedicada de tradução geométrica.'
+      verified_by: "verification/cap08_verify.py::verify_ex_cap08_05"
+
+  - type: paragraph
+    text: 'Com este capítulo concluímos a Parte II: percorremos toda a trajetória do alinhamento contrastivo visão–linguagem — da cota de informação mútua e da geometria da hiperesfera na *InfoNCE* ([Capítulo 05](cap05)), passando pela escala *zero-shot* do *CLIP* ([Capítulo 06](cap06)) e pela eficiência par a par do *SigLIP* ([Capítulo 07](cap07)), até a anatomia formal do *modality gap* e a fusão de codificadores híbridos via *Spatial Vision Aggregator*. Agora que compreendemos exatamente o que os codificadores visuais entregam — e por que suas representações vivem em uma variedade separada da linguagem —, estamos prontos para iniciar a Parte III no [Capítulo 09](cap09) e projetar as arquiteturas completas de VLMs generativos, começando pelos conectores visão–linguagem que ligam a visão ao fluxo residual de um LLM.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: liang2022modalitygap
+        context: 'Estudo fundacional que caracteriza o *modality gap*, o *cone effect* na inicialização e a barreira de temperatura na perda *InfoNCE*.'
+      - cite: tong2024cambrian1
+        context: 'Avaliação sistemática centrada em visão de mais de 20 codificadores visuais e proposição do *Spatial Vision Aggregator* (SVA) para fusão híbrida multirresolução.'
+      - cite: tong2024mmvp
+        context: 'Identifica os pares *CLIP-blind* e quantifica a cegueira geométrica fina herdada por VLMs baseados em um único codificador contrastivo.'
+      - cite: oquab2023dinov2
+        context: 'Referência da família autossupervisionada latente que fornece geometria 3D e correspondência densa em codificadores híbridos.'
+      - cite: liu2022convnext
+        context: 'Referência convolucional moderna utilizada em *ensembles* híbridos para processar altas resoluções com custo espacial linear.'
+      - cite: zhai2023siglip
+        context: 'Codificador contrastivo baseado em perda sigmoide par a par frequentemente combinado ao *DINOv2* e ao *ConvNeXt* em arquiteturas híbridas.'
+      - cite: radford2021clip
+        context: 'Modelo contrastivo original no qual o fenômeno do *modality gap* foi primeiramente diagnosticado em larga escala.'

@@ -24,6 +24,16 @@ import { ropeRotationLabWidget } from './transformers-llms/rope-rotation-lab';
 import { scalingLawsLabWidget } from './transformers-llms/scaling-laws-lab';
 import { sdpaScaleLabWidget } from './transformers-llms/sdpa-scale-lab';
 import { unigramViterbiLabWidget } from './transformers-llms/unigram-viterbi-lab';
+import { anyresTilingLabWidget } from './vlms-multimodal/anyres-tiling-lab';
+import { contrastiveSphereLabWidget } from './vlms-multimodal/contrastive-sphere-lab';
+import { modalityGapLabWidget } from './vlms-multimodal/modality-gap-lab';
+import { mrope2dLabWidget } from './vlms-multimodal/mrope-2d-lab';
+import { spatialGroundingLabWidget } from './vlms-multimodal/spatial-grounding-lab';
+import { vcdHallucinationLabWidget } from './vlms-multimodal/vcd-hallucination-lab';
+import { vitPatchGridLabWidget } from './vlms-multimodal/vit-patch-grid-lab';
+import { vlmAlignmentLabWidget } from './vlms-multimodal/vlm-alignment-lab';
+import { vlmTokenBudgetLabWidget } from './vlms-multimodal/vlm-token-budget-lab';
+import { vqFsqLabWidget } from './vlms-multimodal/vq-fsq-lab';
 import type { WidgetDefinition } from './types';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
@@ -52,6 +62,16 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [kvCacheRooflineLabWidget.id]: kvCacheRooflineLabWidget,
   [loraRankLabWidget.id]: loraRankLabWidget,
   [dpoAlignmentLabWidget.id]: dpoAlignmentLabWidget,
+  [vitPatchGridLabWidget.id]: vitPatchGridLabWidget,
+  [contrastiveSphereLabWidget.id]: contrastiveSphereLabWidget,
+  [modalityGapLabWidget.id]: modalityGapLabWidget,
+  [anyresTilingLabWidget.id]: anyresTilingLabWidget,
+  [mrope2dLabWidget.id]: mrope2dLabWidget,
+  [vqFsqLabWidget.id]: vqFsqLabWidget,
+  [vlmAlignmentLabWidget.id]: vlmAlignmentLabWidget,
+  [spatialGroundingLabWidget.id]: spatialGroundingLabWidget,
+  [vcdHallucinationLabWidget.id]: vcdHallucinationLabWidget,
+  [vlmTokenBudgetLabWidget.id]: vlmTokenBudgetLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

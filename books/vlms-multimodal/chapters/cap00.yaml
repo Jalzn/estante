@@ -1,0 +1,251 @@
+id: cap00
+kind: chapter
+number: "00"
+title: "O mapa da jornada: dos LLMs à Inteligência Artificial Multimodal"
+summary: "Por que imagens contínuas 2D e vídeo quebram tokenizadores puramente textuais, como este volume se conecta aos Volumes 01 e 03 e quais contratos numéricos orientam o projeto micro_vlm."
+status: revisado
+reading_time_min: 9
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: "Nos Volumes 01 e 03 da coletânea Inteligência Artificial construímos a álgebra do aprendizado profundo e a arquitetura completa de Grandes Modelos de Linguagem (LLMs). Este capítulo de abertura traça a travessia do texto discreto 1D para sinais visuais contínuos 2D, vídeo espaço-temporal e sistemas multimodais."
+    prerequisites:
+      - "Álgebra linear matricial, cálculo matricial (Jacobianas e *Vector-Jacobian Products* — VJPs), probabilidade e teoria da informação (entropia, entropia cruzada, divergência de Kullback–Leibler — KL — e informação mútua), cobertos no Volume 01 (`fundamentos-dl-mlp`)."
+      - "Arquitetura *Transformer Decoder-Only* (*Scaled Dot-Product Attention* — SDPA, *Multi-Head Attention* — MHA, *Grouped-Query Attention* — GQA, *Rotary Position Embedding* — RoPE 1D, *Root Mean Square Normalization* — RMSNorm e *SwiGLU*), contagem de operações de ponto flutuante (*Floating-Point Operations* — FLOPs), *Key-Value cache* (*KV cache*), ajuste fino supervisionado (*Supervised Fine-Tuning* — SFT), *Low-Rank Adaptation* (LoRA) e alinhamento (*Reinforcement Learning from Human Feedback* — RLHF, *Direct Preference Optimization* — DPO, *Group Relative Policy Optimization* — GRPO e *Reinforcement Learning with Verifiable Rewards* — RLVR), cobertos no Volume 03 (`transformers-llms`)."
+      - "Fluência em Python científico com tensores em NumPy e PyTorch puro."
+    objectives:
+      - "Explicar por que imagens contínuas 2D e vídeo violam os pressupostos de tokenizadores puramente textuais."
+      - "Situar as 7 Partes do volume no arco completo entre codificação visual, alinhamento contrastivo, arquitetura generativa, multimodalidade nativa, pós-treino e avaliação científica."
+      - "Interpretar os perfis numéricos fixos (`micro-vlm-config` e `perfil-vlm-7b`) e as convenções de *shapes* que padronizam todo o volume."
+    key_terms:
+      - term: "Modelo Visão-Linguagem (*Vision-Language Model*, VLM)"
+        role: "Arquitetura neural que integra sinais visuais (imagens ou vídeo) e texto para alinhamento semântico, resposta condicionada à evidência visual ou geração multimodal."
+      - term: 'Tensor visual ($\mathbf{I} \in \mathbb{R}^{C \times H \times W}$)'
+        role: "Representação contínua tridimensional de uma imagem com $C$ canais de cor, altura $H$ e largura $W$ em pixels."
+      - term: '*Patch* ($P \times P$) e $N_v$'
+        role: 'Bloco espacial contínuo que converte uma grade bidimensional em uma sequência de $N_v = \lfloor H/P \rfloor \lfloor W/P \rfloor$ tokens visuais.'
+      - term: "Alinhamento multimodal"
+        role: "Mapeamento de representações visuais e linguísticas para um espaço vetorial compartilhado ou para o fluxo residual de um LLM."
+
+  - type: paragraph
+    lead: true
+    text: 'Um Grande Modelo de Linguagem (*Large Language Model*, LLM) opera em um mundo notavelmente ordenado: cada frase vira uma sequência unidimensional de inteiros escolhidos em um vocabulário finito de subpalavras (tipicamente $V \approx 128\,000$). Uma única fotografia digital em alta definição ($1920 \times 1080 \times 3$), porém, carrega $6\,220\,800$ escalares contínuos organizados em uma grade bidimensional na qual a vizinhança vertical é tão informativa quanto a horizontal — e um único minuto de vídeo a $30$ quadros por segundo ultrapassa $11{,}2$ bilhões de escalares.'
+
+  - type: paragraph
+    text: "Este volume parte exatamente dessa fronteira. Tudo o que você dominou no Volume 01 (projeções matriciais, regra da cadeia, divergência KL e informação mútua) e no Volume 03 (autoatenção, *Transformer Decoder-Only*, *KV cache*, SFT, LoRA e RLVR) permanece vivo e inalterado na base — mas precisa ser estendido com rigor geométrico e computacional para lidar com a física estatística de imagens e vídeo."
+
+  - type: heading
+    id: cap00-por-que-imagens-quebram-tokenizadores
+    level: 2
+    text: "Por que imagens 2D e vídeo quebram tokenizadores textuais"
+
+  - type: paragraph
+    text: "Uma tentativa ingênua de adaptar um LLM a imagens seria serializar cada pixel como um token em uma longa sequência unidimensional, reutilizando a arquitetura *Transformer* [@vaswani2017attention] sem qualquer modificação. Três propriedades estruturais dos sinais visuais tornam essa abordagem imediatamente inviável:"
+
+  - type: list
+    style: numbered
+    items:
+      - title: "Continuidade e alta redundância espacial"
+        text: "No texto, cada subpalavra carrega elevada densidade informacional: trocar um único token pode inverter o sentido lógico de toda uma frase. Em uma imagem natural, pixels adjacentes em uma superfície uniforme (como o céu ou uma parede) têm intensidades quase idênticas; um vocabulário discreto de intensidades puras desperdiçaria capacidade modelando variações minúsculas de iluminação."
+      - title: "Topologia bidimensional e espaço-temporal"
+        text: 'Achatar uma grade $H \times W$ linha por linha coloca o pixel $(h, w)$ imediatamente ao lado de $(h, w+1)$, mas o separa de seu vizinho vertical $(h+1, w)$ por $W$ posições. Em vídeo, soma-se um terceiro eixo — o tempo — com correlação forte entre quadros consecutivos.'
+      - title: "Explosão quadrática da autoatenção"
+        text: 'Mesmo em uma imagem modesta de $224 \times 224 \times 3$ (usada como padrão histórico de visão computacional), tratar cada escalar dos canais *Red–Green–Blue* (RGB) como um token geraria $N = 150\,528$ posições. Uma única matriz de atenção $N \times N$ exigiria $2{,}27 \times 10^{10}$ entradas — dezenas de *gigabytes* por cabeça em uma única camada.'
+
+  - type: callout
+    variant: intuition
+    id: cap00-intuicao-ponte-modalidades
+    title: "Dois regimes de densidade informacional — e onde a analogia para"
+    blocks:
+      - type: paragraph
+        text: "É útil enxergar o texto como um sinal previamente comprimido pela cognição humana em símbolos discretos de alta entropia, enquanto a imagem bruta é um registro sensorial contínuo de baixa entropia por pixel. A arquitetura de um Modelo Visão-Linguagem (*Vision-Language Model*, VLM) existe para comprimir essa redundância espacial em vetores semanticamente densos antes (ou durante) a interação com a linguagem."
+      - type: paragraph
+        text: "Limite explícito desta intuição: nem toda região de uma imagem é redundante. Em páginas escaneadas com texto denso, gráficos científicos ou telas de computador, detalhes de poucos pixels alteram completamente a resposta correta — razão pela qual compressões agressivas de resolução falham em leitura óptica de caracteres (*Optical Character Recognition*, OCR) e exigem mecanismos dinâmicos que estudaremos na Parte III."
+
+  - type: heading
+    id: cap00-mapa-sete-partes
+    level: 2
+    text: "O mapa das 7 Partes: do pixel ao sistema multimodal"
+
+  - type: paragraph
+    text: "Para evitar tanto panoramas superficiais quanto saltos de pré-requisito, o volume divide-se em **26 capítulos atômicos** organizados em **7 Partes** em ordem estritamente acíclica: cada conceito formal é construído do zero antes de ser invocado adiante. O tempo indicado no cabeçalho de cada capítulo estima a leitura teórica ativa e o acompanhamento dos exemplos trabalhados — reserve de 15 a 25 minutos adicionais para os exercícios graduados, os laboratórios interativos e a execução dos códigos. O diagrama a seguir apresenta a arquitetura completa do percurso."
+
+  - type: diagram
+    id: cap00-diag-mapa-livro
+    title: "Arquitetura pedagógica do Volume 04 em 7 Partes"
+    engine: svg_asset
+    src: "assets/diagrams/mapa-livro.svg"
+    caption: "Fluxo progressivo das 7 Partes (`cap00`–`cap25`): representações visuais puras alimentam o alinhamento contrastivo, que por sua vez fundamenta arquiteturas generativas, multimodalidade nativa, pós-treino, engenharia de inferência e avaliação científica."
+    alt: "Diagrama vetorial das 7 Partes do livro Modelos Visão-Linguagem e IA Multimodal, conectadas sequencialmente: Parte I Representações Visuais (cap00 a cap04), Parte II Alinhamento Contrastivo (cap05 a cap08), Parte III Arquiteturas de VLMs e Resolução Dinâmica (cap09 a cap12), Parte IV Multimodalidade Nativa e Vídeo (cap13 a cap15), Parte V Treinamento e Pós-Treinamento (cap16 a cap19), Parte VI Grounding, Alucinação e Eficiência (cap20 a cap22) e Parte VII Avaliação, RAG Multimodal e Fronteiras Omni (cap23 a cap25)."
+
+  - type: table
+    id: cap00-tab-partes
+    caption: "Mapa estrutural das 7 Partes do volume, seus capítulos e os problemas centrais resolvidos em cada etapa."
+    columns:
+      - "Parte"
+      - "Capítulos"
+      - "Pergunta estrutural"
+      - "Mecanismos e marcos centrais"
+    align:
+      - left
+      - center
+      - left
+      - left
+    rows:
+      - - "**Parte I** — Representações Visuais para *Transformers*"
+        - "`cap00`–`cap04`"
+        - "Como transformar pixels contínuos em descritores espaciais densos e escaláveis?"
+        - "Convoluções 2D e equivariância, *Vision Transformer* (ViT) [@dosovitskiy2021vit], *register tokens*, *Masked Autoencoders* (MAE) e autodestilação (*DINO*/*DINOv2*)."
+      - - "**Parte II** — Alinhamento Contrastivo Visão–Linguagem"
+        - "`cap05`–`cap08`"
+        - "Como alinhar imagens e frases em um espaço geométrico compartilhado?"
+        - "Perda *InfoNCE*, hiperesfera unitária, *CLIP* [@radford2021clip], *SigLIP*, geometria do *modality gap* e codificadores visuais híbridos."
+      - - "**Parte III** — Arquiteturas de VLMs Generativos e Resolução Dinâmica"
+        - "`cap09`–`cap12`"
+        - "Como injetar tokens visuais em um LLM preservando resolução arbitrária e geometria 2D?"
+        - "Projetores MLP (*LLaVA* [@liu2023llava]), atenção cruzada (*Flamingo*), *Q-Former*, *pixel unshuffle*, *AnyRes*, *NaViT*, *2D-RoPE* e *M-RoPE* [@wang2024qwen2vl]."
+      - - "**Parte IV** — Multimodalidade Nativa e Compreensão de Vídeo"
+        - "`cap13`–`cap15`"
+        - "É possível unificar percepção, geração visual e vídeo na mesma sequência?"
+        - "Tokenização discreta (*VQ-VAE*, *VQGAN*, *FSQ*), *early-fusion* (*Chameleon*, *Emu3*, *Transfusion*) e orçamento de contexto em vídeo."
+      - - "**Parte V** — Treinamento, Adaptação Eficiente e Pós-Treinamento"
+        - "`cap16`–`cap19`"
+        - "Como treinar, adaptar e alinhar VLMs para seguir instruções e raciocinar sobre imagens?"
+        - "Estágios de pré-treino e SFT multimodal, *CoOp*/*CoCoOp*, *LoRA* multimodal, *RLHF-V*, DPO multimodal e *RLVR* visual."
+      - - "**Parte VI** — *Grounding*, Alucinação e Engenharia de Inferência"
+        - "`cap20`–`cap22`"
+        - "Como localizar objetos com precisão, mitigar alucinações e acelerar a inferência?"
+        - "Caixas delimitadoras (*IoU*/*GIoU*), agentes GUI, protocolo *POPE*, Decodificação Contrastiva Visual (*VCD*), *ToMe* e *FastV*."
+      - - "**Parte VII** — Avaliação Científica, RAG Multimodal e Fronteiras *Omni*"
+        - "`cap23`–`cap25`"
+        - "Como avaliar sem *shortcuts* textuais, recuperar páginas visualmente e integrar áudio?"
+        - "*Blind baselines*, *MMVP*, recuperação visual *ColPali*/*MaxSim* e modelos *omni* (áudio, visão e texto)."
+
+  - type: heading
+    id: cap00-micro-vlm-e-perfis
+    level: 2
+    text: "O fio condutor `micro_vlm` e os dois perfis numéricos de referência"
+
+  - type: paragraph
+    text: "Assim como o Volume 03 acompanhou a construção incremental de um pequeno modelo de linguagem executável, este volume tem como fio condutor **`micro_vlm`** — uma implementação completa, limpa e inspecionável em PyTorch puro (sem dependências de alto nível como `timm` ou `transformers`). A cada parte acrescentamos uma peça verificada computacionalmente: *patchification* e *register tokens* (Parte I), perda contrastiva (Parte II), projetor com compressão espacial e *AnyRes* (Parte III), até poda de tokens e decodificação contrastiva (Parte VI), consolidados no [Apêndice C](apendice-c)."
+
+  - type: paragraph
+    text: 'Para unir intuição rastreável à mão e realismo de engenharia em escala de produção, todos os exemplos trabalhados, gráficos e exercícios do livro utilizam exatamente **dois perfis numéricos fixos**. No `perfil-vlm-7b`, note um detalhe aritmético importante: com imagem quadrada $384 \times 384$ e *patch* $P = 14$, o quociente inteiro é $H_p = W_p = \lfloor 384 / 14 \rfloor = 27$ (cobrindo $27 \times 14 = 378$ pixels úteis ou após redimensionamento exato para $378 \times 378$), resultando em exatamente $N_v = 27^2 = 729$ *patches* visuais.'
+
+  - type: table
+    id: cap00-tab-perfis
+    caption: "Contratos numéricos fixos de referência utilizados ao longo de todo o Volume 04."
+    columns:
+      - "Parâmetro"
+      - "`micro-vlm-config` (cálculo à mão e CPU)"
+      - "`perfil-vlm-7b` (escala realista de produção)"
+    align:
+      - left
+      - center
+      - center
+    rows:
+      - - 'Resolução da imagem ($H \times W$, canais $C$)'
+        - '$32 \times 32$, $C = 3$'
+        - '$384 \times 384$, $C = 3$'
+      - - 'Tamanho do *patch* ($P \times P$)'
+        - '$8 \times 8$'
+        - '$14 \times 14$'
+      - - 'Grade e tokens visuais brutos ($H_p \times W_p = N_v$)'
+        - '$4 \times 4 = 16$'
+        - '$27 \times 27 = 729$'
+      - - 'Codificador visual ($L_v,\; d_v,\; H_v$)'
+        - '$L_v = 2,\; d_v = 16,\; H_v = 4$'
+        - '$L_v = 27,\; d_v = 1152,\; H_v = 16$'
+      - - 'LLM acoplado ($L,\; d,\; H,\; H_{\text{kv}},\; d_{\text{ff}}$)'
+        - '$L = 2,\; d = 32,\; H = 4,\; d_k = 8$'
+        - '$L = 32,\; d = 4096,\; H = 32,\; H_{\text{kv}} = 8,\; d_{\text{ff}} = 14\,336$'
+      - - 'Vocabulário textual ($V$)'
+        - '$256$ (sintético)'
+        - '$128\,256$ (padrão do Vol. 03)'
+
+  - type: heading
+    id: cap00-convencoes-notacionais
+    level: 2
+    text: "Convenções de notação, *shapes* e disciplina epistemológica"
+
+  - type: paragraph
+    text: 'Preservamos 100% da notação matricial e dos *shapes* dos Volumes 01 e 03, estendendo-os aos tensores visuais e multimodais. Todos os logaritmos sem base explícita ($\log$) denotam o logaritmo natural ($\ln$, medido em *nats*), reservando $\log_2$ para medidas em *bits*. Em contagens de FLOPs, seguimos a convenção padrão da literatura em que cada operação multiplicação-acumulação (*Multiply-Accumulate*, MAC) equivale a $2$ FLOPs.'
+
+  - type: table
+    id: cap00-tab-shapes
+    caption: "Convenções centrais de símbolos e *shapes* de tensores adotadas nos 26 capítulos."
+    columns:
+      - "Símbolo"
+      - "*Shape* padrão em PyTorch"
+      - "Papel no fluxo multimodal"
+    align:
+      - center
+      - center
+      - left
+    rows:
+      - - '$\mathbf{I}$'
+        - "`(B, C, H, W)`"
+        - "Lote de $B$ imagens com $C$ canais, altura $H$ e largura $W$."
+      - - '$\mathbf{Z}_v$'
+        - "`(B, N_v, d_v)`"
+        - "Sequência de $N_v$ *embeddings* de *patches* na dimensão $d_v$ do codificador visual."
+      - - '$\mathbf{H}_{\text{mm}}$'
+        - "`(B, N_v + N_t, d)`"
+        - "Sequência multimodal projetada para a dimensão $d$ do fluxo residual do LLM."
+      - - '$\mathbf{V}_{\text{vid}}$'
+        - "`(B, F, C, H, W)`"
+        - "Lote de vídeos com $F$ quadros temporais amostrados."
+      - - '$\mathbf{u}_i,\; \mathbf{v}_i$'
+        - "`(B, d_c)`"
+        - 'Vetores unitários ($\|\cdot\|_2 = 1$) de imagem e texto no espaço contrastivo.'
+
+  - type: callout
+    variant: pitfall
+    id: cap00-pitfall-antropomorfismo
+    title: "Armadilha comum: antropomorfizar Modelos Visão-Linguagem"
+    blocks:
+      - type: paragraph
+        text: "Na divulgação informal sobre IA multimodal, é tentador dizer que “o VLM olha para a cena como o olho humano”, “entende o contexto” ou “alucina por preguiça”. Essas expressões mascaram os mecanismos reais e induzem diagnósticos errados quando um modelo falha."
+      - type: paragraph
+        text: "Ao longo de todo este volume, adotamos linguagem estritamente operacional: falamos em **descritores espaciais extraídos pelo codificador**, **distribuição de atenção sobre *patches*** e **massa probabilística concentrada no *prior* linguístico**. Cada afirmação empírica distingue claramente dados verificados da literatura de exemplos sintéticos construídos para cálculo didático."
+
+  - type: heading
+    id: cap00-perguntas-orientadoras
+    level: 2
+    text: "Perguntas orientadoras para a jornada"
+
+  - type: paragraph
+    text: "Antes de avançarmos para a álgebra de convoluções no próximo capítulo, registre suas hipóteses iniciais sobre duas questões centrais que estruturam este livro. Elas não exigem resposta fechada agora — retornaremos a elas com demonstrações e experimentos nas Partes I, III e VI."
+
+  - type: exercise
+    id: cap00-ex-guiding-01
+    level: guiding
+    title: "O custo oculto de dobrar a resolução visual"
+    prompt:
+      - type: paragraph
+        text: 'Suponha que um codificador visual divida uma imagem em blocos quadrados fixos de tamanho $P \times P$ e aplique autoatenção global entre todos os blocos resultantes. Ao dobrar simultaneamente a altura e a largura da imagem para ler texto pequeno em um documento, por que o número de tokens quadruplica enquanto o custo da autoatenção cresce por um fator de $16$? Que estratégias arquiteturais (como recorte em ladrilhos, reamostragem ou atenção local) você antecipa como candidatas a contornar esse gargalo?'
+
+  - type: exercise
+    id: cap00-ex-guiding-02
+    level: guiding
+    title: "Separando percepção visual de *prior* linguístico na alucinação"
+    prompt:
+      - type: paragraph
+        text: "Imagine um VLM que, diante da foto de uma cozinha sem forno de micro-ondas, responde com alta confiança que há um micro-ondas sobre a bancada. Sem acesso aos pesos internos do modelo, como você desenharia um experimento controlado (manipulando apenas a entrada visual ou o texto) para distinguir se o erro decorre de uma representação visual pobre ou do domínio estatístico do modelo de linguagem?"
+
+  - type: paragraph
+    text: 'Com o mapa completo da jornada e os contratos de `micro_vlm` estabelecidos, começamos nossa construção formal pela base física do sinal visual. No [Capítulo 01](cap01), trataremos imagens como tensores em $\mathbb{R}^{C \times H \times W}$, quantificaremos por que redes densas colapsam em resolução realista e demonstraremos o teorema que consagrou as convoluções 2D: a equivariância à translação.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: vaswani2017attention
+        context: "Define a arquitetura *Transformer* e a atenção escalonada que servem de ponto de partida para todo o volume."
+      - cite: dosovitskiy2021vit
+        context: "Mostra como converter imagens 2D em sequências de *patches* processáveis por um *Transformer* padrão."
+      - cite: radford2021clip
+        context: "Estabelece o paradigma contrastivo em larga escala para alinhar representações de imagem e texto."
+      - cite: liu2023llava
+        context: "Consolida a conexão modular de codificadores visuais a LLMs por meio de projeção de tokens visuais."
+      - cite: wang2024qwen2vl
+        context: "Exemplifica VLMs contemporâneos com resolução dinâmica nativa e codificação posicional espaço-temporal."

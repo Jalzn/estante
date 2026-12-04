@@ -1,0 +1,754 @@
+id: cap23
+kind: chapter
+number: "23"
+title: 'Avaliação científica de VLMs: *benchmarks*, *shortcuts* textuais e pares contrastivos'
+summary: 'Taxonomia crítica dos *benchmarks* multimodais (*MMMU*, *MathVista*, *MMVP*, *POPE* e *OSWorld*), formalização de *blind baselines* e ganho visual líquido com decomposição condicional, prova formal do poder discriminativo de pares contrastivos mínimos, e desenho experimental com intervalos de confiança de Wilson e teste pareado de McNemar.'
+status: revisado
+reading_time_min: 17
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'Na Parte VI dominamos o *grounding* espacial ([Capítulo 20](cap20)), a mitigação de alucinação visual por *VCD* ([Capítulo 21](cap21)) e a aceleração de inferência por *ToMe* e *FastV* ([Capítulo 22](cap22)). Abrimos a Parte VII atacando a questão metodológica que sustenta todo progresso empírico em Modelos Visão-Linguagem (*Vision-Language Models*, VLMs): como provar cientificamente que uma pontuação alta em um *benchmark* mede extração genuína de evidência visual — e não *shortcuts* textuais ou flutuação amostral?'
+    prerequisites:
+      - 'Falhas composicionais e pares *CLIP-blind* ([Capítulo 06](cap06)).'
+      - '*Grounding* espacial e agentes de Interface Gráfica de Usuário (*Graphical User Interface*, GUI) ([Capítulo 20](cap20)).'
+      - 'Alucinação guiada por *language prior* e protocolo *POPE* ([Capítulo 21](cap21)).'
+      - 'Probabilidade condicional, esperança matemática e fundamentos de testes de hipóteses estatísticas.'
+    objectives:
+      - 'Classificar criticamente os principais *benchmarks* multimodais (*MMMU*, *MathVista*, *MMVP*, *POPE* e *OSWorld*) segundo a capacidade medida e a exposição a *shortcuts* textuais.'
+      - 'Definir e decompor o ganho visual líquido $\Delta_{\text{vis}} = \operatorname{Acc}(I, q) - \operatorname{Acc}(\varnothing, q)$ em eventos condicionais de redundância textual, resgate visual e interferência visual.'
+      - 'Provar formalmente que qualquer classificador cego determinístico obtém $0\%$ de acurácia pareada em pares contrastivos mínimos binários e que um classificador cego aleatorizado obtém no máximo $25\%$.'
+      - 'Aplicar intervalos de confiança de Wilson e o teste pareado de McNemar (assintótico e binomial exato) para comparar VLMs com rigor estatístico em Python.'
+    key_terms:
+      - term: '*Blind baseline* ($\operatorname{Acc}(\varnothing, q)$)'
+        role: 'Acurácia do mesmo VLM quando a imagem é suprimida ou substituída por uma entrada nula $\varnothing$, medindo quanto da tarefa é resolvido apenas por conhecimento e viés textuais.'
+      - term: 'Ganho visual líquido ($\Delta_{\text{vis}}$)'
+        role: 'Diferença $\operatorname{Acc}(I, q) - \operatorname{Acc}(\varnothing, q)$, igual à diferença entre a fração de resgates visuais positivos ($p_{10}$) e a fração de interferências visuais ($p_{01}$).'
+      - term: 'Par contrastivo mínimo (*paired visual sensitivity*)'
+        role: 'Par de imagens $(I_k^+, I_k^-)$ que diferem em um único atributo visual sob a mesma pergunta $q_k$ com respostas opostas, exigindo acerto simultâneo em ambas para pontuar.'
+      - term: '*Shortcut* textual (*language shortcut*)'
+        role: 'Regularidade estatística no enunciado ou nas alternativas que permite acertar uma questão multimodal sem extrair a evidência da imagem.'
+      - term: 'Teste de McNemar'
+        role: 'Teste pareado não paramétrico sobre os casos discordantes $(b, c)$ entre dois modelos avaliados no mesmo conjunto de exemplos, com poder estatístico superior à comparação de intervalos marginais.'
+
+  - type: paragraph
+    lead: true
+    text: 'Imagine que um laboratório anuncia um novo VLM com $68\%$ de acurácia em um *benchmark* universitário de ciências visuais — cinco pontos percentuais acima da geração anterior. Antes de celebrar o avanço, uma pesquisadora executa um controle simples: substitui todas as imagens do conjunto de teste por retângulos pretos $\varnothing$ e consulta exatamente o mesmo modelo. A acurácia cai apenas para $52\%$. Mais de três quartos dos acertos não dependiam da imagem! Em avaliação multimodal, medir apenas a acurácia bruta mistura inseparavelmente a força do Grande Modelo de Linguagem (*Large Language Model*, LLM) subjacente com a capacidade real do sistema de extrair evidência dos pixels.'
+
+  - type: heading
+    id: cap23-taxonomia-benchmarks
+    level: 2
+    text: 'Taxonomia crítica dos *benchmarks* multimodais modernos'
+
+  - type: paragraph
+    text: 'Nenhum *benchmark* único captura toda a superfície de comportamento de um VLM. Avaliar um modelo apenas por um índice agregado esconde trocas severas: um modelo com LLM muito forte pode liderar em questões de conhecimento científico enquanto falha sistematicamente em distinguir se uma borboleta está com as asas abertas ou fechadas, ou em localizar um botão em uma tela de computador.'
+
+  - type: callout
+    variant: intuition
+    id: cap23-intuicao-prova-graficos
+    title: 'A prova de interpretação de gráficos sem o gráfico — e o limite desta analogia'
+    blocks:
+      - type: paragraph
+        text: 'Considere uma prova de múltipla escolha de Economia em que a pergunta diz: “Com base no gráfico da inflação brasileira de 1994, qual plano econômico provocou a queda abrupta mostrada no segundo semestre?” Mesmo que a figura esteja borrada, qualquer leitor que domine a história econômica marca “Plano Real” apenas lendo o enunciado. O item testa memória disciplinar, não leitura visual.'
+      - type: paragraph
+        text: '**Limite explícito desta analogia:** eliminar *shortcuts* textuais não significa exigir que a pergunta seja vazia de contexto. Em tarefas científicas avançadas como *MMMU* [@yue2024mmmu] ou *MathVista* [@lu2024mathvista], conhecimento prévio e percepção visual precisam cooperar: o problema surge quando o texto sozinho já determina a resposta, tornando a imagem supérflua para o ranqueamento de modelos.'
+
+  - type: paragraph
+    text: 'Na literatura contemporânea, cinco famílias de *benchmarks* cobrem eixos complementares — de raciocínio disciplinar e matemático até sondagem controlada de alucinação, pares contrastivos mínimos e agentes interativos. A tabela a seguir sintetiza o que cada protocolo realmente mede e onde residem seus pontos cegos metodológicos.'
+
+  - type: table
+    id: cap23-tab-benchmarks
+    caption: 'Taxonomia crítica de cinco *benchmarks* multimodais de referência, suas métricas centrais e vulnerabilidades metodológicas.'
+    columns:
+      - '*Benchmark*'
+      - 'Eixo avaliado'
+      - 'Formato e métrica'
+      - 'Risco de *shortcut* textual e limitação principal'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '***MMMU*** [@yue2024mmmu]'
+        - 'Conhecimento universitário multidisciplinar (30 áreas, diagramas, circuitos, exames médicos)'
+        - 'Múltipla escolha e resposta aberta; acurácia exata'
+        - '**Alto:** enunciados extensos e termos técnicos frequentemente restringem a alternativa correta sem uso efetivo da imagem.'
+      - - '***MathVista*** [@lu2024mathvista]'
+        - 'Raciocínio matemático visual (geometria, gráficos estatísticos, tabelas, quebra-cabeças)'
+        - 'Múltipla escolha e resposta numérica; acurácia'
+        - '**Moderado:** alternativas numericamente implausíveis permitem eliminação verbal; exige controle de *blind baseline*.'
+      - - '***MMVP*** [@tong2024mmvp]'
+        - 'Percepção fina em 9 padrões visuais (orientação, contagem, estado, relação espacial) a partir de pares *CLIP-blind*'
+        - 'Pares contrastivos mínimos binários; **acurácia pareada**'
+        - '**Mínimo por construção:** modelos cegos determinísticos pontuam exatamente $0\%$; limitação é o tamanho amostral compacto ($150$ pares), exigindo testes estatísticos pareados.'
+      - - '***POPE*** [@li2023pope]'
+        - 'Alucinação de existência de objetos sob amostragem *random*, *popular* e *adversarial* ([Capítulo 21](cap21))'
+        - 'Sondagem binária (“há X na imagem?”); precisão, revocação, $F_1$ e taxa de “sim”'
+        - '**Controlado na versão *adversarial*:** neutraliza coocorrência ingênua, mas exige monitorar a taxa de “sim” (*Yes-ratio*) para expor vieses triviais de resposta.'
+      - - '***OSWorld*** [@xie2024osworld]'
+        - 'Agentes multimodais executando tarefas abertas em sistemas operacionais reais ([Capítulo 20](cap20))'
+        - 'Taxa de sucesso verificada por *script* no estado final do ambiente'
+        - '**Baixíssimo:** exige *grounding* de GUI e ação sequencial verificável; limitação é o alto custo computacional e a variância de execução em ambientes virtuais.'
+
+  - type: heading
+    id: cap23-blind-baselines
+    level: 2
+    text: '*Shortcuts* textuais, *blind baselines* e decomposição do ganho visual líquido'
+
+  - type: paragraph
+    text: 'Para separar rigorosamente o que o VLM extrai da imagem $\mathbf{I}$ daquilo que o LLM já inferia da pergunta textual $q$, precisamos tratar a presença da imagem como uma variável de intervenção experimental. Em cada exemplo $(I_n, q_n, y_n)$ de um conjunto de teste de tamanho $N$, executamos o **mesmo** modelo duas vezes: primeiro com a entrada completa $(I_n, q_n)$, produzindo a previsão $\hat{y}_n = f(I_n, q_n)$, e depois com a entrada visual anulada $(\varnothing, q_n)$, produzindo a previsão cega $\hat{y}_n^{\varnothing} = f(\varnothing, q_n)$.'
+
+  - type: paragraph
+    text: 'Definindo os indicadores binários de acerto $C_n = \mathbb{I}[\hat{y}_n = y_n] \in \{0, 1\}$ e $B_n = \mathbb{I}[\hat{y}_n^{\varnothing} = y_n] \in \{0, 1\}$, cada instância cai em exatamente uma das quatro células mutuamente exclusivas de uma tabela $2 \times 2$: acerto em ambos ($C_n=1, B_n=1$), resgate visual positivo ($C_n=1, B_n=0$), regressão ou interferência visual ($C_n=0, B_n=1$) e falha conjunta ($C_n=0, B_n=0$). Essa partição induz diretamente a definição formal a seguir.'
+
+  - type: callout
+    variant: definition
+    id: cap23-def-ganho-visual
+    title: '*Blind baseline*, ganho visual líquido e decomposição condicional'
+    blocks:
+      - type: paragraph
+        text: 'Dado um conjunto de avaliação $\mathcal{D} = \{(I_n, q_n, y_n)\}_{n=1}^N$ e um protocolo padronizado de imagem nula $\varnothing$, sejam as proporções empíricas dos quatro eventos conjuntos:'
+      - type: formula
+        id: cap23-eq-decomposicao-2x2
+        label: "(23.1)"
+        latex: |
+          p_{ij} = \frac{1}{N}\sum_{n=1}^N \mathbb{I}\!\left[C_n = i \;\land\; B_n = j\right],
+          \qquad i, j \in \{0, 1\},
+          \qquad p_{11} + p_{10} + p_{01} + p_{00} = 1.
+        annotations:
+          - symbol: 'p_{11}'
+            meaning: 'Fração de redundância textual (*shortcut* ou conhecimento prévio): o modelo acerta com e sem imagem.'
+          - symbol: 'p_{10}'
+            meaning: 'Fração de **resgate visual positivo**: o modelo erra no modo cego, mas acerta ao receber $\mathbf{I}$.'
+          - symbol: 'p_{01}'
+            meaning: 'Fração de **interferência visual**: o modelo acerta no modo cego, mas passa a errar ao receber $\mathbf{I}$.'
+          - symbol: 'p_{00}'
+            meaning: 'Fração de falha conjunta (erro em ambos os modos).'
+      - type: paragraph
+        text: 'A **acurácia bruta** $\operatorname{Acc}(I, q)$, o ***blind baseline*** $\operatorname{Acc}(\varnothing, q)$, o **ganho visual líquido** $\Delta_{\text{vis}}$ e a **taxa relativa de aproveitamento visual** $\rho_{\text{vis}}$ (para $\operatorname{Acc}(\varnothing, q) < 1$) são definidos por:'
+      - type: formula
+        id: cap23-eq-ganho-visual
+        label: "(23.2)"
+        latex: |
+          \operatorname{Acc}(I, q) = p_{11} + p_{10},
+          \qquad
+          \operatorname{Acc}(\varnothing, q) = p_{11} + p_{01},
+          \qquad
+          \Delta_{\text{vis}} = \operatorname{Acc}(I, q) - \operatorname{Acc}(\varnothing, q) = p_{10} - p_{01},
+          \qquad
+          \rho_{\text{vis}} = \frac{\Delta_{\text{vis}}}{1 - \operatorname{Acc}(\varnothing, q)}.
+        annotations:
+          - symbol: '\Delta_{\text{vis}}'
+            meaning: 'Ganho visual líquido em pontos de acurácia; cancela o termo de redundância $p_{11}$ e revela o saldo entre resgate ($p_{10}$) e interferência ($p_{01}$).'
+          - symbol: '\rho_{\text{vis}}'
+            meaning: 'Fração do erro residual do *blind baseline* ($1 - \operatorname{Acc}(\varnothing, q)$) efetivamente fechada pela entrada visual.'
+
+  - type: callout
+    variant: pitfall
+    id: cap23-pitfall-blind-negativo
+    title: 'Armadilha comum: confundir baixo $\Delta_{\text{vis}}$ com ausência de percepção — e esquecer a definição de $\varnothing$'
+    blocks:
+      - type: paragraph
+        text: 'Como $\Delta_{\text{vis}} = p_{10} - p_{01}$, dois fenômenos completamente distintos podem produzir o mesmo $\Delta_{\text{vis}} = +5\text{ p.p.}$: um modelo quase cego com $(p_{10}=0{,}06,\; p_{01}=0{,}01)$ e um modelo que extrai informação visual relevante em $15\%$ dos casos ($p_{10}=0{,}15$), mas sofre interferência severa em $10\%$ ($p_{01}=0{,}10$), frequentemente por degradação do LLM durante o ajuste fino multimodal ([Capítulo 16](cap16)). Reportar a tabela completa $(p_{11}, p_{10}, p_{01}, p_{00})$ impede esse diagnóstico equivocado.'
+      - type: paragraph
+        text: 'Além disso, a entrada nula $\varnothing$ não é única: pode corresponder a omitir totalmente os tokens visuais (*text-only*), enviar uma imagem preta constante ou enviar ruído gaussiano padronizado. Em VLMs treinados sempre com tokens visuais presentes, omitir os tokens pode colocar o modelo fora da distribuição de treinamento; por isso, um protocolo científico rigoroso declara explicitamente qual $\varnothing$ foi empregado — ou reporta o máximo entre *text-only* e imagem preta como cota conservadora de *shortcut*.'
+
+  - type: worked_example
+    id: cap23-ex-trab-decomposicao
+    title: 'Exemplo 23.1: Dois VLMs empatados em $72{,}0\%$ de acurácia bruta com capacidades visuais opostas'
+    setup: 'Dois VLMs (Modelo A e Modelo B) são avaliados no mesmo conjunto de $N = 1\,000$ questões de múltipla escolha. Ambos obtêm exatamente $720$ acertos na avaliação padrão ($\operatorname{Acc}(I, q) = 72{,}0\%$). Ao executar o controle *blind baseline* com imagem preta $\varnothing$, registram-se as contagens conjuntas $(n_{11}, n_{10}, n_{01}, n_{00})$: Modelo A $= (500,\; 220,\; 60,\; 220)$ e Modelo B $= (280,\; 440,\; 20,\; 260)$. Compare $\operatorname{Acc}(\varnothing, q)$, $\Delta_{\text{vis}}$ e $\rho_{\text{vis}}$ para ambos os modelos.'
+    steps:
+      - label: 'Passo 1 — Conferir proporções e acurácia bruta do Modelo A'
+        text: 'Dividindo as contagens do Modelo A por $N = 1\,000$, temos $p_{11} = 0{,}50$, $p_{10} = 0{,}22$, $p_{01} = 0{,}06$ e $p_{00} = 0{,}22$ (soma $= 1{,}00$). A acurácia bruta e o *blind baseline* são:'
+        formula: |
+          \operatorname{Acc}_A(I, q) = 0{,}50 + 0{,}22 = 0{,}720 \; (72{,}0\%),
+          \qquad
+          \operatorname{Acc}_A(\varnothing, q) = 0{,}50 + 0{,}06 = 0{,}560 \; (56{,}0\%).
+      - label: 'Passo 2 — Calcular ganho visual líquido e aproveitamento relativo do Modelo A'
+        text: 'Pela [Equação (23.2)](#cap23-eq-ganho-visual), o ganho visual líquido e a fração do teto residual resolvida pela imagem no Modelo A valem:'
+        formula: |
+          \Delta_{\text{vis}, A} = p_{10} - p_{01} = 0{,}22 - 0{,}06 = +0{,}160 \; (+16{,}0\text{ p.p.}),
+          \qquad
+          \rho_{\text{vis}, A} = \frac{0{,}160}{1 - 0{,}560} = \frac{0{,}160}{0{,}440} \approx 0{,}3636 \; (36{,}36\%).
+      - label: 'Passo 3 — Repetir a decomposição completa para o Modelo B'
+        faded: true
+        prompt: 'Usando $(n_{11}, n_{10}, n_{01}, n_{00}) = (280,\; 440,\; 20,\; 260)$ para o Modelo B em $N = 1\,000$, calcule $\operatorname{Acc}_B(\varnothing, q)$, $\Delta_{\text{vis}, B}$ e $\rho_{\text{vis}, B}$, e identifique qual modelo exibe maior dependência de evidência visual e menor interferência.'
+        text: 'Para o Modelo B, $(p_{11}, p_{10}, p_{01}, p_{00}) = (0{,}28,\; 0{,}44,\; 0{,}02,\; 0{,}26)$, logo $\operatorname{Acc}_B(I, q) = 0{,}720$ e $\operatorname{Acc}_B(\varnothing, q) = 0{,}28 + 0{,}02 = 0{,}300$ ($30{,}0\%$). Assim:'
+        formula: |
+          \Delta_{\text{vis}, B} = 0{,}44 - 0{,}02 = +0{,}420 \; (+42{,}0\text{ p.p.}),
+          \qquad
+          \rho_{\text{vis}, B} = \frac{0{,}420}{1 - 0{,}300} = \frac{0{,}420}{0{,}700} = 0{,}6000 \; (60{,}00\%).
+    takeaway: 'Apesar do empate aparente em $72{,}0\%$, o Modelo A apoia-se em um *backbone* textual muito mais forte ($56{,}0\%$ sem imagem) com $6{,}0\%$ de interferência visual, enquanto o Modelo B extrai mais que o dobro de ganho visual líquido ($+42{,}0\text{ p.p.}$ vs. $+16{,}0\text{ p.p.}$) e fecha $60{,}0\%$ do teto residual com apenas $2{,}0\%$ de interferência.'
+    verified_by: 'verification/cap23_verify.py::verify_ex_23_1'
+
+  - type: heading
+    id: cap23-pares-contrastivos
+    level: 2
+    text: 'Avaliação por pares contrastivos mínimos (*MMVP* e sensibilidade visual pareada)'
+
+  - type: paragraph
+    text: 'O *blind baseline* expõe o peso dos *shortcuts* textuais em um *benchmark* existente, mas não impede que o próprio protocolo de pontuação premie palpites em perguntas binárias: em um questionário balanceado de “sim/não”, responder sempre “sim” atinge $50\%$ de acurácia marginal. Para neutralizar *shortcuts* textuais **por desenho**, Tong et al. [@tong2024mmvp] propuseram o *benchmark* *MMVP* (*Multimodal Visual Patterns*), construído a partir de pares *CLIP-blind* ([Capítulo 06](cap06)): cada unidade de avaliação é um **par contrastivo mínimo** $(I_k^+, I_k^-, q_k)$ compartilhando exatamente a mesma pergunta textual $q_k$, mas com imagens que diferem em um único atributo visual alvo e exigem respostas binárias opostas $y_k^- = 1 - y_k^+ \in \{0, 1\}$.'
+
+  - type: paragraph
+    text: 'Na **avaliação pareada** (*paired visual sensitivity*), o modelo $f$ só pontua no par $k \in \{1, \dots, M\}$ se acertar **simultaneamente** ambas as imagens do par:'
+
+  - type: formula
+    id: cap23-eq-acc-pareada
+    label: "(23.3)"
+    latex: |
+      \operatorname{Acc}_{\text{par}}(f)
+      = \frac{1}{M}\sum_{k=1}^M \mathbb{I}\!\left[f(I_k^+, q_k) = y_k^+ \;\land\; f(I_k^-, q_k) = y_k^-\right],
+      \qquad
+      \operatorname{Acc}_{\text{marg}}(f)
+      = \frac{1}{2M}\sum_{k=1}^M \left(\mathbb{I}\!\left[f(I_k^+, q_k) = y_k^+\right] + \mathbb{I}\!\left[f(I_k^-, q_k) = y_k^-\right]\right).
+    annotations:
+      - symbol: 'M'
+        meaning: 'Número total de pares contrastivos (totalizando $2M$ imagens avaliadas individualmente).'
+      - symbol: 'y_k^-, y_k^+ \in \{0, 1\}'
+        meaning: 'Rótulos binários estritamente opostos ($y_k^- = 1 - y_k^+$) associados à mesma pergunta $q_k$.'
+
+  - type: paragraph
+    text: 'Por que essa mudança aparentemente simples — trocar a média sobre $2M$ imagens individuais pela conjunção sobre $M$ pares — transforma drasticamente o poder diagnóstico do *benchmark*? O teorema a seguir estabelece exatamente quanto qualquer classificador cego (determinístico ou aleatorizado) consegue pontuar.'
+
+  - type: callout
+    variant: theorem
+    id: cap23-thm-pares-contrastivos
+    title: 'Poder discriminativo da acurácia pareada sobre classificadores cegos'
+    blocks:
+      - type: paragraph
+        text: 'Considere um conjunto de $M \ge 1$ pares contrastivos mínimos binários $\{(I_k^+, I_k^-, q_k)\}_{k=1}^M$ com rótulos opostos $y_k^- = 1 - y_k^+ \in \{0, 1\}$.'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Classificador cego determinístico'
+            text: 'Se a regra de decisão $f(I, q) = g(q) \in \{0, 1\}$ não depende da imagem $I$, então $\operatorname{Acc}_{\text{marg}}(f) = \frac{1}{2}$ ($50\%$), mas $\operatorname{Acc}_{\text{par}}(f) = 0$ ($0\%$).'
+          - title: 'Classificador cego aleatorizado independente'
+            text: 'Se, condicionada à pergunta $q_k$, o modelo gera previsões independentes $\hat{Y}_k^+, \hat{Y}_k^- \sim \operatorname{Bernoulli}(\pi_k)$ com probabilidade $\pi_k \in [0, 1]$ dependente apenas de $q_k$, então $\mathbb{E}[\operatorname{Acc}_{\text{marg}}] = \frac{1}{2}$ ($50\%$), enquanto a acurácia pareada esperada satisfaz:'
+      - type: formula
+        latex: |
+          \mathbb{E}\!\left[\operatorname{Acc}_{\text{par}}\right]
+          = \frac{1}{M}\sum_{k=1}^M \pi_k (1 - \pi_k)
+          \le \frac{1}{4} = 25\%,
+      - type: paragraph
+        text: 'com igualdade a $25\%$ se e somente se $\pi_k = \frac{1}{2}$ para todo $k \in \{1, \dots, M\}$ (chute uniforme perfeitamente não enviesado).'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) Caso determinístico:** fixe qualquer par $k \in \{1, \dots, M\}$. Como $f$ é cego à imagem, temos $f(I_k^+, q_k) = f(I_k^-, q_k) = g(q_k) \in \{0, 1\}$. Visto que $y_k^+$ e $y_k^- = 1 - y_k^+$ são os dois elementos distintos do conjunto $\{0, 1\}$, o valor $g(q_k)$ coincide com **exatamente um** dos dois rótulos: se $g(q_k) = y_k^+$, então $g(q_k) \neq y_k^-$; se $g(q_k) \neq y_k^+$, então necessariamente $g(q_k) = 1 - y_k^+ = y_k^-$. Logo:'
+        - type: formula
+          latex: |
+            \mathbb{I}\!\left[g(q_k) = y_k^+\right] + \mathbb{I}\!\left[g(q_k) = y_k^-\right] = 1
+            \implies
+            \operatorname{Acc}_{\text{marg}}(f) = \frac{1}{2M}\sum_{k=1}^M 1 = \frac{1}{2}.
+        - type: paragraph
+          text: 'Por outro lado, para que o indicador pareado $\mathbb{I}[g(q_k) = y_k^+ \land g(q_k) = y_k^-]$ valesse $1$, seria necessário $y_k^+ = g(q_k) = y_k^-$, o que contradiz $y_k^+ \neq y_k^-$. Portanto, o indicador pareado é identicamente $0$ em todo par $k$, donde $\operatorname{Acc}_{\text{par}}(f) = \frac{1}{M}\sum_{k=1}^M 0 = 0$.'
+        - type: paragraph
+          text: '**(2) Caso aleatorizado independente:** fixe o par $k$ e suponha, sem perda de generalidade, $y_k^+ = 1$ e $y_k^- = 0$ (no caso simétrico $y_k^+ = 0, y_k^- = 1$, os papéis de $\pi_k$ e $1 - \pi_k$ apenas se permutam, preservando a soma e o produto). Como $\hat{Y}_k^+, \hat{Y}_k^- \stackrel{\text{i.i.d.}}{\sim} \operatorname{Bernoulli}(\pi_k)$ dado $q_k$, temos $P(\hat{Y}_k^+ = 1) = \pi_k$ e $P(\hat{Y}_k^- = 0) = 1 - \pi_k$. Pela linearidade da esperança:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\operatorname{Acc}_{\text{marg}}\right]
+            = \frac{1}{2M}\sum_{k=1}^M \big(P(\hat{Y}_k^+ = 1) + P(\hat{Y}_k^- = 0)\big)
+            = \frac{1}{2M}\sum_{k=1}^M \big(\pi_k + (1 - \pi_k)\big)
+            = \frac{1}{2}.
+        - type: paragraph
+          text: 'Para a acurácia pareada, a independência condicional entre $\hat{Y}_k^+$ e $\hat{Y}_k^-$ dada $q_k$ fatoriza a probabilidade conjunta:'
+        - type: formula
+          latex: |
+            P\!\left(\hat{Y}_k^+ = 1 \;\land\; \hat{Y}_k^- = 0\right)
+            = P(\hat{Y}_k^+ = 1)\,P(\hat{Y}_k^- = 0)
+            = \pi_k(1 - \pi_k)
+            = \frac{1}{4} - \left(\pi_k - \frac{1}{2}\right)^2
+            \le \frac{1}{4}.
+        - type: paragraph
+          text: 'Como $\left(\pi_k - \frac{1}{2}\right)^2 \ge 0$, a cota $\frac{1}{4}$ é atingida no par $k$ se e somente se $\pi_k = \frac{1}{2}$. Tomando a média sobre $k = 1, \dots, M$ pela linearidade da esperança, obtemos $\mathbb{E}[\operatorname{Acc}_{\text{par}}] = \frac{1}{M}\sum_{k=1}^M \pi_k(1 - \pi_k) \le \frac{1}{4}$, com igualdade global se e somente se $\pi_k = \frac{1}{2}$ para todo $k$.'
+
+  - type: checkpoint
+    id: cap23-chk-cegueira-pareada
+    title: 'Efeito do viés linguístico na métrica pareada'
+    prompt: 'Suponha que um VLM operando com decodificação estocástica ($\tau > 0$) ignora completamente a imagem e responde “sim” com probabilidade $\pi = 0{,}8$ (forte *language prior* afirmativo) para todas as perguntas de um *benchmark* de pares contrastivos binários. Calcule sua acurácia marginal esperada e sua acurácia pareada esperada. Por que aumentar o viés do *prior* de $\pi = 0{,}5$ para $\pi = 0{,}8$ é invisível na métrica marginal, mas penalizado na métrica pareada?'
+    answer:
+      - type: paragraph
+        text: 'Pelo [Teorema 23.1](#cap23-thm-pares-contrastivos), a acurácia marginal esperada permanece exatamente $\frac{1}{2}(0{,}8 + 0{,}2) = 50{,}0\%$, pois o ganho no membro positivo ($+30\text{ p.p.}$) compensa exatamente a perda no membro negativo ($-30\text{ p.p.}$). Já a acurácia pareada esperada cai para $\pi(1 - \pi) = 0{,}8 \times 0{,}2 = 0{,}16 = \mathbf{16{,}0\%}$ — bem abaixo do teto aleatório de $25{,}0\%$!'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta é satisfatória se calculou exatamente $50\%$ marginal e $16\%$ pareada, e explicou que o produto $\pi(1-\pi) = \frac{1}{4} - (\pi - \frac{1}{2})^2$ penaliza quadraticamente qualquer desvio de $\pi$ em direção a um *prior* textual enviesado.'
+
+  - type: paragraph
+    text: 'Para visualizar como acurácia bruta, *blind baseline* e acurácia pareada divergem conforme a estrutura da tarefa, o gráfico abaixo apresenta um **modelo analítico sintético** fundamentado na metodologia de pares contrastivos de Tong et al. [@tong2024mmvp]. Em cada um de quatro perfis de *benchmark*, supomos que o VLM resolve genuinamente a evidência visual com probabilidade $p_{\text{vis}}$ (acertando ambas as imagens de um par contrastivo) e, nos $1 - p_{\text{vis}}$ casos restantes, recorre a um *shortcut* textual determinístico de taxa $p_{\text{blind}}$ (donde $\operatorname{Acc}(I, q) = p_{\text{vis}} + (1 - p_{\text{vis}})p_{\text{blind}}$ e $\operatorname{Acc}_{\text{par}} = p_{\text{vis}}$ pelo [Teorema 23.1](#cap23-thm-pares-contrastivos)).'
+
+  - type: chart
+    id: cap23-chart-blind-baseline
+    title: 'Perfil analítico sintético: acurácia bruta vs. *blind baseline* vs. acurácia pareada'
+    kind: bar
+    x_label: 'Perfil de benchmark'
+    y_label: 'Acurácia (%)'
+    y_min: 0
+    y_max: 100
+    labels: ['Conhec. Geral', 'Racioc. Mat.', 'Pares Contr.', 'OCR Denso']
+    series:
+      - name: 'Acurácia bruta (I, q)'
+        values: [71.5, 65.7, 64.0, 83.4]
+        style: solid
+      - name: 'Blind baseline (∅, q)'
+        values: [54.0, 34.0, 50.0, 8.0]
+        style: dashed
+      - name: 'Acurácia pareada'
+        values: [38.0, 48.0, 28.0, 82.0]
+        style: dotted
+    annotations:
+      - axis: y
+        at: 50
+        label: 'Chance binária (50%)'
+      - axis: y
+        at: 25
+        label: 'Teto pareado (25%)'
+    caption: 'Comparação analítica sintética (verificada em `verification/cap23_verify.py`, inspirada em Tong et al. [@tong2024mmvp]): observe a **inversão de desempenho** entre *Conhecimento Geral* ($71{,}5\%$ bruta, porém apenas $38{,}0\%$ pareada devido ao *blind baseline* de $54{,}0\%$) e *Raciocínio Matemático* ($65{,}7\%$ bruta, mas $48{,}0\%$ pareada). Em *Pares Contrastivos*, $64{,}0\%$ marginais correspondem a apenas $28{,}0\%$ pareados (próximo ao teto aleatório de $25\%$), enquanto *OCR Denso* apresenta baixíssimo *shortcut* ($8{,}0\%$) e quase plena correspondência entre bruta ($83{,}4\%$) e pareada ($82{,}0\%$).'
+    alt: 'Gráfico de barras agrupadas em quatro perfis de benchmark (Conhecimento Geral, Raciocínio Matemático, Pares Contrastivos e OCR Denso) comparando Acurácia Bruta (71,5%, 65,7%, 64,0% e 83,4%), Blind Baseline (54,0%, 34,0%, 50,0% e 8,0%) e Acurácia Pareada (38,0%, 48,0%, 28,0% e 82,0%), com linhas horizontais de referência em 50% (chance binária) e 25% (teto aleatório pareado).'
+    source: 'Modelo analítico sintético verificado em `verification/cap23_verify.py`, fundamentado na metodologia de avaliação pareada de Tong et al. [@tong2024mmvp].'
+
+  - type: heading
+    id: cap23-rigor-estatistico
+    level: 2
+    text: 'Desenho experimental rigoroso: intervalos de Wilson e teste pareado de McNemar'
+
+  - type: paragraph
+    text: 'Construir bons *benchmarks* multimodais — como os $150$ pares curados do *MMVP* [@tong2024mmvp] ou as $369$ tarefas executáveis em máquina virtual do *OSWorld* [@xie2024osworld] — é caro e trabalhoso. Como consequência, tamanhos amostrais $N$ ou $M$ entre $100$ e $500$ são comuns na fronteira da pesquisa. Nessas escalas, anunciar um novo estado da arte com base em uma diferença de $+1{,}5\text{ p.p.}$ sem quantificar incerteza estatística equivale a confundir ruído amostral com progresso científico.'
+
+  - type: paragraph
+    text: 'Para reportar a incerteza de um único modelo que obteve $k$ acertos em $n$ unidades independentes ($\hat{p} = k/n$), o intervalo assintótico clássico de Wald ($\hat{p} \pm z\sqrt{\hat{p}(1-\hat{p})/n}$) apresenta cobertura deficiente quando $n$ é moderado ou $\hat{p}$ aproxima-se de $0$ ou $1$ (podendo até ultrapassar $[0, 1]$!). Em ciência experimental rigorosa, substitui-se Wald pelo **intervalo de confiança de Wilson**, que inverte diretamente o teste de escore binomial e mantém cobertura fiel em todo o intervalo $(0, 1)$:'
+
+  - type: formula
+    id: cap23-eq-wilson
+    label: "(23.4)"
+    latex: |
+      \operatorname{IC}_{\text{Wilson}}(\hat{p}, n; z)
+      = \frac{\hat{p} + \frac{z^2}{2n} \;\pm\; z\sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}},
+    annotations:
+      - symbol: '\hat{p} = k/n'
+        meaning: 'Proporção empírica de acertos (marginal ou pareada) sobre $n$ unidades independentes.'
+      - symbol: 'z'
+        meaning: 'Quantil da normal padrão ($z = z_{0{,}975} \approx 1{,}96$ para intervalo de confiança de $95\%$).'
+
+  - type: paragraph
+    text: 'Quando o objetivo é **comparar dois VLMs $A$ e $B$ avaliados exatamente sobre os mesmos $n$ exemplos** (ou pares), comparar seus intervalos de Wilson marginais lado a lado desperdiça a informação mais valiosa do experimento: o **emparelhamento**. Dois VLMs costumam acertar juntos os mesmos casos fáceis ($n_{11}$) e errar juntos os mesmos casos difíceis ($n_{00}$); toda a evidência sobre qual modelo é superior reside nos casos **discordantes**: $b = n_{10}$ (em que $A$ acerta e $B$ erra) e $c = n_{01}$ (em que $A$ erra e $B$ acerta).'
+
+  - type: paragraph
+    text: 'Sob a hipótese nula $H_0$ de equivalência marginal ($P(A=1, B=0) = P(A=0, B=1)$), condicionalmente ao total de discordâncias $n_{\text{disc}} = b + c$, a contagem $b$ segue exatamente uma distribuição $\operatorname{Binomial}(b + c,\; 0{,}5)$. Essa propriedade define o **teste pareado de McNemar**, disponível em duas formas complementares:'
+
+  - type: formula
+    id: cap23-eq-mcnemar
+    label: "(23.5)"
+    latex: |
+      \chi^2_{\text{McNemar}} = \frac{\big(|b - c| - 1\big)^2}{b + c} \;\dot\sim\; \chi^2_1,
+      \qquad
+      p_{\text{exato}} = \min\!\left(1,\; 2\sum_{k=0}^{\min(b, c)} \binom{b+c}{k} 2^{-(b+c)}\right).
+    annotations:
+      - symbol: 'b,\; c'
+        meaning: 'Discordâncias pareadas: $b$ ($A$ acerta, $B$ erra) e $c$ ($A$ erra, $B$ acerta).'
+      - symbol: '\chi^2_{\text{McNemar}}'
+        meaning: 'Estatística qui-quadrado com correção de continuidade de Edwards (para $|b - c| \ge 1$; nula caso contrário).'
+      - symbol: 'p_{\text{exato}}'
+        meaning: 'P-valor bicaudal do teste binomial exato, obrigatório quando $b + c < 25$ (e sempre válido para qualquer $b + c$).'
+
+  - type: worked_example
+    id: cap23-ex-trab-mcnemar
+    title: 'Exemplo 23.2: Intervalos de Wilson sobrepostos, mas diferença significativa no teste de McNemar'
+    setup: 'Dois VLMs ($A$ e $B$) são comparados sobre os mesmos $M = 150$ pares contrastivos (escala do *MMVP*). O Modelo $A$ acerta $72$ pares ($48{,}0\%$) e o Modelo $B$ acerta $60$ pares ($40{,}0\%$), com tabela pareada $(n_{11}, b, c, n_{00}) = (56,\; 16,\; 4,\; 74)$. Calcule os intervalos de confiança de Wilson ($95\%$, $z = 1{,}96$) de cada modelo e execute o teste de McNemar (assintótico e exato) a $\alpha = 0{,}05$.'
+    steps:
+      - label: 'Passo 1 — Intervalos de confiança de Wilson individuais ($95\%$)'
+        text: 'Com $n = 150$ e $z^2 \approx 3{,}8415$, o denominador é $1 + z^2/150 \approx 1{,}02561$ e $z^2/(2n) \approx 0{,}01280$. Aplicando a [Equação (23.4)](#cap23-eq-wilson) a $\hat{p}_A = 0{,}48$ e $\hat{p}_B = 0{,}40$:'
+        formula: |
+          \operatorname{IC}_{95\%, A} = [40{,}16\%,\; 55{,}94\%],
+          \qquad
+          \operatorname{IC}_{95\%, B} = [32{,}50\%,\; 48{,}00\%].
+      - label: 'Passo 2 — Diagnosticar a falsa impressão de empate pelos intervalos marginais'
+        text: 'Os dois intervalos se sobrepõem em quase $8$ pontos percentuais ($[40{,}16\%, 48{,}00\%]$). Uma análise ingênua baseada apenas em barras de erro individuais concluiria apressadamente que não há evidência de superioridade de $A$ sobre $B$.'
+      - label: 'Passo 3 — Executar o teste pareado de McNemar sobre $(b = 16, c = 4)$'
+        faded: true
+        prompt: 'Usando $b = 16$ e $c = 4$ ($b + c = 20$) na [Equação (23.5)](#cap23-eq-mcnemar), calcule a estatística $\chi^2_{\text{McNemar}}$ com correção de continuidade, o p-valor binomial exato $p_{\text{exato}}$ e decida se rejeitamos $H_0$ a $\alpha = 0{,}05$.'
+        text: 'Como há apenas $b + c = 20$ discordâncias ($16$ a favor de $A$ contra apenas $4$ a favor de $B$), calculamos tanto a estatística com correção de continuidade quanto o teste binomial exato (recomendado pois $b + c < 25$):'
+        formula: |
+          \chi^2_{\text{McNemar}} = \frac{(|16 - 4| - 1)^2}{16 + 4} = \frac{11^2}{20} = \frac{121}{20} = 6{,}05
+          \implies p_{\text{assint}} \approx 0{,}0139,
+          \qquad
+          p_{\text{exato}} = 2\sum_{k=0}^{4}\binom{20}{k}2^{-20} = \frac{2(1 + 20 + 190 + 1\,140 + 4\,845)}{1\,048\,576} \approx 0{,}0118.
+    takeaway: 'Ambos os testes rejeitam $H_0$ com folga ($p_{\text{exato}} = 0{,}0118 < 0{,}05$): ao condicionar sobre o mesmo conjunto de pares, o teste de McNemar elimina a variância compartilhada pelos $56 + 74 = 130$ pares concordantes e detecta uma vantagem estatisticamente robusta que os intervalos marginais ocultavam.'
+    verified_by: 'verification/cap23_verify.py::verify_ex_23_2'
+
+  - type: checkpoint
+    id: cap23-chk-mcnemar-sobreposicao
+    title: 'Por que intervalos sobrepostos não contradizem McNemar'
+    prompt: 'Explique estatisticamente por que dois VLMs com intervalos de confiança de Wilson amplamente sobrepostos sobre o mesmo conjunto de teste podem produzir $p_{\text{exato}} < 0{,}01$ no teste de McNemar. Em que situação experimental o teste de McNemar **não** poderia ser aplicado?'
+    answer:
+      - type: paragraph
+        text: 'A variância da diferença $\hat{p}_A - \hat{p}_B$ em amostras pareadas é $\operatorname{Var}(\hat{p}_A) + \operatorname{Var}(\hat{p}_B) - 2\operatorname{Cov}(\hat{p}_A, \hat{p}_B)$. Quando os modelos compartilham dados de teste e dificuldade dos itens, $\operatorname{Cov}(\hat{p}_A, \hat{p}_B)$ é fortemente positiva, encolhendo drasticamente a variância da diferença em relação à soma das variâncias marginais refletidas nos intervalos individuais. O teste de McNemar **não** pode ser aplicado quando os modelos foram avaliados em subconjuntos diferentes de questões ou quando só se conhecem as acurácias agregadas sem as previsões por instância.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta é satisfatória se identificou o papel da covariância positiva entre acertos no mesmo conjunto de teste e apontou que McNemar exige alinhamento instância a instância (as contagens $b$ e $c$).'
+
+  - type: heading
+    id: cap23-codigo-avaliacao
+    level: 2
+    text: 'Implementação verificável do protocolo de avaliação científica'
+
+  - type: paragraph
+    text: 'O módulo em Python a seguir implementa de ponta a ponta todas as métricas deste capítulo — decomposição de *blind baseline*, acurácia pareada em pares contrastivos, intervalo de Wilson e teste de McNemar (com correção de continuidade e p-valor exato) — e verifica numericamente o [Teorema 23.1](#cap23-thm-pares-contrastivos) e os cálculos dos Exemplos 23.1 e 23.2.'
+
+  - type: codewalk
+    id: cap23-code-eval
+    title: 'Suíte completa de avaliação científica multimodal (*blind baseline*, pares contrastivos, Wilson e McNemar)'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Dict, Tuple
+      import numpy as np
+
+
+      def blind_baseline_report(
+          y_true: np.ndarray,
+          y_pred_vis: np.ndarray,
+          y_pred_blind: np.ndarray,
+      ) -> Dict[str, float]:
+          c_vis = (y_pred_vis == y_true).astype(np.int64)
+          c_blind = (y_pred_blind == y_true).astype(np.int64)
+          n = float(len(y_true))
+          p11 = float(np.sum((c_vis == 1) & (c_blind == 1))) / n
+          p10 = float(np.sum((c_vis == 1) & (c_blind == 0))) / n
+          p01 = float(np.sum((c_vis == 0) & (c_blind == 1))) / n
+          p00 = float(np.sum((c_vis == 0) & (c_blind == 0))) / n
+          acc_vis = p11 + p10
+          acc_blind = p11 + p01
+          delta_vis = acc_vis - acc_blind
+          rho_vis = delta_vis / (1.0 - acc_blind) if acc_blind < 1.0 else 0.0
+          return {
+              "acc_vis": acc_vis,
+              "acc_blind": acc_blind,
+              "delta_vis": delta_vis,
+              "rho_vis": rho_vis,
+              "p11": p11, "p10": p10, "p01": p01, "p00": p00,
+          }
+
+
+      def paired_contrastive_accuracy(
+          y_pos: np.ndarray,
+          y_neg: np.ndarray,
+          pred_pos: np.ndarray,
+          pred_neg: np.ndarray,
+      ) -> Tuple[float, float]:
+          c_pos = (pred_pos == y_pos).astype(np.int64)
+          c_neg = (pred_neg == y_neg).astype(np.int64)
+          acc_marg = float(np.mean(c_pos) + np.mean(c_neg)) / 2.0
+          acc_paired = float(np.mean((c_pos == 1) & (c_neg == 1)))
+          return acc_marg, acc_paired
+
+
+      def wilson_interval(k: int, n: int, z: float = 1.959963984540054) -> Tuple[float, float]:
+          p_hat = k / float(n)
+          z2 = z * z
+          denom = 1.0 + z2 / n
+          center = (p_hat + z2 / (2.0 * n)) / denom
+          half = (z / denom) * math.sqrt((p_hat * (1.0 - p_hat) / n) + (z2 / (4.0 * n * n)))
+          return center - half, center + half
+
+
+      def mcnemar_test(correct_a: np.ndarray, correct_b: np.ndarray) -> Dict[str, float]:
+          b = int(np.sum((correct_a == 1) & (correct_b == 0)))
+          c = int(np.sum((correct_a == 0) & (correct_b == 1)))
+          n_disc = b + c
+          chi2_cc = (max(0.0, abs(b - c) - 1.0) ** 2) / n_disc if n_disc > 0 else 0.0
+          p_asymp = math.erfc(math.sqrt(chi2_cc / 2.0)) if n_disc > 0 else 1.0
+          k_min = min(b, c)
+          p_exact = min(
+              1.0,
+              2.0 * sum(math.comb(n_disc, k) for k in range(k_min + 1)) * (0.5 ** n_disc),
+          ) if n_disc > 0 else 1.0
+          return {"b": float(b), "c": float(c), "chi2_cc": chi2_cc, "p_asymp": p_asymp, "p_exact": p_exact}
+
+
+      if __name__ == "__main__":
+          rng = np.random.default_rng(42)
+          # 1. Verificação do Teorema 23.1 (classificador cego determinístico e aleatório)
+          m = 10000
+          y_pos = rng.integers(0, 2, size=m)
+          y_neg = 1 - y_pos
+          blind_det = rng.integers(0, 2, size=m)
+          marg_det, pair_det = paired_contrastive_accuracy(y_pos, y_neg, blind_det, blind_det)
+          assert math.isclose(marg_det, 0.5) and math.isclose(pair_det, 0.0)
+
+          rand_pos = rng.integers(0, 2, size=m)
+          rand_neg = rng.integers(0, 2, size=m)
+          marg_rnd, pair_rnd = paired_contrastive_accuracy(y_pos, y_neg, rand_pos, rand_neg)
+          assert abs(marg_rnd - 0.5) < 0.02 and abs(pair_rnd - 0.25) < 0.02
+
+          # 2. Verificação da decomposição condicional (Exemplo 23.1, Modelo B)
+          y_t = np.zeros(1000, dtype=np.int64)
+          pred_v = np.concatenate([np.zeros(720), np.ones(280)]).astype(np.int64)
+          pred_b = np.concatenate([np.zeros(280), np.ones(440), np.zeros(20), np.ones(260)]).astype(np.int64)
+          rep = blind_baseline_report(y_t, pred_v, pred_b)
+          assert math.isclose(rep["delta_vis"], 0.42) and math.isclose(rep["rho_vis"], 0.60)
+
+          # 3. Verificação de Wilson e McNemar (Exemplo 23.2: n11=56, b=16, c=4, n00=74)
+          ca = np.array([1] * 56 + [1] * 16 + [0] * 4 + [0] * 74)
+          cb = np.array([1] * 56 + [0] * 16 + [1] * 4 + [0] * 74)
+          lo_a, hi_a = wilson_interval(int(ca.sum()), len(ca))
+          lo_b, hi_b = wilson_interval(int(cb.sum()), len(cb))
+          assert hi_b > lo_a  # intervalos marginais sobrepostos
+          mc = mcnemar_test(ca, cb)
+          assert math.isclose(mc["chi2_cc"], 6.05) and mc["p_exact"] < 0.02
+          print(f"OK! McNemar chi2_cc={mc['chi2_cc']:.2f}, p_exact={mc['p_exact']:.4f}")
+    annotations:
+      - lines: '14-21'
+        note: 'Calcula diretamente os quatro eventos $(p_{11}, p_{10}, p_{01}, p_{00})$, o ganho visual líquido $\Delta_{\text{vis}} = p_{10} - p_{01}$ e o aproveitamento relativo $\rho_{\text{vis}}$.'
+        eq_ref: '#cap23-eq-ganho-visual'
+      - lines: '37-41'
+        note: 'Compara a acurácia marginal sobre $2M$ imagens contra a conjunção lógica `(c_pos == 1) & (c_neg == 1)` sobre $M$ pares.'
+        eq_ref: '#cap23-eq-acc-pareada'
+      - lines: '44-50'
+        note: 'Implementação fechada do intervalo de confiança de Wilson evitando falhas de cobertura do intervalo de Wald.'
+        eq_ref: '#cap23-eq-wilson'
+      - lines: '53-64'
+        note: 'Extrai discordâncias $(b, c)$ e computa tanto $\chi^2_{\text{McNemar}}$ com correção de continuidade quanto o p-valor binomial exato.'
+        eq_ref: '#cap23-eq-mcnemar'
+      - lines: '67-96'
+        note: 'Bateria de asserções verificando o [Teorema 23.1](#cap23-thm-pares-contrastivos), a decomposição do Exemplo 23.1 e o teste de McNemar do Exemplo 23.2.'
+
+  - type: heading
+    id: cap23-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap23-ex-01
+    number: 1
+    level: warmup
+    title: 'Decomposição condicional de um *blind baseline*'
+    prompt:
+      - type: paragraph
+        text: 'Em um *benchmark* de raciocínio sobre diagramas científicos com $N = 400$ questões, um VLM obteve as seguintes contagens conjuntas entre o modo com imagem $\mathbf{I}$ e o modo cego $\varnothing$: $n_{11} = 148$, $n_{10} = 132$, $n_{01} = 24$ e $n_{00} = 96$.'
+      - type: paragraph
+        text: 'Calcule $\operatorname{Acc}(I, q)$, $\operatorname{Acc}(\varnothing, q)$, o ganho visual líquido $\Delta_{\text{vis}}$ (em pontos percentuais) e a taxa relativa de aproveitamento visual $\rho_{\text{vis}}$.'
+    hint:
+      - type: paragraph
+        text: 'Divida cada contagem por $N = 400$ para obter $(p_{11}, p_{10}, p_{01}, p_{00})$ e substitua na [Equação (23.2)](#cap23-eq-ganho-visual).'
+    solution:
+      strategy: 'Convertemos as contagens em proporções e aplicamos diretamente as identidades de decomposição condicional.'
+      steps:
+        - type: paragraph
+          text: 'As proporções dos quatro eventos são $p_{11} = 148/400 = 0{,}37$, $p_{10} = 132/400 = 0{,}33$, $p_{01} = 24/400 = 0{,}06$ e $p_{00} = 96/400 = 0{,}24$ (soma $= 1{,}00$).'
+        - type: formula
+          latex: |
+            \operatorname{Acc}(I, q) = 0{,}37 + 0{,}33 = 70{,}0\%,
+            \qquad
+            \operatorname{Acc}(\varnothing, q) = 0{,}37 + 0{,}06 = 43{,}0\%,
+        - type: formula
+          latex: |
+            \Delta_{\text{vis}} = 0{,}33 - 0{,}06 = +27{,}0\text{ p.p.},
+            \qquad
+            \rho_{\text{vis}} = \frac{0{,}27}{1 - 0{,}43} = \frac{27}{57} = \frac{9}{19} \approx 47{,}37\%.
+      sanity_check: 'Note que $\operatorname{Acc}(I, q) - \operatorname{Acc}(\varnothing, q) = 70{,}0\% - 43{,}0\% = 27{,}0\text{ p.p.}$, coincidindo com $p_{10} - p_{01} = 33{,}0\% - 6{,}0\%$.'
+      insight: 'Aproximadamente $6\%$ das questões sofreram interferência visual ($p_{01}$), reduzindo o ganho líquido de $33\text{ p.p.}$ brutos de resgate visual para $27\text{ p.p.}$ líquidos.'
+      verified_by: 'verification/cap23_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap23-ex-02
+    number: 2
+    level: fading
+    title: 'Comparação pareada de dois VLMs em $M = 200$ pares contrastivos'
+    prompt:
+      - type: paragraph
+        text: 'Dois VLMs ($A$ e $B$) foram avaliados sobre o mesmo conjunto de $M = 200$ pares contrastivos mínimos, produzindo a tabela de contingência pareada $(n_{11}, b, c, n_{00}) = (92,\; 22,\; 8,\; 78)$.'
+      - type: paragraph
+        text: '**Passos já iniciados:** as acurácias pareadas são $\hat{p}_A = (92 + 22)/200 = 114/200 = 57{,}0\%$ e $\hat{p}_B = (92 + 8)/200 = 100/200 = 50{,}0\%$, com $b + c = 30$ pares discordantes.'
+      - type: paragraph
+        text: '**Complete a análise:** (1) calcule os intervalos de confiança de Wilson a $95\%$ ($z = 1{,}96$) para $A$ e $B$ e verifique se há sobreposição; (2) calcule a estatística $\chi^2_{\text{McNemar}}$ com correção de continuidade e o p-valor binomial exato $p_{\text{exato}}$; e (3) conclua se a superioridade de $A$ sobre $B$ é estatisticamente significativa a $\alpha = 0{,}05$.'
+    hint:
+      - type: paragraph
+        text: 'Para $n = 200$, use $z^2/n = 3{,}8415/200 = 0{,}01921$. No teste de McNemar, $b - c = 14$, logo o numerador com correção de continuidade é $(14 - 1)^2 = 169$.'
+    solution:
+      strategy: 'Aplicamos a [Equação (23.4)](#cap23-eq-wilson) para ambos os modelos e a [Equação (23.5)](#cap23-eq-mcnemar) sobre os $30$ pares discordantes.'
+      steps:
+        - type: paragraph
+          text: '**(1) Intervalos de Wilson ($95\%$):** com $z = 1{,}95996$, $1 + z^2/200 = 1{,}01921$:'
+        - type: formula
+          latex: |
+            \operatorname{IC}_{95\%, A} = [50{,}07\%,\; 63{,}67\%],
+            \qquad
+            \operatorname{IC}_{95\%, B} = [43{,}14\%,\; 56{,}86\%].
+        - type: paragraph
+          text: 'Há forte sobreposição entre $50{,}07\%$ e $56{,}86\%$ (quase $6{,}8\text{ p.p.}$).'
+        - type: paragraph
+          text: '**(2) Teste de McNemar ($b = 22,\; c = 8,\; b + c = 30$):**'
+        - type: formula
+          latex: |
+            \chi^2_{\text{McNemar}} = \frac{(|22 - 8| - 1)^2}{30} = \frac{169}{30} \approx 5{,}63
+            \implies p_{\text{assint}} \approx 0{,}0176,
+            \qquad
+            p_{\text{exato}} = 2\sum_{k=0}^{8}\binom{30}{k}2^{-30} \approx 0{,}0161.
+        - type: paragraph
+          text: '**(3) Conclusão:** como $p_{\text{exato}} = 0{,}0161 < 0{,}05$ (e $p_{\text{assint}} = 0{,}0176 < 0{,}05$), rejeitamos $H_0$: o ganho de $+7{,}0\text{ p.p.}$ do Modelo $A$ é estatisticamente significativo.'
+      sanity_check: 'Para $b + c = 30 \ge 25$, a aproximação qui-quadrado com correção de continuidade ($p = 0{,}0176$) aproxima com excelente precisão (e leve conservadorismo) o p-valor binomial exato ($p = 0{,}0161$).'
+      insight: 'Em relatórios científicos de VLMs, salvar os vetores binários de acerto por exemplo custa poucos *kilobytes* e permite executar McNemar com ganho enorme de poder estatístico sobre intervalos marginais.'
+      verified_by: 'verification/cap23_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap23-ex-03
+    number: 3
+    level: application
+    title: 'Diagnosticando interferência visual ($\Delta_{\text{vis}} < 0$) após ajuste fino multimodal'
+    prompt:
+      - type: paragraph
+        text: 'Após executar ajuste fino supervisionado (*Supervised Fine-Tuning*, SFT) multimodal em um VLM com um conjunto pequeno e ruidoso de legendas curtas, uma equipe avalia o modelo em $N = 500$ questões científicas com figuras e observa: $n_{11} = 210$, $n_{10} = 40$, $n_{01} = 65$ e $n_{00} = 185$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule $\operatorname{Acc}(I, q)$, $\operatorname{Acc}(\varnothing, q)$ e o ganho visual líquido $\Delta_{\text{vis}}$.'
+          - text: 'Explique tecnicamente o que significa $\Delta_{\text{vis}} < 0$ nesse cenário e por que um avaliador que reportasse apenas $\operatorname{Acc}(I, q) = 50{,}0\%$ não perceberia o defeito.'
+          - text: 'Proponha duas intervenções diagnósticas (uma nos dados/protocolo de avaliação e outra na receita de treinamento do [Capítulo 16](cap16)) para isolar e corrigir o problema.'
+    hint:
+      - type: paragraph
+        text: 'Compare $p_{01} = 65/500$ com $p_{10} = 40/500$ e relembre a importância da mistura de dados textuais e das taxas de aprendizado diferenciais no SFT multimodal.'
+    solution:
+      strategy: 'Calculamos a decomposição $2 \times 2$ para expor o sinal negativo de $\Delta_{\text{vis}}$ e conectamos a interferência visual $p_{01}$ aos mecanismos de treinamento multimodal.'
+      steps:
+        - type: paragraph
+          text: '**(1) Cálculo:** $\operatorname{Acc}(I, q) = (210 + 40)/500 = \mathbf{50{,}0\%}$, $\operatorname{Acc}(\varnothing, q) = (210 + 65)/500 = \mathbf{55{,}0\%}$, donde $\Delta_{\text{vis}} = p_{10} - p_{01} = 8{,}0\% - 13{,}0\% = \mathbf{-5{,}0\text{ p.p.}}$'
+        - type: paragraph
+          text: '**(2) Diagnóstico:** $\Delta_{\text{vis}} = -5{,}0\text{ p.p.}$ revela **interferência visual líquida**: a presença dos tokens visuais corrompe mais respostas que o LLM já acertaria sem imagem ($13{,}0\%$) do que resgata por evidência visual ($8{,}0\%$). Olhando apenas para $50{,}0\%$ brutos, o número pareceria um desempenho moderado em questões difíceis, ocultando que **desligar a câmera** elevaria a pontuação em $5\text{ p.p.}$!'
+        - type: paragraph
+          text: '**(3) Intervenções:** (i) na avaliação, testar $\varnothing$ sob três controles (*text-only*, imagem preta e imagem aleatória de outro exemplo) para distinguir deslocamento de distribuição de tokens visuais de desalinhamento semântico; (ii) no treinamento ([Capítulo 16](cap16)), incluir mistura de instruções puramente textuais e legendas ricas no SFT, congelar ou aplicar taxa de aprendizado reduzida ao LLM/ViT ($\eta_{\text{vit}} \ll \eta_{\text{proj}}$) e verificar se o projetor foi adequadamente alinhado no Estágio 1 antes de descongelar o *backbone*.'
+      sanity_check: 'Observe que $p_{11} + p_{10} + p_{01} + p_{00} = 0{,}42 + 0{,}08 + 0{,}13 + 0{,}37 = 1{,}00$, e o sinal negativo decorre estritamente de $p_{01} > p_{10}$.'
+      insight: 'Um *blind baseline* não serve apenas para criticar *benchmarks* enviesados: ele é um detector de regressão indispensável durante a engenharia de treinamento de VLMs.'
+      verified_by: 'verification/cap23_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap23-ex-04
+    number: 4
+    level: proof
+    title: 'Generalização do Teorema 23.1 para pares contrastivos de $K \ge 2$ classes'
+    prompt:
+      - type: paragraph
+        text: 'Estenda o [Teorema 23.1](#cap23-thm-pares-contrastivos) para pares contrastivos mínimos sobre um espaço de $K \ge 2$ alternativas $\{1, \dots, K\}$, nos quais cada par $k$ possui rótulos estritamente distintos $y_k^+ \neq y_k^-$.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Prove que qualquer classificador cego determinístico $f(I, q) = g(q) \in \{1, \dots, K\}$ continua obtendo exatamente $\operatorname{Acc}_{\text{par}}(f) = 0$.'
+          - text: 'Suponha agora um conjunto balanceado que contém, com igual frequência, todos os $K(K - 1)$ pares ordenados de rótulos distintos $(a, b)$ com $a \neq b$, e um classificador cego aleatorizado que gera previsões independentes $\hat{Y}^+, \hat{Y}^-$ segundo uma mesma distribuição $\mathbf{p} = (p_1, \dots, p_K) \in \Delta^{K-1}$ ($\sum_{a=1}^K p_a = 1$, $p_a \ge 0$). Prove sem saltos que:'
+      - type: formula
+        latex: |
+          \mathbb{E}\!\left[\operatorname{Acc}_{\text{par}}\right]
+          = \frac{1 - \|\mathbf{p}\|_2^2}{K(K - 1)}
+          \le \frac{1}{K^2},
+      - type: paragraph
+        text: 'com igualdade se e somente se $\mathbf{p} = \left(\frac{1}{K}, \dots, \frac{1}{K}\right)$ (distribuição uniforme).'
+    hint:
+      - type: paragraph
+        text: 'Expanda $\left(\sum_{a=1}^K p_a\right)^2 = \sum_{a=1}^K p_a^2 + \sum_{a \neq b} p_a p_b$ e aplique a desigualdade de Cauchy–Schwarz aos vetores $\mathbf{p}$ e $\mathbf{1} = (1, \dots, 1) \in \mathbb{R}^K$.'
+    solution:
+      strategy: 'Usamos contradição direta para o caso determinístico e combinamos a identidade da soma quadrática com a desigualdade de Cauchy–Schwarz para o caso aleatorizado em $K$ classes.'
+      steps:
+        - type: paragraph
+          text: '**(1) Caso determinístico:** para todo par $k$, temos $f(I_k^+, q_k) = f(I_k^-, q_k) = g(q_k)$. Se o modelo acertasse ambas as imagens do par, teríamos $y_k^+ = g(q_k) = y_k^-$, contradizendo a hipótese $y_k^+ \neq y_k^-$. Logo o indicador pareado é $0$ para todo $k$, donde $\operatorname{Acc}_{\text{par}}(f) = 0$.'
+        - type: paragraph
+          text: '**(2) Caso aleatorizado em $K$ classes:** para um par ordenado fixo de rótulos $(a, b)$ com $a \neq b$, a independência entre $\hat{Y}^+$ e $\hat{Y}^-$ produz $P(\hat{Y}^+ = a \land \hat{Y}^- = b) = p_a p_b$. Fazendo a média uniforme sobre os $K(K - 1)$ pares ordenados distintos $(a, b)$:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\operatorname{Acc}_{\text{par}}\right]
+            = \frac{1}{K(K - 1)}\sum_{a \neq b} p_a p_b.
+        - type: paragraph
+          text: 'Como $\sum_{a=1}^K p_a = 1$, vale a identidade algébrica exata:'
+        - type: formula
+          latex: |
+            1 = \left(\sum_{a=1}^K p_a\right)^2 = \sum_{a=1}^K p_a^2 + \sum_{a \neq b} p_a p_b
+            \implies
+            \sum_{a \neq b} p_a p_b = 1 - \|\mathbf{p}\|_2^2.
+        - type: paragraph
+          text: 'Substituindo na esperança, obtemos $\mathbb{E}[\operatorname{Acc}_{\text{par}}] = \frac{1 - \|\mathbf{p}\|_2^2}{K(K - 1)}$. Agora aplicamos a desigualdade de Cauchy–Schwarz a $\mathbf{p}$ e $\mathbf{1} = (1, \dots, 1) \in \mathbb{R}^K$:'
+        - type: formula
+          latex: |
+            1 = \langle \mathbf{p}, \mathbf{1} \rangle^2 \le \|\mathbf{p}\|_2^2 \,\|\mathbf{1}\|_2^2 = K\,\|\mathbf{p}\|_2^2
+            \implies
+            \|\mathbf{p}\|_2^2 \ge \frac{1}{K},
+        - type: paragraph
+          text: 'com igualdade se e somente se $\mathbf{p}$ for proporcional a $\mathbf{1}$, isto é, $p_1 = \dots = p_K = \frac{1}{K}$. Logo:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\left[\operatorname{Acc}_{\text{par}}\right]
+            = \frac{1 - \|\mathbf{p}\|_2^2}{K(K - 1)}
+            \le \frac{1 - 1/K}{K(K - 1)}
+            = \frac{(K - 1)/K}{K(K - 1)}
+            = \frac{1}{K^2}.
+      sanity_check: 'Para $K = 2$, a fórmula reduz-se a $\frac{1 - (p_1^2 + (1-p_1)^2)}{2} = p_1(1 - p_1) \le \frac{1}{4}$, recuperando exatamente o [Teorema 23.1](#cap23-thm-pares-contrastivos); para $K = 4$ (múltipla escolha padrão), o teto aleatório pareado desaba de $25\%$ marginal para apenas $1/16 = 6{,}25\%$!'
+      insight: 'A avaliação pareada eleva ao quadrado o poder de supressão do acaso ($1/K \to 1/K^2$) e penaliza toda concentração de massa ($\|\mathbf{p}\|_2^2 > 1/K$) induzida por vieses linguísticos.'
+      verified_by: 'verification/cap23_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap23-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado (*Caps. 06, 21 e 23*): Avaliando *VCD* em *POPE* *adversarial* e em pares *MMVP*'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe ativa Decodificação Contrastiva Visual (*Visual Contrastive Decoding*, *VCD*, [Capítulo 21](cap21)) sobre um VLM com codificador *CLIP* ([Capítulo 06](cap06)) e testa dois *benchmarks*:'
+      - type: list
+        style: bullet
+        items:
+          - title: '*POPE* *adversarial* ($N = 300$: $150$ objetos presentes, $150$ ausentes)'
+            text: 'Sem *VCD*: $\text{TP} = 138,\; \text{FN} = 12,\; \text{FP} = 63,\; \text{TN} = 87$. Com *VCD*: $\text{TP} = 135,\; \text{FN} = 15,\; \text{FP} = 30,\; \text{TN} = 120$.'
+          - title: '*MMVP* ($M = 150$ pares contrastivos *CLIP-blind*)'
+            text: 'Sem *VCD*: $48$ pares corretos ($32{,}0\%$). Com *VCD*: $57$ pares corretos ($38{,}0\%$), com discordâncias pareadas $b = 15$ (*VCD* acerta, base erra) e $c = 6$ (base acerta, *VCD* erra).'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule acurácia, precisão, revocação, $F_1$ e taxa de “sim” (*Yes-ratio*) no *POPE* *adversarial* antes e depois do *VCD*.'
+          - text: 'Execute o teste de McNemar ($\chi^2_{\text{McNemar}}$ e $p_{\text{exato}}$) sobre os resultados do *MMVP* a $\alpha = 0{,}05$.'
+          - text: 'Explique, combinando os mecanismos dos [Capítulos 06](cap06) e [21](cap21), por que o *VCD* gera um salto expressivo no *POPE* *adversarial* enquanto seu efeito em pares *CLIP-blind* do *MMVP* permanece modesto e estatisticamente inconclusivo (além de dobrar o custo de inferência).'
+    hint:
+      - type: paragraph
+        text: 'No *POPE*, $\text{Precisão} = \text{TP}/(\text{TP}+\text{FP})$, $\text{Revocação} = \text{TP}/(\text{TP}+\text{FN})$ e $\text{Yes-ratio} = (\text{TP}+\text{FP})/N$. No *MMVP*, observe que $b + c = 21 < 25$, tornando $p_{\text{exato}}$ essencial.'
+    solution:
+      strategy: 'Avaliamos separadamente o combate ao *language prior* no *POPE* e o teste pareado de significância no *MMVP*, integrando o diagnóstico arquitetural da Parte II com o mecanismo de inferência da Parte VI.'
+      steps:
+        - type: paragraph
+          text: '**(1) Métricas no *POPE* *adversarial* ($N = 300$):**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Base (sem *VCD*)'
+              text: '$\text{Acc} = (138 + 87)/300 = \mathbf{75{,}00\%}$; $\text{Prec} = 138/201 = \mathbf{68{,}66\%}$; $\text{Rec} = 138/150 = \mathbf{92{,}00\%}$; $F_1 = \mathbf{78{,}63\%}$; $\text{Yes-ratio} = 201/300 = \mathbf{67{,}0\%}$ (forte viés afirmativo).'
+            - title: 'Com *VCD*'
+              text: '$\text{Acc} = (135 + 120)/300 = \mathbf{85{,}00\%}$ ($+10{,}0\text{ p.p.}$); $\text{Prec} = 135/165 = \mathbf{81{,}82\%}$ ($+13{,}16\text{ p.p.}$); $\text{Rec} = 135/150 = \mathbf{90{,}00\%}$; $F_1 = \mathbf{85{,}71\%}$ ($+7{,}08\text{ p.p.}$); $\text{Yes-ratio} = 165/300 = \mathbf{55{,}0\%}$ (muito mais próximo do equilíbrio real de $50\%$).'
+        - type: paragraph
+          text: '**(2) Teste de McNemar no *MMVP* ($b = 15,\; c = 6,\; b + c = 21$):**'
+        - type: formula
+          latex: |
+            \chi^2_{\text{McNemar}} = \frac{(|15 - 6| - 1)^2}{21} = \frac{64}{21} \approx 3{,}05
+            \implies p_{\text{assint}} \approx 0{,}0809,
+            \qquad
+            p_{\text{exato}} = 2\sum_{k=0}^{6}\binom{21}{k}2^{-21} \approx 0{,}0784.
+        - type: paragraph
+          text: 'Como $p_{\text{exato}} = 0{,}0784 > 0{,}05$, o ganho de $+6{,}0\text{ p.p.}$ no *MMVP* **não** é estatisticamente significativo ao nível de $5\%$!'
+        - type: paragraph
+          text: '**(3) Síntese arquitetural:** o *VCD* ([Capítulo 21](cap21)) subtrai o *language prior* contrastando *logits* da imagem limpa contra a imagem distorcida — exatamente o mecanismo responsável pelos falsos positivos de coocorrência no *POPE* *adversarial*. Contudo, pares *CLIP-blind* do *MMVP* ([Capítulo 06](cap06)) falham já no **codificador visual**, que mapeia as duas imagens distintas $I_k^+$ e $I_k^-$ para descritores quase idênticos: subtrair o *prior* na decodificação (pagando $2\times$ o custo de *forward*) não cria informação espacial que o codificador visual nunca preservou! Resolver *MMVP* exige melhorar a representação visual (por exemplo, codificadores híbridos com *DINOv2*, [Capítulo 08](cap08)).'
+      sanity_check: 'Confira a consistência pareada no *MMVP*: $n_{11} = 48 - 6 = 42$, logo o modelo com *VCD* acerta $42 + 15 = 57$ pares ($38{,}0\%$), e a diferença $b - c = 9$ sobre $M = 150$ equivale exatamente a $+6{,}0\text{ p.p.}$'
+      insight: 'A combinação de *benchmarks* ortogonais (*POPE* + *MMVP*) com testes pareados evita atribuir a um método de decodificação a cura de um gargalo que pertence ao codificador visual.'
+      verified_by: 'verification/cap23_verify.py::verify_exercises'
+
+  - type: paragraph
+    text: 'Dominamos agora o protocolo científico para auditar se um VLM realmente extrai evidência de uma imagem fornecida, livre de *shortcuts* textuais e respaldado por inferência estatística pareada. Em aplicações reais científicas, jurídicas e corporativas, porém, existe um desafio anterior igualmente decisivo: a imagem ou página relevante raramente chega isolada — ela está escondida em um acervo de centenas de milhares de documentos PDF densos, repletos de gráficos, tabelas e equações. No [Capítulo 24](cap24), veremos por que o *pipeline* clássico de Geração Aumentada por Recuperação baseada em OCR falha nesse cenário e estudaremos a recuperação visual direta de documentos com *ColPali* e o operador de interação tardia *MaxSim*.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: tong2024mmvp
+        context: 'Introduz os pares *CLIP-blind* e o *benchmark* *MMVP* com avaliação em pares contrastivos mínimos, base do Teorema 23.1 e da metodologia do gráfico deste capítulo.'
+      - cite: yue2024mmmu
+        context: '*Benchmark* multidisciplinar de nível universitário cobrindo 30 disciplinas com diagramas e imagens especializadas.'
+      - cite: lu2024mathvista
+        context: 'Referência consolidada para avaliação de raciocínio matemático em gráficos, geometria e figuras científicas.'
+      - cite: li2023pope
+        context: 'Define a sondagem binária controlada *POPE* (*random*, *popular* e *adversarial*) para mensurar alucinação de existência de objetos.'
+      - cite: xie2024osworld
+        context: 'Avalia agentes multimodais em tarefas abertas sobre sistemas operacionais reais com verificação determinística de estado.'
+      - cite: leng2024vcd
+        context: 'Propõe *Visual Contrastive Decoding* (*VCD*), analisado em conjunto com *POPE* e *MMVP* no Exercício 5.'

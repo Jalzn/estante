@@ -1,0 +1,718 @@
+id: cap22
+kind: chapter
+number: "22"
+title: 'Eficiência e inferência multimodal: fusão e poda de tokens (*ToMe* e *FastV*)'
+summary: 'Dominância do *prefill* visual na *Time to First Token* (TTFT) e no *KV cache*; *Token Merging* (*ToMe*) via *bipartite soft matching* com prova da equivalência exata da *Proportional Attention*; poda visual no LLM (*FastV*) com prova completa da fórmula fechada de FLOPs retidos (FFN padrão, *SwiGLU* e GQA); e *prefix caching* visual em diálogos *multi-turn*.'
+status: revisado
+reading_time_min: 18
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 21](cap21) constatamos que mitigar alucinação por *VCD* dobra o custo de inferência, somando-se aos milhares de tokens visuais gerados por alta resolução e vídeo ([Capítulos 10](cap10) e [15](cap15)). Encerramos a Parte VI dominando a engenharia de eficiência em tempo de inferência sem retreinamento: fundir *patches* redundantes dentro do ViT (*ToMe*), podar metade dos tokens visuais dentro do LLM (*FastV*) e reutilizar o *KV cache* visual em conversas *multi-turn* (*prefix caching*).'
+    prerequisites:
+      - '*Vision Transformer* (ViT, [Capítulo 02](cap02)) e *spatial merge* $2\times 2$ ([Capítulo 10](cap10)).'
+      - 'Orçamento de *KV cache* ($128\text{ KiB/token}$) e contagem de FLOPs de *prefill* no `perfil-vlm-7b` ([Capítulo 15](cap15) e Volume 03).'
+      - 'Atenção por produto interno escalonado, *SwiGLU* e *Grouped-Query Attention* (GQA) (Volume 03, `transformers-llms`).'
+    objectives:
+      - 'Quantificar por que o *prefill* visual domina a *Time to First Token* (TTFT) e o consumo de memória de *KV cache* em imagens de alta resolução e vídeo.'
+      - 'Formular o algoritmo *bipartite soft matching* do *Token Merging* (*ToMe*) em complexidade $O(N)$ de partição e provar formalmente que a *Proportional Attention* ($+\log \mathbf{s}$) preserva identicamente a atenção de tokens duplicados.'
+      - 'Derivar e provar sem saltos a fórmula fechada de fração de FLOPs retidos do *FastV* para camadas com *Feed-Forward Network* (FFN) padrão, *SwiGLU* e GQA após a Camada $K$.'
+      - 'Avaliar o *prefix caching* visual em diálogos *multi-turn*, diagnosticar seu conflito com a poda dependente de consulta e implementar *ToMe*, *Proportional Attention* e *FastV* verificáveis em PyTorch puro.'
+    key_terms:
+      - term: '*Time to First Token* (TTFT)'
+        role: 'Latência até a emissão do primeiro token de resposta, dominada em VLMs pelo processamento paralelo (*prefill*) dos $N_{\text{vis}}$ tokens visuais.'
+      - term: '*Bipartite Soft Matching* (*ToMe*)'
+        role: 'Emparelhamento em grafo bipartido alternado $A / B$ pela similaridade de cosseno nas chaves $\mathbf{k}$, fundindo os $r$ pares mais redundantes por camada do ViT sem retreinamento.'
+      - term: '*Proportional Attention*'
+        role: 'Correção $+\log \mathbf{s}^\top$ nos *scores* de atenção do *ToMe* que preserva exatamente o peso probabilístico dos $s_j$ tokens originais agrupados em um token fundido.'
+      - term: '*FastV* (poda após a Camada $K$)'
+        role: 'Descarte de uma fração $R$ dos tokens visuais de menor atenção recebida após a Camada $K$ do LLM (tipicamente $K = 2$), explorando o colapso de atenção visual nas camadas profundas.'
+      - term: '*Prefix caching* visual'
+        role: 'Reutilização em memória dos vetores $\mathbf{K}, \mathbf{V}$ das camadas do LLM correspondentes a uma imagem ou vídeo já processado em turnos anteriores de um diálogo *multi-turn*.'
+
+  - type: paragraph
+    lead: true
+    text: 'Considere um usuário enviando um clipe de apenas $8$ quadros comprimido com *spatial merge* $2\times 2$ ($N_{\text{vis}} = 8 \times 196 = 1\,568$ tokens visuais) acompanhado de uma pergunta de $64$ palavras no nosso modelo de referência `perfil-vlm-7b`. Embora o texto represente menos de $4\%$ da entrada, processar esses $1\,632$ tokens no *prefill* exige $24{,}18\text{ TFLOPs}$ de computação e $204\text{ MiB}$ de *KV cache* antes mesmo de gerar a primeira sílaba da resposta! Pior ainda: grande parte desses tokens descreve paredes lisas, céu uniforme ou fundos estáticos repetidos quadro após quadro. Como eliminar quase metade dessa computação **em tempo de inferência, sem retreinar o VLM**?'
+
+  - type: heading
+    id: cap22-gargalo-prefill
+    level: 2
+    text: 'Dominância do *prefill* visual na TTFT e no *KV cache*'
+
+  - type: paragraph
+    text: 'Em Grandes Modelos de Linguagem (*Large Language Models*, LLMs) puramente textuais com perguntas curtas, a geração autorregressiva (limitada pela banda de memória ao carregar os pesos a cada token) costuma dominar a latência percebida. Em Modelos Visão-Linguagem (*Vision-Language Models*, VLMs), o perfil computacional inverte-se radicalmente na fase de ***prefill***: uma única imagem em alta resolução (*AnyRes* ou *NaViT*, [Capítulo 11](cap11)) injeta de $729$ a $2\,800$ tokens visuais, e um vídeo curto injeta milhares ([Capítulo 15](cap15)), elevando drasticamente a ***Time to First Token* (TTFT)**.'
+
+  - type: paragraph
+    text: 'Além do custo de projeções lineares e FFN (que escalam linearmente em $n = N_{\text{vis}} + N_{\text{txt}}$) e da autoatenção (que escala quadraticamente em $n^2$), cada token visual excedente ocupa permanentemente espaço de *Key-Value cache* (*KV cache*) em todas as $L$ camadas do LLM ($128\text{ KiB/token}$ em `BF16` no `perfil-vlm-7b`), limitando o tamanho máximo de lote (*batch size*) e o *throughput* global do servidor. Existem dois pontos arquiteturais complementares para atacar essa redundância *plug-and-play*: **antes do LLM**, fundindo *patches* semelhantes dentro do *Vision Transformer* (ViT) com ***Token Merging* (*ToMe*)** [@bolya2023tome]; e **dentro do LLM**, podando tokens visuais inativos após as camadas rasas com ***FastV*** [@chen2024fastv].'
+
+  - type: heading
+    id: cap22-tome
+    level: 2
+    text: 'Fusão de tokens dentro do ViT: *Token Merging* (*ToMe*) e *Proportional Attention*'
+
+  - type: paragraph
+    text: 'Por que **fundir** (*merge*) *patches* no codificador visual em vez de simplesmente **descartá-los** (*prune*)? Nas camadas iniciais e intermediárias de um ViT pré-treinado [@dosovitskiy2021vit], remover abruptamente *patches* descarta informação espacial ainda não agregada e altera drasticamente a distribuição de entradas esperada pelas camadas seguintes, exigindo retreinamento. Bolya et al. [@bolya2023tome] mostraram que **fundir pares de tokens altamente semelhantes** por média ponderada — preservando a contagem de multiplicidade $s_j$ de cada token fundido — acelera ViTs em $1{,}5\times$ a $2\times$ *sem qualquer ajuste fino*.'
+
+  - type: paragraph
+    text: 'Um algoritmo ingênuo de agrupamento (*k-means* ou *clustering* hierárquico) exige iterações sequenciais lentas em GPU. O *ToMe* resolve o gargalo com ***Bipartite Soft Matching* (BSM)**, executado entre o bloco de autoatenção e o MLP de cada camada do ViT em quatro passos totalmente paralelizáveis:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Partição alternada em $O(N)$'
+        text: 'Divide-se a sequência atual de $N$ tokens em dois conjuntos disjuntos de tamanho quase igual: $A = \{0, 2, 4, \dots\}$ (índices pares) e $B = \{1, 3, 5, \dots\}$ (índices ímpares). Essa partição não exige ordenação nem heurísticas e impede cadeias transitivas de fusão.'
+      - title: 'Similaridade de cosseno nas chaves $\mathbf{k}$'
+        text: 'Em vez de comparar *embeddings* brutos $\mathbf{x}_i$, o *ToMe* reutiliza as **chaves** $\bar{\mathbf{k}}_i \in \mathbb{R}^{d_k}$ (média sobre as cabeças de atenção já calculadas no bloco anterior), medindo $\cos(\bar{\mathbf{k}}_a, \bar{\mathbf{k}}_b)$ para todo $(a, b) \in A \times B$: dois tokens cujas chaves apontam na mesma direção respondem de forma idêntica a qualquer consulta da autoatenção!'
+      - title: 'Seleção gulosa das $r$ melhores arestas'
+        text: 'Cada token $a \in A$ mantém apenas uma única aresta voltada para seu vizinho mais próximo $b^*(a) = \arg\max_{b \in B} \cos(\bar{\mathbf{k}}_a, \bar{\mathbf{k}}_b)$. Ordenam-se essas $|A|$ arestas por similaridade decrescente e selecionam-se as **$r$ maiores** (com $r \le \lfloor N/2 \rfloor$).'
+      - title: 'Fusão ponderada pelo tamanho (multiplicidade) $s_i$'
+        text: 'Cada token começa na Camada 1 com tamanho $s_i = 1$. Quando um grupo $\mathcal{G}$ de tokens ligados ao mesmo destino $b \in B$ é fundido, o novo vetor e sua multiplicidade acumulada são atualizados pela média ponderada:'
+  - type: formula
+    id: cap22-eq-tome-merge
+    label: "(22.1)"
+    latex: |
+      \mathbf{x}_{\text{novo}} = \frac{\sum_{i \in \mathcal{G}} s_i\,\mathbf{x}_i}{\sum_{i \in \mathcal{G}} s_i},
+      \qquad
+      s_{\text{novo}} = \sum_{i \in \mathcal{G}} s_i.
+    annotations:
+      - symbol: 's_i \ge 1'
+        meaning: 'Número de *patches* originais representados pelo token $i$ (massa informacional acumulada).'
+      - symbol: 'r'
+        meaning: 'Número de tokens eliminados em cada camada do ViT; após $L_v$ camadas, restam $N_v - r L_v$ tokens.'
+
+  - type: paragraph
+    text: 'Entretanto, fundir $10$ *patches* idênticos de céu azul em $1$ único token representativo cria uma distorção imediata na camada seguinte: na *softmax* padrão da autoatenção, esses $10$ *patches* passariam a ter o peso de apenas $1$ token — derrubando em $10\times$ a contribuição estatística do céu no mapa de atenção esperado pelo ViT pré-treinado! A solução elegante de Bolya et al. [@bolya2023tome] é a ***Proportional Attention***, cuja exatidão matemática demonstramos a seguir.'
+
+  - type: callout
+    variant: proposition
+    id: cap22-prop-proportional-attention
+    title: 'Equivalência exata da *Proportional Attention* sobre tokens duplicados'
+    blocks:
+      - type: paragraph
+        text: 'Suponha que uma sequência de $N$ tokens possa ser particionada em $N''$ grupos disjuntos $\mathcal{G}_1, \dots, \mathcal{G}_{N''}$ de tamanhos $s_j = |\mathcal{G}_j| \ge 1$ ($\sum_{j=1}^{N''} s_j = N$) tais que todos os tokens $u \in \mathcal{G}_j$ compartilhem a mesma chave $\mathbf{k}_u = \mathbf{k}''_j \in \mathbb{R}^{d_k}$ e o mesmo valor $\mathbf{v}_u = \mathbf{v}''_j \in \mathbb{R}^{d_v}$. Definindo as matrizes comprimidas $\mathbf{K}'' \in \mathbb{R}^{N'' \times d_k}$, $\mathbf{V}'' \in \mathbb{R}^{N'' \times d_v}$ e o vetor de tamanhos $\mathbf{s} = (s_1, \dots, s_{N''})^\top$, a *Proportional Attention* sobre os $N''$ tokens fundidos produz saída **matematicamente idêntica** à atenção padrão sobre os $N$ tokens originais para qualquer matriz de consultas $\mathbf{Q} \in \mathbb{R}^{M \times d_k}$:'
+      - type: formula
+        id: cap22-eq-proportional-attention
+        label: "(22.2)"
+        latex: |
+          \operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}'^\top}{\sqrt{d_k}} + \mathbf{1}_M \log \mathbf{s}^\top\right)\mathbf{V}'
+          = \operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}}\right)\mathbf{V}.
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Fixe uma consulta arbitrária $\mathbf{q} \in \mathbb{R}^{d_k}$ (uma linha qualquer de $\mathbf{Q}$). Na atenção padrão sobre os $N$ tokens originais, o denominador de normalização $Z(\mathbf{q})$ agrupa-se exatamente pelos $N''$ grupos idênticos:'
+        - type: formula
+          latex: |
+            Z(\mathbf{q})
+            = \sum_{u=1}^{N} \exp\!\left(\frac{\mathbf{q}^\top \mathbf{k}_u}{\sqrt{d_k}}\right)
+            = \sum_{g=1}^{N'} \sum_{u \in \mathcal{G}_g} \exp\!\left(\frac{\mathbf{q}^\top \mathbf{k}'_g}{\sqrt{d_k}}\right)
+            = \sum_{g=1}^{N'} s_g \exp\!\left(\frac{\mathbf{q}^\top \mathbf{k}'_g}{\sqrt{d_k}}\right).
+        - type: paragraph
+          text: 'Como $s_g > 0$, vale a identidade $s_g = \exp(\log s_g)$, logo $s_g \exp(\mathbf{q}^\top \mathbf{k}''_g / \sqrt{d_k}) = \exp\bigl(\mathbf{q}^\top \mathbf{k}''_g / \sqrt{d_k} + \log s_g\bigr)$. Agrupando agora a soma ponderada de valores $\mathbf{v}_u$ pelos mesmos grupos $\mathcal{G}_j$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \sum_{u=1}^{N} \frac{\exp(\mathbf{q}^\top \mathbf{k}_u / \sqrt{d_k})}{Z(\mathbf{q})}\,\mathbf{v}_u
+            &= \sum_{j=1}^{N'} \left(\sum_{u \in \mathcal{G}_j} \frac{\exp(\mathbf{q}^\top \mathbf{k}'_j / \sqrt{d_k})}{Z(\mathbf{q})}\right)\mathbf{v}'_j \\
+            &= \sum_{j=1}^{N'} \frac{s_j \exp(\mathbf{q}^\top \mathbf{k}'_j / \sqrt{d_k})}{\sum_{g=1}^{N'} s_g \exp(\mathbf{q}^\top \mathbf{k}'_g / \sqrt{d_k})}\,\mathbf{v}'_j \\
+            &= \sum_{j=1}^{N'} \frac{\exp\!\left(\mathbf{q}^\top \mathbf{k}'_j / \sqrt{d_k} + \log s_j\right)}{\sum_{g=1}^{N'} \exp\!\left(\mathbf{q}^\top \mathbf{k}'_g / \sqrt{d_k} + \log s_g\right)}\,\mathbf{v}'_j.
+            \end{aligned}
+        - type: paragraph
+          text: 'A expressão final é exatamente a $i$-ésima linha de $\operatorname{softmax}\bigl(\mathbf{Q}\mathbf{K}''^\top / \sqrt{d_k} + \mathbf{1}_M \log \mathbf{s}^\top\bigr)\mathbf{V}''$. Como $\mathbf{q}$ foi arbitrário, a igualdade vale identicamente para toda a matriz de saída.'
+
+  - type: worked_example
+    id: cap22-ex-trab-tome
+    title: 'Exemplo 22.1: Rastreamento de $1$ passo de *ToMe* ($N = 6, r = 2$) e efeito de $+\log \mathbf{s}$'
+    setup: 'Considere $N = 6$ tokens em $\mathbb{R}^2$ ($d_k = 2$, $\mathbf{v}_i = \mathbf{k}_i$, tamanhos iniciais $s_i = 1$): $\mathbf{k}_0 = (1, 0)$, $\mathbf{k}_1 = (1, 0)$, $\mathbf{k}_2 = (0, 1)$, $\mathbf{k}_3 = (0, 1)$, $\mathbf{k}_4 = (1, 1)$ e $\mathbf{k}_5 = (-1, 1)$. Execute $1$ passo de *bipartite soft matching* com $r = 2$ fusões e compare a saída da atenção para a consulta $\mathbf{q} = (1, 0)$ usando *Proportional Attention* ($+\log \mathbf{s}$) vs. atenção padrão sem correção de tamanho.'
+    steps:
+      - label: 'Passo 1 — Partição alternada $A / B$ e matriz de similaridade de cosseno'
+        text: 'Os conjuntos são $A = \{0, 2, 4\}$ e $B = \{1, 3, 5\}$. Normalizando cada chave em norma $\ell_2$, a matriz $3 \times 3$ de cossenos $\cos(\mathbf{k}_a, \mathbf{k}_b)$ é: para $a = 0$: $(1{,}000,\; 0{,}000,\; -0{,}707)$ (máximo em $b = 1$, $\cos = 1{,}000$); para $a = 2$: $(0{,}000,\; 1{,}000,\; 0{,}707)$ (máximo em $b = 3$, $\cos = 1{,}000$); para $a = 4$: $(0{,}707,\; 0{,}707,\; 0{,}000)$ (máximo $0{,}707$).'
+      - label: 'Passo 2 — Seleção das $r = 2$ melhores fusões e atualização de $\mathbf{s}$'
+        text: 'As duas arestas de maior cosseno são $(0 \to 1)$ e $(2 \to 3)$, ambas com $\cos = 1{,}000$. O token $4 \in A$ permanece separado. Fundindo pela [Equação (22.1)](#cap22-eq-tome-merge), obtemos $4$ tokens finais:'
+        formula: |
+          \mathbf{k}'_0 = (1, 1)\;[s=1], \quad
+          \mathbf{k}'_1 = (1, 0)\;[s=2], \quad
+          \mathbf{k}'_2 = (0, 1)\;[s=2], \quad
+          \mathbf{k}'_3 = (-1, 1)\;[s=1].
+      - label: 'Passo 3 — Comparação da atenção com e sem $+\log \mathbf{s}$ para $\mathbf{q} = (1, 0)$'
+        faded: true
+        prompt: 'Calcule os *scores* $\mathbf{q}^\top \mathbf{k}''_j / \sqrt{2}$ para os $4$ tokens fundidos, aplique a *softmax* **com** $+\log s_j$ (*Proportional Attention*) e **sem** $+\log s_j$, e compare ambas as saídas vetoriais com a atenção original sobre os $6$ tokens.'
+        text: 'Os *scores* brutos $\mathbf{q}^\top \mathbf{k}''_j / \sqrt{2}$ são $(+0{,}7071,\; +0{,}7071,\; 0{,}0000,\; -0{,}7071)$. Somando $\log \mathbf{s} = (0,\; \ln 2,\; \ln 2,\; 0)$, os pesos da *Proportional Attention* somam exatamente os pesos originais dos pares fundidos e produzem $\mathbf{o}_{\text{prop}} = \mathbf{o}_{\text{orig}} = (\mathbf{0{,}6519},\; \mathbf{0{,}5271})$ com erro $0{,}0000$ (diferença $< 10^{-15}$ em `float64`)! Sem o termo $+\log \mathbf{s}$, os dois pares fundidos perdem metade da sua massa relativa e a saída distorce-se para $\mathbf{o}_{\text{sem-log}} = (0{,}6421,\; 0{,}6345)$ — um erro euclidiano de $0{,}1079$ em apenas uma camada!'
+    takeaway: 'A *Proportional Attention* não é uma heurística opcional: ela é a condição algébrica exata que torna a fusão de tokens redundantes no *ToMe* invisível às camadas subsequentes de um ViT congelado.'
+    verified_by: 'verification/cap22_verify.py::verify_prop_22_1_and_ex1'
+
+  - type: checkpoint
+    id: cap22-chk-tome-bipartido
+    title: 'Por que o *ToMe* proíbe fusões dentro de $A$ ou dentro de $B$?'
+    prompt: 'No *bipartite soft matching* do *ToMe*, dois tokens em $A$ nunca podem fundir-se entre si, nem dois tokens em $B$. Explique: (a) qual problema algorítmico em GPU ocorreria se qualquer par de tokens pudesse se fundir livremente na mesma camada; e (b) qual é o limite teórico máximo de redução de tokens em uma única camada do *ToMe*.'
+    answer:
+      - type: paragraph
+        text: '**(a)** Se qualquer par $(i, j)$ pudesse se conectar livremente, formar-se-iam cadeias transitivas longas ($i \to j \to k \to \dots$) e ciclos; resolver os grupos fundidos exigiria busca sequencial de componentes conexos (*Union-Find*), que serializa mal em GPU. A estrutura bipartida $A \to B$ garante que todo caminho tem comprimento no máximo $1$ (estrela centrada em um único nó de $B$), permitindo acumulação paralela via `scatter_add` em um único passo! **(b)** Como cada fusão consome exatamente $1$ token de $A$ e $|A| = \lceil N/2 \rceil$ (ou $|B| = \lfloor N/2 \rfloor$ se exigirmos destino não vazio), no máximo $r_{\max} = \lfloor N/2 \rfloor$ tokens (ou $50\%$) podem ser eliminados em uma única camada.'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está completa se justificou a eliminação de cadeias transitivas / paralelismo em GPU e derivou o teto de $50\%$ ($\lfloor N/2 \rfloor$) por camada.'
+
+  - type: heading
+    id: cap22-fastv
+    level: 2
+    text: 'Poda de tokens visuais no LLM: *FastV* e prova da fórmula fechada de FLOPs'
+
+  - type: paragraph
+    text: 'Mesmo após o ViT (com ou sem *ToMe*) e o projetor (*spatial merge* $2\times 2$), centenas ou milhares de tokens visuais ainda entram no LLM de $L = 32$ camadas. Ao inspecionar os mapas de autoatenção internos de VLMs como *LLaVA-1.5* e *Qwen-VL*, Chen et al. [@chen2024fastv] descobriram um fenômeno estrutural notável: **nas duas primeiras camadas do LLM (Camadas 1 e 2), os tokens de texto agregam intensamente a informação dos tokens visuais; após a Camada $K = 2$, a atenção média recebida pela grande maioria dos tokens visuais despenca drasticamente!** A informação semântica relevante já foi absorvida pelos estados ocultos dos tokens de instrução e por uma pequena fração de *patches* visuais salientes.'
+
+  - type: animation
+    id: cap22-anim-token-pruning
+    title: 'Animação: fusão de *patches* no ViT (*ToMe*) seguida de poda na Camada 2 do LLM (*FastV*)'
+    engine: "manim_video"
+    src: "assets/animations/token-pruning-vlm.mp4"
+    poster: "assets/animations/token-pruning-vlm-poster.png"
+    steps:
+      - time_s: 0.0
+        label: '16 *Patches* no ViT'
+        note: 'Grade inicial $4 \times 4$ com $16$ *patches* visuais — $4$ sobre o objeto central (`O1`–`O4`) e $12$ sobre o fundo redundante (`F0`–`F11`).'
+      - time_s: 6.0
+        label: 'Fusão *ToMe* no ViT'
+        note: '*Bipartite soft matching* funde pares altamente similares de fundo no ViT ($16 \to 12$ tokens), preservando a massa de atenção via $+\log \mathbf{s}$.'
+      - time_s: 14.0
+        label: 'Poda *FastV* na Camada 2'
+        note: 'Na Camada 2 do LLM, o token de resposta concentra $88\%$ da atenção em $6/12$ *patches* salientes; podar $R = 50\%$ nas Camadas 3–32 reduz a atenção $O(N^2)$ para $29{,}7\%$ ($-70{,}3\%$) e economiza até $47{,}5\%$ dos FLOPs de *prefill*!'
+    caption: 'Fluxo em três atos de compressão visual sem retreinamento: grade de entrada no ViT, fusão ponderada por tamanho (*ToMe* [@bolya2023tome]) e poda baseada em atenção recebida após a Camada 2 do LLM (*FastV* [@chen2024fastv]).'
+    alt: 'Animação em três etapas sobre fundo escuro neutro: primeiro uma grade 4x4 de 16 patches divididos em objeto central O1-O4 e fundo F0-F11; depois a fusão ToMe reduzindo o fundo de 16 para 12 tokens; por fim a poda FastV na Camada 2 do LLM descartando 50% dos tokens visuais de baixa atenção (mantendo 6 de 12 tokens com 88% da atenção retida), exibindo cartões com atenção O(N^2) em 29,7% (-70,3% custo) e economia de 47,5% nos FLOPs totais de prefill.'
+
+  - type: paragraph
+    text: 'O algoritmo ***FastV*** [@chen2024fastv] converte essa observação em uma intervenção *plug-and-play* de três linhas: (1) executa normalmente as camadas $\ell = 1, \dots, K$ do LLM sobre todos os $n = N_{\text{vis}} + N_{\text{txt}}$ tokens; (2) na Camada $K$, calcula para cada token visual $j \in \{1, \dots, N_{\text{vis}}\}$ a atenção média recebida $\phi_j$ (média sobre as $H$ cabeças a partir do último token de instrução ou dos tokens textuais); e (3) **descarta os $R \cdot N_{\text{vis}}$ tokens visuais de menor escore $\phi_j$**, executando todas as $L - K$ camadas restantes com comprimento reduzido $n'' = (1 - R) N_{\text{vis}} + N_{\text{txt}}$. Qual é a economia computacional exata resultante?'
+
+  - type: callout
+    variant: theorem
+    id: cap22-thm-fastv-flops
+    title: 'Fórmula fechada da razão de FLOPs retidos no *FastV* (FFN padrão, *SwiGLU* e GQA)'
+    blocks:
+      - type: paragraph
+        text: 'Considere um LLM *Decoder-Only* de $L$ camadas, dimensão residual $d$, dimensão intermediária $d_{\text{ff}}$, $H$ cabeças de consulta e $H_{\text{kv}}$ cabeças de chave/valor ($g = H_{\text{kv}}/H \in (0, 1]$), processando uma sequência de $n = N_{\text{vis}} + N_{\text{txt}}$ tokens no *prefill*. Medindo o custo por camada $T(n)$ em operações de multiplicação-acumulação (MACs, lembrando que $\text{FLOPs} = 2\,\text{MACs}$, fator que cancela na razão):'
+      - type: formula
+        id: cap22-eq-layer-macs
+        label: "(22.3)"
+        latex: |
+          \begin{aligned}
+          T_{\text{std}}(n) &= 4 n d^2 + 2 n^2 d + 2 n d d_{\text{ff}} && \text{(MHA + FFN padrão, Eq. 2 de Chen et al.)}, \\
+          T_{\text{SwiGLU}}(n) &= 4 n d^2 + 2 n^2 d + 3 n d d_{\text{ff}} && \text{(MHA + FFN \textit{SwiGLU})}, \\
+          T_{\text{GQA-SwiGLU}}(n) &= 2(1 + g)\, n d^2 + 2 n^2 d + 3 n d d_{\text{ff}} && \text{(GQA + \textit{SwiGLU}, ex.: \texttt{perfil-vlm-7b})}.
+          \end{aligned}
+      - type: paragraph
+        text: 'Ao aplicar *FastV* após a Camada $K$ ($1 \le K < L$) com razão de poda visual $R \in [0, 1)$, reduzindo o comprimento para $n'' = (1 - R) N_{\text{vis}} + N_{\text{txt}}$, a **fração exata de FLOPs totais do LLM retida** é:'
+      - type: formula
+        id: cap22-eq-fastv-rho
+        label: "(22.4)"
+        latex: |
+          \rho_{\text{FastV}}(K, R)
+          = \frac{K \cdot T(n) + (L - K) \cdot T(n')}{L \cdot T(n)}
+          = \frac{K}{L} + \left(1 - \frac{K}{L}\right)\frac{n'}{n}\cdot \frac{c_1 + c_2 n'}{c_1 + c_2 n},
+        annotations:
+          - symbol: 'c_1 = \gamma d^2 + \beta_{\text{ff}} d d_{\text{ff}}'
+            meaning: 'Coeficiente linear por token ($\gamma = 4$ em MHA ou $2(1+g)$ em GQA; $\beta_{\text{ff}} = 2$ em FFN padrão ou $3$ em *SwiGLU*).'
+          - symbol: 'c_2 = 2 d'
+            meaning: 'Coeficiente quadrático da autoatenção ($\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{A}\mathbf{V}$).'
+          - symbol: '1 - \rho_{\text{FastV}}(K, R)'
+            meaning: 'Fração exata de FLOPs economizados no *prefill* do LLM.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Contagem exata de MACs por sub-bloco de uma camada *Transformer*.** Para multiplicar uma matriz $(m \times k)$ por $(k \times p)$, executam-se exatamente $m k p$ multiplicações-acumulações (isto é, $2 m k p$ FLOPs). Em uma camada processando $n$ tokens de dimensão $d$:'
+        - type: list
+          style: numbered
+          items:
+            - title: 'Projeções lineares da atenção ($\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}$)'
+              text: 'As projeções de consulta $\mathbf{X}\mathbf{W}_Q$ e de saída $\mathbf{O}\mathbf{W}_O$ mapeiam $(n \times d) \times (d \times d)$, custando $2 \cdot n d^2$ MACs. Em MHA padrão ($H_{\text{kv}} = H$, $g = 1$), $\mathbf{X}\mathbf{W}_K$ e $\mathbf{X}\mathbf{W}_V$ custam igualmente $2 \cdot n d^2$ MACs, totalizando $4 n d^2$ MACs. Em GQA ($d_{\text{kv}} = H_{\text{kv}} d_k = g d$), $\mathbf{X}\mathbf{W}_K$ e $\mathbf{X}\mathbf{W}_V$ mapeiam $(n \times d) \times (d \times g d)$, custando $2 g n d^2$ MACs; somando com $\mathbf{Q}, \mathbf{O}$, obtemos $\gamma n d^2 = 2(1 + g) n d^2$ MACs.'
+            - title: 'Produtos matriciais da autoatenção ($\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{A}\mathbf{V}$)'
+              text: 'Em cada uma das $H$ cabeças de dimensão $d_k = d/H$, o produto $\mathbf{Q}_h \mathbf{K}_h^\top$ de $(n \times d_k) \times (d_k \times n)$ custa $n^2 d_k$ MACs, e o produto $\mathbf{A}_h \mathbf{V}_h$ de $(n \times n) \times (n \times d_k)$ custa outros $n^2 d_k$ MACs. Somando sobre todas as $H$ cabeças ($H d_k = d$), obtém-se exatamente $2 n^2 d$ MACs (convenção de matriz densa de Chen et al. [@chen2024fastv]; explorar triangularidade causal divide esse termo por $2$, trocando $c_2 = 2d$ por $c_2 = d$ sem alterar a estrutura da prova).'
+            - title: 'Rede *Feed-Forward* (FFN padrão vs. *SwiGLU*)'
+              text: 'Uma FFN padrão possui duas matrizes lineares ($\mathbf{W}_1 \in \mathbb{R}^{d \times d_{\text{ff}}}$ e $\mathbf{W}_2 \in \mathbb{R}^{d_{\text{ff}} \times d}$), custando $2 n d d_{\text{ff}}$ MACs ($\beta_{\text{ff}} = 2$). Já a FFN *SwiGLU* (usada no `perfil-vlm-7b` e nas famílias *Llama*/*Qwen*) possui três matrizes ($\mathbf{W}_{\text{gate}}, \mathbf{W}_{\text{up}}, \mathbf{W}_{\text{down}}$), custando $3 n d d_{\text{ff}}$ MACs ($\beta_{\text{ff}} = 3$).'
+        - type: paragraph
+          text: '**Passo 2 — Soma total e fatoração da razão.** Somando os três componentes, escrevemos $T(n) = c_1 n + c_2 n^2 = n(c_1 + c_2 n)$ com $c_1 = \gamma d^2 + \beta_{\text{ff}} d d_{\text{ff}}$ e $c_2 = 2d$. Multiplicando numerador e denominador por $2$ (para converter MACs em FLOPs), o fator $2$ cancela-se identicamente:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \rho_{\text{FastV}}(K, R)
+            &= \frac{2\bigl[K\, T(n) + (L - K)\, T(n')\bigr]}{2\, L\, T(n)}
+            = \frac{K}{L} + \frac{L - K}{L}\cdot \frac{T(n')}{T(n)} \\
+            &= \frac{K}{L} + \left(1 - \frac{K}{L}\right)\frac{n'(c_1 + c_2 n')}{n(c_1 + c_2 n)}
+            = \frac{K}{L} + \left(1 - \frac{K}{L}\right)\frac{n'}{n}\cdot \frac{c_1 + c_2 n'}{c_1 + c_2 n}.
+            \end{aligned}
+        - type: paragraph
+          text: 'Como $c_1, c_2 > 0$ e $0 < n'' \le n$, tem-se $\frac{c_1 + c_2 n''}{c_1 + c_2 n} \le 1$, provando que a redução relativa de FLOPs por camada é sempre maior ou igual à redução relativa de tokens $1 - n''/n$, amplificando-se ainda mais em contextos visuais longos onde $c_2 n$ compete com $c_1$.'
+
+  - type: chart
+    id: cap22-chart-fastv-flops
+    title: 'FLOPs totais retidos no *FastV* em função da poda visual $R$ para $K \in \{2, 4, 8\}$ (`perfil-vlm-7b`)'
+    kind: line
+    x_label: 'Razão de poda visual R (%)'
+    y_label: 'FLOPs totais retidos (%)'
+    y_min: 20
+    y_max: 105
+    labels: ["0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%"]
+    series:
+      - name: 'K = 2 (FastV padrão)'
+        values: [100.0, 91.2, 82.4, 73.6, 64.9, 56.2, 47.6, 39.0, 30.5]
+        style: solid
+      - name: 'K = 4'
+        values: [100.0, 91.7, 83.5, 75.4, 67.2, 59.2, 51.1, 43.1, 35.2]
+        style: dashed
+      - name: 'K = 8'
+        values: [100.0, 92.9, 85.9, 78.9, 71.9, 65.0, 58.1, 51.2, 44.4]
+        style: dotted
+    annotations:
+      - axis: x
+        at: "50%"
+        label: 'FastV R=50%'
+    caption: 'Curvas analíticas exatas da [Equação (22.4)](#cap22-eq-fastv-rho) no `perfil-vlm-7b` ($L=32$, $d=4096$, $d_{\text{ff}}=14\,336$, GQA $g=1/4$, *SwiGLU*) para uma imagem de $N_{\text{vis}} = 729$ tokens e *prompt* $N_{\text{txt}} = 64$ tokens. Podar cedo ($K = 2$, $R = 50\%$) retém apenas $56{,}2\%$ dos FLOPs (economia de $43{,}8\%$); atrasar a poda para $K = 8$ desperdiça quase $9$ pontos percentuais de FLOPs ($65{,}0\%$ retidos).'
+    alt: 'Gráfico de linhas decrescentes mostrando os FLOPs totais retidos de 100% (em R=0%) até R=80% para três escolhas de camada K no perfil-vlm-7b: a linha sólida K=2 cai mais rapidamente, passando por 56,2% na marca vertical FastV R=50% e atingindo 30,5% em R=80%; a linha tracejada K=4 passa por 59,2% e termina em 35,2%; a linha pontilhada K=8 passa por 65,0% e termina em 44,4%.'
+    source: 'Fórmula fechada de Chen et al. [@chen2024fastv] aplicada ao `perfil-vlm-7b` e verificada em `verification/cap22_verify.py`.'
+
+  - type: interactive_lab
+    id: cap22-lab-vlm-token-budget
+    title: 'Laboratório: Orçamento de tokens, FLOPs de *prefill* e *KV cache* no `perfil-vlm-7b`'
+    widget: "vlm-token-budget-lab"
+    props:
+      numFrames: 8
+      patchTokens: 729
+      mergeFactor: 2
+      fastvKeepRatio: 0.5
+    predict_prompt: 'Antes de mover os controles, preveja para `numFrames = 8` quadros com `patchTokens = 729`: (1) ativar *spatial merge* $2\times 2$ (`mergeFactor = 2`) divide o *KV cache* por aproximadamente qual fator? (2) combinar esse *merge* com *FastV* mantendo `fastvKeepRatio = 0.5` após a Camada 2 reduz os FLOPs totais do LLM em quanto aproximadamente?'
+    instructions: 'Experimente variar `numFrames` de $1$ a $64$, alterne `mergeFactor` entre $1$ e $2$, e reduza `fastvKeepRatio` de $1{,}0$ até $0{,}25$, observando a diferença entre a queda linear de *KV cache* e a queda acelerada dos FLOPs de atenção quadrática em vídeos longos.'
+    fallback_summary: 'O laboratório calcula ao vivo o total de tokens visuais, os TFLOPs de prefill e o consumo de KV cache (GiB em BF16) no perfil-vlm-7b em função do número de quadros, patches por quadro, fator de spatial merge e taxa mantida no FastV após a Camada 2. Ativar merge 2x2 corta os tokens em cerca de 4x e aplicar FastV com 50% de retenção na Camada 2 elimina mais ~46%–48% dos FLOPs restantes do LLM.'
+
+  - type: worked_example
+    id: cap22-ex-trab-fastv-7b
+    title: 'Exemplo 22.2: Economia exata de TFLOPs e *KV cache* do *FastV* em um clipe de $8$ quadros'
+    setup: 'Considere o cenário inicial do laboratório no `perfil-vlm-7b` ($L = 32$, $d = 4096$, $H = 32$, $H_{\text{kv}} = 8 \implies g = 0{,}25$, $d_{\text{ff}} = 14\,336$, *SwiGLU*): um vídeo de $8$ quadros pós-*spatial merge* $2\times 2$ gera $N_{\text{vis}} = 8 \times 196 = 1\,568$ tokens visuais, somados a $N_{\text{txt}} = 64$ tokens textuais ($n = 1\,632$). Aplique *FastV* com $K = 2$ e $R = 50\%$ ($n'' = 784 + 64 = 848$). Calcule: (a) os TFLOPs de *prefill* antes e depois do *FastV*; (b) a razão $\rho_{\text{FastV}}$; e (c) a memória de *KV cache* antes e depois.'
+    steps:
+      - label: 'Passo 1 — Coeficientes $c_1$ e $c_2$ do `perfil-vlm-7b` (GQA + *SwiGLU*)'
+        text: 'Calculamos os coeficientes em MACs por camada da [Equação (22.3)](#cap22-eq-layer-macs): $\gamma = 2(1 + 0{,}25) = 2{,}5$, $\beta_{\text{ff}} = 3$, logo:'
+        formula: |
+          \begin{aligned}
+          c_1 &= 2{,}5 \times 4096^2 + 3 \times 4096 \times 14\,336 = 41\,943\,040 + 176\,160\,768 = 218\,103\,808\;\text{MACs/token}, \\
+          c_2 &= 2 \times 4096 = 8\,192\;\text{MACs/token}^2.
+          \end{aligned}
+      - label: 'Passo 2 — Custo por camada $T(n)$ vs. $T(n'')$ e FLOPs totais de *prefill*'
+        text: 'Para $n = 1\,632$: $T(1\,632) = 1\,632 \times (218\,103\,808 + 8\,192 \times 1\,632) = 377{,}764 \times 10^9\;\text{MACs/camada}$. Para $n'' = 848$: $T(848) = 848 \times (218\,103\,808 + 8\,192 \times 848) = 190{,}843 \times 10^9\;\text{MACs/camada}$. Convertendo para FLOPs ($2 \times \text{MACs}$) nas $L = 32$ camadas: o *baseline* exige $2 \times 32 \times 377{,}764\text{ G} = \mathbf{24{,}177\text{ TFLOPs}}$, enquanto o *FastV* exige $2 \times (2 \times 377{,}764 + 30 \times 190{,}843)\text{ G} = \mathbf{12{,}962\text{ TFLOPs}}$.'
+      - label: 'Passo 3 — Fração retida $\rho_{\text{FastV}}$, bônus quadrático e economia de *KV cache*'
+        faded: true
+        prompt: 'Calcule $\rho_{\text{FastV}} = 12{,}962 / 24{,}177$, compare a razão por camada $T(n'')/T(n)$ com a razão de tokens $n''/n = 848/1\,632$, e determine a memória de *KV cache* em $\text{MiB}$ sabendo que cada camada no `perfil-vlm-7b` consome $128 / 32 = 4\text{ KiB/token/camada}$.'
+        text: 'Temos $\rho_{\text{FastV}} = 12{,}962 / 24{,}177 = \mathbf{53{,}61\%}$ (uma **redução real de $46{,}39\%$** nos FLOPs de *prefill*!). Note o bônus quadrático do Teorema 22.1: a razão de tokens é $n''/n = 0{,}5196$, mas a razão de FLOPs por camada cai ainda mais para $T(n'')/T(n) = 0{,}5052 < 0{,}5196$! Quanto ao *KV cache*, sem poda armazenamos $1\,632 \times 128\text{ KiB} = 208\,896\text{ KiB} = \mathbf{204{,}00\text{ MiB}}$; com *FastV*, as $2$ camadas iniciais armazenam $1\,632$ tokens e as $30$ camadas profundas armazenam $848$ tokens, totalizando $(2 \times 1\,632 + 30 \times 848) \times 4\text{ KiB} = 114\,816\text{ KiB} = \mathbf{112{,}12\text{ MiB}}$ ($54{,}96\%$ retidos, economizando $45{,}04\%$ da VRAM de *cache*!).'
+    takeaway: 'No `perfil-vlm-7b`, uma poda de $50\%$ após a Camada 2 elimina simultaneamente $46{,}4\%$ dos FLOPs de *prefill* e $45{,}0\%$ da memória de *KV cache* em um clipe de $8$ quadros — sem modificar um único peso do modelo.'
+    verified_by: 'verification/cap22_verify.py::verify_chart_and_ex2_and_animation'
+
+  - type: heading
+    id: cap22-prefix-caching
+    level: 2
+    text: '*Prefix caching* visual em diálogos *multi-turn* e limites da poda'
+
+  - type: paragraph
+    text: 'Até aqui otimizamos uma única passagem sobre a imagem ou vídeo. Porém, na maioria das aplicações interativas — como analisar um relatório financeiro em PDF, depurar uma captura de tela ou fazer perguntas sucessivas sobre um vídeo — o usuário realiza um diálogo ***multi-turn*** sobre o **mesmo conteúdo visual**. Como os tokens visuais precedem as perguntas do usuário e a máscara de atenção do LLM é causal, os vetores de chave e valor $\mathbf{K}_{\text{vis}}^{(\ell)}, \mathbf{V}_{\text{vis}}^{(\ell)}$ de todas as camadas $\ell = 1, \dots, L$ dependem **exclusivamente** da imagem e do *prompt* de sistema — jamais das perguntas futuras!'
+
+  - type: paragraph
+    text: 'O ***prefix caching* visual** explora diretamente essa invariância causal: no Turno 1, o motor de inferência calcula os *embeddings* do ViT e o *KV cache* do prefixo visual e indexa esses blocos em memória (por *hash* criptográfico da imagem e do prefixo do *prompt*). Nos Turnos $2, 3, \dots, M$, o servidor **pula inteiramente** o codificador visual e o *prefill* dos $N_{\text{vis}}$ tokens, computando apenas as projeções e a atenção incremental dos novos tokens textuais da pergunta contra o *KV cache* já residente em GPU — derrubando a TTFT em mais de $4\times$ a $15\times$ sem qualquer perda de acurácia!'
+
+  - type: callout
+    variant: pitfall
+    id: cap22-pitfall-fastv-multiturn-ocr
+    title: 'Duas armadilhas críticas: conflito *FastV* × *prefix caching* e degradação de OCR/*grounding*'
+    blocks:
+      - type: paragraph
+        text: '**1. Conflito entre *FastV* dependente de consulta e *prefix caching* *multi-turn*:** no *FastV*, a decisão de quais tokens visuais descartar na Camada $K$ baseia-se na atenção recebida *da pergunta atual*. Se, no Turno 1, o usuário perguntar “Qual é a cor do carro no centro?”, o *FastV* podará os *patches* periféricos contendo uma pequena placa de rua; se esse *KV cache* podado for reutilizado no Turno 2 para responder “Qual é o limite de velocidade na placa?”, a evidência visual terá sido irreversivelmente apagada! Em sistemas *multi-turn* com *prefix caching*, deve-se preservar o prefixo completo no *cache* compartilhado (ou aplicar poda apenas de forma transitória por turno, sem sobrescrever o *cache* base).'
+      - type: paragraph
+        text: '**2. Degradação severa em OCR denso e *grounding* fino:** tanto *ToMe* agressivo (alto $r$ por camada) quanto *FastV* com $R > 60\%$ ou $K = 1$ podem fundir caracteres semelhantes ou podar pequenos ícones de GUI antes que a atenção dos tokens de instrução se estabilize, comprometendo diretamente as tarefas do [Capítulo 20](cap20). Em OCR e agentes GUI, prefira *prefix caching* exato e taxas conservadoras de poda ($R \le 30\%$–$50\%$ com $K \ge 2$).'
+
+  - type: checkpoint
+    id: cap22-chk-cache-conflito
+    title: 'Diagnóstico de falha em um servidor combinando *FastV* e *prefix caching*'
+    prompt: 'Um engenheiro ativa *FastV* ($K=2, R=60\%$) e salva o *KV cache* já podado no *prefix cache* após o Turno 1 (“Qual é o título grande no topo deste contrato?”). No Turno 2, o usuário pergunta “Qual é a data em fonte miúda no rodapé?” e o VLM alucina uma data falsa. Explique o mecanismo exato da falha e como redesenhar o *cache* para eliminá-la.'
+    answer:
+      - type: paragraph
+        text: 'No Turno 1, os tokens da pergunta sobre o “título no topo” concentraram atenção nos *patches* superiores da página na Camada 2, atribuindo escores $\phi_j$ minúsculos aos *patches* do rodapé, que foram descartados pelo *FastV* ($R = 60\%$) nas Camadas 3–32. Como o servidor gravou o *KV cache* **já podado** como prefixo reutilizável, no Turno 2 as camadas 3–32 nunca tiveram acesso aos *patches* do rodapé, fazendo o *language prior* inventar uma data! A correção é nunca persistir um *KV cache* podado por consulta no *prefix cache* global: armazene o prefixo completo (exato) ou aplique compressão agnóstica à consulta (como *spatial merge* $2\times 2$ ou *ToMe* moderado).'
+      - type: paragraph
+        text: '**Critério de autoavaliação:** sua resposta está completa se conectou a seleção dependente da consulta do Turno 1 ao desaparecimento irreversível do rodapé no *KV cache* das Camadas 3–32 e propôs separar *cache* exato de poda específica por turno.'
+
+  - type: table
+    id: cap22-tab-eficiencia
+    caption: 'Comparação estrutural entre técnicas de eficiência em inferência multimodal'
+    columns:
+      - 'Técnica'
+      - 'Estágio'
+      - 'Sem retreinamento?'
+      - 'Reduz *KV cache*?'
+      - 'Seguro para *multi-turn* / OCR?'
+    align:
+      - left
+      - left
+      - center
+      - center
+      - left
+    rows:
+      - - '*Spatial merge* $2\times 2$ ([Cap. 10](cap10))'
+        - 'Conector ViT $\to$ LLM'
+        - 'Não (treinado)'
+        - 'Sim ($\approx 4\times$)'
+        - 'Sim; preserva topologia 2D e é agnóstico à pergunta'
+      - - '*ToMe* [@bolya2023tome]'
+        - 'Camadas do ViT'
+        - 'Sim (*plug-and-play*)'
+        - 'Sim (reduz $N_{\text{vis}}$)'
+        - 'Sim em *multi-turn*; cuidado com $r$ alto em OCR miúdo'
+      - - '*FastV* [@chen2024fastv]'
+        - 'Camada $K$ do LLM'
+        - 'Sim (*plug-and-play*)'
+        - 'Sim (Camadas $K+1..L$)'
+        - 'Não compartilhar *cache* podado; $R \le 50\%$ em OCR'
+      - - '*Prefix caching* visual'
+        - 'Servidor / *KV cache*'
+        - 'Sim (exato)'
+        - 'Não (reusa em VRAM)'
+        - '100% exato (zero perda em OCR, *grounding* e *multi-turn*)'
+
+  - type: heading
+    id: cap22-implementacao
+    level: 2
+    text: 'Implementação verificável em PyTorch puro: *ToMe*, *Proportional Attention* e *FastV*'
+
+  - type: paragraph
+    text: 'O módulo executável a seguir implementa em PyTorch puro os dois algoritmos centrais do capítulo: `tome_bipartite_soft_matching` + `proportional_attention` (com asserção comprovando a equivalência exata da [Proposição 22.1](#cap22-prop-proportional-attention) abaixo de $10^{-12}$ em `float64`) e `fastv_flops_retained` + `fastv_prune_visual_tokens` (validando a fórmula fechada do [Teorema 22.1](#cap22-thm-fastv-flops) e a poda por saliência na Camada $K$).'
+
+  - type: codewalk
+    id: cap22-code-tome-fastv
+    title: '*ToMe* (*bipartite soft matching* + *Proportional Attention*) e *FastV* em PyTorch puro'
+    language: python
+    executable: true
+    code: |
+      import math
+      from typing import Tuple
+      import torch
+
+
+      def tome_bipartite_soft_matching(
+          tokens: torch.Tensor,
+          keys: torch.Tensor,
+          sizes: torch.Tensor,
+          r: int,
+      ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          n_tok = tokens.shape[0]
+          a_idx = torch.arange(0, n_tok, 2, device=tokens.device)
+          b_idx = torch.arange(1, n_tok, 2, device=tokens.device)
+          r = min(r, a_idx.shape[0])
+          if r == 0 or b_idx.shape[0] == 0:
+              return tokens, keys, sizes
+
+          k_norm = keys / keys.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+          sim = k_norm[a_idx] @ k_norm[b_idx].T
+          best_sim, best_b_local = sim.max(dim=-1)
+          order = torch.argsort(best_sim, descending=True)
+          merge_a, keep_a = order[:r], order[r:]
+
+          out_tok = tokens[b_idx] * sizes[b_idx].unsqueeze(-1)
+          out_key = keys[b_idx] * sizes[b_idx].unsqueeze(-1)
+          out_sz = sizes[b_idx].clone()
+          for loc in merge_a.tolist():
+              src = int(a_idx[loc].item())
+              dst = int(best_b_local[loc].item())
+              w = sizes[src]
+              out_tok[dst] = out_tok[dst] + w * tokens[src]
+              out_key[dst] = out_key[dst] + w * keys[src]
+              out_sz[dst] = out_sz[dst] + w
+
+          out_tok = out_tok / out_sz.unsqueeze(-1)
+          out_key = out_key / out_sz.unsqueeze(-1)
+          unmerged = a_idx[keep_a]
+          return (
+              torch.cat([tokens[unmerged], out_tok], dim=0),
+              torch.cat([keys[unmerged], out_key], dim=0),
+              torch.cat([sizes[unmerged], out_sz], dim=0),
+          )
+
+
+      def proportional_attention(
+          q: torch.Tensor,
+          k: torch.Tensor,
+          v: torch.Tensor,
+          sizes: torch.Tensor,
+      ) -> torch.Tensor:
+          d_k = q.shape[-1]
+          scores = (q @ k.T) / math.sqrt(float(d_k))
+          scores = scores + torch.log(sizes.clamp(min=1e-8)).unsqueeze(0)
+          return torch.softmax(scores, dim=-1) @ v
+
+
+      def layer_macs(
+          n: float,
+          d: int,
+          d_ff: int,
+          ffn_type: str = "swiglu",
+          gqa_ratio: float = 0.25,
+      ) -> float:
+          proj_coeff = 2.0 * (1.0 + gqa_ratio)
+          ffn_coeff = 2.0 if ffn_type == "standard" else 3.0
+          return proj_coeff * n * (d ** 2) + 2.0 * (n ** 2) * d + ffn_coeff * n * d * d_ff
+
+
+      def fastv_flops_retained(
+          n_vis: int,
+          n_txt: int,
+          num_layers: int,
+          k_layer: int,
+          prune_ratio: float,
+          d: int = 4096,
+          d_ff: int = 14336,
+          ffn_type: str = "swiglu",
+          gqa_ratio: float = 0.25,
+      ) -> float:
+          n_full = float(n_vis + n_txt)
+          n_pruned = (1.0 - prune_ratio) * float(n_vis) + float(n_txt)
+          t_full = layer_macs(n_full, d, d_ff, ffn_type, gqa_ratio)
+          t_pruned = layer_macs(n_pruned, d, d_ff, ffn_type, gqa_ratio)
+          return (k_layer * t_full + (num_layers - k_layer) * t_pruned) / (num_layers * t_full)
+
+
+      def fastv_prune_visual_tokens(
+          hidden_states: torch.Tensor,
+          attn_scores_vis: torch.Tensor,
+          n_vis: int,
+          prune_ratio: float,
+      ) -> torch.Tensor:
+          keep_vis = max(1, int(round((1.0 - prune_ratio) * n_vis)))
+          topk_idx, _ = torch.sort(torch.topk(attn_scores_vis, k=keep_vis).indices)
+          return torch.cat([hidden_states[topk_idx], hidden_states[n_vis:]], dim=0)
+
+
+      # 1. Proposicao 22.1: equivalencia exata da Proportional Attention em tokens duplicados
+      torch.manual_seed(7)
+      k_base = torch.randn(3, 8, dtype=torch.float64)
+      v_base = torch.randn(3, 8, dtype=torch.float64)
+      q = torch.randn(4, 8, dtype=torch.float64)
+      k_dup = torch.cat([k_base[0:1].repeat(3, 1), k_base[1:2].repeat(2, 1), k_base[2:3]], dim=0)
+      v_dup = torch.cat([v_base[0:1].repeat(3, 1), v_base[1:2].repeat(2, 1), v_base[2:3]], dim=0)
+      out_full = proportional_attention(q, k_dup, v_dup, torch.ones(6, dtype=torch.float64))
+      out_prop = proportional_attention(q, k_base, v_base, torch.tensor([3.0, 2.0, 1.0], dtype=torch.float64))
+      assert torch.allclose(out_full, out_prop, atol=1e-12)
+
+      # 2. Exemplo 22.1: ToMe com r=2 preservando exatamente a atencao
+      keys_ex = torch.tensor([[1., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 1.], [-1., 1.]], dtype=torch.float64)
+      m_v, m_k, m_s = tome_bipartite_soft_matching(keys_ex, keys_ex, torch.ones(6, dtype=torch.float64), r=2)
+      assert m_s.tolist() == [1.0, 2.0, 2.0, 1.0]
+      q_ex = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+      assert torch.allclose(
+          proportional_attention(q_ex, keys_ex, keys_ex, torch.ones(6, dtype=torch.float64)),
+          proportional_attention(q_ex, m_k, m_v, m_s),
+          atol=1e-12,
+      )
+
+      # 3. Teorema 22.1 e simulacao de poda FastV (Exemplo 22.2: 8 quadros, K=2, R=50%)
+      rho = fastv_flops_retained(1568, 64, num_layers=32, k_layer=2, prune_ratio=0.50)
+      assert abs(rho - 0.5361) < 1e-3
+      h_sim = torch.randn(16, 32)
+      pruned = fastv_prune_visual_tokens(h_sim, torch.linspace(0.1, 1.2, 12), n_vis=12, prune_ratio=0.50)
+      assert pruned.shape == (10, 32)  # 6 tokens visuais mantidos + 4 tokens de texto
+      print(f"OK | max_diff_prop={(out_full - out_prop).abs().max():.2e} | FastV_rho={rho*100:.2f}%")
+    annotations:
+      - lines: "6-43"
+        note: '*Bipartite soft matching* do *ToMe*: partição alternada $A/B$, similaridade de cosseno nas chaves $\mathbf{k}$ e fusão por média ponderada pelo tamanho $s_i$.'
+        shape: "(N, d) -> (N - r, d)"
+        eq_ref: "#cap22-eq-tome-merge"
+      - lines: "46-55"
+        note: '*Proportional Attention* somando $\log \mathbf{s}$ aos *scores* antes da *softmax*.'
+        eq_ref: "#cap22-eq-proportional-attention"
+      - lines: "58-85"
+        note: 'Contagem de MACs por camada (FFN padrão, *SwiGLU* e GQA) e fórmula fechada $\rho_{\text{FastV}}(K, R)$ do Teorema 22.1.'
+        eq_ref: "#cap22-eq-fastv-rho"
+      - lines: "88-96"
+        note: 'Simulação da poda do *FastV* na Camada $K$: mantém os $(1-R)N_{\text{vis}}$ tokens visuais de maior atenção recebida preservando integralmente os tokens de texto.'
+      - lines: "99-125"
+        note: 'Asserções numéricas provando equivalência exata da *Proportional Attention* ($< 10^{-12}$), o Exemplo 22.1 e $\rho_{\text{FastV}} = 53{,}61\%$ no Exemplo 22.2.'
+
+  - type: heading
+    id: cap22-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap22-ex-01
+    number: 1
+    level: warmup
+    title: 'Economia do *FastV* em imagem única sob *SwiGLU*+GQA vs. FFN padrão+MHA'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma imagem única de $N_{\text{vis}} = 729$ tokens com $N_{\text{txt}} = 64$ tokens textuais ($n = 793$) processada em um LLM de $L = 32$ camadas ($d = 4096$, $d_{\text{ff}} = 14\,336$). Aplicando *FastV* com $K = 2$ e $R = 50\%$:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule $\rho_{\text{FastV}}$ e os TFLOPs absolutos economizados no `perfil-vlm-7b` (*SwiGLU* + GQA com $g = 0{,}25$).'
+          - text: 'Recalcule $\rho_{\text{FastV}}$ sob a arquitetura de MHA + FFN padrão da Eq. 2 de Chen et al. [@chen2024fastv] e explique por que as duas razões percentuais são tão próximas.'
+    hint:
+      - type: paragraph
+        text: 'Use $n'' = 0{,}5 \times 729 + 64 = 428{,}5$ (ou $428$ inteiro), substitua na [Equação (22.4)](#cap22-eq-fastv-rho) e observe a razão $c_2 n / c_1$ para $n = 793$.'
+    solution:
+      strategy: 'Aplicamos diretamente o [Teorema 22.1](#cap22-thm-fastv-flops) para ambos os conjuntos de coeficientes $(c_1, c_2)$.'
+      steps:
+        - type: paragraph
+          text: '**1. `perfil-vlm-7b` (*SwiGLU* + GQA):** com $c_1 = 218{,}104 \times 10^6$ e $c_2 = 8\,192$, o *prefill* completo consome $11{,}399\text{ TFLOPs}$. Com $K = 2$ e $R = 50\%$ ($n'' = 428{,}5$), obtemos $\rho_{\text{FastV}} = \mathbf{56{,}23\%}$ (redução de $43{,}77\%$), economizando **$4{,}989\text{ TFLOPs}$**.'
+        - type: paragraph
+          text: '**2. MHA + FFN padrão:** aqui $c_1^{\text{std}} = 4 \cdot 4096^2 + 2 \cdot 4096 \cdot 14\,336 = 184{,}549 \times 10^6$ e $c_2 = 8\,192$, resultando em $\rho_{\text{FastV}}^{\text{std}} = \mathbf{56{,}12\%}$. A diferença é de apenas $0{,}11$ ponto percentual porque, em $n = 793$, o termo quadrático $c_2 n = 6{,}50 \times 10^6$ representa apenas $\approx 3\%$ de $c_1$, fazendo o fator linear $n''/n = 0{,}5404$ dominar ambas as fórmulas.'
+      sanity_check: 'Os valores batem exatamente com o ponto $R = 50\%, K = 2$ ($56{,}2\%$) do [Gráfico de FLOPs do FastV](#cap22-chart-fastv-flops).'
+      insight: 'Em sequências curtas ($n < 1\,000$), a razão percentual de economia do *FastV* é quase insensível a detalhes de FFN/GQA e é controlada principalmente por $K/L$ e $n''/n$; em vídeos longos, o peso relativo de $c_2 n$ diferencia mais fortemente as arquiteturas.'
+      verified_by: 'verification/cap22_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap22-ex-02
+    number: 2
+    level: fading
+    title: 'Completamento: impacto numérico da omissão de $+\log \mathbf{s}$ na *Proportional Attention*'
+    prompt:
+      - type: paragraph
+        text: 'Após duas camadas de *ToMe* sobre $6$ tokens em $\mathbb{R}^2$ ($d_k = 2$, $\mathbf{v}_j = \mathbf{k}_j$), restam $3$ tokens fundidos com tamanhos $\mathbf{s} = (4, 1, 1)$ e vetores $\mathbf{k}''_0 = (1, 0)$, $\mathbf{k}''_1 = (0, 1)$ e $\mathbf{k}''_2 = (-1, 0)$. Para a consulta $\mathbf{q} = (1, 0)$, já calculamos os *scores* escalonados sem tamanho: $\mathbf{q}^\top \mathbf{k}''_j / \sqrt{2} = (+0{,}7071,\; 0{,}0000,\; -0{,}7071)$.'
+      - type: paragraph
+        text: '**Complete a partir daqui:** (a) calcule os pesos de atenção e o vetor de saída $\mathbf{o}_{\text{prop}}$ com a correção $+\log \mathbf{s}$; (b) calcule o vetor de saída $\mathbf{o}_{\text{sem-log}}$ omitindo $+\log \mathbf{s}$; e (c) interprete o desvio na primeira coordenada.'
+    hint:
+      - type: paragraph
+        text: 'Adicione $\log \mathbf{s} = (\ln 4, 0, 0) \approx (1{,}3863, 0, 0)$ aos *scores* brutos antes de aplicar a *softmax*, o que equivale a multiplicar $e^{+0{,}7071}$ por $4$.'
+    solution:
+      strategy: 'Avaliamos explicitamente as exponenciais com e sem o fator de multiplicidade $s_0 = 4$ e calculamos a combinação convexa dos três vetores de valor.'
+      steps:
+        - type: paragraph
+          text: '**(a) Com *Proportional Attention* ($+\log \mathbf{s}$):** $4 e^{0{,}7071} = 8{,}1125$, $e^{0} = 1{,}0000$, $e^{-0{,}7071} = 0{,}4931$ (soma $= 9{,}6056$). Os pesos são $(0{,}8446,\; 0{,}1041,\; 0{,}0513)$, logo:'
+        - type: formula
+          latex: |
+            \mathbf{o}_{\text{prop}} = 0{,}8446\,(1, 0) + 0{,}1041\,(0, 1) + 0{,}0513\,(-1, 0) = (\mathbf{0{,}7932},\; \mathbf{0{,}1041}).
+        - type: paragraph
+          text: '**(b) Sem $+\log \mathbf{s}$:** $e^{0{,}7071} = 2{,}0281$, $e^0 = 1{,}0000$, $e^{-0{,}7071} = 0{,}4931$ (soma $= 3{,}5212$). Os pesos tornam-se $(0{,}5760,\; 0{,}2840,\; 0{,}1400)$ e a saída cai para $\mathbf{o}_{\text{sem-log}} = (\mathbf{0{,}4359},\; \mathbf{0{,}2840})$.'
+        - type: paragraph
+          text: '**(c) Interpretação:** omitir $+\log \mathbf{s}$ corta a primeira componente quase pela metade (de $0{,}7932$ para $0{,}4359$) e quase triplica o ruído ortogonal na segunda componente (de $0{,}1041$ para $0{,}2840$), porque os $4$ tokens fundidos perdem $75\%$ de seu voto estatístico na *softmax*!'
+      sanity_check: 'Observe que $o_x = w_0 - w_2$ e $o_y = w_1$, com $w_0 + w_1 + w_2 = 1$ em ambos os casos: $0{,}8446 - 0{,}0513 = 0{,}7933$ (arredondado para $0{,}7932$ em dupla precisão) e $0{,}5760 - 0{,}1400 = 0{,}4360$ ($0{,}4359$).'
+      insight: 'Quanto maior a multiplicidade acumulada $s_j$ nas camadas profundas do ViT, mais catastrófica torna-se a omissão de $+\log s_j$ — explicando por que *Proportional Attention* é indispensável para *ToMe* sem retreinamento.'
+      verified_by: 'verification/cap22_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap22-ex-03
+    number: 3
+    level: engineering
+    title: 'Orçamento de TFLOPs em diálogo *multi-turn*: *baseline* vs. *prefix caching* vs. *FastV*'
+    prompt:
+      - type: paragraph
+        text: 'Um usuário realiza um diálogo de $T = 5$ turnos consecutivos sobre o mesmo vídeo de $8$ quadros ($N_{\text{vis}} = 1\,568$ tokens pós-*merge*) no `perfil-vlm-7b`. Em cada turno $t \in \{1, \dots, 5\}$, acrescentam-se $64$ novos tokens textuais ao histórico, de modo que o contexto acumulado no turno $t$ tem $n_t = 1\,568 + 64t$ tokens.'
+      - type: paragraph
+        text: 'Calcule os **TFLOPs totais acumulados** nos $5$ turnos sob três políticas de servidor e determine o fator de aceleração (*speedup*) do *prefix caching* visual:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Política A (*baseline*):** sem *prefix caching* e sem *FastV* (recomputa o *prefill* completo de $n_t$ tokens em cada turno).'
+          - text: '**Política B (*prefix caching* visual exato):** o Turno 1 computa o *prefill* completo de $1\,632$ tokens; cada turno $t \in \{2, 3, 4, 5\}$ processa apenas os $n_{\text{new}} = 64$ novos tokens (projeções + FFN em $64$ tokens e atenção desses $64$ tokens contra todo o histórico $n_t$ em *cache*).'
+          - text: '**Política C (*FastV* $K=2, R=50\%$ sem *cache*):** recomputa cada turno aplicando *FastV* na Camada 2.'
+    hint:
+      - type: paragraph
+        text: 'Na Política B, para $t \ge 2$, cada camada executa $c_1 \cdot 64 + 2 \cdot 64 \cdot n_t \cdot d$ MACs (pois apenas as $64$ novas consultas multiplicam as $n_t$ chaves/valores armazenadas no *cache*).'
+    solution:
+      strategy: 'Somamos os TFLOPs dos $5$ turnos usando `layer_macs` do `perfil-vlm-7b` para as Políticas A e C, e o custo incremental exato com *cache* para a Política B.'
+      steps:
+        - type: paragraph
+          text: '**Política A (*baseline* sem *cache*):** somando os $5$ *prefills* completos ($n_t \in \{1\,632, 1\,696, 1\,760, 1\,824, 1\,888\}$), obtemos $24{,}18 + 25{,}18 + 26{,}19 + 27{,}21 + 28{,}23 = \mathbf{130{,}98\text{ TFLOPs}}$.'
+        - type: paragraph
+          text: '**Política B (*prefix caching* visual exato):** o Turno 1 custa $24{,}18\text{ TFLOPs}$; os Turnos $2$ a $5$ custam apenas $\approx 0{,}95\text{ TFLOPs}$ cada ($3{,}81\text{ TFLOPs}$ somados!), totalizando apenas **$\mathbf{27{,}99\text{ TFLOPs}}$** — uma aceleração de **$4{,}68\times$** sobre o *baseline*, com **zero perda de exatidão matemática**!'
+        - type: paragraph
+          text: '**Política C (*FastV* $K=2, R=50\%$ sem *cache*):** recomputar os $5$ turnos podando $50\%$ dos tokens visuais consome **$\mathbf{74{,}41\text{ TFLOPs}}$** ($1{,}76\times$ mais rápido que A, porém $2{,}66\times$ mais caro que o *prefix caching* exato B).'
+      sanity_check: 'Com $T = 5$ turnos onde o prefixo visual ocupa $\sim 90\%$ do contexto, recomputar o prefixo $5$ vezes custa quase $5\times$ mais do que computá-lo $1$ única vez — o *speedup* exato de $4{,}68\times$ está perfeitamente próximo desse teto intuitivo.'
+      insight: 'Em aplicações interativas *multi-turn*, o *prefix caching* visual é a otimização de maior retorno e menor risco (100% exata); *ToMe* e *FastV* brilham sobretudo em consultas *single-turn*, vídeos muito longos ou quando a própria VRAM do *cache* é o gargalo.'
+      verified_by: 'verification/cap22_verify.py::verify_exercises'
+
+  - type: exercise
+    id: cap22-ex-04
+    number: 4
+    level: proof
+    title: 'Cotas estritas $(n''/n)^2 < T(n'')/T(n) < n''/n$ e regimes assintóticos do *FastV*'
+    prompt:
+      - type: paragraph
+        text: 'Considere $T(n) = c_1 n + c_2 n^2$ com $c_1 > 0$ e $c_2 > 0$. Para quaisquer comprimentos $0 < n'' < n$ (isto é, poda estritamente positiva $R > 0$ e $N_{\text{vis}} > 0$), prove formalmente:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'A razão de FLOPs por camada satisfaz a dupla desigualdade estrita $\left(\frac{n''}{n}\right)^2 < \frac{T(n'')}{T(n)} < \frac{n''}{n}$.'
+          - text: 'Mantendo fixa a razão $\lambda = n''/n \in (0, 1)$, determine os limites exatos $\lim_{n \to 0^+} \frac{T(\lambda n)}{T(n)}$ (regime curto/linear) e $\lim_{n \to \infty} \frac{T(\lambda n)}{T(n)}$ (regime longo/quadrático), e interprete o significado prático de ambos para *FastV* em imagem única vs. vídeo longo.'
+    hint:
+      - type: paragraph
+        text: 'Escreva $\frac{T(n'')}{T(n)} = \frac{n''}{n} \cdot \frac{c_1 + c_2 n''}{c_1 + c_2 n}$ e compare a segunda fração com $1$ (limite superior) e com $n''/n$ (limite inferior, multiplicando em cruz!).'
+    solution:
+      strategy: 'Fatoramos $n''/n$ e comparamos os quocientes usando $c_1 > 0$, $c_2 > 0$ e $0 < n'' < n$.'
+      steps:
+        - type: paragraph
+          text: '**(1) Cota superior estrita:** como $c_2 > 0$ e $n'' < n$, temos $c_1 + c_2 n'' < c_1 + c_2 n$. Dividindo por $c_1 + c_2 n > 0$ e multiplicando por $n''/n > 0$:'
+        - type: formula
+          latex: |
+            \frac{T(n')}{T(n)} = \frac{n'}{n}\cdot\frac{c_1 + c_2 n'}{c_1 + c_2 n} < \frac{n'}{n}.
+        - type: paragraph
+          text: '**Cota inferior estrita:** queremos mostrar $\frac{c_1 + c_2 n''}{c_1 + c_2 n} > \frac{n''}{n}$. Como ambos os denominadores são positivos, isso equivale a:'
+        - type: formula
+          latex: |
+            n(c_1 + c_2 n') > n'(c_1 + c_2 n)
+            \iff
+            c_1 n + c_2 n n' > c_1 n' + c_2 n n'
+            \iff
+            c_1 (n - n') > 0,
+        - type: paragraph
+          text: 'o que é estritamente verdadeiro pois $c_1 > 0$ e $n > n''$. Multiplicando por $n''/n > 0$, obtemos $\left(\frac{n''}{n}\right)^2 < \frac{T(n'')}{T(n)} < \frac{n''}{n}$.'
+        - type: paragraph
+          text: '**(2) Limites assintóticos com $n'' = \lambda n$:**'
+        - type: formula
+          latex: |
+            \frac{T(\lambda n)}{T(n)} = \lambda \cdot \frac{c_1 + c_2 \lambda n}{c_1 + c_2 n}
+            \implies
+            \lim_{n \to 0^+} \frac{T(\lambda n)}{T(n)} = \lambda,
+            \qquad
+            \lim_{n \to \infty} \frac{T(\lambda n)}{T(n)} = \lambda^2.
+        - type: paragraph
+          text: 'Na prática, para uma imagem única curta ($c_2 n \ll c_1$), podar $50\%$ dos tokens reduz o custo por camada em cerca de $50\%$ ($\lambda = 0{,}5$); já em um vídeo de longa duração ($c_2 n \gg c_1$), a mesma poda de $50\%$ aproxima-se do regime quadrático $\lambda^2 = 0{,}25$ (cortando até **$75\%$** do custo das camadas profundas!).'
+      sanity_check: 'No Exemplo 22.2 ($n = 1\,632$, $n'' = 848$, $\lambda = 0{,}5196$), verificamos numericamente $\lambda^2 = 0{,}2700 < T(n'')/T(n) = 0{,}5052 < \lambda = 0{,}5196$.'
+      insight: 'A desigualdade $\lambda^2 < T(n'')/T(n) < \lambda$ prova que o benefício relativo da poda visual **cresce automaticamente** à medida que escalamos VLMs para janelas de contexto multimodais maiores.'
+      verified_by: 'verification/cap22_verify.py::verify_chart_and_ex2_and_animation'
+
+  - type: exercise
+    id: cap22-ex-05
+    number: 5
+    level: interleaved
+    title: 'Intercalado (*Caps. 15, 21 e 22*): Compensando o custo $2\times$ do *VCD* em vídeo com *FastV*'
+    prompt:
+      - type: paragraph
+        text: 'Um sistema de inspeção de vídeo analisa clipes de $1$ minuto amostrados a $1\text{ fps}$ ($F = 60$ quadros) no `perfil-vlm-7b` com *tubelets* 3D ($P_t = 2$) + *spatial merge* $2\times 2$ ([Capítulo 15](cap15): $98\text{ tokens/s}$, logo $N_{\text{vis}} = 5\,880$ tokens) e *prompt* de $N_{\text{txt}} = 64$ tokens ($n = 5\,944$). Para combater alucinações, a equipe ativa *VCD* ([Capítulo 21](cap21)), que exige $2\times$ passadas *forward* e $2\times$ *KV cache*.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule os TFLOPs de *prefill* e a memória de *KV cache* (em $\text{GiB}$) sem *VCD* ($1\times$) e com *VCD* ($2\times$).'
+          - text: 'Determine qual razão exata de poda visual $R^*$ do *FastV* ($K = 2$, aplicada aos dois ramos do *VCD*) satisfaz $2 \cdot \rho_{\text{FastV}}(K = 2, R^*) = 1{,}00$, trazendo os FLOPs totais de *prefill* de volta ao orçamento original $1\times$.'
+          - text: 'Avalie criticamente o risco dessa combinação (*VCD* + *FastV* com $R^*$) se a tarefa exigir ler textos pequenos em placas que aparecem brevemente no vídeo.'
+    hint:
+      - type: paragraph
+        text: 'Resolva $\rho_{\text{FastV}}(K = 2, R^*) = 0{,}50$ numericamente (ou via equação quadrática em $n''$ da [Equação (22.4)](#cap22-eq-fastv-rho)) lembrando que para $n = 5\,944$ o termo quadrático já contribui substancialmente, fazendo $R^*$ ficar ligeiramente abaixo de $50\%$!'
+    solution:
+      strategy: 'Combinamos o orçamento de *tubelets* 3D do [Capítulo 15](cap15), a sobrecarga $2\times$ do *VCD* do [Capítulo 21](cap21) e a fórmula fechada do *FastV* do [Teorema 22.1](#cap22-thm-fastv-flops).'
+      steps:
+        - type: paragraph
+          text: '**1. Orçamento $1\times$ vs. *VCD* $2\times$:** com $n = 5\,944$ no `perfil-vlm-7b` ($c_1 = 218{,}104 \times 10^6$, $c_2 = 8\,192$), o termo quadrático já soma $c_2 n = 48{,}693 \times 10^6$ ($18{,}3\%$ do custo por camada!). O *prefill* $1\times$ custa **$101{,}49\text{ TFLOPs}$** e consome $5\,944 \times 128\text{ KiB} = \mathbf{0{,}726\text{ GiB}}$ de *KV cache*. Ativar *VCD* dobra ambos para **$202{,}99\text{ TFLOPs}$** e **$\mathbf{1{,}451\text{ GiB}}$**.'
+        - type: paragraph
+          text: '**2. Razão de poda compensatória $R^*$:** exigindo $\rho_{\text{FastV}}(K = 2, R^*) = 0{,}50$, como $K/L = 2/32 = 0{,}0625$, precisamos que $T(n'')/T(n) = (0{,}50 - 0{,}0625) / (30/32) = 0{,}4667$. Resolvendo a equação quadrática $c_2 n''^2 + c_1 n'' = 0{,}4667\, T(n)$ (confirmado por busca binária em `cap22_verify.py`), encontramos **$R^* = 49{,}30\%$**! Graças ao bônus quadrático do contexto longo ($n = 5\,944$), basta podar menos de $50\%$ dos tokens visuais para neutralizar completamente o fator $2\times$ de *prefill* do *VCD*.'
+        - type: paragraph
+          text: '**3. Análise crítica de risco:** embora $R^* = 49{,}3\%$ mantenha boa acurácia em perguntas globais de ação ou existência (*POPE*), há dois perigos em OCR transitório de vídeo: (i) no ramo da imagem distorcida $\mathbf{I}''$, a atenção na Camada 2 pode selecionar um subconjunto diferente de tokens visuais em relação ao ramo original $\mathbf{I}$, introduzindo ruído extra em $\mathbf{z}(\mathbf{I}) - \mathbf{z}(\mathbf{I}'')$ (em engenharia real, deve-se reutilizar os mesmos índices selecionados no ramo limpo ou evitar poda no ramo limpo em OCR); e (ii) placas breves de baixa saliência na Camada 2 podem ser podadas irreversivelmente, destruindo $s_{\text{vis}}(\mathbf{I})$ antes mesmo de o *VCD* agir!'
+      sanity_check: 'Em $n = 793$ (Exercício 1), $R = 50\%$ deixava $\rho = 56{,}23\% > 50\%$; em $n = 5\,944$, o peso maior do termo $n^2$ faz $R^* = 49{,}30\%$ atingir exatamente $\rho = 50{,}00\%$, validando o Exercício 4.'
+      insight: 'Fidelidade (*VCD*), alcance temporal (*tubelets*) e eficiência (*FastV*) formam um triângulo acoplado de engenharia multimodal: otimizações independentes interagem de modo não trivial quando empilhadas no mesmo servidor.'
+      verified_by: 'verification/cap22_verify.py::verify_exercises'
+
+  - type: paragraph
+    text: 'Concluímos a Parte VI com o triângulo operacional de sistemas multimodais confiáveis e rápidos: *grounding* espacial preciso ([Capítulo 20](cap20)), combate a alucinações guiadas por *language prior* ([Capítulo 21](cap21)) e compressão/poda/*cache* em tempo de inferência (*ToMe*, *FastV* e *prefix caching*, neste capítulo). Mas uma questão metodológica decisiva ainda paira sobre todo o livro: quando um novo VLM obtém $75\%$ em um *benchmark* multimodal, como provar cientificamente que ele realmente extraiu evidência da imagem em vez de explorar *shortcuts* textuais? Na Parte VII ([Capítulo 23](cap23)), abriremos o ferramental rigoroso da avaliação científica multimodal — de *blind baselines* a pares contrastivos e recuperação visual direta de documentos.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: bolya2023tome
+        context: 'Introduz *Token Merging* (*ToMe*), *bipartite soft matching* em $O(N)$ e a correção matemática de *Proportional Attention* ($+\log \mathbf{s}$) para ViTs sem retreinamento.'
+      - cite: chen2024fastv
+        context: 'Descobre o colapso de atenção visual após a Camada 2 em VLMs e deriva a poda *FastV* junto à fórmula fechada de redução de FLOPs.'
+      - cite: chen2024internvl
+        context: 'Consolida o compressor espacial determinístico *pixel unshuffle* 2×2 como complemento treinado antes do LLM.'
+      - cite: bai2025qwen25vl
+        context: 'Combina janelas locais no ViT, *spatial merge* 2×2 e *tubelets* 3D para manter orçamentos controlados de tokens em imagens e vídeo.'
+      - cite: dosovitskiy2021vit
+        context: 'Arquitetura *Vision Transformer* original sobre a qual a autoatenção quadrática e a fusão progressiva de *patches* do *ToMe* operam.'

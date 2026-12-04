@@ -1,0 +1,819 @@
+id: cap16
+kind: chapter
+number: "16"
+title: 'Estágios de pré-treino multimodal e *Visual Instruction Tuning*'
+summary: 'Receita em três estágios para treinar Modelos Visão-Linguagem sem destruir representações pré-treinadas, prova formal da distorção de gradiente quando a perda do *Visual Instruction Tuning* não mascara tokens visuais e de instrução, justificativa geométrica das taxas de aprendizado diferenciais ($\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$) e equilíbrio de mistura de dados texto/visão.'
+status: revisado
+reading_time_min: 18
+profile_override: null
+blocks:
+  - type: chapter_contract
+    context: 'Ao encerrar a Parte IV ([Capítulos 13](cap13), [14](cap14) e [15](cap15)), dominamos todo o repertório arquitetural dos Modelos Visão-Linguagem (*Vision-Language Models*, VLMs) modernos — de conectores e resolução dinâmica a modelos *early-fusion* e compreensão de vídeo. Abrimos agora a Parte V enfrentando o problema central de otimização: como treinar um VLM acoplando um *Vision Transformer* (ViT) e um Grande Modelo de Linguagem (*Large Language Model*, LLM) pré-treinados sem destruir as representações visuais nem o raciocínio linguístico já aprendidos?'
+    prerequisites:
+      - 'Conectores visão–linguagem (projetor MLP de duas camadas e máscara *Prefix-LM*) e contagem de parâmetros no `perfil-vlm-7b` ([Capítulo 09](cap09)).'
+      - 'Compressão por *spatial merge* $2\times 2$, recorte dinâmico *AnyRes* e codificação posicional *M-RoPE* ([Capítulos 10](cap10), [11](cap11) e [12](cap12)).'
+      - 'Tokenização visual discreta e modelos *early-fusion* ([Capítulos 13](cap13) e [14](cap14)).'
+      - 'Entropia cruzada autorregressiva, *Supervised Fine-Tuning* (SFT), otimizador AdamW e *gradient clipping* (Volumes 01 `fundamentos-dl-mlp` e 03 `transformers-llms`).'
+    objectives:
+      - 'Estruturar a receita de treinamento multimodal em três estágios (alinhamento de projetor, pré-treino em alta resolução/OCR/sequências intercaladas e *Visual Instruction Tuning* *multi-turn*), explicando o papel de congelar ou descongelar cada submódulo.'
+      - 'Derivar e demonstrar formalmente (Proposição 16.1) como a inclusão de tokens visuais ou de instrução do usuário na perda de SFT contamina o gradiente esperado e degrada a razão sinal-ruído em função da fração de resposta $\rho$.'
+      - 'Demonstrar (Proposição 16.2) por que um projetor inicializado aleatoriamente envia gradientes de ruído de alta variância para um ViT descongelado no passo $0$, justificando o escalonamento diferencial $\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$ e a mistura de dados texto/visão contra o esquecimento catastrófico linguístico.'
+      - 'Implementar e validar em PyTorch puro a construção de rótulos mascarados (`-100`) para diálogos *multi-turn* e a configuração de grupos de parâmetros diferenciais no AdamW com testes determinísticos de gradiente nulo e equivalência exata da perda.'
+    key_terms:
+      - term: 'Treinamento multimodal em estágios (*Multi-stage Pre-training*)'
+        role: 'Cronograma progressivo que alinha primeiro o conector com ViT e LLM congelados antes de liberar a otimização conjunta em alta resolução e diálogos instrucionais.'
+      - term: '*Visual Instruction Tuning* (SFT multimodal)'
+        role: 'Ajuste fino supervisionado sobre conversas *multi-turn* condicionadas a imagens ou vídeos, otimizando exclusivamente os tokens produzidos pelo assistente.'
+      - term: 'Fração de resposta ($\rho$) e mascaramento (`-100`)'
+        role: 'Proporção $\rho = N_{\text{resp}}/(N_v + N_{\text{inst}} + N_{\text{resp}})$ dos tokens supervisionados; ignorar tokens não pertencentes à resposta evita que o contexto domine o gradiente.'
+      - term: 'Taxas de aprendizado diferenciais ($\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$)'
+        role: 'Separação por ordem de grandeza entre passos do codificador visual, do LLM e do projetor para preservar representações pré-treinadas sob atualização adaptativa do AdamW.'
+      - term: 'Esquecimento catastrófico linguístico e mistura texto/visão'
+        role: 'Degradação do raciocínio puramente textual durante o pós-treino visual, mitigada pela inclusão de uma fração $\lambda_{\text{txt}}$ de exemplos sem imagem nos lotes.'
+
+  - type: paragraph
+    lead: true
+    text: 'Suponha que você conecte o codificador visual *SigLIP-SO400M* ($412{,}99\text{ M}$ de parâmetros) ao LLM de referência ($8{,}03\text{ B}$ de parâmetros) do nosso `perfil-vlm-7b` por meio de um projetor MLP de duas camadas recém-inicializado ($21{,}50\text{ M}$ de parâmetros, [Capítulo 09](cap09)), totalizando $8{,}46\text{ B}$ de parâmetros. A tentação imediata é descongelar toda a rede de uma vez, escolher uma taxa de aprendizado única $\eta = 10^{-4}$ e otimizar a entropia cruzada sobre todos os tokens da sequência multimodal. Em poucas dezenas de passos, dois desastres silenciosos ocorrem simultaneamente: o ViT sofre um choque de gradientes aleatórios vindos do projetor imaturo, corrompendo seus filtros espaciais pré-treinados, e a perda nos centenas de tokens de contexto sufoca o sinal dos poucos tokens de resposta. Dominar o treinamento de VLMs significa transformar essa otimização frágil em um protocolo matematicamente controlado.'
+
+  - type: heading
+    id: cap16-receita-tres-estagios
+    level: 2
+    text: 'A receita em três estágios: do alinhamento do conector ao *Visual Instruction Tuning*'
+
+  - type: paragraph
+    text: 'As arquiteturas de VLMs de fronteira — incluindo a família *LLaVA* e *LLaVA-1.5* [@liu2023llava; @liu2023llava15], *LLaVA-OneVision* [@li2024llavaonevision], *PaliGemma* [@beyer2024paligemma], *InternVL* [@chen2024internvl] e *Qwen2-VL* / *Qwen2.5-VL* [@wang2024qwen2vl; @bai2025qwen25vl] — convergiram, com variações pontuais de escala e resolução, para uma disciplina de treinamento em **três estágios progressivos**. Em vez de expor módulos pré-treinados em regimes distintos a choques bruscos, cada estágio desbloqueia graus de liberdade apenas depois que a interface anterior atingiu equilíbrio geométrico.'
+
+  - type: callout
+    variant: intuition
+    id: cap16-intuicao-tradutor
+    title: 'Dois especialistas unidos por um tradutor novato — e o limite da analogia'
+    blocks:
+      - type: paragraph
+        text: 'Imagine acoplar um radiologista experiente (o ViT, treinado em bilhões de pares imagem–texto) a um clínico geral articulado (o LLM, treinado em trilhões de tokens de texto) por intermédio de um tradutor recém-contratado que ainda não conhece o jargão médico (o projetor MLP inicializado aleatoriamente). Se, no primeiro dia, punirmos o radiologista e o clínico geral pelos erros disparatados da tradução, ambos desaprenderão décadas de formação. A estratégia racional é manter os dois especialistas congelados enquanto o tradutor aprende o vocabulário básico (Estágio 1), só depois treiná-los juntos em exames complexos de alta resolução (Estágio 2) e, por fim, refinar o diálogo estruturado com pacientes (Estágio 3).'
+      - type: paragraph
+        text: '**Limite da analogia:** na otimização por retropropagação não existe atribuição simbólica de culpa. O problema real é estritamente geométrico e espectral: no passo $0$, a matriz aleatória do projetor possui direções singulares desalinhadas tanto com o cone visual do ViT quanto com a variedade de *embeddings* do LLM; além disso, sob otimizadores adaptativos como AdamW, até gradientes ruidosos de baixa norma são renormalizados coordenada a coordenada para passos de magnitude $O(\eta)$, movendo milhões de pesos pré-treinados em direções espúrias.'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Estágio 1 — Alinhamento do projetor (*Feature Alignment* / *Connector Warmup*):'
+        text: 'tanto o ViT ($\theta_v$) quanto o LLM ($\theta_\ell$) permanecem **estritamente congelados**; apenas os parâmetros do projetor $\phi$ são atualizados ($21{,}50\text{ M}$ no `perfil-vlm-7b` bruto, apenas $0{,}254\%$ dos $8{,}46\text{ B}$ totais). Os dados consistem em pares imagem–legenda curtos e descritivos (por exemplo, $558\text{ K}$ pares filtrados no *LLaVA* [@liu2023llava] ou grandes coleções *web* de legendas no *Qwen2-VL* [@wang2024qwen2vl]). O objetivo geométrico é rotacionar e projetar o cone de saída do ViT sobre a variedade de *embeddings* esperada pelas primeiras camadas do LLM, usando taxa de aprendizado relativamente alta ($\eta_{\text{proj}} \sim 10^{-3}$).'
+      - title: 'Estágio 2 — Pré-treino multimodal em alta resolução, OCR e sequências intercaladas (*High-Quality Mid-Training*):'
+        text: 'uma vez que o projetor já entrega “pseudopalavras” visualmente coerentes, descongelam-se o projetor, o LLM e (na maior parte das receitas modernas, como *LLaVA-OneVision* Estágio 1.5 [@li2024llavaonevision], *Qwen2-VL* [@wang2024qwen2vl] e *PaliGemma* [@beyer2024paligemma]) também o ViT, sob **taxas diferenciais** ($\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$). Aqui entram imagens em alta resolução dinâmica (*AnyRes* ou *NaViT*, [Capítulo 11](cap11)), Reconhecimento Óptico de Caracteres (*Optical Character Recognition*, OCR), tabelas, gráficos científicos, legendas sintéticas densas e documentos intercalados imagem–texto (*interleaved image-text*), combinados com uma fração controlada de dados puramente textuais.'
+      - title: 'Estágio 3 — *Visual Instruction Tuning* (SFT multimodal conversacional *multi-turn*):'
+        text: 'o modelo já percebe detalhes finos e lê texto em imagens, mas ainda se comporta como um completador de legendas ou documentos. No Estágio 3 [@liu2023llava; @liu2023llava15], aplicamos *Supervised Fine-Tuning* (SFT) sobre diálogos de múltiplos turnos (imagem/vídeo + instrução do usuário $\to$ resposta estruturada do assistente $\to$ pergunta de acompanhamento $\to$ nova resposta), utilizando **mascaramento rigoroso da perda** apenas nos tokens gerados pelo assistente e mistura balanceada de instruções puramente textuais para evitar regressão linguística.'
+
+  - type: diagram
+    id: cap16-diag-estagios-vlm
+    title: 'Receita em três estágios de treinamento multimodal (módulos congelados vs. treináveis)'
+    engine: mermaid
+    source: |
+      flowchart TD
+        S0["Entrada: ViT pré-treinado + Projetor MLP aleatório + LLM pré-treinado"]
+        S1["Estágio 1: Alinhamento do conector (Imagem–legenda)"]
+        S1M["ViT: congelado | Projetor: ativo (eta_proj ~ 1e-3) | LLM: congelado"]
+        S2["Estágio 2: Pré-treino alta resolução, OCR e intercalado"]
+        S2M["ViT: ativo (eta_vit ~ 2e-6) | Projetor: ativo (eta_proj ~ 1e-4) | LLM: ativo (eta_llm ~ 2e-5)"]
+        S3["Estágio 3: Visual Instruction Tuning (SFT multi-turn + replay textual)"]
+        S3M["Perda mascarada (-100 em visão e usuário; ativa apenas na resposta e EOS)"]
+        OUT["VLM instrucional calibrado (pronto para adaptação ou RLHF-V)"]
+
+        S0 --> S1
+        S1 --> S1M
+        S1M --> S2
+        S2 --> S2M
+        S2M --> S3
+        S3 --> S3M
+        S3M --> OUT
+    caption: 'Progressão em três estágios adotada em VLMs modernos (*LLaVA-OneVision*, *Qwen2-VL*, *InternVL*): o alinhamento inicial protege ViT e LLM do choque aleatório do projetor, o Estágio 2 injeta conhecimento denso sob taxas diferenciais e o Estágio 3 molda o seguimento de instruções *multi-turn* com mascaramento estrito de perda.'
+    alt: 'Fluxograma vertical de cima para baixo mostrando a entrada com ViT pré-treinado, projetor MLP aleatório e LLM pré-treinado, seguida pelo Estágio 1 com apenas o projetor ativo a taxa 1e-3, Estágio 2 de pré-treino em alta resolução e OCR com taxas diferenciais (ViT 2e-6, LLM 2e-5, projetor 1e-4), Estágio 3 de Visual Instruction Tuning multi-turn com perda mascarada (-100 em visão e usuário) e saída como VLM instrucional calibrado.'
+
+  - type: paragraph
+    text: 'Vale registrar uma nuance importante entre famílias de modelos: no *LLaVA-1.5* clássico [@liu2023llava15], a receita condensava o treinamento em apenas dois estágios (Estágio 1 congelando ViT+LLM e Estágio 3 descongelando projetor+LLM com ViT ainda congelado), economizando custo computacional às custas de limitar a adaptação do codificador visual a tarefas de OCR denso e documentos. Já gerações subsequentes — *LLaVA-OneVision* [@li2024llavaonevision], *PaliGemma* [@beyer2024paligemma], *InternVL* [@chen2024internvl] e *Qwen2-VL* [@wang2024qwen2vl] — mostraram que intercalar o Estágio 2 de alta resolução e descongelar cuidadosamente o ViT com $\eta_{\text{vit}}$ muito baixo traz ganhos decisivos em leitura de texto, diagramas e resolução nativa.'
+
+  - type: table
+    id: cap16-tab-estagios
+    caption: 'Comparação estrutural dos três estágios de treinamento multimodal no `perfil-vlm-7b` ($8{,}46\text{ B}$ parâmetros totais com projetor MLP-2 bruto).'
+    columns:
+      - 'Estágio'
+      - 'Módulos treináveis'
+      - 'Parâmetros ativos'
+      - 'Taxas típicas ($\eta$)'
+      - 'Mistura de dados dominante'
+    align:
+      - left
+      - left
+      - right
+      - left
+      - left
+    rows:
+      - - '**Estágio 1** (Alinhamento)'
+        - 'Apenas projetor ($\phi$)'
+        - '$21{,}50\text{ M}$ ($0{,}254\%$)'
+        - '$\eta_{\text{proj}} \approx 10^{-3}$'
+        - 'Pares imagem–legenda curtos e limpos'
+      - - '**Estágio 2** (Alta res. / OCR)'
+        - 'ViT + Projetor + LLM'
+        - '$8{,}46\text{ B}$ ($100\%$)'
+        - '$\eta_{\text{vit}} = 2\cdot 10^{-6}$, $\eta_{\text{llm}} = 2\cdot 10^{-5}$, $\eta_{\text{proj}} = 10^{-4}$'
+        - 'OCR, documentos, gráficos, legendas densas, intercalado + $15\%$–$25\%$ texto'
+      - - '**Estágio 3** (SFT *multi-turn*)'
+        - 'ViT + Projetor + LLM (ou ViT congelado)'
+        - '$8{,}46\text{ B}$ ($100\%$) ou $8{,}05\text{ B}$ ($95{,}1\%$)'
+        - '$\eta_{\text{vit}} = 2\cdot 10^{-6}$, $\eta_{\text{llm}} = 1\cdot 10^{-5}$, $\eta_{\text{proj}} = 5\cdot 10^{-5}$'
+        - 'Diálogos visuais *multi-turn*, *Visual Question Answering* (VQA), raciocínio + $15\%$–$25\%$ SFT textual'
+
+  - type: heading
+    id: cap16-mascaramento-perda-sft
+    level: 2
+    text: 'Mascaramento rigoroso da perda no *Visual Instruction Tuning*'
+
+  - type: paragraph
+    text: 'No Estágio 3, cada exemplo de treinamento não é mais uma legenda isolada, mas uma conversa multimodal de $K$ turnos entre usuário e assistente, condicionada a uma ou mais imagens (representadas pelos $N_v$ vetores projetados $\mathbf{H}_v \in \mathbb{R}^{N_v \times d}$). Linearizando a conversa em uma sequência única de comprimento total $T = N_v + N_{\text{inst}} + N_{\text{resp}}$, onde $N_{\text{inst}} = \sum_{k=1}^K N_{u,k}$ agrega o *prompt* de sistema e todos os turnos do usuário e $N_{\text{resp}} = \sum_{k=1}^K N_{a,k}$ agrega todos os tokens das respostas do assistente (incluindo o marcador de fim de turno `<|eos|>` ao término de cada resposta), precisamos definir exatamente **quais posições contribuem para a função de perda**.'
+
+  - type: callout
+    variant: definition
+    id: cap16-def-perda-sft-multimodal
+    title: 'Perda de entropia cruzada mascarada no SFT multimodal *multi-turn*'
+    blocks:
+      - type: paragraph
+        text: 'Seja uma sequência multimodal de entrada de comprimento $T$ composta por $N_v$ posições visuais, $N_{\text{inst}}$ tokens de sistema/usuário e $N_{\text{resp}}$ tokens de resposta do assistente pertencentes ao conjunto de índices $\mathcal{R} \subset \{1, \dots, T\}$ ($|\mathcal{R}| = N_{\text{resp}} > 0$). Definindo a máscara binária $m_t = \mathbb{I}[t \in \mathcal{R}]$ e o rótulo deslocado $y_t = x_t$ se $t \in \mathcal{R}$ (ou `ignore_index = -100` caso contrário), a **perda de SFT multimodal mascarada** para parâmetros $\Theta = (\theta_v, \phi, \theta_\ell)$ é:'
+      - type: formula
+        id: cap16-eq-perda-sft
+        label: "(16.1)"
+        latex: |
+          \mathcal{L}_{\text{SFT}}(\Theta)
+          = -\frac{1}{N_{\text{resp}}} \sum_{t=1}^{T} m_t \log p_\Theta\!\left(x_t \mid \mathbf{I},\, x_{<t}\right)
+          = \frac{1}{N_{\text{resp}}} \sum_{t \in \mathcal{R}} \ell_t(\Theta)
+        annotations:
+          - symbol: '\ell_t(\Theta) = -\log p_\Theta(x_t \mid \mathbf{I}, x_{<t})'
+            meaning: 'Entropia cruzada instantânea do $t$-ésimo token alvo, obtida a partir do vetor de *logits* na posição $t-1$ (*next-token shift*).'
+          - symbol: 'm_t \in \{0, 1\}'
+            meaning: 'Máscara binária que vale $1$ estritamente nos tokens da resposta do assistente (inclusive `<|eos|>` de fim de turno) e $0$ nos tokens visuais e de instrução.'
+          - symbol: 'N_{\text{resp}} = \sum_{t=1}^{T} m_t'
+            meaning: 'Total de tokens de resposta supervisionados na sequência (todos os $K$ turnos do assistente).'
+
+  - type: paragraph
+    text: 'Por que esse mascaramento é matematicamente vital — e não um mero detalhe de engenharia? Em VLMs com projetor contínuo (*LLaVA*, *Qwen2-VL*), os $N_v$ vetores visuais nem sequer pertencem ao vocabulário discreto $V$ (portanto só poderiam entrar na perda via *placeholders* sintéticos `<image>` mal mascarados); já em modelos *early-fusion* discretos ([Capítulo 14](cap14)), os $N_v$ tokens visuais pertencem ao vocabulário unificado e **poderiam** entrar acidentalmente na perda de SFT. Além disso, mesmo quando os tokens visuais são excluídos, muitos códigos ingênuos calculam a perda sobre os $N_{\text{inst}}$ tokens da pergunta do usuário. A proposição a seguir quantifica exatamente como qualquer perda não mascarada distorce o gradiente de otimização em função da **fração de resposta** $\rho$.'
+
+  - type: callout
+    variant: proposition
+    id: cap16-prop-distorcao-gradiente-mascara
+    title: 'Distorção de gradiente e colapso da razão sinal-ruído sem mascaramento'
+    blocks:
+      - type: paragraph
+        text: 'Considere uma sequência de comprimento efetivo $T_{\text{loss}} = N_{\text{ctx}} + N_{\text{resp}}$ composta por $N_{\text{resp}}$ tokens de resposta ($\mathcal{R}$) e $N_{\text{ctx}}$ tokens não mascarados de contexto — podendo incluir apenas instruções ($N_{\text{ctx}} = N_{\text{inst}}$) ou visão discreta/*placeholders* mais instruções ($N_{\text{ctx}} = N_v + N_{\text{inst}}$). Defina a **fração de resposta**:'
+      - type: formula
+        id: cap16-eq-rho
+        label: "(16.2)"
+        latex: |
+          \rho = \frac{N_{\text{resp}}}{N_{\text{ctx}} + N_{\text{resp}}} \in (0, 1)
+      - type: paragraph
+        text: 'Sejam $\mathbf{g}_{\text{resp}} = \frac{1}{N_{\text{resp}}}\sum_{t \in \mathcal{R}} \nabla_\Theta \ell_t$ o gradiente médio verdadeiro da resposta e $\mathbf{g}_{\text{ctx}} = \frac{1}{N_{\text{ctx}}}\sum_{t \in \mathcal{C}} \nabla_\Theta \ell_t$ o gradiente médio dos tokens de contexto ($\mathcal{C}$), com normas não nulas $\|\mathbf{g}_{\text{resp}}\|_2$ e $\|\mathbf{g}_{\text{ctx}}\|_2$. Então o gradiente da perda não mascarada $\mathcal{L}_{\text{full}}(\Theta) = \frac{1}{T_{\text{loss}}}\sum_{t \in \mathcal{C} \cup \mathcal{R}} \ell_t(\Theta)$ satisfaz:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Decomposição convexa enviesada:** $\nabla_\Theta \mathcal{L}_{\text{full}} = \rho\,\mathbf{g}_{\text{resp}} + (1 - \rho)\,\mathbf{g}_{\text{ctx}}$.'
+          - text: '**Razão sinal-ruído (*Signal-to-Noise Ratio*, SNR):** a razão entre a energia da componente útil $\rho\,\mathbf{g}_{\text{resp}}$ e a energia da interferência de contexto $(1 - \rho)\,\mathbf{g}_{\text{ctx}}$ escala quadraticamente em $\rho/(1-\rho)$:'
+          - text: '**Desalinhamento angular sob ortogonalidade média:** quando $\langle \mathbf{g}_{\text{resp}}, \mathbf{g}_{\text{ctx}} \rangle = 0$ (direções independentes em alta dimensão), o cosseno do ângulo $\theta(\rho)$ entre $\nabla_\Theta \mathcal{L}_{\text{full}}$ e o gradiente verdadeiro $\mathbf{g}_{\text{resp}}$ colapsa como $O(\rho)$ quando $\rho \to 0$.'
+      - type: formula
+        id: cap16-eq-snr-cos
+        label: "(16.3)"
+        latex: |
+          \operatorname{SNR}(\rho) = \left(\frac{\rho}{1 - \rho}\right)^2 \frac{\|\mathbf{g}_{\text{resp}}\|_2^2}{\|\mathbf{g}_{\text{ctx}}\|_2^2},
+          \qquad
+          \cos\theta(\rho) = \frac{1}{\sqrt{1 + \left(\frac{1 - \rho}{\rho}\right)^2 \frac{\|\mathbf{g}_{\text{ctx}}\|_2^2}{\|\mathbf{g}_{\text{resp}}\|_2^2}}}
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**Parte 1 (Combinação convexa):** como $\mathcal{C}$ e $\mathcal{R}$ particionam o conjunto de tokens incluídos na perda com $|\mathcal{C}| = N_{\text{ctx}}$, $|\mathcal{R}| = N_{\text{resp}}$ e $T_{\text{loss}} = N_{\text{ctx}} + N_{\text{resp}}$, aplicamos a linearidade do operador gradiente $\nabla_\Theta$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \nabla_\Theta \mathcal{L}_{\text{full}}
+            &= \frac{1}{N_{\text{ctx}} + N_{\text{resp}}} \left( \sum_{t \in \mathcal{R}} \nabla_\Theta \ell_t + \sum_{t \in \mathcal{C}} \nabla_\Theta \ell_t \right) \\
+            &= \frac{N_{\text{resp}}}{N_{\text{ctx}} + N_{\text{resp}}} \left(\frac{1}{N_{\text{resp}}} \sum_{t \in \mathcal{R}} \nabla_\Theta \ell_t\right)
+             + \frac{N_{\text{ctx}}}{N_{\text{ctx}} + N_{\text{resp}}} \left(\frac{1}{N_{\text{ctx}}} \sum_{t \in \mathcal{C}} \nabla_\Theta \ell_t\right) \\
+            &= \rho\,\mathbf{g}_{\text{resp}} + (1 - \rho)\,\mathbf{g}_{\text{ctx}}
+            \end{aligned}
+        - type: paragraph
+          text: '**Parte 2 (SNR):** tomando as normas euclidianas ao quadrado da componente de sinal $\mathbf{s} = \rho\,\mathbf{g}_{\text{resp}}$ e da componente de interferência $\mathbf{n} = (1 - \rho)\,\mathbf{g}_{\text{ctx}}$:'
+        - type: formula
+          latex: |
+            \operatorname{SNR}(\rho)
+            = \frac{\|\mathbf{s}\|_2^2}{\|\mathbf{n}\|_2^2}
+            = \frac{\rho^2\,\|\mathbf{g}_{\text{resp}}\|_2^2}{(1 - \rho)^2\,\|\mathbf{g}_{\text{ctx}}\|_2^2}
+            = \left(\frac{\rho}{1 - \rho}\right)^2 \frac{\|\mathbf{g}_{\text{resp}}\|_2^2}{\|\mathbf{g}_{\text{ctx}}\|_2^2}
+        - type: paragraph
+          text: '**Parte 3 (Cosseno de alinhamento):** pela definição de produto interno, $\cos\theta(\rho) = \frac{\langle \nabla_\Theta \mathcal{L}_{\text{full}},\, \mathbf{g}_{\text{resp}} \rangle}{\|\nabla_\Theta \mathcal{L}_{\text{full}}\|_2\,\|\mathbf{g}_{\text{resp}}\|_2}$. Sob $\langle \mathbf{g}_{\text{resp}}, \mathbf{g}_{\text{ctx}} \rangle = 0$, o numerador reduz-se a $\rho\,\|\mathbf{g}_{\text{resp}}\|_2^2$ e o quadrado da norma no denominador vale $\rho^2 \|\mathbf{g}_{\text{resp}}\|_2^2 + (1-\rho)^2 \|\mathbf{g}_{\text{ctx}}\|_2^2$. Dividindo numerador e denominador por $\rho\,\|\mathbf{g}_{\text{resp}}\|_2^2 > 0$:'
+        - type: formula
+          latex: |
+            \cos\theta(\rho)
+            = \frac{\rho\,\|\mathbf{g}_{\text{resp}}\|_2^2}{\|\mathbf{g}_{\text{resp}}\|_2 \sqrt{\rho^2 \|\mathbf{g}_{\text{resp}}\|_2^2 + (1-\rho)^2 \|\mathbf{g}_{\text{ctx}}\|_2^2}}
+            = \frac{1}{\sqrt{1 + \left(\frac{1-\rho}{\rho}\right)^2 \frac{\|\mathbf{g}_{\text{ctx}}\|_2^2}{\|\mathbf{g}_{\text{resp}}\|_2^2}}}
+        - type: paragraph
+          text: 'Quando $\rho \to 0^+$, $(1-\rho)/\rho \sim 1/\rho$, logo $\operatorname{SNR}(\rho) = O(\rho^2)$ e $\cos\theta(\rho) \sim \rho\,\frac{\|\mathbf{g}_{\text{resp}}\|_2}{\|\mathbf{g}_{\text{ctx}}\|_2} \to 0$: o vetor de atualização torna-se praticamente ortogonal à direção que minimiza a perda das respostas.'
+
+  - type: paragraph
+    text: 'A consequência prática em tarefas multimodais é muito mais severa do que em LLMs puramente textuais. Em perguntas visuais curtas (*Visual Question Answering*, VQA) — cuja resposta frequentemente tem entre $1$ e $20$ tokens (*“Sim”*, *“3 cadeiras”*, *“À esquerda do semáforo”*) —, uma única imagem no `perfil-vlm-7b` consome $N_v = 729$ tokens (ou $980$ a $2\,880$ sob *AnyRes*), e a instrução do usuário consome dezenas de tokens adicionais. Sem mascaramento estrito, o otimizador gasta quase toda a sua capacidade tentando prever perguntas de usuários e estatísticas visuais de entrada em vez de condicionar a resposta correta à evidência da imagem.'
+
+  - type: worked_example
+    id: cap16-ex-mascara-snr
+    title: 'Exemplo 16.1: Queda da SNR e desvio angular do gradiente no `perfil-vlm-7b`'
+    setup: 'Considere uma amostra de VQA no `perfil-vlm-7b` com $N_v = 729$ tokens visuais, $N_{\text{inst}} = 71$ tokens de sistema/instrução e $N_{\text{resp}} = 20$ tokens de resposta ($T = 820$). Suponha $\|\mathbf{g}_{\text{resp}}\|_2 = \|\mathbf{g}_{\text{ctx}}\|_2$ e $\langle \mathbf{g}_{\text{resp}}, \mathbf{g}_{\text{ctx}} \rangle = 0$. Compare dois erros de implementação: **Erro A** (visão excluída, mas os $71$ tokens de instrução entram na perda) e **Erro B** (modelo *early-fusion* ou *bug* de *placeholder* incluindo todos os $N_v + N_{\text{inst}} = 800$ tokens de contexto).'
+    steps:
+      - label: 'Passo 1 — Fração de resposta $\rho_A$ e SNR no Erro A'
+        text: 'Quando apenas as instruções permanecem sem máscara, $N_{\text{ctx}, A} = 71$ e $T_{\text{loss}, A} = 71 + 20 = 91$. Aplicando as [Equações (16.2)](#cap16-eq-rho) e [(16.3)](#cap16-eq-snr-cos):'
+        formula: |
+          \rho_A = \frac{20}{91} \approx 0{,}2198,
+          \qquad
+          \frac{\rho_A}{1 - \rho_A} = \frac{20}{71},
+          \qquad
+          \operatorname{SNR}_A = \left(\frac{20}{71}\right)^2 = \frac{400}{5\,041} \approx 0{,}0793
+      - label: 'Passo 2 — Alinhamento angular no Erro A'
+        text: 'Substituindo $\operatorname{SNR}_A$ na fórmula do cosseno de alinhamento:'
+        formula: |
+          \cos\theta_A = \frac{1}{\sqrt{1 + (71/20)^2}} = \frac{20}{\sqrt{5\,441}} \approx 0{,}2711
+          \implies \theta_A \approx 74{,}27^\circ
+      - label: 'Passo 3 — Complete o cálculo para o Erro B ($N_{\text{ctx}, B} = 800$)'
+        faded: true
+        prompt: 'Calcule $\rho_B$, $\operatorname{SNR}_B$, $\cos\theta_B$ e o ângulo de desvio $\theta_B$ quando todos os $N_v + N_{\text{inst}} = 800$ tokens de contexto entram na perda, e compare quantas vezes a SNR cai em relação ao Erro A.'
+        text: 'Com $N_{\text{ctx}, B} = 800$ e $N_{\text{resp}} = 20$, temos $T_{\text{loss}, B} = 820$, logo $\rho_B = 20/820 = 1/41 \approx 0{,}0244$ e $(1-\rho_B)/\rho_B = 40$:'
+        formula: |
+          \operatorname{SNR}_B = \left(\frac{1}{40}\right)^2 = \frac{1}{1\,600} = 0{,}000625,
+          \qquad
+          \cos\theta_B = \frac{1}{\sqrt{1 + 40^2}} = \frac{1}{\sqrt{1\,601}} \approx 0{,}0250
+          \implies \theta_B \approx 88{,}57^\circ
+    takeaway: 'Mesmo o Erro A (esquecer apenas a instrução) desvia o gradiente em $74{,}27^\circ$ e derruba a SNR para $0{,}0793$; no Erro B, a SNR colapsa em mais de $127\times$ ($0{,}000625$) e o gradiente fica a apenas $1{,}43^\circ$ da ortogonalidade pura ($88{,}57^\circ$), tornando o aprendizado da resposta quase imperceptível.'
+    verified_by: "verification/cap16_verify.py::verify_worked_example_16_1"
+
+  - type: callout
+    variant: pitfall
+    id: cap16-pitfall-shift-eos
+    title: 'Armadilha clássica: erro de deslocamento (*off-by-one*) e mascaramento acidental do `<|eos|>`'
+    blocks:
+      - type: paragraph
+        text: 'Na modelagem causal autorregressiva, o vetor de *logits* na posição $t - 1$ prevê o token da posição $t$ (`shift_logits = logits[:, :-1]`, `shift_labels = labels[:, 1:]`). Dois erros sutis comprometem o SFT *multi-turn* mesmo quando o código executa sem exceções:'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Mascarar o token `<|eos|>` (ou `<|im_end|>`) de fim de turno:'
+            text: 'se o delimitador que encerra a fala do assistente receber rótulo `-100`, o modelo nunca recebe gradiente positivo para emitir parada ao concluir uma resposta — em inferência, ele entra em laços repetitivos ou começa a inventar novas perguntas do usuário até estourar `max_new_tokens`.'
+          - title: 'Desalinhar o primeiro token da resposta:'
+            text: 'o *logit* posicionado no último token do cabeçalho do assistente (ex.: `<|assistant|>`) é quem prevê o **primeiro** token da resposta $a^{(k)}_1$. Portanto, `<|assistant|>` permanece com rótulo `-100` (não queremos prever o cabeçalho), mas $a^{(k)}_1$ **deve** manter seu ID real em `labels` para que `shift_labels` supervisione exatamente a transição cabeçalho $\to$ resposta.'
+
+  - type: checkpoint
+    id: cap16-chk-mascara-eos
+    title: 'Diagnóstico falsificável: mascaramento de `<|eos|>` e ponderação em diálogos *multi-turn*'
+    prompt: 'Um engenheiro treina um VLM no Estágio 3 com conversas de $K = 3$ turnos. (a) O que ocorre concretamente em tempo de inferência se o token `<|im_end|>` ao final de cada turno do assistente for mascarado com `-100`? (b) Suponha que o Turno 1 tenha resposta curta ($5$ tokens) e o Turno 2 tenha resposta longa ($95$ tokens). Na [Equação (16.1)](#cap16-eq-perda-sft) (média global por token de resposta), qual é o peso relativo de cada turno no gradiente total, e qual risco surge se o conjunto de dados misturar amostras com $N_{\text{resp}} = 2$ e amostras com $N_{\text{resp}} = 500$ fazendo média por amostra no minilote?'
+    answer:
+      - type: paragraph
+        text: '**(a) Efeito do mascaramento de `<|im_end|>`:** como nenhum passo de treinamento recompensa a emissão de `<|im_end|>`, sua probabilidade condicional permanece próxima de zero após a frase final; na decodificação, o VLM não encerra o turno, prosseguindo com texto irrelevante, repetições ou simulando o próximo turno do usuário até atingir o limite de geração.'
+      - type: paragraph
+        text: '**(b) Ponderação entre turnos e entre amostras:** dentro da mesma sequência na Equação (16.1), cada token tem peso $1/100$, logo o Turno 1 ($5$ tokens) contribui com $5\%$ do gradiente e o Turno 2 ($95$ tokens) com $95\%$. Já entre amostras distintas no mesmo minilote, calcular a média separada por amostra ($\frac{1}{B}\sum_b \mathcal{L}_{\text{SFT}}^{(b)}$) faz cada um dos $2$ tokens da amostra curta receber peso $250\times$ maior do que cada token da amostra longa — frequentemente gerando picos de gradiente em respostas de $1$ palavra (*“Sim”*/*“Não”*). Por isso, *pipelines* modernos preferem normalizar pelo total de tokens supervisionados do lote global (*token-level averaging*).'
+      - type: paragraph
+        text: '*Critério de autoavaliação:* sua resposta é satisfatória se (i) previu a falha concreta de parada em inferência para `<|im_end|>`, (ii) quantificou a razão $5\%$ vs. $95\%$ dentro da sequência e (iii) identificou o desequilíbrio de $250\times$ por token entre amostra curta e longa sob média por sequência.'
+
+  - type: heading
+    id: cap16-taxas-diferenciais-esquecimento
+    level: 2
+    text: 'Taxas de aprendizado diferenciais ($\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$) e equilíbrio texto/visão'
+
+  - type: paragraph
+    text: 'Sabemos agora *quais tokens* devem entrar na perda; falta demonstrar *quais módulos* podem receber gradientes e com qual escala de passo. Por que o Estágio 1 precisa manter o ViT e o LLM congelados, e por que, mesmo após o Estágio 1, descongelar o ViT com a mesma taxa de aprendizado do projetor destrói a acurácia visual?'
+
+  - type: callout
+    variant: proposition
+    id: cap16-prop-choque-gradiente
+    title: 'Choque de gradiente isotrópico de um projetor aleatório no passo $0$'
+    blocks:
+      - type: paragraph
+        text: 'Considere um projetor linear $\mathbf{H}_v = \mathbf{Z}_v \mathbf{W}_p^\top \in \mathbb{R}^{N_v \times d}$ acoplando a saída $\mathbf{Z}_v = E_{\theta_v}(\mathbf{I}) \in \mathbb{R}^{N_v \times d_v}$ de um ViT pré-treinado a um LLM pré-treinado, onde as entradas de $\mathbf{W}_p \in \mathbb{R}^{d \times d_v}$ são variáveis aleatórias independentes e identicamente distribuídas (i.i.d.) no passo $0$ com $\mathbb{E}[W_{p,ij}] = 0$ e $\operatorname{Var}(W_{p,ij}) = \sigma_p^2$. Dado o gradiente retropropagado pelo LLM $\mathbf{G}_H = \frac{\partial \mathcal{L}}{\partial \mathbf{H}_v} \in \mathbb{R}^{N_v \times d}$ (tratado como independente de $\mathbf{W}_p$ sob a aproximação padrão de independência *forward–backward*, ou como gradiente *upstream* fixo dado), o gradiente $\mathbf{G}_Z = \frac{\partial \mathcal{L}}{\partial \mathbf{Z}_v} \in \mathbb{R}^{N_v \times d_v}$ que chega à saída do ViT satisfaz:'
+      - type: formula
+        id: cap16-eq-choque-gradiente
+        label: "(16.4)"
+        latex: |
+          \mathbf{G}_Z = \mathbf{G}_H \mathbf{W}_p,
+          \qquad
+          \mathbb{E}_{\mathbf{W}_p}[\mathbf{G}_Z \mid \mathbf{G}_H] = \mathbf{0},
+          \qquad
+          \mathbb{E}_{\mathbf{W}_p}\!\left[\|\mathbf{G}_Z\|_F^2 \mid \mathbf{G}_H\right] = d_v\,\sigma_p^2\,\|\mathbf{G}_H\|_F^2
+        annotations:
+          - symbol: '\mathbf{G}_H \in \mathbb{R}^{N_v \times d}'
+            meaning: 'Gradiente de perda que entra no projetor vindo das camadas iniciais do LLM (elevado no passo $0$, pois $\mathbf{H}_v$ cai fora da distribuição textual).'
+          - symbol: '\sigma_p^2'
+            meaning: 'Variância de inicialização dos pesos do projetor (ex.: $\sigma_p^2 = 1/d_v$ em Kaiming ou $\sigma_p^2 = 2/(d_v + d)$ em Xavier).'
+          - symbol: 'd_v\,\sigma_p^2'
+            meaning: 'Fator de transmissão quadrática de energia de ruído para o espaço de características do ViT.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Escrevemos a relação direta em coordenadas para cada *patch* $n \in \{1, \dots, N_v\}$ e canal $k \in \{1, \dots, d\}$: $H_{v,nk} = \sum_{j=1}^{d_v} Z_{v,nj} W_{p,kj}$. Pela regra da cadeia, a derivada parcial em relação a $Z_{v,nj}$ é:'
+        - type: formula
+          latex: |
+            G_{Z,nj}
+            = \frac{\partial \mathcal{L}}{\partial Z_{v,nj}}
+            = \sum_{k=1}^{d} \frac{\partial \mathcal{L}}{\partial H_{v,nk}} \frac{\partial H_{v,nk}}{\partial Z_{v,nj}}
+            = \sum_{k=1}^{d} G_{H,nk}\, W_{p,kj}
+            = (\mathbf{G}_H \mathbf{W}_p)_{nj}
+        - type: paragraph
+          text: 'Tomando a esperança condicionada a $\mathbf{G}_H$ e usando $\mathbb{E}[W_{p,kj}] = 0$, obtemos $\mathbb{E}[G_{Z,nj} \mid \mathbf{G}_H] = \sum_{k=1}^d G_{H,nk}\,\mathbb{E}[W_{p,kj}] = 0$. Para a norma de Frobenius ao quadrado, expandimos $G_{Z,nj}^2$ e exploramos a independência das entradas de $\mathbf{W}_p$ ($\mathbb{E}[W_{p,kj} W_{p,mj}] = \sigma_p^2\,\delta_{km}$):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}_{\mathbf{W}_p}\!\left[\|\mathbf{G}_Z\|_F^2 \mid \mathbf{G}_H\right]
+            &= \sum_{n=1}^{N_v} \sum_{j=1}^{d_v} \mathbb{E}_{\mathbf{W}_p}\!\left[\left(\sum_{k=1}^{d} G_{H,nk}\, W_{p,kj}\right)^2 \,\middle|\, \mathbf{G}_H\right] \\
+            &= \sum_{n=1}^{N_v} \sum_{j=1}^{d_v} \sum_{k=1}^{d} \sum_{m=1}^{d} G_{H,nk}\, G_{H,nm}\, \underbrace{\mathbb{E}[W_{p,kj} W_{p,mj}]}_{\sigma_p^2\,\delta_{km}} \\
+            &= \sum_{n=1}^{N_v} \sum_{j=1}^{d_v} \sum_{k=1}^{d} \sigma_p^2\, G_{H,nk}^2
+            = d_v\,\sigma_p^2 \sum_{n=1}^{N_v} \sum_{k=1}^{d} G_{H,nk}^2
+            = d_v\,\sigma_p^2\,\|\mathbf{G}_H\|_F^2
+            \end{aligned}
+        - type: paragraph
+          text: 'Observe o contraste letal: o valor esperado direcional do gradiente que atinge o ViT é nulo (ruído sem direção semântica útil), mas sua norma RMS vale $\sqrt{d_v\,\sigma_p^2}\,\|\mathbf{G}_H\|_F$ — ordem $O(\|\mathbf{G}_H\|_F)$ tanto em Kaiming ($\sqrt{d_v \cdot 1/d_v} = 1$) quanto em Xavier ($\sqrt{2 d_v / (d_v + d)} \approx 0{,}663$ no `perfil-vlm-7b`). Como $\|\mathbf{G}_H\|_F$ é artificialmente grande no passo $0$ devido à alta entropia da perda sobre vetores fora da distribuição, descongelar o ViT antes do Estágio 1 injeta perturbações puramente ruidosas em todas as suas $L_v$ camadas.'
+
+  - type: paragraph
+    text: 'A [Proposição 16.2](#cap16-prop-choque-gradiente) explica o Estágio 1, mas ainda resta entender por que, **mesmo nos Estágios 2 e 3** (quando o projetor já está alinhado), continuamos impondo uma hierarquia estrita de três taxas de aprendizado: $\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$. Três mecanismos convergem para essa hierarquia:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Normalização adaptativa do AdamW:'
+        text: 'em cada parâmetro escalar $w$, a atualização do AdamW vale $\Delta w \approx -\eta\,\hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon) \approx \pm \eta$ (em ordem de grandeza, independente da escala absoluta do gradiente!). Logo, se o ViT e o projetor compartilhassem a mesma taxa $\eta = 10^{-4}$, cada peso pré-treinado do codificador visual se deslocaria com o mesmo tamanho de passo relativo que o projetor jovem.'
+      - title: 'Assimetria de maturidade e dimensão paramétrica:'
+        text: 'o projetor ($21{,}50\text{ M}$ de parâmetros) viu apenas legendas curtas no Estágio 1 e precisa adaptar-se rapidamente a novas resoluções *AnyRes* e instruções ($\eta_{\text{proj}} \sim 5\times 10^{-5}$ a $10^{-4}$); o LLM ($8{,}03\text{ B}$) já possui raciocínio e sintaxe consolidados ($\eta_{\text{llm}} \sim 10^{-5}$ a $2\times 10^{-5}$); o ViT ($412{,}99\text{ M}$) já concentra invariâncias geométricas e semânticas aprendidas sobre bilhões de imagens e recebe gradientes acumulados sobre todos os $N_v$ *patches* — exigindo passos cirúrgicos ($\eta_{\text{vit}} \sim 2\times 10^{-6}$, cinco a dez vezes menores que $\eta_{\text{llm}}$).'
+      - title: 'Esquecimento catastrófico linguístico e mistura de dados (*data replay*):'
+        text: 'mesmo com $\eta_{\text{llm}}$ conservador, treinar o LLM nos Estágios 2 e 3 exclusivamente sobre diálogos visuais (que tendem a ter respostas mais curtas e menos raciocínio simbólico complexo do que *corpora* de texto puro) provoca deriva de distribuição e queda acentuada em *benchmarks* puramente textuais (código, matemática, seguimento de instruções longas). Para conter essa deriva, receitas modernas [@li2024llavaonevision; @wang2024qwen2vl; @chen2024internvl] misturam em cada lote uma fração $\lambda_{\text{txt}} \in [0{,}15,\, 0{,}25]$ de exemplos puramente textuais (sem prefixo visual), otimizando o objetivo composto:'
+
+  - type: formula
+    id: cap16-eq-mistura-texto-visao
+    label: "(16.5)"
+    latex: |
+      \mathcal{L}_{\text{mix}}(\Theta)
+      = (1 - \lambda_{\text{txt}})\,\mathcal{L}_{\text{MM}}(\Theta)
+      + \lambda_{\text{txt}}\,\mathcal{L}_{\text{txt}}(\theta_\ell)
+    annotations:
+      - symbol: '\mathcal{L}_{\text{MM}}(\Theta)'
+        meaning: 'Perda de SFT multimodal mascarada sobre amostras com imagem ou vídeo (atualiza $\theta_v$, $\phi$ e $\theta_\ell$).'
+      - symbol: '\mathcal{L}_{\text{txt}}(\theta_\ell)'
+        meaning: 'Perda de SFT puramente textual sobre instruções sem imagem (atualiza apenas $\theta_\ell$, ancorando a variedade linguística original).'
+      - symbol: '\lambda_{\text{txt}} \in [0{,}15,\, 0{,}25]'
+        meaning: 'Peso efetivo de *replay* textual no lote, funcionando como regularização empírica contra esquecimento catastrófico.'
+
+  - type: worked_example
+    id: cap16-ex-choque-e-orcamento
+    title: 'Exemplo 16.2: Amplitude do choque no passo $0$ e escala de passos do AdamW no `perfil-vlm-7b`'
+    setup: 'Considere o `perfil-vlm-7b` com ViT SigLIP-SO400M ($d_v = 1\,152$, $412{,}99\text{ M}$ de parâmetros), projetor MLP-2 bruto ($d = 4\,096$, $21{,}504\text{ M}$ de parâmetros) e LLM ($8{,}030\text{ B}$ de parâmetros, sendo $6{,}980\text{ B}$ nos $32$ blocos *Transformer* e $1{,}051\text{ B}$ nas matrizes de *embedding* e *unembedding* para $V = 128\,256$), somando $P_{\text{VLM}} = 8\,464\,752\,496$ parâmetros ($\approx 8{,}465\text{ B}$).'
+    steps:
+      - label: 'Passo 1 — Razão de transmissão RMS do choque de gradiente no passo $0$'
+        text: 'Pela [Equação (16.4)](#cap16-eq-choque-gradiente), comparamos a amplificação RMS $\sqrt{d_v\,\sigma_p^2}$ para inicialização Kaiming ($\sigma_p^2 = 1/d_v$) e inicialização Xavier ($\sigma_p^2 = 2/(d_v + d)$):'
+        formula: |
+          \text{Kaiming:}\quad \sqrt{d_v \cdot \frac{1}{d_v}} = 1{,}0000,
+          \qquad
+          \text{Xavier:}\quad \sqrt{\frac{2\,d_v}{d_v + d}} = \sqrt{\frac{2 \times 1\,152}{1\,152 + 4\,096}} = \sqrt{\frac{2\,304}{5\,248}} \approx 0{,}6626
+      - label: 'Passo 2 — Razão de passo relativo no Estágio 2 sob AdamW'
+        text: 'Sob o passo típico do AdamW ($|\Delta w| \approx \eta$ por coordenada quando o momento está estabilizado), adotando $\eta_{\text{vit}} = 2 \times 10^{-6}$, $\eta_{\text{llm}} = 2 \times 10^{-5}$ e $\eta_{\text{proj}} = 1 \times 10^{-4}$, a razão entre o deslocamento elementar do projetor, do LLM e do ViT por iteração é:'
+        formula: |
+          \frac{\eta_{\text{proj}}}{\eta_{\text{llm}}} = 5\times,
+          \qquad
+          \frac{\eta_{\text{llm}}}{\eta_{\text{vit}}} = 10\times,
+          \qquad
+          \frac{\eta_{\text{proj}}}{\eta_{\text{vit}}} = 50\times
+      - label: 'Passo 3 — Complete a fração de parâmetros atualizados no Estágio 1 vs. Estágio 2'
+        faded: true
+        prompt: 'Calcule a fração exata $P_{\text{proj}} / P_{\text{VLM}}$ de parâmetros ativos no Estágio 1 e o fator de redução de memória estática de estados do otimizador (pesos congelados em `BF16` a $2\text{ bytes/param}$ vs. parâmetros treináveis em precisão mista padrão a $16\text{ bytes/param}$) entre o Estágio 1 e o Estágio 2.'
+        text: 'A fração de parâmetros treináveis no Estágio 1 é $21\,504\,000 / 8\,464\,752\,496 \approx 0{,}002540$ ($0{,}254\%$). Para a memória estática (em $\text{GiB} = 2^{30}\text{ bytes}$): no Estágio 1, os $8\,443\,248\,496$ parâmetros congelados de ViT+LLM ocupam $2\text{ B}$ cada e os $21\,504\,000$ do projetor ocupam $16\text{ B}$ cada; no Estágio 2, todos os $8\,464\,752\,496$ ocupam $16\text{ B}$ cada:'
+        formula: |
+          M_{\text{Estágio 1}} = \frac{2 \times 8\,443\,248\,496 + 16 \times 21\,504\,000}{2^{30}} \approx 16{,}05\text{ GiB},
+          \qquad
+          M_{\text{Estágio 2}} = \frac{16 \times 8\,464\,752\,496}{2^{30}} \approx 126{,}13\text{ GiB}
+    takeaway: 'O Estágio 1 atualiza apenas $0{,}254\%$ dos parâmetros com $16{,}05\text{ GiB}$ de memória estática ($7{,}86\times$ menos do que os $126{,}13\text{ GiB}$ do Estágio 2 completo), neutralizando o choque isotrópico antes de liberar o treinamento conjunto.'
+    verified_by: "verification/cap16_verify.py::verify_worked_example_16_2"
+
+  - type: checkpoint
+    id: cap16-chk-taxa-diferencial-adamw
+    title: 'Por que o AdamW agrava o descongelamento precoce do ViT'
+    prompt: 'Suponha que, no Estágio 2, os gradientes que chegam às primeiras camadas do ViT tenham norma $10\times$ menor do que os gradientes que chegam ao projetor. Um colega argumenta: “como o gradiente do ViT já é $10\times$ menor, podemos usar a mesma taxa $\eta = 10^{-4}$ no AdamW para ViT e projetor”. Esse raciocínio está correto ou incorreto? Justifique usando a regra de atualização do AdamW.'
+    answer:
+      - type: paragraph
+        text: '**O raciocínio está incorreto.** No SGD puro ($\Delta w = -\eta g$), um gradiente $10\times$ menor de fato produz um passo $10\times$ menor. Porém, no AdamW, cada coordenada é dividida pela raiz da estimativa de segundo momento $\sqrt{\hat{v}_t} + \epsilon$, que também escala proporcionalmente à magnitude típica de $|g|$. Portanto, a razão $\hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon)$ é **invariante à escala global do gradiente** (tendo magnitude de ordem $1$ sempre que o sinal do gradiente for coerente)! Consequentemente, usar $\eta = 10^{-4}$ no ViT faz seus pesos pré-treinados darem passos quase tão grandes quanto os do projetor — exatamente por isso as taxas diferenciais explícitas ($\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$) são indispensáveis.'
+      - type: paragraph
+        text: '*Critério de autoavaliação:* sua resposta é satisfatória se (i) classificou o argumento como incorreto, (ii) contrastou o comportamento de escala do SGD com a invariância de escala da razão $\hat{m}_t/\sqrt{\hat{v}_t}$ no AdamW e (iii) concluiu que a separação de passo exige grupos de parâmetros com taxas $\eta$ explicitamente distintas.'
+
+  - type: heading
+    id: cap16-implementacao-pytorch
+    level: 2
+    text: 'Implementação verificável: mascaramento *multi-turn* e grupos de parâmetros por estágio'
+
+  - type: paragraph
+    text: 'Para transformar as [Equações (16.1)](#cap16-eq-perda-sft) e [(16.4)](#cap16-eq-choque-gradiente) em código livre de *bugs* silenciosos, implementamos abaixo, em PyTorch puro sobre as dimensões de `micro-vlm-config` ($N_v = 16$, $d_v = 16$, $d = 32$), o construtor de rótulos mascarados para diálogos multimodais *multi-turn*, a perda causal deslocada e o gerenciador de estágios com grupos de parâmetros diferenciais no `AdamW`. A suíte de asserções valida numericamente três invariantes críticos: gradiente estritamente `None` no ViT e no LLM durante o Estágio 1, igualdade exata da perda com a entropia cruzada manual dos tokens de resposta e sensibilidade rigorosamente nula a qualquer perturbação nos *logits* das posições mascaradas.'
+
+  - type: codewalk
+    id: cap16-code-sft-stages
+    title: 'Mascaramento de perda *multi-turn* e taxas diferenciais por estágio em PyTorch puro'
+    language: python
+    executable: true
+    code: |
+      from typing import Dict, List, Tuple
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      def build_multimodal_sft_labels(
+          turn_segments: List[Tuple[str, List[int]]],
+          n_visual_tokens: int,
+          ignore_index: int = -100,
+      ) -> Tuple[torch.Tensor, torch.Tensor]:
+          """Constroi text_ids e labels (tamanho N_v + N_text) com -100 em visao e usuario."""
+          text_ids: List[int] = []
+          text_labels: List[int] = []
+          for role, token_ids in turn_segments:
+              text_ids.extend(token_ids)
+              if role == "assistant":
+                  text_labels.extend(token_ids)
+              else:
+                  text_labels.extend([ignore_index] * len(token_ids))
+          visual_labels = [ignore_index] * n_visual_tokens
+          return (
+              torch.tensor(text_ids, dtype=torch.long),
+              torch.tensor(visual_labels + text_labels, dtype=torch.long),
+          )
+
+
+      class MicroStageVLM(nn.Module):
+          """VLM minimo (micro-vlm-config: N_v=16, d_v=16, d=32) para validar estagios."""
+
+          def __init__(self, d_v: int = 16, d: int = 32, vocab_size: int = 64) -> None:
+              super().__init__()
+              self.vit = nn.Sequential(nn.Linear(d_v, d_v), nn.GELU(), nn.Linear(d_v, d_v))
+              self.projector = nn.Sequential(nn.Linear(d_v, d), nn.GELU(), nn.Linear(d, d))
+              self.embed = nn.Embedding(vocab_size, d)
+              self.llm_block = nn.TransformerEncoderLayer(
+                  d_model=d, nhead=4, dim_feedforward=64, batch_first=True
+              )
+              self.lm_head = nn.Linear(d, vocab_size, bias=False)
+
+          def forward(self, patch_feats: torch.Tensor, text_ids: torch.Tensor) -> torch.Tensor:
+              z_v = self.vit(patch_feats)                    # (B, N_v, d_v)
+              h_v = self.projector(z_v)                      # (B, N_v, d)
+              h_t = self.embed(text_ids)                     # (B, N_text, d)
+              h_in = torch.cat([h_v, h_t], dim=1)            # (B, T, d)
+              seq_len = h_in.size(1)
+              causal_mask = torch.triu(
+                  torch.full((seq_len, seq_len), float("-inf"), device=h_in.device), diagonal=1
+              )
+              h_out = self.llm_block(h_in, src_mask=causal_mask)
+              return self.lm_head(h_out)                     # (B, T, V)
+
+
+      def build_differential_optimizer(
+          model: MicroStageVLM,
+          stage: int,
+          lr_vit: float = 2e-6,
+          lr_llm: float = 2e-5,
+          lr_proj: float = 1e-3,
+          weight_decay: float = 0.01,
+      ) -> torch.optim.AdamW:
+          """Configura congelamento por estagio e grupos diferenciais no AdamW."""
+          vit_params = list(model.vit.parameters())
+          proj_params = list(model.projector.parameters())
+          llm_params = (
+              list(model.embed.parameters())
+              + list(model.llm_block.parameters())
+              + list(model.lm_head.parameters())
+          )
+          if stage == 1:
+              for p in vit_params + llm_params:
+                  p.requires_grad = False
+              for p in proj_params:
+                  p.requires_grad = True
+              groups: List[Dict[str, object]] = [
+                  {"name": "projector", "params": proj_params, "lr": lr_proj, "weight_decay": weight_decay}
+              ]
+          else:
+              for p in vit_params + proj_params + llm_params:
+                  p.requires_grad = True
+              groups = [
+                  {"name": "vit", "params": vit_params, "lr": lr_vit, "weight_decay": weight_decay},
+                  {"name": "llm", "params": llm_params, "lr": lr_llm, "weight_decay": weight_decay},
+                  {"name": "projector", "params": proj_params, "lr": lr_proj, "weight_decay": weight_decay},
+              ]
+          return torch.optim.AdamW(groups)
+
+
+      def compute_shifted_sft_loss(
+          logits: torch.Tensor, labels: torch.Tensor, ignore_index: int = -100
+      ) -> torch.Tensor:
+          """Aplica deslocamento causal (next-token shift) e ignora posicoes mascaradas."""
+          shift_logits = logits[:, :-1, :].contiguous()
+          shift_labels = labels[:, 1:].contiguous()
+          return F.cross_entropy(
+              shift_logits.view(-1, shift_logits.size(-1)),
+              shift_labels.view(-1),
+              ignore_index=ignore_index,
+          )
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(42)
+          n_v, d_v, d, vocab = 16, 16, 32, 64
+          eos_id = 2
+          turns = [
+              ("system", [1, 5, 6]),
+              ("user", [7, 8, 9, 10]),
+              ("assistant", [11, 12, 13, eos_id]),
+              ("user", [14, 15, 16]),
+              ("assistant", [17, 18, eos_id]),
+          ]
+          text_ids, labels = build_multimodal_sft_labels(turns, n_visual_tokens=n_v)
+          text_ids_b = text_ids.unsqueeze(0)                 # (1, N_text)
+          labels_b = labels.unsqueeze(0)                     # (1, N_v + N_text)
+          patches_b = torch.randn(1, n_v, d_v)               # (1, 16, 16)
+
+          model = MicroStageVLM(d_v=d_v, d=d, vocab_size=vocab)
+
+          # Teste 1: Estagio 1 congela ViT e LLM (grad is None) e treina apenas projetor
+          opt_s1 = build_differential_optimizer(model, stage=1, lr_proj=1e-3)
+          logits_s1 = model(patches_b, text_ids_b)
+          loss_s1 = compute_shifted_sft_loss(logits_s1, labels_b)
+          loss_s1.backward()
+          assert all(p.grad is None for p in model.vit.parameters()), "ViT deveria estar congelado"
+          assert all(p.grad is None for p in model.llm_block.parameters()), "LLM deveria estar congelado"
+          assert all(
+              p.grad is not None and torch.isfinite(p.grad).all()
+              for p in model.projector.parameters()
+          ), "Projetor deve receber gradientes finitos"
+
+          # Teste 2: Equivalencia exata com entropia cruzada manual apenas nos tokens de resposta
+          shift_logits = logits_s1[0, :-1, :]
+          shift_labels = labels_b[0, 1:]
+          resp_mask = shift_labels != -100
+          assert int(resp_mask.sum().item()) == 7, "Esperados 4 + 3 = 7 tokens de resposta (com EOS)"
+          log_probs = F.log_softmax(shift_logits[resp_mask], dim=-1)
+          manual_loss = -log_probs[torch.arange(resp_mask.sum()), shift_labels[resp_mask]].mean()
+          assert torch.allclose(loss_s1, manual_loss, atol=1e-6), "Perda mascarada divergiu da manual"
+
+          # Teste 3: Perturbar logits nas posicoes mascaradas (visao/usuario) produz variacao zero
+          perturbed_logits = logits_s1.detach().clone()
+          perturbed_logits[0, :-1, :][~resp_mask] += 100.0
+          loss_perturbed = compute_shifted_sft_loss(perturbed_logits, labels_b)
+          assert torch.allclose(loss_s1.detach(), loss_perturbed, atol=1e-7), "Vazamento de perda!"
+
+          # Teste 4: Estagio 3 cria 3 grupos com eta_vit < eta_llm < eta_proj
+          opt_s3 = build_differential_optimizer(
+              model, stage=3, lr_vit=2e-6, lr_llm=1e-5, lr_proj=5e-5
+          )
+          lrs = {g["name"]: g["lr"] for g in opt_s3.param_groups}
+          assert lrs["vit"] < lrs["llm"] < lrs["projector"], "Ordem das taxas diferenciais invalida"
+          print(f"OK! loss_s1={loss_s1.item():.6f}, resp_tokens={int(resp_mask.sum().item())}, lrs={lrs}")
+    annotations:
+      - lines: "7-25"
+        note: 'Constrói `text_ids` e `labels` atribuindo `-100` aos $N_v$ tokens visuais e a todos os turnos de sistema/usuário, preservando apenas os tokens (incluindo `<|eos|>`) dos turnos do assistente.'
+        shape: 'text_ids: (N_text,), labels: (N_v + N_text,)'
+        eq_ref: "#cap16-eq-perda-sft"
+      - lines: "41-51"
+        note: 'Executa o *forward* modular do VLM: extrai *patches* no ViT, projeta para $\mathbb{R}^d$, concatena com *embeddings* textuais e aplica autoatenção causal.'
+        shape: '(B, N_v, d_v) -> (B, N_v + N_text, d) -> (B, T, V)'
+      - lines: "54-86"
+        note: 'Aplica a receita por estágios: no Estágio 1 trava `requires_grad = False` no ViT e no LLM; nos Estágios 2/3 separa explicitamente os três grupos de parâmetros no AdamW com $\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$.'
+        eq_ref: "#cap16-eq-choque-gradiente"
+      - lines: "89-99"
+        note: 'Desloca `logits[:, :-1]` contra `labels[:, 1:]` para alinhar cada previsão ao próximo token e computa entropia cruzada exclusivamente sobre posições $\neq -100$.'
+        shape: 'shift_logits: (B, T-1, V), shift_labels: (B, T-1)'
+        eq_ref: "#cap16-eq-perda-sft"
+      - lines: "120-153"
+        note: 'Bateria de asserções provando congelamento exato no Estágio 1, igualdade numérica com a entropia cruzada manual sobre os $7$ tokens de resposta, invariância a perturbações nas posições mascaradas e ordenação estrita das taxas diferenciais.'
+
+  - type: heading
+    id: cap16-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap16-ex-01
+    number: 1
+    level: warmup
+    title: 'Contagem de tokens mascarados e fração de resposta em diálogo *multi-turn*'
+    prompt:
+      - type: paragraph
+        text: 'Considere um exemplo de treinamento do Estágio 3 no `perfil-vlm-7b` ($N_v = 729$ tokens visuais) contendo uma conversa de $K = 2$ turnos com os seguintes comprimentos (já incluindo cabeçalhos e `<|eos|>`): Turno 1 — usuário $35$ tokens, assistente $45$ tokens; Turno 2 — usuário $26$ tokens, assistente $65$ tokens.'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Determine o comprimento total $T$ da sequência concatenada, o número de posições preditivas após o deslocamento causal ($T - 1$) e o total de tokens de resposta supervisionados $N_{\text{resp}}$.'
+          - text: 'Calcule a fração de resposta $\rho_{\text{total}} = N_{\text{resp}} / T$, a fração sobre posições deslocadas $\rho_{\text{shift}} = N_{\text{resp}} / (T - 1)$ e a fração apenas sobre o trecho textual $\rho_{\text{txt}} = N_{\text{resp}} / (N_{\text{inst}} + N_{\text{resp}})$.'
+    hint:
+      - type: paragraph
+        text: 'Some separadamente $N_{\text{inst}} = 35 + 26$ e $N_{\text{resp}} = 45 + 65$, verifique $T = N_v + N_{\text{inst}} + N_{\text{resp}}$ e note que todos os $N_{\text{resp}}$ tokens de resposta possuem um predecessor dentro da sequência (nenhum ocupa a posição $0$, ocupada pelo primeiro *patch* visual).'
+    solution:
+      strategy: 'Contabilizar separadamente visão, instruções e respostas nos dois turnos, verificando que o deslocamento causal remove apenas a posição $0$ (um token visual já mascarado), preservando intactos os $N_{\text{resp}}$ rótulos ativos.'
+      steps:
+        - type: paragraph
+          text: '**1. Comprimentos totais e tokens supervisionados:**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{inst}} &= 35 + 26 = 61\text{ tokens}, \qquad N_{\text{resp}} = 45 + 65 = 110\text{ tokens}, \\
+            T &= 729 + 61 + 110 = 900\text{ tokens}, \qquad T - 1 = 899\text{ posições preditivas}
+            \end{aligned}
+        - type: paragraph
+          text: 'Como o primeiro token da resposta do Turno 1 aparece na posição $729 + 35 = 764 > 0$, todos os $110$ tokens de resposta permanecem ativos em `shift_labels = labels[1:]`, enquanto $899 - 110 = 789$ posições ficam mascaradas com `-100`.'
+        - type: paragraph
+          text: '**2. Frações de resposta:**'
+        - type: formula
+          latex: |
+            \rho_{\text{total}} = \frac{110}{900} \approx 0{,}1222 \; (12{,}22\%), \qquad
+            \rho_{\text{shift}} = \frac{110}{899} \approx 0{,}1224 \; (12{,}24\%), \qquad
+            \rho_{\text{txt}} = \frac{110}{61 + 110} = \frac{110}{171} \approx 0{,}6433 \; (64{,}33\%)
+      sanity_check: 'A soma das posições ativas ($110$) e mascaradas ($789$) em `shift_labels` coincide exatamente com $T - 1 = 899$; além disso, $\rho_{\text{shift}} > \rho_{\text{total}}$ ligeiramente porque a posição descartada no deslocamento pertence ao contexto.'
+      insight: 'Agrupar múltiplos turnos sobre a mesma imagem em uma única sequência *multi-turn* amortiza o custo dos $729$ tokens visuais em um único *prefill* e eleva a fração útil $\rho$ em relação a treinar cada turno em amostras separadas.'
+      verified_by: "verification/cap16_verify.py::verify_ex_cap16_01"
+
+  - type: exercise
+    id: cap16-ex-02
+    number: 2
+    level: fading
+    title: 'Degradação da SNR e desvio angular em OCR denso com *AnyRes*'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma amostra de leitura de documento em alta resolução usando *AnyRes* ($4$ ladrilhos locais + $1$ miniatura global com *spatial merge* $2\times 2$ $\implies N_v = 5 \times 196 = 980$ tokens visuais, [Capítulos 10](cap10) e [11](cap11)), instrução de $N_{\text{inst}} = 40$ tokens e resposta curta de $N_{\text{resp}} = 30$ tokens. Adote $\|\mathbf{g}_{\text{resp}}\|_2 = \|\mathbf{g}_{\text{ctx}}\|_2$ e $\langle \mathbf{g}_{\text{resp}}, \mathbf{g}_{\text{ctx}} \rangle = 0$.'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Dado (Passo 1 — erro apenas na instrução):** excluindo os tokens visuais, $N_{\text{ctx}}^{(1)} = 40$, $\rho_1 = 30/70 = 3/7 \approx 0{,}4286$, $\operatorname{SNR}_1 = (3/4)^2 = 0{,}5625$, $\cos\theta_1 = 3/\sqrt{9 + 16} = 0{,}6000$ e $\theta_1 \approx 53{,}13^\circ$.'
+          - text: '**(Complete — Passo 2):** calcule $\rho_2$, $\operatorname{SNR}_2$, $\cos\theta_2$ e o ângulo $\theta_2$ quando todos os $N_v + N_{\text{inst}} = 1\,020$ tokens de contexto entram na perda (por exemplo, um modelo *early-fusion* sem máscara nos tokens visuais durante o SFT).'
+          - text: '**(Complete — Passo 3):** determine o fator de degradação $\operatorname{SNR}_1 / \operatorname{SNR}_2$ e explique por que elevar a resolução via *AnyRes* **agrava** o custo de qualquer falha de mascaramento.'
+    hint:
+      - type: paragraph
+        text: 'No Passo 2, $N_{\text{ctx}}^{(2)} = 1\,020$ e $N_{\text{resp}} = 30$, logo $(1 - \rho_2)/\rho_2 = 1\,020 / 30 = 34$. Use diretamente a [Equação (16.3)](#cap16-eq-snr-cos) com razão $1/34$.'
+    solution:
+      strategy: 'Aplicar a Proposição 16.1 substituindo a razão $N_{\text{resp}}/N_{\text{ctx}}^{(2)} = 30/1\,020 = 1/34$ e comparar diretamente com a linha de base de $3/4$.'
+      steps:
+        - type: paragraph
+          text: '**1. Fração de resposta, SNR e alinhamento no Passo 2:** com $N_{\text{ctx}}^{(2)} = 980 + 40 = 1\,020$ e $T_{\text{loss}}^{(2)} = 1\,050$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \rho_2 &= \frac{30}{1\,050} = \frac{1}{35} \approx 0{,}0286, \qquad \frac{\rho_2}{1 - \rho_2} = \frac{1}{34}, \\
+            \operatorname{SNR}_2 &= \left(\frac{1}{34}\right)^2 = \frac{1}{1\,156} \approx 0{,}000865, \\
+            \cos\theta_2 &= \frac{1}{\sqrt{1 + 34^2}} = \frac{1}{\sqrt{1\,157}} \approx 0{,}0294 \implies \theta_2 \approx 88{,}32^\circ
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Fator de degradação e impacto da alta resolução:**'
+        - type: formula
+          latex: |
+            \frac{\operatorname{SNR}_1}{\operatorname{SNR}_2} = \frac{9/16}{1/1\,156} = \frac{10\,404}{16} = 650{,}25\times
+        - type: paragraph
+          text: 'Como $\operatorname{SNR} \propto (N_{\text{resp}}/N_{\text{ctx}})^2$, aumentar o orçamento visual $N_v$ via *AnyRes* (ou vídeo multi-quadro do [Capítulo 15](cap15)) amplifica quadraticamente o peso relativo do ruído caso tokens visuais entrem indevidamente na perda de SFT.'
+      sanity_check: 'Verificação direta: $(34 / (4/3))^2 = (34 \times 3 / 4)^2 = 25{,}5^2 = 650{,}25$ exatamente, e no Passo 1 o triângulo retângulo $(3, 4, 5)$ produz exatamente $\cos\theta_1 = 3/5 = 0{,}6000$.'
+      insight: 'Quanto maior a resolução espacial ou a duração temporal da entrada multimodal, mais catastrófico torna-se qualquer vazamento no mascaramento da perda.'
+      verified_by: "verification/cap16_verify.py::verify_ex_cap16_02"
+
+  - type: exercise
+    id: cap16-ex-03
+    number: 3
+    level: diagnosis
+    title: 'Depuração de dois *bugs* silenciosos no mascaramento *multi-turn*'
+    prompt:
+      - type: paragraph
+        text: 'Dois engenheiros implementaram o SFT multimodal do Estágio 3 sobre uma sequência em que uma resposta do assistente (incluindo `<|eos|>`) ocupa os índices fechados $[s_{\text{ini}},\, s_{\text{fim}}]$ (indexação a partir de $0$, com $s_{\text{ini}} > 0$):'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Implementação A (sem *shift*):'
+            text: 'mascarou corretamente `labels` fora de $[s_{\text{ini}},\, s_{\text{fim}}]$, mas passou `logits` e `labels` diretamente para `F.cross_entropy(logits.view(-1, V), labels.view(-1), ignore_index=-100)` sem o deslocamento `logits[:, :-1]` vs. `labels[:, 1:]`.'
+          - title: 'Implementação B (mascaramento excessivo do fim de turno):'
+            text: 'aplicou o deslocamento corretamente, mas construiu `labels` mantendo apenas $[s_{\text{ini}},\, s_{\text{fim}} - 1]$ e atribuindo `-100` à posição $s_{\text{fim}}$ (onde está `<|eos|>`).'
+      - type: paragraph
+        text: 'Diagnostique o comportamento de **perda durante o treinamento** e o **modo de falha exato na inferência** de cada implementação, e indique exatamente qual fatia de `logits` deve prever qual fatia de `labels` para o turno $[s_{\text{ini}},\, s_{\text{fim}}]$.'
+    hint:
+      - type: paragraph
+        text: 'Na Implementação A, pense no que `logits[t]` já recebeu como entrada na camada $0$ (o próprio token `x[t]`!). Na Implementação B, verifique qual *logit* deveria supervisionar a probabilidade de `<|eos|>`.'
+    solution:
+      strategy: 'Rastrear exatamente qual token de entrada está visível no campo receptivo causal de `logits[t]` em cada implementação e relacionar o atalho ou a omissão de supervisão ao comportamento autorregressivo na inferência.'
+      steps:
+        - type: paragraph
+          text: '**1. Diagnóstico da Implementação A (sem deslocamento causal):** na arquitetura *Decoder-Only* com máscara causal triangular inferior, a posição $t$ atende a $\{0, 1, \dots, t\}$ — ou seja, **já enxerga o próprio token $x_t$ na entrada**! Alinhar `logits[t]` com `labels[t] = x_t` transforma o objetivo em aprender a função **identidade** ($x_t \mapsto x_t$) em vez da previsão do próximo token ($x_{\le t} \mapsto x_{t+1}$). Durante o treinamento, a perda desaba artificialmente para valores próximos de $0{,}00$ em poucos passos (ilusão de convergência perfeita); na inferência autorregressiva, o modelo repete indefinidamente o último token recebido em vez de avançar a frase.'
+        - type: paragraph
+          text: '**2. Diagnóstico da Implementação B (`<|eos|>` mascarado):** o modelo aprende normalmente a prever o conteúdo linguístico da resposta, então a perda de treinamento parece saudável e decresce suavemente. Contudo, como `labels[s_fim] = -100`, nenhum *logit* recebe gradiente para elevar $p(\text{<|eos|>} \mid \text{resposta completa})$. Em inferência, o VLM produz a resposta correta e **não para**, continuando a gerar frases extras, repetições ou turnos fictícios do usuário até atingir `max_new_tokens`.'
+        - type: paragraph
+          text: '**3. Alinhamento exato correto:** após o deslocamento `shift_logits = logits[:, :-1]` e `shift_labels = labels[:, 1:]`, o intervalo de *logits* originais `logits[:, s_ini - 1 : s_fim]` (comprimento $s_{\text{fim}} - s_{\text{ini}} + 1$) prevê exatamente os alvos `labels[:, s_ini : s_fim + 1]` — isto é, `logits[:, s_ini - 1]` (último token do cabeçalho `<|assistant|>`) prevê o 1.º token da resposta $x_{s_{\text{ini}}}$, e `logits[:, s_fim - 1]` (último token de conteúdo) prevê `<|eos|>` em $s_{\text{fim}}$.'
+      sanity_check: 'Para um turno curto de $3$ tokens em $[10, 12]$ (sendo $12$ o `<|eos|>`), `logits[:, 9:12]` tem $3$ posições ($9, 10, 11$) prevendo respectivamente `labels[:, 10:13]` ($10, 11, 12$).'
+      insight: 'Em treinamento autorregressivo, perdas que caem rápido demais quase sempre indicam vazamento do alvo na entrada (ausência de *shift*), enquanto geração sem parada quase sempre aponta para `<|eos|>` mascarado.'
+      verified_by: "verification/cap16_verify.py::verify_ex_cap16_03"
+
+  - type: exercise
+    id: cap16-ex-04
+    number: 4
+    level: proof
+    title: 'Condição de não regressão linguística na mistura de dados texto/visão'
+    prompt:
+      - type: paragraph
+        text: 'Considere a perda composta da [Equação (16.5)](#cap16-eq-mistura-texto-visao) aplicada aos parâmetros do LLM $\theta_\ell$: $\mathcal{L}_{\text{mix}}(\theta_\ell) = (1 - \lambda)\,\mathcal{L}_{\text{MM}}(\theta_\ell) + \lambda\,\mathcal{L}_{\text{txt}}(\theta_\ell)$ com $\lambda \in [0, 1]$. Sejam $\mathbf{g}_{\text{MM}} = \nabla_{\theta_\ell}\mathcal{L}_{\text{MM}}$ e $\mathbf{g}_{\text{txt}} = \nabla_{\theta_\ell}\mathcal{L}_{\text{txt}}$ (ambos não nulos) formando ângulo obtuso $\cos\phi = \frac{\langle \mathbf{g}_{\text{MM}}, \mathbf{g}_{\text{txt}} \rangle}{\|\mathbf{g}_{\text{MM}}\|_2\,\|\mathbf{g}_{\text{txt}}\|_2} < 0$ (isto é, o passo puramente multimodal conflita com a preservação da perda textual).'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Prove a condição exata sobre $\lambda$ para que um passo infinitesimal de descida $-\eta\,\nabla_{\theta_\ell}\mathcal{L}_{\text{mix}}$ **não aumente** a perda puramente textual em primeira ordem ($\langle \nabla_{\theta_\ell}\mathcal{L}_{\text{mix}},\, \mathbf{g}_{\text{txt}} \rangle \ge 0$).'
+          - text: 'Avalie o limiar mínimo $\lambda_{\min}$ quando $\|\mathbf{g}_{\text{MM}}\|_2 = \|\mathbf{g}_{\text{txt}}\|_2$ e $\cos\phi = -0{,}25$, e interprete por que a literatura usa $\lambda_{\text{txt}} \approx 0{,}15$–$0{,}25$ em vez de $\lambda_{\text{txt}} = 0{,}50$.'
+    hint:
+      - type: paragraph
+        text: 'Expanda $\mathcal{L}_{\text{txt}}(\theta_\ell - \eta\,\nabla_{\theta_\ell}\mathcal{L}_{\text{mix}})$ em série de Taylor de 1.ª ordem e imponha $\langle (1-\lambda)\mathbf{g}_{\text{MM}} + \lambda\mathbf{g}_{\text{txt}},\, \mathbf{g}_{\text{txt}} \rangle \ge 0$, isolando $\lambda$.'
+    solution:
+      strategy: 'Usar expansão de Taylor de primeira ordem da perda puramente textual ao longo da direção de atualização composta e isolar $\lambda$ em função da razão de normas e do cosseno do ângulo de conflito.'
+      steps:
+        - type: paragraph
+          text: '**1. Expansão de primeira ordem e derivação da cota $\lambda_{\min}$:** para $\eta > 0$ pequeno, temos $\mathcal{L}_{\text{txt}}(\theta_\ell - \eta\,\nabla_{\theta_\ell}\mathcal{L}_{\text{mix}}) = \mathcal{L}_{\text{txt}}(\theta_\ell) - \eta\,\langle \nabla_{\theta_\ell}\mathcal{L}_{\text{mix}},\, \mathbf{g}_{\text{txt}} \rangle + O(\eta^2)$. Logo, a perda textual não cresce em primeira ordem se e somente se:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \langle (1 - \lambda)\mathbf{g}_{\text{MM}} + \lambda\mathbf{g}_{\text{txt}},\, \mathbf{g}_{\text{txt}} \rangle &\ge 0 \\
+            (1 - \lambda)\,\langle \mathbf{g}_{\text{MM}}, \mathbf{g}_{\text{txt}} \rangle + \lambda\,\|\mathbf{g}_{\text{txt}}\|_2^2 &\ge 0 \\
+            \lambda\left(\|\mathbf{g}_{\text{txt}}\|_2^2 - \langle \mathbf{g}_{\text{MM}}, \mathbf{g}_{\text{txt}} \rangle\right) &\ge -\langle \mathbf{g}_{\text{MM}}, \mathbf{g}_{\text{txt}} \rangle
+            \end{aligned}
+        - type: paragraph
+          text: 'Como $\langle \mathbf{g}_{\text{MM}}, \mathbf{g}_{\text{txt}} \rangle = \|\mathbf{g}_{\text{MM}}\|_2\,\|\mathbf{g}_{\text{txt}}\|_2\cos\phi < 0$, o fator entre parênteses é estritamente positivo. Dividindo ambos os lados por $\|\mathbf{g}_{\text{txt}}\|_2^2 > 0$ e definindo $r_g = \|\mathbf{g}_{\text{MM}}\|_2 / \|\mathbf{g}_{\text{txt}}\|_2$:'
+        - type: formula
+          latex: |
+            \lambda \ge \lambda_{\min}
+            = \frac{-r_g\,\cos\phi}{1 - r_g\,\cos\phi}
+            = \frac{r_g\,|\cos\phi|}{1 + r_g\,|\cos\phi|}
+            \in (0, 1)
+        - type: paragraph
+          text: '**2. Avaliação numérica e interpretação:** para $r_g = 1$ e $\cos\phi = -0{,}25$ ($|\cos\phi| = 0{,}25$):'
+        - type: formula
+          latex: |
+            \lambda_{\min} = \frac{1 \times 0{,}25}{1 + 1 \times 0{,}25} = \frac{0{,}25}{1{,}25} = 0{,}20 \; (20\%)
+        - type: paragraph
+          text: 'A expressão revela um equilíbrio elegante: basta uma fração moderada de *replay* textual ($\approx 20\%$) para cancelar conflitos angulares leves a moderados sem desperdiçar metade do orçamento de FLOPs ($50\%$) reprocessando dados que o LLM já domina — preservando $80\%$ da computação para aprendizado multimodal.'
+      sanity_check: 'Casos extremos: quando o conflito desaparece ($\cos\phi \to 0^-$), $\lambda_{\min} \to 0$ (nenhum *replay* necessário); quando os gradientes são diretamente opostos ($\cos\phi = -1$) com mesma norma ($r_g = 1$), $\lambda_{\min} = 1/(1+1) = 0{,}50$ (equilíbrio exato $50/50$).'
+      insight: 'O *replay* de $15\%$–$25\%$ de dados textuais em VLMs não é superstição empírica: é a fração mínima necessária para manter o passo de gradiente dentro do semiespaço de não regressão da variedade linguística.'
+      verified_by: "verification/cap16_verify.py::verify_ex_cap16_04"
+
+  - type: exercise
+    id: cap16-ex-05
+    number: 5
+    level: interleaved
+    title: 'Orçamento completo de treinamento: *spatial merge* $2\times 2$ + *AnyRes* nos 3 estágios'
+    prompt:
+      - type: paragraph
+        text: 'Integrando os [Capítulos 09](cap09), [10](cap10), [11](cap11) e este capítulo, considere o `perfil-vlm-7b` equipado com conector **MLP-2 com *spatial merge* $2\times 2$** ($P_{\text{proj, merge}} = 35\,659\,776 \approx 35{,}66\text{ M}$ parâmetros; ViT = $412\,987\,248$; LLM = $8\,030\,261\,248$; total $P_{\text{VLM}} = 8\,478\,908\,272$ parâmetros) operando no Estágio 2/3 com *AnyRes* de $4$ *tiles* + $1$ *thumbnail* ($N_v = 980$ tokens visuais). Adote precisão mista padrão: $2\text{ bytes/parâmetro}$ para pesos congelados em `BF16` e $16\text{ bytes/parâmetro}$ para parâmetros treináveis (peso `BF16` + gradiente `BF16` + cópia mestre `FP32` + momentos $m, v$ do AdamW em `FP32`).'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Calcule a memória estática total (em $\text{GiB}$, $1\text{ GiB} = 2^{30}\text{ bytes}$) no Estágio 1 (somente projetor treinável) e no Estágio 2/3 (ViT + projetor + LLM descongelados), determinando a razão $M_{\text{Estágio 2/3}} / M_{\text{Estágio 1}}$.'
+          - text: 'Compare a fração de resposta $\rho$ em uma amostra com $N_{\text{inst}} = 50$ e $N_{\text{resp}} = 50$ tokens antes (*sem merge*, $5 \times 729 = 3\,645$ tokens visuais) e depois do *spatial merge* $2\times 2$ ($N_v = 980$), e explique por que o *merge* melhora simultaneamente a velocidade de treinamento e a robustez de otimização.'
+          - text: 'Diante da memória estática do Estágio 2/3, explique em 2–3 frases por que adaptar esse VLM a dezenas de domínios especializados em uma única GPU de $24\text{ GiB}$ exige técnicas de adaptação eficiente de parâmetros.'
+    hint:
+      - type: paragraph
+        text: 'No item 1, calcule $P_{\text{congelado}} = 412\,987\,248 + 8\,030\,261\,248 = 8\,443\,248\,496$ para o Estágio 1 e use $M_1 = (2 P_{\text{congelado}} + 16 P_{\text{proj, merge}}) / 2^{30}$. No item 2, avalie $50/(3645+100)$ vs. $50/(980+100)$.'
+    solution:
+      strategy: 'Combinar a contagem paramétrica do conector *spatial merge* do Capítulo 10 com o modelo de memória em precisão mista do AdamW e a fração de resposta $\rho$ da Proposição 16.1.'
+      steps:
+        - type: paragraph
+          text: '**1. Memória estática nos Estágios 1 vs. 2/3 (`GiB`):**'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            M_{\text{Estágio 1}} &= \frac{2 \times 8\,443\,248\,496 + 16 \times 35\,659\,776}{2^{30}} = \frac{17\,457\,053\,408}{1\,073\,741\,824} \approx 16{,}26\text{ GiB}, \\
+            M_{\text{Estágio 2/3}} &= \frac{16 \times 8\,478\,908\,272}{2^{30}} = \frac{135\,662\,532\,352}{1\,073\,741\,824} \approx 126{,}35\text{ GiB}, \\
+            \frac{M_{\text{Estágio 2/3}}}{M_{\text{Estágio 1}}} &\approx 7{,}77\times
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Efeito do *spatial merge* $2\times 2$ sobre $\rho$ e sobre o custo de treinamento:**'
+        - type: formula
+          latex: |
+            \rho_{\text{sem merge}} = \frac{50}{3\,645 + 50 + 50} = \frac{50}{3\,745} \approx 0{,}01335 \; (1{,}34\%),
+            \qquad
+            \rho_{\text{com merge}} = \frac{50}{980 + 50 + 50} = \frac{50}{1\,080} \approx 0{,}04630 \; (4{,}63\%)
+        - type: paragraph
+          text: 'O *spatial merge* $2\times 2$ reduz o comprimento total da sequência em $3{,}47\times$ ($3\,745 \to 1\,080$), derrubando drasticamente o custo quadrático de autoatenção e a memória de ativações de *prefill* no treino, enquanto eleva em $3{,}47\times$ a proporção de tokens de sequência que efetivamente geram supervisão útil na perda.'
+        - type: paragraph
+          text: '**3. Limite físico em GPU única e motivação para adaptação eficiente:** mesmo antes de contar ativações intermediárias e lotes, os $126{,}35\text{ GiB}$ do Estágio 2/3 excedem em mais de $5\times$ a capacidade de uma GPU de $24\text{ GiB}$ (e exigem múltiplos aceleradores de $80\text{ GiB}$ com *sharding* ZeRO/FSDP). Além disso, salvar uma cópia completa de $\approx 15{,}8\text{ GiB}$ (`BF16`) por tarefa especializada torna-se inviável quando precisamos adaptar o modelo a dezenas de domínios específicos — motivando adaptadores leves que atualizam menos de $1\%$ dos pesos.'
+      sanity_check: 'Observe que no Estágio 2/3 a razão $126{,}35 / 16{,}26 = 7{,}77\times$ fica muito próxima do teto teórico $16/2 = 8{,}00\times$ porque o projetor *merge* representa apenas $35{,}66 / 8\,478{,}91 = 0{,}421\%$ dos parâmetros totais.'
+      insight: 'O custo de memória de treinamento completo não cresce apenas com o tamanho do modelo, mas com o fator $8\times$ imposto pelos estados FP32 do AdamW sobre cada parâmetro descongelado.'
+      verified_by: "verification/cap16_verify.py::verify_ex_cap16_05"
+
+  - type: paragraph
+    text: 'Neste capítulo, estabelecemos os fundamentos rigorosos do treinamento multimodal em escala: a receita progressiva em três estágios, o mascaramento exato de perda no *Visual Instruction Tuning* *multi-turn*, a justificativa espectral das taxas diferenciais $\eta_{\text{vit}} \ll \eta_{\text{llm}} \ll \eta_{\text{proj}}$ e o *replay* textual contra o esquecimento catastrófico. Contudo, como o Exercício 5 acabou de evidenciar, descongelar $8{,}48\text{ B}$ de parâmetros consome mais de $126\text{ GiB}$ de memória estática e facilmente sofre sobreajuste quando dispomos de poucos exemplos rotulados em um domínio especializado. No [Capítulo 17](cap17), resolvemos esse gargalo estudando as duas grandes famílias de adaptação eficiente em VLMs: *Prompt Tuning* contínuo (*CoOp* e *CoCoOp*) em modelos contrastivos e *LoRA* multimodal em VLMs generativos.'
+
+  - type: references
+    title: "Leituras e referências"
+    items:
+      - cite: liu2023llava
+        context: 'Introduz o *Visual Instruction Tuning*, a receita em dois estágios (alinhamento de projetor + SFT *multi-turn* com mascaramento de perda) e o paradigma *LLaVA*.'
+      - cite: liu2023llava15
+        context: 'Consolida o projetor MLP de duas camadas e receitas simples e eficientes de ajuste fino instrucional multimodal.'
+      - cite: li2024llavaonevision
+        context: 'Formaliza o estágio intermediário (Estágio 1.5) de injeção de conhecimento em alta resolução, OCR e dados sintéticos densos antes do SFT unificado.'
+      - cite: beyer2024paligemma
+        context: 'Detalha o pré-treino progressivo em resolução crescente com atenção *Prefix-LM* e transferência eficiente para tarefas multimodais.'
+      - cite: wang2024qwen2vl
+        context: 'Documenta a receita em três estágios com descongelamento completo sob taxas diferenciais e mistura controlada de dados textuais e visuais.'
+      - cite: bai2025qwen25vl
+        context: 'Estende o pré-treino multimodal em estágios para resolução nativa, documentos longos e vídeo com alinhamento temporal.'
+      - cite: chen2024internvl
+        context: 'Demonstra o papel do pré-treino progressivo e do *spatial merge* $2\times 2$ para eficiência de treinamento em alta resolução.'
+      - cite: tong2024cambrian1
+        context: 'Apresenta ablações sistemáticas sobre curadoria de dados, proporções de mistura e receitas de treinamento centradas em visão.'
