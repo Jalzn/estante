@@ -12,6 +12,7 @@
 | 02 | `china-moderna` — A China Moderna: Estado, Economia e Sociedade | História e Economia Política | `academico` | 26 cap. · 3 ap. | `1.1` | `9,79` | `publicado` | — | [SPEC](books/china-moderna/SPEC.md) · [book.yaml](books/china-moderna/book.yaml) |
 | 03 | `transformers-llms` — Transformers e Grandes Modelos de Linguagem | Inteligência Artificial | `academico` | 28 cap. · 3 ap. | `1.0` | `9,81` | `publicado` | `fundamentos-dl-mlp` (Vol. 01) | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
 | 04 | `vlms-multimodal` — Modelos Visão-Linguagem e IA Multimodal | Inteligência Artificial | `academico` | 26 cap. · 3 ap. | `1.0` | `9,83` | `publicado` | `fundamentos-dl-mlp` (Vol. 01), `transformers-llms` (Vol. 03) | [SPEC](books/vlms-multimodal/SPEC.md) · [book.yaml](books/vlms-multimodal/book.yaml) |
+| 05 | `algebra-linear` — Álgebra Linear | Matemática | `academico` | 24 cap. · 3 ap. | `1.0` | `9,80` | `publicado` | — | [SPEC](books/algebra-linear/SPEC.md) · [book.yaml](books/algebra-linear/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Domínio:** espelha `domain` em `books/<slug>/book.yaml`.

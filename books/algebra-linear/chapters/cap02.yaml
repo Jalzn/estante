@@ -1,0 +1,605 @@
+id: cap02
+kind: chapter
+number: "02"
+title: 'Eliminação gaussiana, matrizes elementares e fatoração $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$'
+summary: 'Eliminação gaussiana por matrizes elementares, invertibilidade via pivôs e Gauss–Jordan, fatorações $\mathbf{A} = \mathbf{L}\mathbf{U}$, $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$ e $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ com pivoteamento parcial, e custo computacional.'
+status: revisado
+reading_time_min: 16
+blocks:
+  - type: chapter_contract
+    context: 'No [Capítulo 01](cap01) interpretamos $\mathbf{A}\mathbf{x} = \mathbf{b}$ por linhas e colunas. Agora construímos o algoritmo que resolve o sistema, decide a invertibilidade e condensa a eliminação em uma fatoração reutilizável.'
+    prerequisites:
+      - 'Combinações lineares, produto escalar, norma $\|\mathbf{x}\|_2$ e produto matricial ([Capítulo 01](cap01)).'
+    objectives:
+      - 'Traduzir a eliminação gaussiana em matrizes elementares e de permutação.'
+      - 'Caracterizar invertibilidade pelos $n$ pivôs, provar $(\mathbf{A}\mathbf{B})^{-1} = \mathbf{B}^{-1}\mathbf{A}^{-1}$ e inverter via Gauss–Jordan.'
+      - 'Obter $\mathbf{A} = \mathbf{L}\mathbf{U}$, $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$ e $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ com pivoteamento parcial em ponto flutuante.'
+      - 'Comparar $\frac{2}{3}n^3$ operações na fatoração com $2n^2$ por novo $\mathbf{b}$, implementando $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ em NumPy.'
+    key_terms:
+      - term: 'Pivô e multiplicador ($\ell_{ij}$)'
+        role: 'Entrada diagonal não nula que zera a coluna abaixo e razão que registra a eliminação.'
+      - term: 'Matriz elementar ($\mathbf{E}_{ij}$) e permutação ($\mathbf{P}$)'
+        role: 'Fatores à esquerda que executam eliminação ou troca de linhas.'
+      - term: 'Inversa ($\mathbf{A}^{-1}$)'
+        role: 'Matriz única tal que $\mathbf{A}^{-1}\mathbf{A} = \mathbf{A}\mathbf{A}^{-1} = \mathbf{I}_n$.'
+      - term: 'Fatoração $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$'
+        role: 'Decomposição em permutação, triangular inferior unitária e triangular superior.'
+      - term: 'Pivoteamento parcial'
+        role: 'Escolha do maior pivô em módulo na coluna para conter erros de arredondamento.'
+
+  - type: paragraph
+    lead: true
+    text: 'Para um sistema $2 \times 2$, interceptar duas retas resolve $\mathbf{A}\mathbf{x} = \mathbf{b}$ de imediato. Com $n = 1\,000$ incógnitas — de circuitos a elementos finitos —, desenhos não escalam: precisamos de um método exato, estável e capaz de reaproveitar o cálculo quando $\mathbf{b}$ varia [@strang2023ila; @golub2013mc].'
+
+  - type: heading
+    id: cap02-eliminacao-matrizes-elementares
+    level: 2
+    text: 'Eliminação gaussiana como álgebra de matrizes elementares'
+
+  - type: paragraph
+    text: 'A **eliminação gaussiana** reduz $\mathbf{A}\mathbf{x} = \mathbf{b}$ a um sistema triangular superior equivalente $\mathbf{U}\mathbf{x} = \mathbf{c}$, resolvido de baixo para cima por **substituição retroativa** (*back substitution*). Na coluna $k$, usamos o **pivô** $u_{kk} \ne 0$ para zerar cada entrada abaixo dele, subtraindo da linha $i > k$ o múltiplo $\ell_{ik} = u_{ik} / u_{kk}$ da linha $k$.'
+
+  - type: paragraph
+    text: 'O salto conceitual é traduzir operações sobre linhas em **multiplicações à esquerda** [@strang2023ila, cap. 2]: pelo [Capítulo 01](cap01), cada linha de $\mathbf{E}\mathbf{A}$ combina linearmente as linhas de $\mathbf{A}$ segundo os pesos da linha correspondente de $\mathbf{E}$.'
+
+  - type: callout
+    variant: definition
+    id: cap02-def-matrizes-elementares
+    title: 'Matrizes elementares de eliminação e de permutação'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\mathbf{e}_1, \dots, \mathbf{e}_n \in \mathbb{R}^n$ a base canônica e $\mathbf{I}_n$ a identidade:'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Eliminação ($\mathbf{E}_{ij}$):'
+            text: 'para $i \ne j$ e $\ell_{ij} \in \mathbb{R}$, põe-se $\mathbf{E}_{ij} = \mathbf{I}_n - \ell_{ij}\mathbf{e}_i\mathbf{e}_j^\top$. Assim $\mathbf{E}_{ij}\mathbf{A}$ executa $L_i \leftarrow L_i - \ell_{ij} L_j$, mantendo as demais linhas.'
+          - title: 'Permutação ($\mathbf{P}$):'
+            text: 'reordenação das linhas de $\mathbf{I}_n$. A transposição $\mathbf{P}_{ij}$ troca as linhas $i$ e $j$ em $\mathbf{P}_{ij}\mathbf{A}$ e satisfaz $\mathbf{P}_{ij}^2 = \mathbf{I}_n$.'
+      - type: formula
+        id: cap02-eq-elementar-inversa
+        label: "(2.1)"
+        latex: |
+          \mathbf{E}_{ij} = \mathbf{I}_n - \ell_{ij}\mathbf{e}_i\mathbf{e}_j^\top,
+          \qquad
+          \mathbf{E}_{ij}^{-1} = \mathbf{I}_n + \ell_{ij}\mathbf{e}_i\mathbf{e}_j^\top,
+          \qquad
+          \mathbf{P}^\top\mathbf{P} = \mathbf{I}_n
+        annotations:
+          - symbol: '\mathbf{E}_{ij}^{-1}'
+            meaning: 'Soma de volta $\ell_{ij} L_j$ à linha $i$, pois $(\mathbf{e}_i\mathbf{e}_j^\top)^2 = \mathbf{0}$ para $i \ne j$.'
+          - symbol: '\mathbf{P}^\top = \mathbf{P}^{-1}'
+            meaning: 'Com um único $1$ por linha e por coluna, a inversa de $\mathbf{P}$ é sua transposta.'
+
+  - type: paragraph
+    text: 'De fato, como $i \ne j$ implica $\mathbf{e}_j^\top \mathbf{e}_i = 0$, temos $(\mathbf{I}_n - \ell_{ij}\mathbf{e}_i\mathbf{e}_j^\top)(\mathbf{I}_n + \ell_{ij}\mathbf{e}_i\mathbf{e}_j^\top) = \mathbf{I}_n$. Essa inversão imediata sustenta toda a fatoração $\mathbf{A} = \mathbf{L}\mathbf{U}$.'
+
+  - type: heading
+    id: cap02-inversao-gauss-jordan
+    level: 2
+    text: 'Invertibilidade, pivôs completos e o método de Gauss–Jordan'
+
+  - type: paragraph
+    text: 'Uma matriz $\mathbf{A} \in \mathbb{R}^{n \times n}$ é **invertível** (ou **não singular**) se existe $\mathbf{A}^{-1} \in \mathbb{R}^{n \times n}$ com $\mathbf{A}^{-1}\mathbf{A} = \mathbf{A}\mathbf{A}^{-1} = \mathbf{I}_n$. A inversa é única: se $\mathbf{B}\mathbf{A} = \mathbf{I}_n$ e $\mathbf{A}\mathbf{C} = \mathbf{I}_n$, então $\mathbf{B} = \mathbf{B}(\mathbf{A}\mathbf{C}) = (\mathbf{B}\mathbf{A})\mathbf{C} = \mathbf{C}$.'
+
+  - type: callout
+    variant: proposition
+    id: cap02-prop-inversa-produto-pivos
+    title: 'Inversa do produto e critério de invertibilidade por pivôs'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - title: 'Ordem reversa:'
+            text: 'se $\mathbf{A}, \mathbf{B} \in \mathbb{R}^{n \times n}$ são invertíveis, então $\mathbf{A}\mathbf{B}$ é invertível e $(\mathbf{A}\mathbf{B})^{-1} = \mathbf{B}^{-1}\mathbf{A}^{-1}$.'
+          - title: 'Critério dos $n$ pivôs:'
+            text: '$\mathbf{A} \in \mathbb{R}^{n \times n}$ é invertível se, e somente se, a eliminação (com eventuais trocas de linhas) produz $n$ pivôs não nulos.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1)** Pela associatividade, $(\mathbf{B}^{-1}\mathbf{A}^{-1})(\mathbf{A}\mathbf{B}) = \mathbf{B}^{-1}(\mathbf{A}^{-1}\mathbf{A})\mathbf{B} = \mathbf{I}_n$, e analogamente $(\mathbf{A}\mathbf{B})(\mathbf{B}^{-1}\mathbf{A}^{-1}) = \mathbf{I}_n$; pela unicidade, $(\mathbf{A}\mathbf{B})^{-1} = \mathbf{B}^{-1}\mathbf{A}^{-1}$.'
+        - type: paragraph
+          text: '**(2)** A eliminação dá $\mathbf{M}\mathbf{A} = \mathbf{U}$ com $\mathbf{M}$ invertível e $\mathbf{U}$ triangular superior. Se $\mathbf{U}$ tem $n$ pivôs $u_{ii} \ne 0$, a substituição retroativa resolve $\mathbf{U}\mathbf{x}_j = \mathbf{M}\mathbf{e}_j$ de modo único para cada $j$; reunindo as colunas em $\mathbf{X}$, vem $\mathbf{U}\mathbf{X} = \mathbf{M} \implies \mathbf{A}\mathbf{X} = \mathbf{I}_n$. Normalizando os pivôs e zerando acima da diagonal, obtém-se $\mathbf{N}$ invertível com $\mathbf{N}\mathbf{U} = \mathbf{I}_n$, donde $(\mathbf{N}\mathbf{M})\mathbf{A} = \mathbf{I}_n$; pela unicidade, $\mathbf{A}^{-1} = \mathbf{N}\mathbf{M} = \mathbf{X}$.'
+        - type: paragraph
+          text: 'Reciprocamente, se $\mathbf{U}$ tem menos de $n$ pivôs, seja $k$ a primeira coluna com $u_{kk} = 0$ ($u_{ii} \ne 0$ para $i < k$). Pondo $x_k = 1$, $x_j = 0$ ($j > k$) e resolvendo as $k - 1$ equações acima para $x_1, \dots, x_{k-1}$, construímos $\mathbf{x} \ne \mathbf{0}$ com $\mathbf{U}\mathbf{x} = \mathbf{0}$. Logo $\mathbf{A}\mathbf{x} = \mathbf{M}^{-1}\mathbf{U}\mathbf{x} = \mathbf{0}$; se $\mathbf{A}^{-1}$ existisse, viria $\mathbf{x} = \mathbf{A}^{-1}\mathbf{A}\mathbf{x} = \mathbf{0}$, contradição.'
+
+  - type: paragraph
+    text: 'Essa prova entrega o **método de Gauss–Jordan**: reduz-se $[\mathbf{A} \mid \mathbf{I}_n]$ por operações de linha até $[\mathbf{I}_n \mid \mathbf{A}^{-1}]$. Embora útil em demonstrações e ordens pequenas, veremos que raramente convém formar $\mathbf{A}^{-1}$ em computação científica.'
+
+  - type: heading
+    id: cap02-fatoracao-lu-ldu
+    level: 2
+    text: 'Fatoração $\mathbf{A} = \mathbf{L}\mathbf{U}$ e forma simétrica $\mathbf{A} = \mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$'
+
+  - type: paragraph
+    text: 'Suponha que a eliminação em $\mathbf{A} \in \mathbb{R}^{n \times n}$ ocorra sem trocas de linhas. Coluna a coluna, temos $\mathbf{E}\mathbf{A} = \mathbf{U}$ com $\mathbf{E} = \mathbf{E}_{n,n-1}\cdots\mathbf{E}_{32}\mathbf{E}_{31}\mathbf{E}_{21}$. Invertendo pela [Proposição 2.1](#cap02-prop-inversa-produto-pivos):'
+
+  - type: formula
+    id: cap02-eq-a-lu
+    label: "(2.2)"
+    latex: |
+      \mathbf{A} = \mathbf{E}^{-1}\mathbf{U} = \mathbf{L}\mathbf{U},
+      \qquad
+      \mathbf{L} = \mathbf{E}_{21}^{-1}\mathbf{E}_{31}^{-1}\mathbf{E}_{32}^{-1}\cdots\mathbf{E}_{n,n-1}^{-1}
+    annotations:
+      - symbol: '\mathbf{L}'
+        meaning: 'Triangular inferior **unitária** ($1$ na diagonal) com entrada $(i, j)$ igual a $\ell_{ij}$ ($i > j$).'
+      - symbol: '\mathbf{U}'
+        meaning: 'Triangular superior com os pivôs $u_{11}, \dots, u_{nn}$ na diagonal.'
+
+  - type: callout
+    variant: intuition
+    id: cap02-int-por-que-l-sem-mistura
+    title: 'Por que $\mathbf{L}$ guarda os multiplicadores sem termos cruzados'
+    blocks:
+      - type: paragraph
+        text: 'Em $\mathbf{A} = \mathbf{L}\mathbf{U}$, cada linha $i$ de $\mathbf{A}$ reconstrói-se somando à linha $i$ de $\mathbf{U}$ múltiplos das **linhas anteriores de $\mathbf{U}$** (já definitivas): $L_i(\mathbf{A}) = L_i(\mathbf{U}) + \sum_{k < i} \ell_{ik} L_k(\mathbf{U})$. Assim cada $\ell_{ik}$ ocupa diretamente a entrada $(i, k)$ de $\mathbf{L}$.'
+      - type: paragraph
+        text: '**Limite:** isso vale na ordem reversa $\mathbf{E}_{21}^{-1}\cdots\mathbf{E}_{n,n-1}^{-1}$ (sem permutações intercaladas). Já em $\mathbf{E} = \mathbf{E}_{n,n-1}\cdots\mathbf{E}_{21}$, etapas posteriores agem sobre linhas já alteradas, produzindo termos cruzados.'
+
+  - type: checkpoint
+    id: cap02-chk-inversa-elementares
+    title: 'Previsão: produtos cruzados em $\mathbf{E}$ vs. limpeza em $\mathbf{L}$'
+    prompt: 'Com $\ell_{21} = 2$, $\ell_{31} = 0$ e $\ell_{32} = 3$ ($\mathbf{E}_{21}$ subtrai $2L_1$ de $L_2$; $\mathbf{E}_{32}$ subtrai $3L_2$ de $L_3$), preveja $(\mathbf{E})_{31}$ em $\mathbf{E} = \mathbf{E}_{32}\mathbf{E}_{21}$ e $(\mathbf{L})_{31}$ em $\mathbf{L} = \mathbf{E}_{21}^{-1}\mathbf{E}_{32}^{-1}$.'
+    answer:
+      - type: paragraph
+        text: 'Em $\mathbf{E} = \mathbf{E}_{32}\mathbf{E}_{21}$, subtrair $3L_2$ arrasta $-2L_1$, gerando $(\mathbf{E})_{31} = (-3)(-2) = +6$. Em $\mathbf{L} = \mathbf{E}_{21}^{-1}\mathbf{E}_{32}^{-1}$, soma-se $3L_2$ a $L_3$ antes de $L_2$ receber $2L_1$, mantendo $(\mathbf{L})_{31} = 0$, $(\mathbf{L})_{21} = 2$ e $(\mathbf{L})_{32} = 3$. *Critério:* previu $(\mathbf{E})_{31} = 6$, $(\mathbf{L})_{31} = 0$ e justificou pela ordem dos fatores.'
+
+  - type: paragraph
+    text: 'Com pivôs não nulos, extraímos $\mathbf{D} = \operatorname{diag}(u_{11}, \dots, u_{nn})$ de $\mathbf{U} = \mathbf{D}\tilde{\mathbf{U}}$, deixando $1$ na diagonal de $\tilde{\mathbf{U}}$:'
+
+  - type: formula
+    id: cap02-eq-a-ldu
+    label: "(2.3)"
+    latex: |
+      \mathbf{A} = \mathbf{L}\mathbf{D}\tilde{\mathbf{U}},
+      \qquad
+      \mathbf{D} = \operatorname{diag}(u_{11}, \dots, u_{nn})
+    annotations:
+      - symbol: '\mathbf{L},\, \tilde{\mathbf{U}}'
+        meaning: 'Triangulares inferior e superior unitárias.'
+      - symbol: '\mathbf{A} = \mathbf{A}^\top'
+        meaning: 'Se $\mathbf{A}$ é simétrica, invertível e admite fatoração sem trocas, a unicidade impõe $\tilde{\mathbf{U}} = \mathbf{L}^\top$, logo $\mathbf{A} = \mathbf{L}\mathbf{D}\mathbf{L}^\top$.'
+
+  - type: worked_example
+    id: cap02-we-lu-3x3
+    title: 'Exemplo 2.1: Eliminação, matrizes elementares, $\mathbf{A} = \mathbf{L}\mathbf{U}$ e resolução em duas etapas'
+    setup: 'Fatore $\mathbf{A}$ abaixo em $\mathbf{L}\mathbf{U}$ (e $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$) e resolva $\mathbf{A}\mathbf{x} = \mathbf{b}$ para $\mathbf{b} = [5, -2, 9]^\top$.'
+    verified_by: 'verification/cap02_verify.py::verify_worked_example_2_1'
+    steps:
+      - label: '1. Coluna 1 (pivô $u_{11} = 2$)'
+        text: 'Com $\ell_{21} = 2$ ($L_2 \leftarrow L_2 - 2L_1$) e $\ell_{31} = -1$ ($L_3 \leftarrow L_3 + L_1$):'
+        formula: |
+          \mathbf{A} = \begin{bmatrix} 2 & 1 & 1 \\ 4 & -6 & 0 \\ -2 & 7 & 2 \end{bmatrix}
+          \;\xrightarrow{\mathbf{E}_{31}\mathbf{E}_{21}}\;
+          \begin{bmatrix} 2 & 1 & 1 \\ 0 & -8 & -2 \\ 0 & 8 & 3 \end{bmatrix}.
+      - label: '2. Coluna 2 e fatorações $\mathbf{L}\mathbf{U}$ e $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$'
+        text: 'Pivô $u_{22} = -8$, $\ell_{32} = -1$ ($L_3 \leftarrow L_3 + L_2$), $u_{33} = 1$:'
+        formula: |
+          \mathbf{L} = \begin{bmatrix} 1 & 0 & 0 \\ 2 & 1 & 0 \\ -1 & -1 & 1 \end{bmatrix},
+          \quad
+          \mathbf{U} = \begin{bmatrix} 2 & 1 & 1 \\ 0 & -8 & -2 \\ 0 & 0 & 1 \end{bmatrix},
+          \quad
+          \mathbf{D} = \operatorname{diag}(2, -8, 1),
+          \quad
+          \tilde{\mathbf{U}} = \begin{bmatrix} 1 & 0{,}5 & 0{,}5 \\ 0 & 1 & 0{,}25 \\ 0 & 0 & 1 \end{bmatrix}.
+      - label: '3. Resolver $\mathbf{L}\mathbf{c} = \mathbf{b}$ e $\mathbf{U}\mathbf{x} = \mathbf{c}$'
+        faded: true
+        prompt: 'Resolva $\mathbf{L}\mathbf{c} = [5, -2, 9]^\top$ e $\mathbf{U}\mathbf{x} = \mathbf{c}$, conferindo $\mathbf{A}\mathbf{x} = \mathbf{b}$.'
+        text: 'Direta: $c_1 = 5$, $c_2 = -12$, $c_3 = 2$. Retroativa: $x_3 = 2$, $x_2 = 1$, $x_1 = 1$.'
+        formula: |
+          \mathbf{c} = \begin{bmatrix} 5 \\ -12 \\ 2 \end{bmatrix},
+          \qquad
+          \mathbf{x} = \begin{bmatrix} 1 \\ 1 \\ 2 \end{bmatrix},
+          \qquad
+          \mathbf{A}\mathbf{x} = \begin{bmatrix} 2+1+2 \\ 4-6+0 \\ -2+7+4 \end{bmatrix} = \begin{bmatrix} 5 \\ -2 \\ 9 \end{bmatrix}.
+    takeaway: 'Com $\mathbf{A} = \mathbf{L}\mathbf{U}$ pronta, resolver para qualquer $\mathbf{b}$ reduz-se a dois sistemas triangulares.'
+
+  - type: heading
+    id: cap02-pivoteamento-pa-lu
+    level: 2
+    text: 'Por que pivoteamento parcial é indispensável: fatoração $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$'
+
+  - type: paragraph
+    text: 'A forma pura $\mathbf{A} = \mathbf{L}\mathbf{U}$ falha em dois cenários. O primeiro é **algébrico**: mesmo matrizes invertíveis (como a permutação $2 \times 2$ com zeros na diagonal) exigem troca de linhas para evitar divisão por zero.'
+
+  - type: paragraph
+    text: 'O segundo é **numérico**: em ponto flutuante padrão do *Institute of Electrical and Electronics Engineers* (IEEE-754) em precisão dupla (`float64`, $\approx 16$ dígitos decimais, épsilon de máquina $\varepsilon_{\text{maq}} = 2^{-52} \approx 2{,}22 \times 10^{-16}$), um pivô minúsculo gera multiplicadores $|\ell_{ik}| \gg 1$, apagando dígitos significativos no arredondamento [@trefethen1997nla, cap. 21; @higham2002asna].'
+
+  - type: callout
+    variant: pitfall
+    id: cap02-pitfall-pivo-pequeno
+    title: 'Armadilha comum: “basta trocar linhas quando o pivô for exatamente zero”'
+    blocks:
+      - type: paragraph
+        text: 'Válida em aritmética exata, essa regra fracassa em `float64`. Em $(10^{-17} x_1 + x_2 = 1,\; x_1 + x_2 = 2)$, o pivô $10^{-17} \ne 0$ produz $\ell_{21} = 10^{17}$ e devolve $x_1 = 0$ em vez de $x_1 \approx 1$ (erro de $100\%$).'
+
+  - type: paragraph
+    text: 'A solução padrão é o **pivoteamento parcial**: na etapa $k$, escolhemos $p \ge k$ que maximiza $|u_{ik}|$, trocamos as linhas $k$ e $p$ (inclusive nos multiplicadores já gravados nas colunas $1, \dots, k - 1$ de $\mathbf{L}$) e garantimos $|\ell_{ik}| \le 1$ para todo $i > k$.'
+
+  - type: callout
+    variant: theorem
+    id: cap02-thm-pa-lu
+    title: 'Existência da fatoração $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ com pivoteamento parcial'
+    blocks:
+      - type: paragraph
+        text: 'Para toda $\mathbf{A} \in \mathbb{R}^{n \times n}$, existem permutação $\mathbf{P}$, triangular inferior unitária $\mathbf{L}$ com $|\ell_{ij}| \le 1$ ($i > j$) e triangular superior $\mathbf{U}$ tais que:'
+      - type: formula
+        id: cap02-eq-pa-lu
+        label: "(2.4)"
+        latex: |
+          \mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}
+        annotations:
+          - symbol: '\mathbf{P}'
+            meaning: 'Produto das trocas de linhas aplicadas.'
+          - symbol: '|\ell_{ij}| \le 1'
+            meaning: 'Cota garantida pelo pivoteamento parcial abaixo da diagonal de $\mathbf{L}$.'
+    proof:
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: 'Indução em $n \ge 1$. Para $n = 1$, tome $\mathbf{P} = \mathbf{L} = [1]$ e $\mathbf{U} = \mathbf{A}$.'
+        - type: paragraph
+          text: 'Suponha o resultado válido para ordem $n - 1$ e tome $\mathbf{A} \in \mathbb{R}^{n \times n}$. Escolha $p \in \{1, \dots, n\}$ maximizando $|a_{p1}|$, seja $\mathbf{P}_1$ a troca $L_1 \leftrightarrow L_p$, e particione $\mathbf{P}_1\mathbf{A}$:'
+        - type: formula
+          latex: |
+            \mathbf{P}_1\mathbf{A}
+            = \begin{bmatrix} \alpha & \mathbf{w}^\top \\ \mathbf{v} & \mathbf{B} \end{bmatrix},
+            \qquad
+            \alpha \in \mathbb{R},\; \mathbf{v}, \mathbf{w} \in \mathbb{R}^{n-1},\; \mathbf{B} \in \mathbb{R}^{(n-1)\times(n-1)}.
+        - type: paragraph
+          text: 'Ponha $\boldsymbol{\ell} = \mathbf{v}/\alpha$ se $\alpha \ne 0$ ($\|\boldsymbol{\ell}\|_\infty := \max_i |\ell_i| \le 1$ pela escolha de $p$) ou $\boldsymbol{\ell} = \mathbf{0}$ se $\alpha = 0$ (caso em que $\mathbf{v} = \mathbf{0}$). Sempre vale $\mathbf{v} = \alpha\boldsymbol{\ell}$, e o complemento de Schur $\mathbf{S} = \mathbf{B} - \boldsymbol{\ell}\mathbf{w}^\top$ satisfaz:'
+        - type: formula
+          latex: |
+            \mathbf{P}_1\mathbf{A}
+            = \begin{bmatrix} 1 & \mathbf{0}^\top \\ \boldsymbol{\ell} & \mathbf{I}_{n-1} \end{bmatrix}
+              \begin{bmatrix} \alpha & \mathbf{w}^\top \\ \mathbf{0} & \mathbf{S} \end{bmatrix}.
+        - type: paragraph
+          text: 'Por hipótese de indução, $\tilde{\mathbf{P}}\mathbf{S} = \tilde{\mathbf{L}}\tilde{\mathbf{U}}$ com entradas subdiagonais de $\tilde{\mathbf{L}}$ em $[-1, 1]$. Multiplicando à esquerda por $\operatorname{diag}(1, \tilde{\mathbf{P}})$ e usando $\tilde{\mathbf{P}}\tilde{\mathbf{P}}^\top = \mathbf{I}_{n-1}$:'
+        - type: formula
+          latex: |
+            \underbrace{\begin{bmatrix} 1 & \mathbf{0}^\top \\ \mathbf{0} & \tilde{\mathbf{P}} \end{bmatrix}\mathbf{P}_1}_{\mathbf{P}} \mathbf{A}
+            = \begin{bmatrix} 1 & \mathbf{0}^\top \\ \tilde{\mathbf{P}}\boldsymbol{\ell} & \tilde{\mathbf{L}} \end{bmatrix}
+              \begin{bmatrix} \alpha & \mathbf{w}^\top \\ \mathbf{0} & \tilde{\mathbf{U}} \end{bmatrix}
+            = \mathbf{L}\mathbf{U}.
+        - type: paragraph
+          text: 'Como $\tilde{\mathbf{P}}$ apenas permuta as entradas de $\boldsymbol{\ell}$, todo multiplicador em $\mathbf{L}$ permanece em $[-1, 1]$, concluindo a indução.'
+
+  - type: paragraph
+    text: 'O bloco $\tilde{\mathbf{P}}\boldsymbol{\ell}$ justifica a regra algorítmica: toda troca de linhas na etapa $k$ deve permutar também os multiplicadores já gravados à esquerda da coluna $k$ em $\mathbf{L}$.'
+
+  - type: worked_example
+    id: cap02-we-pivoteamento-pa-lu
+    title: 'Exemplo 2.2: Colapso em `float64` e $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ com duas trocas'
+    setup: '(a) Resolva $\mathbf{A}_\varepsilon\mathbf{x} = [1, 2]^\top$ ($\varepsilon = 10^{-17}$) em `float64` sem e com pivoteamento. (b) Fatore $\mathbf{P}\mathbf{B} = \mathbf{L}\mathbf{U}$ com pivoteamento parcial.'
+    verified_by: 'verification/cap02_verify.py::verify_worked_example_2_2'
+    steps:
+      - label: '1. Parte (a): sem vs. com pivoteamento em $\varepsilon = 10^{-17}$'
+        text: 'A solução exata de $\mathbf{A}_\varepsilon\mathbf{x} = [1, 2]^\top$ é $x_1 = 1/(1 - 10^{-17}) \approx 1$ e $x_2 = (1 - 2\cdot 10^{-17})/(1 - 10^{-17}) \approx 1$. **Sem pivoteamento**, $\ell_{21} = 10^{17}$; em `float64`, $1 - 10^{17}$ e $2 - 10^{17}$ arredondam para $-10^{17}$, produzindo $\hat{x}_2 = 1$ e $\hat{x}_1 = 0$ (erro relativo de $70{,}7\%$ em norma; $100\%$ em $x_1$). **Com pivoteamento** ($L_1 \leftrightarrow L_2$), $\ell_{21} = 10^{-17}$, $u_{22} = 1$ e $c_2 = 1$, recuperando $\hat{\mathbf{x}} = [1, 1]^\top$ com precisão de máquina.'
+        formula: |
+          \mathbf{A}_\varepsilon = \begin{bmatrix} 10^{-17} & 1 \\ 1 & 1 \end{bmatrix},
+          \qquad
+          \mathbf{B} = \begin{bmatrix} 1 & 2 & 3 \\ 4 & 8 & 5 \\ 2 & 7 & 4 \end{bmatrix}.
+      - label: '2. Parte (b): coluna 1 de $\mathbf{B}$ com primeira troca'
+        text: 'Na coluna $1$, o máximo é $|4|$ na linha $2$. Trocando $L_1 \leftrightarrow L_2$ (ordem $[2, 1, 3]$) e eliminando com $\ell_{21} = 0{,}25$ e $\ell_{31} = 0{,}5$:'
+        formula: |
+          \mathbf{P}_1\mathbf{B} = \begin{bmatrix} 4 & 8 & 5 \\ 1 & 2 & 3 \\ 2 & 7 & 4 \end{bmatrix}
+          \;\longrightarrow\;
+          \begin{bmatrix} 4 & 8 & 5 \\ 0 & 0 & 1{,}75 \\ 0 & 3 & 1{,}5 \end{bmatrix}.
+      - label: '3. Parte (b): coluna 2, segunda troca e conferência'
+        faded: true
+        prompt: 'Troque $L_2 \leftrightarrow L_3$ (inclusive na coluna $1$ de $\mathbf{L}$), monte $\mathbf{P}$, $\mathbf{L}$, $\mathbf{U}$ e confira $\mathbf{P}\mathbf{B} = \mathbf{L}\mathbf{U}$.'
+        text: 'A ordem final é $[2, 3, 1]$, os multiplicadores trocam para $\ell_{21} = 0{,}5$ e $\ell_{31} = 0{,}25$, e $\ell_{32} = 0$. Multiplicando $\mathbf{L}\mathbf{U}$ recupera-se exatamente $\mathbf{P}\mathbf{B}$:'
+        formula: |
+          \mathbf{P} = \begin{bmatrix} 0 & 1 & 0 \\ 0 & 0 & 1 \\ 1 & 0 & 0 \end{bmatrix},
+          \quad
+          \mathbf{L} = \begin{bmatrix} 1 & 0 & 0 \\ 0{,}5 & 1 & 0 \\ 0{,}25 & 0 & 1 \end{bmatrix},
+          \quad
+          \mathbf{U} = \begin{bmatrix} 4 & 8 & 5 \\ 0 & 3 & 1{,}5 \\ 0 & 0 & 1{,}75 \end{bmatrix}.
+    takeaway: 'O pivoteamento parcial vence pivôs nulos e instabilidade em `float64`, exigindo permutar também os multiplicadores em $\mathbf{L}$.'
+
+  - type: interactive_lab
+    id: cap02-lab-lu-eliminacao
+    title: 'Laboratório interativo: eliminação gaussiana e pivoteamento parcial ($\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$)'
+    widget: 'lu-elimination-lab'
+    props:
+      preset: 'pivoteamento'
+    predict_prompt: 'No *preset* “pivoteamento”, preveja o efeito sobre $\ell_{ij}$ e sobre o resíduo $\|\mathbf{P}\mathbf{A} - \mathbf{L}\mathbf{U}\|_F$ (raiz da soma dos quadrados das entradas) ao manter um pivô pequeno ou nulo.'
+    instructions: 'Percorra a eliminação passo a passo, alterne o pivoteamento parcial e compare os *presets* “padrão”, “pivoteamento” e “singular”.'
+    fallback_summary: 'Simulador 3x3 de eliminação gaussiana exibindo P, L, U, multiplicadores l_ij e ||PA - LU||_F. Em “padrão”, fatoração sem trocas e resíduo ~0,00; em “pivoteamento”, omitir trocas falha ou gera |l_ij| > 1,00, enquanto pivoteamento parcial garante |l_ij| <= 1,00 e ||PA - LU||_F ~ 10^-16; em “singular”, uma coluna fica sem pivô.'
+
+  - type: heading
+    id: cap02-custo-computacional
+    level: 2
+    text: 'Custo computacional: por que fatorar uma vez e nunca inverter $\mathbf{A}$'
+
+  - type: paragraph
+    text: 'Medimos custo em **operações de ponto flutuante** (*Floating-Point Operations*, FLOPs: cada soma, subtração, produto ou divisão). Na etapa $k$ da eliminação em $\mathbb{R}^{n \times n}$, restam $r = n - k$ linhas ativas, cada qual executando cerca de $r$ multiplicações e $r$ subtrações ($2r^2$ FLOPs). Somando sobre $r = 1, \dots, n - 1$ via $\sum_{r=1}^{n-1} r^2 \approx \frac{n^3}{3}$:'
+
+  - type: formula
+    id: cap02-eq-flops-lu
+    label: "(2.5)"
+    latex: |
+      \text{FLOPs}(\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U})
+      \approx \sum_{r=1}^{n-1} 2r^2
+      \approx \frac{2}{3}n^3,
+      \qquad
+      \text{FLOPs}(\mathbf{L}\mathbf{c} = \mathbf{P}\mathbf{b} \text{ e } \mathbf{U}\mathbf{x} = \mathbf{c})
+      \approx n^2 + n^2 = 2n^2
+    annotations:
+      - symbol: '\frac{2}{3}n^3'
+        meaning: 'Custo cúbico pago **uma única vez** para fatorar $\mathbf{A}$.'
+      - symbol: '2n^2'
+        meaning: 'Custo quadrático para resolver cada novo lado direito $\mathbf{b}^{(k)}$.'
+
+  - type: table
+    id: cap02-tab-custo-metodos
+    caption: 'Custo dominante (FLOPs) para resolver $\mathbf{A}\mathbf{x}^{(k)} = \mathbf{b}^{(k)}$ ($k = 1, \dots, m$) com $\mathbf{A} \in \mathbb{R}^{n \times n}$ densa.'
+    columns:
+      - 'Estratégia'
+      - 'Preparação'
+      - 'Por $\mathbf{b}^{(k)}$'
+      - 'Veredito'
+    align:
+      - left
+      - center
+      - center
+      - left
+    rows:
+      - - 'Fatorar $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ e reutilizar'
+        - '$\frac{2}{3}n^3$'
+        - '$2n^2$'
+        - 'Padrão ouro: mais rápido e preciso.'
+      - - 'Calcular $\mathbf{A}^{-1}$ e fazer $\mathbf{A}^{-1}\mathbf{b}^{(k)}$'
+        - '$2n^3$'
+        - '$2n^2$'
+        - '3× mais caro na preparação e menos estável [@higham2002asna].'
+      - - 'Eliminar $[\mathbf{A} \mid \mathbf{b}^{(k)}]$ do zero'
+        - '—'
+        - '$\frac{2}{3}n^3$'
+        - 'Repete o custo cúbico $m$ vezes.'
+
+  - type: checkpoint
+    id: cap02-chk-custo-multiplos-rhs
+    title: 'Previsão quantitativa: $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ vs. $\mathbf{A}^{-1}$ para $50$ lados direitos'
+    prompt: 'Com $n = 1\,000$ e $m = 50$ vetores $\mathbf{b}^{(k)}$, estime os FLOPs dominantes das três estratégias da [Tabela 2.1](#cap02-tab-custo-metodos) e indique qual vence.'
+    answer:
+      - type: paragraph
+        text: '(1) **$\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$:** $\frac{2}{3}(10^9) + 50\cdot 2(10^6) \approx 7{,}67 \times 10^8$ FLOPs. (2) **$\mathbf{A}^{-1}$ explícita:** $2(10^9) + 10^8 = 2{,}10 \times 10^9$ FLOPs ($2{,}7\times$ mais cara). (3) **Eliminação repetida:** $50 \cdot \frac{2}{3}(10^9) \approx 3{,}33 \times 10^{10}$ FLOPs ($43\times$ mais cara). *Critério:* obteve $\approx 7{,}67 \times 10^8$, $2{,}10 \times 10^9$ e $3{,}33 \times 10^{10}$ FLOPs e notou que, como o custo por $\mathbf{b}^{(k)}$ é idêntico ($2n^2$), $\mathbf{A}^{-1}$ nunca compensa em FLOPs.'
+
+  - type: heading
+    id: cap02-codigo-pa-lu
+    level: 2
+    text: 'Implementação do zero: $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ com pivoteamento parcial em NumPy'
+
+  - type: paragraph
+    text: 'O código abaixo traduz a prova do [Teorema 2.1](#cap02-thm-pa-lu) em NumPy e valida $\mathbf{B}$ e $\mathbf{A}_\varepsilon$ ($\varepsilon = 10^{-17}$) do [Exemplo 2.2](#cap02-we-pivoteamento-pa-lu):'
+
+  - type: codewalk
+    id: cap02-code-pa-lu
+    title: 'Fatoração PA = LU com pivoteamento parcial e resoluções triangulares do zero'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+
+      def lu_partial_pivot(A):
+          U = np.array(A, dtype=float).copy()
+          n = U.shape[0]
+          L = np.eye(n, dtype=float)
+          P = np.eye(n, dtype=float)
+          for k in range(n - 1):
+              p = k + int(np.argmax(np.abs(U[k:, k])))
+              if p != k:
+                  U[[k, p], :] = U[[p, k], :]
+                  P[[k, p], :] = P[[p, k], :]
+                  if k > 0:
+                      L[[k, p], :k] = L[[p, k], :k]
+              if abs(U[k, k]) == 0.0:
+                  continue
+              for i in range(k + 1, n):
+                  L[i, k] = U[i, k] / U[k, k]
+                  U[i, k:] = U[i, k:] - L[i, k] * U[k, k:]
+          return P, L, U
+
+
+      def solve_pa_lu(P, L, U, b):
+          n = L.shape[0]
+          pb = P @ np.array(b, dtype=float)
+          c = np.zeros(n, dtype=float)
+          for i in range(n):
+              c[i] = pb[i] - np.dot(L[i, :i], c[:i])
+          x = np.zeros(n, dtype=float)
+          for i in range(n - 1, -1, -1):
+              x[i] = (c[i] - np.dot(U[i, i + 1 :], x[i + 1 :])) / U[i, i]
+          return x
+
+
+      # Teste 1: matriz B do Exemplo 2.2 (duas trocas de linhas)
+      B = np.array([[1.0, 2.0, 3.0], [4.0, 8.0, 5.0], [2.0, 7.0, 4.0]])
+      P, L, U = lu_partial_pivot(B)
+      res_B = np.linalg.norm(P @ B - L @ U, ord="fro")
+      assert res_B < 1e-15 and np.max(np.abs(np.tril(L, -1))) <= 1.0
+
+      # Teste 2: sistema com pivo 1e-17 em float64
+      A_eps = np.array([[1e-17, 1.0], [1.0, 1.0]])
+      b_eps = np.array([1.0, 2.0])
+      P2, L2, U2 = lu_partial_pivot(A_eps)
+      x_piv = solve_pa_lu(P2, L2, U2, b_eps)
+      assert np.allclose(x_piv, np.array([1.0, 1.0]), atol=1e-15)
+      print(f"||PB - LU||_F = {res_B:.2e}, x_piv = {x_piv}")
+    annotations:
+      - lines: "10-15"
+        note: 'Seleção do maior pivô em módulo na coluna $k$ e troca sincronizada em $\mathbf{U}$, $\mathbf{P}$ e $\mathbf{L}$.'
+        shape: "U, P, L: (n, n)"
+        eq_ref: "#cap02-eq-pa-lu"
+      - lines: "18-20"
+        note: 'Multiplicadores $|\ell_{ik}| \le 1$ e atualização da submatriz ativa.'
+        eq_ref: "#cap02-eq-a-lu"
+      - lines: "24-33"
+        note: 'Substituições direta ($\mathbf{L}\mathbf{c} = \mathbf{P}\mathbf{b}$) e retroativa ($\mathbf{U}\mathbf{x} = \mathbf{c}$) em $2n^2$ FLOPs.'
+        shape: "b, c, x: (n,)"
+        eq_ref: "#cap02-eq-flops-lu"
+
+  - type: heading
+    id: cap02-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap02-ex-01
+    number: 1
+    level: warmup
+    title: 'Fatoração $\mathbf{A} = \mathbf{L}\mathbf{U}$ e inversa por Gauss–Jordan em $3 \times 3$'
+    prompt:
+      - type: paragraph
+        text: 'Considere a matriz $\mathbf{A}$ abaixo. (1) Fatore $\mathbf{A} = \mathbf{L}\mathbf{U}$ sem trocas, registrando os três pivôs. (2) Calcule $\mathbf{A}^{-1}$ por Gauss–Jordan via $[\mathbf{A} \mid \mathbf{I}_3] \to [\mathbf{I}_3 \mid \mathbf{A}^{-1}]$.'
+      - type: formula
+        latex: |
+          \mathbf{A} = \begin{bmatrix} 1 & 2 & 0 \\ 3 & 7 & 2 \\ -2 & -5 & 1 \end{bmatrix}
+    hint:
+      - type: paragraph
+        text: 'Use $\ell_{21} = 3$, $\ell_{31} = -2$ e $\ell_{32} = -1$. Depois divida $L_3$ por $3$ e elimine de baixo para cima.'
+    solution:
+      strategy: 'Extrair $\mathbf{L}$ e $\mathbf{U}$ na fase descendente e estender as operações a $[\mathbf{A} \mid \mathbf{I}_3]$ até chegar a $\mathbf{I}_3$.'
+      steps:
+        - type: paragraph
+          text: '(1) Aplicando $L_2 \leftarrow L_2 - 3L_1$, $L_3 \leftarrow L_3 + 2L_1$ e depois $L_3 \leftarrow L_3 + L_2$ ($\ell_{32} = -1$), surgem os pivôs $1, 1, 3$:'
+        - type: formula
+          latex: |
+            \mathbf{L} = \begin{bmatrix} 1 & 0 & 0 \\ 3 & 1 & 0 \\ -2 & -1 & 1 \end{bmatrix},
+            \qquad
+            \mathbf{U} = \begin{bmatrix} 1 & 2 & 0 \\ 0 & 1 & 2 \\ 0 & 0 & 3 \end{bmatrix}.
+        - type: paragraph
+          text: '(2) Executando a mesma descida em $[\mathbf{A} \mid \mathbf{I}_3]$, depois $L_3 \leftarrow \frac{1}{3}L_3$, $L_2 \leftarrow L_2 - 2L_3$ e $L_1 \leftarrow L_1 - 2L_2$:'
+        - type: formula
+          latex: |
+            \left[\begin{array}{ccc|ccc}
+            1 & 2 & 0 & 1 & 0 & 0 \\
+            0 & 1 & 2 & -3 & 1 & 0 \\
+            0 & 0 & 3 & -1 & 1 & 1
+            \end{array}\right]
+            \;\longrightarrow\;
+            \mathbf{A}^{-1} = \frac{1}{3}\begin{bmatrix} 17 & -2 & 4 \\ -7 & 1 & -2 \\ -1 & 1 & 1 \end{bmatrix}.
+      sanity_check: '$\mathbf{L}\mathbf{U} = \mathbf{A}$ exatamente e $\mathbf{A}\mathbf{A}^{-1} = \mathbf{I}_3$ (ex.: $(17 - 14)/3 = 1$ e $(51 - 49 - 2)/3 = 0$).'
+      insight: 'A fase descendente de Gauss–Jordan produz $\mathbf{L}^{-1}$ na metade direita antes da eliminação ascendente.'
+      verified_by: 'verification/cap02_verify.py::verify_exercise_1'
+
+  - type: exercise
+    id: cap02-ex-02
+    number: 2
+    level: fading
+    title: 'Completamento guiado: $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$, $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$ e dois lados direitos'
+    prompt:
+      - type: paragraph
+        text: 'Para $\mathbf{A}$ abaixo, o passo $1$ com pivoteamento parcial troca $L_1 \leftrightarrow L_2$ ($\ell_{21} = 0$, $\ell_{31} = 0{,}5$). Complete: (1) execute o passo $2$ (trocando também $\mathbf{L}$) para obter $\mathbf{P}, \mathbf{L}, \mathbf{U}$ e $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$; (2) resolva $\mathbf{A}\mathbf{x}^{(1)} = [-2, 12, 6]^\top$ e $\mathbf{A}\mathbf{x}^{(2)} = [12, -8, 14]^\top$.'
+      - type: formula
+        latex: |
+          \mathbf{A} = \begin{bmatrix} 0 & 1 & 4 \\ 2 & 4 & -2 \\ 1 & 5 & 5 \end{bmatrix}
+          \;\xrightarrow{\text{passo 1}}\;
+          \begin{bmatrix} 2 & 4 & -2 \\ 0 & 1 & 4 \\ 0 & 3 & 6 \end{bmatrix}
+    hint:
+      - type: paragraph
+        text: 'Na coluna $2$, $|3| > |1|$: troque $L_2 \leftrightarrow L_3$ na matriz ativa e na coluna $1$ de $\mathbf{L}$; segue $\ell_{32} = 1/3$.'
+    solution:
+      strategy: 'Sincronizar $\mathbf{P}$ e $\mathbf{L}$ no passo $2$ e aplicar substituições triangulares a $\mathbf{P}\mathbf{b}^{(1)}$ e $\mathbf{P}\mathbf{b}^{(2)}$.'
+      steps:
+        - type: paragraph
+          text: '(1) Com $L_2 \leftrightarrow L_3$, a ordem vai de $[2, 1, 3]$ a $[2, 3, 1]$, $\ell_{21} = 0{,}5$, $\ell_{31} = 0$ e $L_3 \leftarrow L_3 - \frac{1}{3}L_2$ dá $u_{33} = 2$:'
+        - type: formula
+          latex: |
+            \mathbf{P} = \begin{bmatrix} 0 & 1 & 0 \\ 0 & 0 & 1 \\ 1 & 0 & 0 \end{bmatrix},
+            \quad
+            \mathbf{L} = \begin{bmatrix} 1 & 0 & 0 \\ 1/2 & 1 & 0 \\ 0 & 1/3 & 1 \end{bmatrix},
+            \quad
+            \mathbf{U} = \begin{bmatrix} 2 & 4 & -2 \\ 0 & 3 & 6 \\ 0 & 0 & 2 \end{bmatrix},
+            \quad
+            \tilde{\mathbf{U}} = \begin{bmatrix} 1 & 2 & -1 \\ 0 & 1 & 2 \\ 0 & 0 & 1 \end{bmatrix}.
+        - type: paragraph
+          text: 'Com $\mathbf{D} = \operatorname{diag}(2, 3, 2)$, vale $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$.'
+        - type: paragraph
+          text: '(2) Para $\mathbf{b}^{(1)}$, $\mathbf{P}\mathbf{b}^{(1)} = [12, 6, -2]^\top \implies \mathbf{c}^{(1)} = [12, 0, -2]^\top \implies \mathbf{x}^{(1)} = [1, 2, -1]^\top$. Para $\mathbf{b}^{(2)}$, $\mathbf{P}\mathbf{b}^{(2)} = [-8, 14, 12]^\top \implies \mathbf{c}^{(2)} = [-8, 18, 6]^\top \implies \mathbf{x}^{(2)} = [-1, 0, 3]^\top$.'
+      sanity_check: 'Temos $|\ell_{ij}| \le 1$, $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$, $\mathbf{A}[1, 2, -1]^\top = [-2, 12, 6]^\top$ e $\mathbf{A}[-1, 0, 3]^\top = [12, -8, 14]^\top$.'
+      insight: '$\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ isola o custo cúbico sobre $\mathbf{A}$ das resoluções rápidas para múltiplos lados direitos.'
+      verified_by: 'verification/cap02_verify.py::verify_exercise_2'
+
+  - type: exercise
+    id: cap02-ex-03
+    number: 3
+    level: proof
+    title: 'Grupo das matrizes triangulares unitárias e unicidade de $\mathbf{A} = \mathbf{L}\mathbf{U}$'
+    prompt:
+      - type: paragraph
+        text: 'Prove que: (1) o produto e a inversa de matrizes triangulares inferiores unitárias $\mathbf{L}_1, \mathbf{L}_2 \in \mathbb{R}^{n \times n}$ permanecem triangulares inferiores unitárias; (2) se $\mathbf{A} \in \mathbb{R}^{n \times n}$ é invertível e $\mathbf{A} = \mathbf{L}_1\mathbf{U}_1 = \mathbf{L}_2\mathbf{U}_2$ com $\mathbf{L}_r$ triangulares inferiores unitárias e $\mathbf{U}_r$ triangulares superiores, então $\mathbf{L}_1 = \mathbf{L}_2$ e $\mathbf{U}_1 = \mathbf{U}_2$.'
+    hint:
+      - type: paragraph
+        text: 'Em (1), avalie $(\mathbf{L}_1\mathbf{L}_2)_{ij} = \sum_{k=1}^n (\mathbf{L}_1)_{ik}(\mathbf{L}_2)_{kj}$ para $i < j$ e $i = j$, e use substituição direta em $\mathbf{L}_1\mathbf{x}_j = \mathbf{e}_j$. Em (2), escreva $\mathbf{L}_2^{-1}\mathbf{L}_1 = \mathbf{U}_2\mathbf{U}_1^{-1}$.'
+    solution:
+      strategy: 'Provar o fechamento das triangulares inferiores unitárias e usar que a interseção com as triangulares superiores reduz-se a $\mathbf{I}_n$.'
+      steps:
+        - type: paragraph
+          text: '**(1)** Como $(\mathbf{L}_r)_{pq} = 0$ para $p < q$ e $(\mathbf{L}_r)_{pp} = 1$, em $(\mathbf{L}_1\mathbf{L}_2)_{ij} = \sum_{k=1}^n (\mathbf{L}_1)_{ik}(\mathbf{L}_2)_{kj}$ só contribuem índices com $j \le k \le i$: a soma vale $0$ se $i < j$ e $1 \cdot 1 = 1$ se $i = j$. Sendo $\mathbf{L}_1$ invertível por ter $n$ pivôs iguais a $1$ ([Proposição 2.1](#cap02-prop-inversa-produto-pivos)), resolver $\mathbf{L}_1\mathbf{x}_j = \mathbf{e}_j$ por substituição direta força $x_{1j} = \dots = x_{j-1,j} = 0$ e $x_{jj} = 1$, logo $\mathbf{L}_1^{-1}$ é triangular inferior unitária. Analogamente (substituição retroativa), produto e inversa de triangulares superiores invertíveis permanecem triangulares superiores.'
+        - type: paragraph
+          text: '**(2)** Sendo $\mathbf{A}$ e $\mathbf{L}_r$ invertíveis, $\mathbf{U}_r = \mathbf{L}_r^{-1}\mathbf{A}$ também o são. De $\mathbf{L}_1\mathbf{U}_1 = \mathbf{L}_2\mathbf{U}_2$ segue:'
+        - type: formula
+          latex: |
+            \mathbf{L}_2^{-1}\mathbf{L}_1 = \mathbf{U}_2\mathbf{U}_1^{-1}.
+        - type: paragraph
+          text: 'Por (1), o lado esquerdo é triangular inferior unitária e o direito é triangular superior; logo ambos coincidem com $\mathbf{I}_n$, donde $\mathbf{L}_1 = \mathbf{L}_2$ e $\mathbf{U}_1 = \mathbf{U}_2$.'
+      sanity_check: 'A invertibilidade é essencial: $\mathbf{0}_{2 \times 2} = \mathbf{L}\mathbf{0}$ vale para qualquer $\mathbf{L}$ triangular inferior unitária.'
+      insight: 'O mesmo argumento mostra que, para $\mathbf{A} = \mathbf{A}^\top$ invertível com fatoração $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$, vale $\tilde{\mathbf{U}} = \mathbf{L}^\top$ (forma $\mathbf{L}\mathbf{D}\mathbf{L}^\top$).'
+      verified_by: 'verification/cap02_verify.py::verify_exercise_3'
+
+  - type: exercise
+    id: cap02-ex-04
+    number: 4
+    level: interleaved
+    title: 'Geometria de linhas vs. instabilidade algorítmica em ponto flutuante'
+    prompt:
+      - type: paragraph
+        text: 'Unindo a visão por linhas ([Capítulo 01](cap01)) à eliminação, tome $\mathbf{A}_\varepsilon\mathbf{x} = [1, 2]^\top$ ($\varepsilon = 10^{-12}$). (1) Pelos vetores normais $\mathbf{r}_1 = [\varepsilon, 1]^\top$ e $\mathbf{r}_2 = [1, 1]^\top$, calcule o ângulo $\theta$ entre as retas e classifique o condicionamento geométrico. (2) Compare $\|\mathbf{x} - \hat{\mathbf{x}}\|_2$ e $\|\mathbf{b} - \mathbf{A}_\varepsilon\hat{\mathbf{x}}\|_2$ em `float64` sem e com pivoteamento parcial (e em $\varepsilon = 10^{-17}$).'
+      - type: formula
+        latex: |
+          \mathbf{A}_\varepsilon = \begin{bmatrix} \varepsilon & 1 \\ 1 & 1 \end{bmatrix}
+    hint:
+      - type: paragraph
+        text: 'Use $\cos\theta = \mathbf{r}_1^\top\mathbf{r}_2 / (\|\mathbf{r}_1\|_2\|\mathbf{r}_2\|_2)$. Em $\varepsilon = 10^{-12}$, $\ell_{21} = 10^{12}$ faz $1 - 10^{12}$ perder $\approx 12$ dos $16$ dígitos de `float64`.'
+    solution:
+      strategy: 'Separar condicionamento geométrico e estabilidade algorítmica.'
+      steps:
+        - type: paragraph
+          text: '(1) Como $\mathbf{r}_1^\top\mathbf{r}_2 = 1 + \varepsilon$, $\|\mathbf{r}_1\|_2 = \sqrt{1 + \varepsilon^2} \approx 1$ e $\|\mathbf{r}_2\|_2 = \sqrt{2}$:'
+        - type: formula
+          latex: |
+            \cos\theta = \frac{1 + 10^{-12}}{\sqrt{1 + 10^{-24}}\sqrt{2}} \approx \frac{\sqrt{2}}{2} \approx 0{,}7071
+            \;\implies\;
+            \theta \approx 45^\circ.
+        - type: paragraph
+          text: 'As retas cruzam-se a $45^\circ$: problema **bem condicionado** (pequenas perturbações pouco deslocam $\mathbf{x} \approx [1, 1]^\top$).'
+        - type: paragraph
+          text: '(2) Em `float64` ($\varepsilon = 10^{-12}$) **sem pivoteamento**, $\ell_{21} = 10^{12}$ apaga $\approx 12$ dígitos, dando $\hat{x}_1 \approx 0{,}999978$ e erro e resíduo $\approx 2{,}21 \times 10^{-5}$. Em $\varepsilon = 10^{-17}$, $\hat{x}_1 = 0$ e erro e resíduo valem $1{,}00$. **Com pivoteamento parcial**, $|\ell_{21}| = \varepsilon$ e erro e resíduo ficam $< 10^{-15}$.'
+      sanity_check: 'Como $\theta \approx 45^\circ$ para todo $\varepsilon \to 0^+$, a perda de precisão vem unicamente da falta de pivoteamento.'
+      insight: 'Esse contraste antecipa a distinção entre **condicionamento do problema** e **estabilidade do algoritmo**, formalizada via $\kappa_2(\mathbf{A})$ no [Capítulo 21](cap21).'
+      verified_by: 'verification/cap02_verify.py::verify_exercise_4'
+
+  - type: divider
+    label: 'Ponte para o Capítulo 03'
+
+  - type: paragraph
+    text: 'Com $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$, resolvemos sistemas quadrados invertíveis com rigor, estabilidade e eficiência. Mas o que ocorre quando $\mathbf{A} \in \mathbb{R}^{m \times n}$ é **retangular** ou **singular**? No [Capítulo 03](cap03), avançaremos à forma escalonada reduzida $\mathbf{R} = \operatorname{rref}(\mathbf{A})$ para parametrizar todas as soluções e revelar os **quatro subespaços fundamentais**.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: strang2023ila
+        context: 'Cap. 2: eliminação por matrizes elementares, $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ e inversas.'
+      - cite: trefethen1997nla
+        context: 'Aulas 20–22: FLOPs, pivoteamento parcial e estabilidade em ponto flutuante.'
+      - cite: golub2013mc
+        context: 'Cap. 3: $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ em bloco, substituição triangular e arredondamento.'
+      - cite: higham2002asna
+        context: 'Caps. 9 e 14: estabilidade *backward* de $\mathbf{P}\mathbf{A} = \mathbf{L}\mathbf{U}$ e por que evitar $\mathbf{A}^{-1}$.'
+      - cite: meyer2023maala
+        context: 'Cap. 3: exemplos de Gauss–Jordan, matrizes elementares e $\mathbf{L}\mathbf{D}\tilde{\mathbf{U}}$.'

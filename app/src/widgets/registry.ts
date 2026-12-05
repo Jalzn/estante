@@ -34,6 +34,13 @@ import { vitPatchGridLabWidget } from './vlms-multimodal/vit-patch-grid-lab';
 import { vlmAlignmentLabWidget } from './vlms-multimodal/vlm-alignment-lab';
 import { vlmTokenBudgetLabWidget } from './vlms-multimodal/vlm-token-budget-lab';
 import { vqFsqLabWidget } from './vlms-multimodal/vq-fsq-lab';
+import { changeOfBasisLabWidget } from './algebra-linear/change-of-basis-lab';
+import { determinantVolumeLabWidget } from './algebra-linear/determinant-volume-lab';
+import { eigenDynamicsMarkovLabWidget } from './algebra-linear/eigen-dynamics-markov-lab';
+import { leastSquaresProjectionLabWidget } from './algebra-linear/least-squares-projection-lab';
+import { luEliminationLabWidget } from './algebra-linear/lu-elimination-lab';
+import { qrStabilityLabWidget } from './algebra-linear/qr-stability-lab';
+import { quadraticFormsConicsLabWidget } from './algebra-linear/quadratic-forms-conics-lab';
 import type { WidgetDefinition } from './types';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
@@ -72,6 +79,13 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [spatialGroundingLabWidget.id]: spatialGroundingLabWidget,
   [vcdHallucinationLabWidget.id]: vcdHallucinationLabWidget,
   [vlmTokenBudgetLabWidget.id]: vlmTokenBudgetLabWidget,
+  [luEliminationLabWidget.id]: luEliminationLabWidget,
+  [changeOfBasisLabWidget.id]: changeOfBasisLabWidget,
+  [leastSquaresProjectionLabWidget.id]: leastSquaresProjectionLabWidget,
+  [qrStabilityLabWidget.id]: qrStabilityLabWidget,
+  [determinantVolumeLabWidget.id]: determinantVolumeLabWidget,
+  [quadraticFormsConicsLabWidget.id]: quadraticFormsConicsLabWidget,
+  [eigenDynamicsMarkovLabWidget.id]: eigenDynamicsMarkovLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
