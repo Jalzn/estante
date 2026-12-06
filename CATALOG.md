@@ -15,6 +15,7 @@
 | 05 | `algebra-linear` — Álgebra Linear | Matemática | `academico` | 24 cap. · 3 ap. | `1.0` | `9,80` | `publicado` | — | [SPEC](books/algebra-linear/SPEC.md) · [book.yaml](books/algebra-linear/book.yaml) |
 | 06 | `brasil-moderno` — Formação Econômica e Política do Brasil Moderno | História e Economia Política | `academico` | 24 cap. · 3 ap. | `1.0` | `9,82` | `publicado` | — | [SPEC](books/brasil-moderno/SPEC.md) · [book.yaml](books/brasil-moderno/book.yaml) |
 | 07 | `macroeconomia-bancos-centrais` — Macroeconomia Moderna e Bancos Centrais | Economia e Macroeconomia | `academico` | 24 cap. · 3 ap. | `1.0` | `9,84` | `publicado` | — | [SPEC](books/macroeconomia-bancos-centrais/SPEC.md) · [book.yaml](books/macroeconomia-bancos-centrais/book.yaml) |
+| 08 | `magrebe-medieval` — O Magrebe Medieval: Impérios, Rotas e Sociedades (Séculos VI–XV) | História Medieval e Sociedade | `academico` | 24 cap. · 3 ap. | `1.0` | `9,81` | `publicado` | — | [SPEC](books/magrebe-medieval/SPEC.md) · [book.yaml](books/magrebe-medieval/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Domínio:** espelha `domain` em `books/<slug>/book.yaml`.

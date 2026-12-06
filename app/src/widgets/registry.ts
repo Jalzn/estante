@@ -54,6 +54,11 @@ import { publicDebtRMinusGLabWidget } from './macroeconomia-bancos-centrais/publ
 import { solowGrowthLabWidget } from './macroeconomia-bancos-centrais/solow-growth-lab';
 import { taylorRuleCbSimulatorWidget } from './macroeconomia-bancos-centrais/taylor-rule-cb-simulator';
 import { yieldCurveTransmissionLabWidget } from './macroeconomia-bancos-centrais/yield-curve-transmission-lab';
+import { genizaMediterraneanTradeLabWidget } from './magrebe-medieval/geniza-mediterranean-trade-lab';
+import { khaldunAsabiyyaFiscalLabWidget } from './magrebe-medieval/khaldun-asabiyya-fiscal-lab';
+import { maghrebImperialReachLabWidget } from './magrebe-medieval/maghreb-imperial-reach-lab';
+import { mediterraneanPortCustomsLabWidget } from './magrebe-medieval/mediterranean-port-customs-lab';
+import { transsaharanCaravanLabWidget } from './magrebe-medieval/transsaharan-caravan-lab';
 import type { WidgetDefinition } from './types';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
@@ -112,6 +117,11 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [publicDebtRMinusGLabWidget.id]: publicDebtRMinusGLabWidget,
   [openEconomyTrilemmaLabWidget.id]: openEconomyTrilemmaLabWidget,
   [bankRunLiquidityLabWidget.id]: bankRunLiquidityLabWidget,
+  [genizaMediterraneanTradeLabWidget.id]: genizaMediterraneanTradeLabWidget,
+  [transsaharanCaravanLabWidget.id]: transsaharanCaravanLabWidget,
+  [maghrebImperialReachLabWidget.id]: maghrebImperialReachLabWidget,
+  [mediterraneanPortCustomsLabWidget.id]: mediterraneanPortCustomsLabWidget,
+  [khaldunAsabiyyaFiscalLabWidget.id]: khaldunAsabiyyaFiscalLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
