@@ -57,7 +57,7 @@ export function BookTocPage() {
 
     return (
       <div className="reader-shell book-scope" style={pendingScopeStyle}>
-        <header className="toolbar">
+        <header className="toolbar toolbar--toc">
           <div className="toolbar-inner">
             <div className="toolbar-start">
               <Link
@@ -69,12 +69,7 @@ export function BookTocPage() {
                 <span>Estante</span>
               </Link>
             </div>
-            {summary && (
-              <p className="toolbar-title">
-                <strong>Vol. {summary.meta.volume}</strong> ·{' '}
-                {summary.meta.title}
-              </p>
-            )}
+            <div aria-hidden="true" />
             <div className="toolbar-end" />
           </div>
         </header>
@@ -149,6 +144,8 @@ export function BookTocPage() {
   const orderedDocs = getDocOrder(book);
   const totalDocs = orderedDocs.length;
   const readCount = orderedDocs.filter((doc) => isRead(doc.id)).length;
+  const progressPct =
+    totalDocs > 0 ? Math.round((readCount / totalDocs) * 100) : 0;
   const nextUnreadDoc = orderedDocs.find((doc) => !isRead(doc.id)) ?? orderedDocs[0];
   const hasStarted = readCount > 0;
   const isPreview = book.meta.status !== 'publicado';
@@ -173,7 +170,7 @@ export function BookTocPage() {
         Pular para o sumário
       </a>
 
-      <header className="toolbar">
+      <header className="toolbar toolbar--toc">
         <div className="toolbar-inner">
           <div className="toolbar-start">
             <Link to="/" className="toolbar-link" aria-label="Voltar para a Estante">
@@ -182,9 +179,7 @@ export function BookTocPage() {
             </Link>
           </div>
 
-          <p className="toolbar-title">
-            <strong>Vol. {book.meta.volume}</strong> · {book.meta.title}
-          </p>
+          <div aria-hidden="true" />
 
           <div className="toolbar-end">
             <button
@@ -238,7 +233,7 @@ export function BookTocPage() {
 
       <main id="conteudo-principal" className="book-toc-page">
         <section className="book-toc-hero">
-          <div>
+          <div className="book-toc-info">
             <div className="book-toc-meta">
               <span className="book-toc-eyebrow">
                 {book.meta.domain}
@@ -254,19 +249,24 @@ export function BookTocPage() {
                     <span className="tabular-nums">{countsCompact}</span>
                   </>
                 )}
+                {isPreview && (
+                  <>
+                    <span className="book-toc-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="book-toc-status" data-status={book.meta.status}>
+                      {getStatusLabel(book.meta.status)}
+                    </span>
+                  </>
+                )}
               </span>
-              {isPreview && (
-                <span className="book-toc-status" data-status={book.meta.status}>
-                  {getStatusLabel(book.meta.status)}
-                </span>
-              )}
             </div>
 
             <h1>{book.meta.title}</h1>
             <p className="book-toc-subtitle">{book.meta.subtitle}</p>
             <p className="book-description">{book.meta.description}</p>
 
-            <div className="book-actions" style={{ marginTop: '24px' }}>
+            <div className="book-actions">
               {nextUnreadDoc && (
                 <Link
                   to={`/livros/${book.slug}/${nextUnreadDoc.id}`}
@@ -277,21 +277,30 @@ export function BookTocPage() {
                 </Link>
               )}
               {totalDocs > 0 && (
-                <span className="book-status tabular-nums">
-                  {readCount} de {totalDocs}{' '}
-                  {totalDocs === 1 ? 'leitura concluída' : 'leituras concluídas'}
-                </span>
+                <div className="book-toc-progress">
+                  <span className="book-status tabular-nums">
+                    {readCount} de {totalDocs}{' '}
+                    {totalDocs === 1 ? 'leitura concluída' : 'leituras concluídas'}
+                  </span>
+                  <div
+                    className="book-progress-track"
+                    role="progressbar"
+                    aria-valuenow={progressPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={`Progresso de leitura: ${readCount} de ${totalDocs}`}
+                  >
+                    <div
+                      className="book-progress-fill"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                </div>
               )}
             </div>
           </div>
 
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'center',
-              padding: '8px 12px',
-            }}
-          >
+          <div className="book-toc-cover">
             {nextUnreadDoc ? (
               <Link
                 to={`/livros/${book.slug}/${nextUnreadDoc.id}`}
@@ -307,14 +316,23 @@ export function BookTocPage() {
         </section>
 
         {book.meta.prerequisites.length > 0 && (
-          <section className="book-toc-prereqs" aria-label="Pré-requisitos">
-            <h2>Pré-requisitos recomendados</h2>
-            <ul>
-              {book.meta.prerequisites.map((prereq, idx) => (
-                <li key={idx}>{renderInlineSimple(prereq)}</li>
-              ))}
-            </ul>
-          </section>
+          <details
+            className="book-toc-prereqs-disclosure"
+            aria-label="Pré-requisitos recomendados"
+          >
+            <summary className="book-toc-prereqs-summary">
+              <span>
+                Pré-requisitos recomendados ({book.meta.prerequisites.length})
+              </span>
+            </summary>
+            <div className="book-toc-prereqs-body">
+              <ul>
+                {book.meta.prerequisites.map((prereq, idx) => (
+                  <li key={idx}>{renderInlineSimple(prereq)}</li>
+                ))}
+              </ul>
+            </div>
+          </details>
         )}
 
         {book.meta.parts.map((part) => (

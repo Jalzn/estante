@@ -10,11 +10,45 @@ import {
 } from '../../lib/books';
 import { useLastRead, useReadingProgress } from '../../lib/theme';
 
-export interface BookCoverVisualProps {
-  book: Pick<BookSummary, 'slug' | 'meta' | 'coverSvgContent'>;
+const SHORT_DOMAIN_MAP: Record<string, string> = {
+  'inteligência artificial': 'IA',
+  'história e economia política': 'História',
+  'economia e macroeconomia': 'Economia',
+  matemática: 'Matemática',
+};
+
+export function formatShortDomain(domain: string): string {
+  const normalized = domain.trim().toLowerCase();
+  if (SHORT_DOMAIN_MAP[normalized]) {
+    return SHORT_DOMAIN_MAP[normalized];
+  }
+  if (domain.length <= 16) {
+    return domain;
+  }
+  const primary = domain.split(/\s+(?:e|&)\s+|[,:–—]/i)[0]?.trim();
+  return primary && primary.length > 0 ? primary : domain;
 }
 
-export function BookCoverVisual({ book }: BookCoverVisualProps) {
+export function formatCompactCounts(
+  book: Pick<BookSummary, 'slug' | 'meta'>,
+): string {
+  const chapterCount = book.meta.parts.reduce(
+    (sum, part) => sum + part.chapters.length,
+    0,
+  );
+  const appendixCount = book.meta.appendices?.length ?? 0;
+  const parts: string[] = [];
+  if (chapterCount > 0) parts.push(`${chapterCount} cap.`);
+  if (appendixCount > 0) parts.push(`${appendixCount} ap.`);
+  return parts.join(' · ');
+}
+
+export interface BookCoverVisualProps {
+  book: Pick<BookSummary, 'slug' | 'meta' | 'coverSvgContent'>;
+  eager?: boolean;
+}
+
+export function BookCoverVisual({ book, eager = false }: BookCoverVisualProps) {
   const { meta, coverSvgContent } = book;
   const hasCoverImage = Boolean(meta.theme.cover_image);
   const coverImageUrl = meta.theme.cover_image
@@ -28,81 +62,173 @@ export function BookCoverVisual({ book }: BookCoverVisualProps) {
   } as CSSProperties;
 
   return (
-    <div
-      className={
-        hasCoverImage ? 'book-cover book-cover--illustrated' : 'book-cover'
-      }
-      style={coverStyle}
-    >
-      {coverImageUrl && (
-        <img
-          className="cover-bg-image"
-          src={coverImageUrl}
-          alt=""
-          aria-hidden="true"
-          loading="lazy"
-        />
-      )}
+    <div className="book-cover-object">
+      <div
+        className={
+          hasCoverImage ? 'book-cover book-cover--illustrated' : 'book-cover'
+        }
+        style={coverStyle}
+      >
+        {coverImageUrl && (
+          <img
+            className="cover-bg-image"
+            src={coverImageUrl}
+            alt=""
+            aria-hidden="true"
+            loading={eager ? 'eager' : 'lazy'}
+            decoding="async"
+            draggable={false}
+          />
+        )}
 
-      <div className="cover-top">
-        {!hasCoverImage && <span className="cover-kicker">{meta.domain}</span>}
-        <span className="cover-title">{meta.title}</span>
-        {!hasCoverImage && <p className="cover-subtitle">{meta.subtitle}</p>}
+        <div className="cover-top">
+          {!hasCoverImage && <span className="cover-kicker">{meta.domain}</span>}
+          <span className="cover-title">{meta.title}</span>
+          {!hasCoverImage && <p className="cover-subtitle">{meta.subtitle}</p>}
+        </div>
+
+        {!hasCoverImage && (
+          <div className="cover-art" aria-hidden="true">
+            {coverSvgContent ? (
+              <div
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+                dangerouslySetInnerHTML={{ __html: coverSvgContent }}
+              />
+            ) : (
+              <svg viewBox="0 0 120 120" fill="none">
+                <circle
+                  cx="60"
+                  cy="60"
+                  r="42"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  strokeDasharray="4 4"
+                  opacity="0.7"
+                />
+                <rect
+                  x="34"
+                  y="34"
+                  width="52"
+                  height="52"
+                  rx="8"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  opacity="0.85"
+                />
+              </svg>
+            )}
+          </div>
+        )}
+
+        <div className="cover-bottom">
+          <span>{formatShortDomain(meta.domain)}</span>
+          <span>v{meta.version}</span>
+        </div>
       </div>
 
-      {!hasCoverImage && (
-        <div className="cover-art" aria-hidden="true">
-          {coverSvgContent ? (
+      <span className="book-cover-pages" aria-hidden="true" />
+    </div>
+  );
+}
+
+export interface BookShelfTileProps {
+  book: BookSummary;
+}
+
+export function BookShelfTile({ book }: BookShelfTileProps) {
+  const { meta } = book;
+  const docs = book.docOrder;
+  const { isRead } = useReadingProgress(book.slug);
+  const lastRead = useLastRead(book.slug);
+
+  const totalDocs = docs.length;
+  const readCount = docs.filter((doc) => isRead(doc.id)).length;
+  const hasStarted =
+    readCount > 0 || (lastRead !== null && lastRead.scrollPct >= 5);
+  const progressPct =
+    totalDocs > 0
+      ? readCount > 0
+        ? Math.round((readCount / totalDocs) * 100)
+        : Math.max(4, Math.round((lastRead?.scrollPct ?? 0) / totalDocs))
+      : 0;
+
+  const isPreview = meta.status !== 'publicado';
+  const shortDomain = formatShortDomain(meta.domain);
+  const compactCounts = formatCompactCounts(book);
+  const tocUrl = `/livros/${book.slug}`;
+
+  const bookScopeStyle = {
+    '--book-accent-light': meta.theme.accent_light,
+    '--book-accent-dark': meta.theme.accent_dark,
+  } as CSSProperties;
+
+  const handlePrefetch = () => prefetchBook(book.slug);
+
+  return (
+    <article className="shelf-tile book-scope" style={bookScopeStyle}>
+      <Link
+        to={tocUrl}
+        className="shelf-tile-link"
+        onMouseEnter={handlePrefetch}
+        onFocus={handlePrefetch}
+        aria-label={`${meta.title} — ${meta.domain}`}
+      >
+        <div className="shelf-tile-stage">
+          <BookCoverVisual book={book} />
+          <span className="shelf-tile-ledge" aria-hidden="true" />
+        </div>
+
+        <div className="shelf-tile-caption">
+          <div className="shelf-tile-kicker">
+            <span title={meta.domain}>{shortDomain}</span>
+            {isPreview && (
+              <>
+                <span className="shelf-tile-sep" aria-hidden="true">
+                  ·
+                </span>
+                <span className="shelf-tile-preview">Prévia</span>
+              </>
+            )}
+          </div>
+
+          <h3 className="shelf-tile-title">{meta.title}</h3>
+
+          {compactCounts && (
+            <p className="shelf-tile-counts tabular-nums">{compactCounts}</p>
+          )}
+
+          {hasStarted && totalDocs > 0 && (
             <div
-              style={{
-                width: '100%',
-                height: '100%',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-              dangerouslySetInnerHTML={{ __html: coverSvgContent }}
-            />
-          ) : (
-            <svg viewBox="0 0 120 120" fill="none">
-              <circle
-                cx="60"
-                cy="60"
-                r="42"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeDasharray="4 4"
-                opacity="0.7"
+              className="shelf-tile-progress"
+              role="progressbar"
+              aria-label={`Progresso de leitura de ${meta.title}: ${progressPct}%`}
+              aria-valuenow={progressPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <span
+                className="shelf-tile-progress-fill"
+                style={{ width: `${progressPct}%` }}
               />
-              <rect
-                x="34"
-                y="34"
-                width="52"
-                height="52"
-                rx="8"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                opacity="0.85"
-              />
-            </svg>
+            </div>
           )}
         </div>
-      )}
-
-      <div className="cover-bottom">
-        <span>Vol. {meta.volume}</span>
-        <span>v{meta.version}</span>
-      </div>
-    </div>
+      </Link>
+    </article>
   );
 }
 
 export interface BookCard3DProps {
   book: BookSummary;
-  displayNumber?: string;
 }
 
-export function BookCard3D({ book, displayNumber }: BookCard3DProps) {
+export function BookCard3D({ book }: BookCard3DProps) {
   const { meta } = book;
   const docs = book.docOrder;
   const { readIds, isRead } = useReadingProgress(book.slug);
@@ -152,8 +278,6 @@ export function BookCard3D({ book, displayNumber }: BookCard3DProps) {
     '--book-accent-dark': meta.theme.accent_dark,
   } as CSSProperties;
 
-  const numeral = displayNumber ?? meta.volume;
-
   const handlePrefetch = () => prefetchBook(book.slug);
 
   return (
@@ -163,10 +287,6 @@ export function BookCard3D({ book, displayNumber }: BookCard3DProps) {
       onMouseEnter={handlePrefetch}
       onFocus={handlePrefetch}
     >
-      <span className="catalog-numeral" aria-hidden="true">
-        {numeral}
-      </span>
-
       <div className="catalog-cover">
         <Link
           to={tocUrl}
@@ -179,15 +299,6 @@ export function BookCard3D({ book, displayNumber }: BookCard3DProps) {
 
       <div className="catalog-body">
         <div className="catalog-meta">
-          <span className="catalog-numeral-inline" aria-hidden="true">
-            Vol. {meta.volume}
-          </span>
-          <span
-            className="catalog-meta-sep catalog-numeral-inline"
-            aria-hidden="true"
-          >
-            ·
-          </span>
           <span>{meta.domain}</span>
           <span className="catalog-meta-sep" aria-hidden="true">
             ·

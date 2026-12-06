@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { Link, useLocation, useParams } from 'react-router-dom';
 import type { BlockRenderContext } from '../components/BlockRenderer';
 import { AppearanceDialog } from '../components/reader/AppearanceDialog';
+import { MarginMiniToc } from '../components/reader/MarginMiniToc';
 import { SearchDialog } from '../components/reader/SearchDialog';
 import { TocDialog } from '../components/reader/TocDialog';
 import { Toolbar } from '../components/reader/Toolbar';
@@ -102,6 +103,75 @@ export function ReaderPage() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [progressPercent, setProgressPercent] = useState(0);
+  const [toolbarHidden, setToolbarHidden] = useState(false);
+
+  const anyDialogOpen = tocOpen || searchOpen || appearanceOpen;
+  const anyDialogOpenRef = useRef(anyDialogOpen);
+  anyDialogOpenRef.current = anyDialogOpen;
+
+  // Reexibe toolbar imediatamente ao abrir qualquer modal ou trocar de capítulo
+  useEffect(() => {
+    if (anyDialogOpen) {
+      setToolbarHidden(false);
+    }
+  }, [anyDialogOpen]);
+
+  useEffect(() => {
+    setToolbarHidden(false);
+  }, [slug, docId]);
+
+  // Auto-hide editorial da toolbar no scroll da leitura (somente ReaderPage)
+  useEffect(() => {
+    if (!book || !doc || !BlockRendererComponent) return;
+
+    let rafId = 0;
+    let lastScrollY = Math.max(0, window.scrollY);
+    let accumulatedDelta = 0;
+
+    const handleScrollFrame = () => {
+      rafId = 0;
+      const currentY = Math.max(0, window.scrollY);
+      const step = currentY - lastScrollY;
+      lastScrollY = currentY;
+
+      if (anyDialogOpenRef.current || currentY < 80) {
+        accumulatedDelta = 0;
+        setToolbarHidden(false);
+        return;
+      }
+
+      if (
+        (step > 0 && accumulatedDelta < 0) ||
+        (step < 0 && accumulatedDelta > 0)
+      ) {
+        accumulatedDelta = step;
+      } else {
+        accumulatedDelta += step;
+      }
+
+      if (currentY > 120 && accumulatedDelta > 14) {
+        setToolbarHidden(true);
+        accumulatedDelta = 0;
+      } else if (accumulatedDelta < -8) {
+        setToolbarHidden(false);
+        accumulatedDelta = 0;
+      }
+    };
+
+    const scheduleCheck = () => {
+      if (rafId === 0) {
+        rafId = window.requestAnimationFrame(handleScrollFrame);
+      }
+    };
+
+    window.addEventListener('scroll', scheduleCheck, { passive: true });
+    return () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+      }
+      window.removeEventListener('scroll', scheduleCheck);
+    };
+  }, [book, doc, BlockRendererComponent]);
 
   // Atualiza <title> HTML com texto limpo (sem marcações InlineText)
   useEffect(() => {
@@ -416,29 +486,36 @@ export function ReaderPage() {
         Pular para o conteúdo
       </a>
 
-      <Toolbar
-        book={book}
-        doc={doc}
-        progressPercent={progressPercent}
-        tocOpen={tocOpen}
-        searchOpen={searchOpen}
-        appearanceOpen={appearanceOpen}
-        onOpenToc={() => {
-          setSearchOpen(false);
-          setAppearanceOpen(false);
-          setTocOpen(true);
-        }}
-        onOpenSearch={() => {
-          setTocOpen(false);
-          setAppearanceOpen(false);
-          setSearchOpen(true);
-        }}
-        onOpenAppearance={() => {
-          setTocOpen(false);
-          setSearchOpen(false);
-          setAppearanceOpen(true);
-        }}
-      />
+      <div
+        className={`reader-toolbar-dock${toolbarHidden && !anyDialogOpen ? ' toolbar--hidden' : ''}`}
+        onFocusCapture={() => setToolbarHidden(false)}
+      >
+        <Toolbar
+          book={book}
+          doc={doc}
+          progressPercent={progressPercent}
+          tocOpen={tocOpen}
+          searchOpen={searchOpen}
+          appearanceOpen={appearanceOpen}
+          onOpenToc={() => {
+            setSearchOpen(false);
+            setAppearanceOpen(false);
+            setTocOpen(true);
+          }}
+          onOpenSearch={() => {
+            setTocOpen(false);
+            setAppearanceOpen(false);
+            setSearchOpen(true);
+          }}
+          onOpenAppearance={() => {
+            setTocOpen(false);
+            setSearchOpen(false);
+            setAppearanceOpen(true);
+          }}
+        />
+      </div>
+
+      <MarginMiniToc headings={doc.headings} docId={doc.id} />
 
       <main id="conteudo-principal" className="reader-canvas">
         <article className="reader-page">

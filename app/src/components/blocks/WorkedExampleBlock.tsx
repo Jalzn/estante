@@ -12,6 +12,14 @@ export interface WorkedExampleBlockProps {
   context: BlockRenderContext;
 }
 
+function cleanStepLabel(label: string): string {
+  const withoutNumericPrefix = label
+    .replace(/^\s*\d+[.)]\s+/, '')
+    .replace(/^\s*Passo\s+\d+\s*[—–:\-.]\s*/i, '')
+    .trim();
+  return withoutNumericPrefix.length > 0 ? withoutNumericPrefix : label.trim();
+}
+
 export function WorkedExampleBlock({
   block,
   context,
@@ -34,20 +42,21 @@ export function WorkedExampleBlock({
       aria-label={`Exemplo trabalhado: ${stripInlineMarkup(block.title)}`}
     >
       <header className="worked-header">
-        <div>
+        <div className="worked-header-meta">
           <div className="worked-eyebrow">Exemplo trabalhado</div>
-          <div className="worked-title">
-            <InlineRenderer text={block.title} context={context} />
-          </div>
+          {block.verified_by && (
+            <span
+              className="worked-verified"
+              title={`Validado computacionalmente por ${block.verified_by}`}
+              aria-label={`Validado computacionalmente por ${block.verified_by}`}
+            >
+              ✓ Verificado
+            </span>
+          )}
         </div>
-        {block.verified_by && (
-          <span
-            className="worked-verified"
-            title={`Validado computacionalmente por ${block.verified_by}`}
-          >
-            ✓ {block.verified_by}
-          </span>
-        )}
+        <div className="worked-title">
+          <InlineRenderer text={block.title} context={context} />
+        </div>
       </header>
 
       <div className="worked-body">
@@ -59,6 +68,8 @@ export function WorkedExampleBlock({
           {block.steps.map((step, idx) => {
             const isFaded = step.faded === true;
             const isRevealed = Boolean(revealedSteps[idx]);
+            const cleanedLabel = cleanStepLabel(step.label);
+            const stepNumber = String(idx + 1).padStart(2, '0');
 
             return (
               <li key={idx} className="worked-step">
@@ -66,11 +77,13 @@ export function WorkedExampleBlock({
                   className="worked-step-num"
                   aria-label={`Passo ${idx + 1}`}
                 >
-                  {idx + 1}
+                  {stepNumber}
                 </span>
 
                 <div className="worked-step-content">
-                  <div className="worked-step-label">{step.label}</div>
+                  <div className="worked-step-label">
+                    <InlineRenderer text={cleanedLabel} context={context} />
+                  </div>
 
                   {isFaded ? (
                     <div className="faded-step">

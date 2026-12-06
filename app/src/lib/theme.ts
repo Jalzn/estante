@@ -590,3 +590,61 @@ export function useLastRead(slug: string): LastReadPosition | null {
 
   return lastRead;
 }
+
+export interface ActiveReadingDocRef {
+  id: string;
+  kind: 'chapter' | 'appendix';
+  number: string;
+  title: string;
+}
+
+export interface ActiveReadingBookInput {
+  slug: string;
+  docOrder: readonly ActiveReadingDocRef[];
+}
+
+export interface ActiveReadingBook<
+  T extends ActiveReadingBookInput = ActiveReadingBookInput,
+> {
+  book: T;
+  lastRead: LastReadPosition;
+  doc: ActiveReadingDocRef;
+  readCount: number;
+  totalDocs: number;
+  progressPct: number;
+}
+
+export function getActiveReadingBooks<T extends ActiveReadingBookInput>(
+  books: readonly T[],
+): ActiveReadingBook<T>[] {
+  if (typeof window === 'undefined') return [];
+
+  const active: ActiveReadingBook<T>[] = [];
+  for (const book of books) {
+    const lastRead = getLastRead(book.slug);
+    if (!lastRead) continue;
+
+    const doc = book.docOrder.find((item) => item.id === lastRead.docId);
+    if (!doc) continue;
+
+    const readSet = new Set(getReadDocs(book.slug));
+    const totalDocs = book.docOrder.length;
+    const readCount = book.docOrder.filter((item) =>
+      readSet.has(item.id),
+    ).length;
+    const progressPct =
+      totalDocs > 0 ? Math.round((readCount / totalDocs) * 100) : 0;
+
+    active.push({
+      book,
+      lastRead,
+      doc,
+      readCount,
+      totalDocs,
+      progressPct,
+    });
+  }
+
+  active.sort((a, b) => b.lastRead.updatedAt - a.lastRead.updatedAt);
+  return active;
+}

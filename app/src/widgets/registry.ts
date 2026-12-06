@@ -41,6 +41,19 @@ import { leastSquaresProjectionLabWidget } from './algebra-linear/least-squares-
 import { luEliminationLabWidget } from './algebra-linear/lu-elimination-lab';
 import { qrStabilityLabWidget } from './algebra-linear/qr-stability-lab';
 import { quadraticFormsConicsLabWidget } from './algebra-linear/quadratic-forms-conics-lab';
+import { brazilDemographicPensionLabWidget } from './brasil-moderno/brazil-demographic-pension-lab';
+import { brazilFiscalDebtLabWidget } from './brasil-moderno/brazil-fiscal-debt-lab';
+import { brazilInequalityTaxLabWidget } from './brasil-moderno/brazil-inequality-tax-lab';
+import { brazilProductivityTfpLabWidget } from './brasil-moderno/brazil-productivity-tfp-lab';
+import { coffeeValorizationLabWidget } from './brasil-moderno/coffee-valorization-lab';
+import { inertialInflationUrvLabWidget } from './brasil-moderno/inertial-inflation-urv-lab';
+import { bankRunLiquidityLabWidget } from './macroeconomia-bancos-centrais/bank-run-liquidity-lab';
+import { isMpPhillipsLabWidget } from './macroeconomia-bancos-centrais/is-mp-phillips-lab';
+import { openEconomyTrilemmaLabWidget } from './macroeconomia-bancos-centrais/open-economy-trilemma-lab';
+import { publicDebtRMinusGLabWidget } from './macroeconomia-bancos-centrais/public-debt-r-minus-g-lab';
+import { solowGrowthLabWidget } from './macroeconomia-bancos-centrais/solow-growth-lab';
+import { taylorRuleCbSimulatorWidget } from './macroeconomia-bancos-centrais/taylor-rule-cb-simulator';
+import { yieldCurveTransmissionLabWidget } from './macroeconomia-bancos-centrais/yield-curve-transmission-lab';
 import type { WidgetDefinition } from './types';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
@@ -86,6 +99,19 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [determinantVolumeLabWidget.id]: determinantVolumeLabWidget,
   [quadraticFormsConicsLabWidget.id]: quadraticFormsConicsLabWidget,
   [eigenDynamicsMarkovLabWidget.id]: eigenDynamicsMarkovLabWidget,
+  [coffeeValorizationLabWidget.id]: coffeeValorizationLabWidget,
+  [inertialInflationUrvLabWidget.id]: inertialInflationUrvLabWidget,
+  [brazilFiscalDebtLabWidget.id]: brazilFiscalDebtLabWidget,
+  [brazilInequalityTaxLabWidget.id]: brazilInequalityTaxLabWidget,
+  [brazilProductivityTfpLabWidget.id]: brazilProductivityTfpLabWidget,
+  [brazilDemographicPensionLabWidget.id]: brazilDemographicPensionLabWidget,
+  [solowGrowthLabWidget.id]: solowGrowthLabWidget,
+  [isMpPhillipsLabWidget.id]: isMpPhillipsLabWidget,
+  [taylorRuleCbSimulatorWidget.id]: taylorRuleCbSimulatorWidget,
+  [yieldCurveTransmissionLabWidget.id]: yieldCurveTransmissionLabWidget,
+  [publicDebtRMinusGLabWidget.id]: publicDebtRMinusGLabWidget,
+  [openEconomyTrilemmaLabWidget.id]: openEconomyTrilemmaLabWidget,
+  [bankRunLiquidityLabWidget.id]: bankRunLiquidityLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
