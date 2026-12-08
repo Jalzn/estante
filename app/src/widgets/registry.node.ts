@@ -9,9 +9,11 @@
 import type { z } from 'zod';
 import type { WidgetDefinition } from './types';
 import { linearSystemGeometryWidget } from './algebra-linear/linear-system-geometry';
+import { linearTransform2dWidget } from './algebra-linear/linear-transform-2d';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
+  [linearTransform2dWidget.id]: linearTransform2dWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

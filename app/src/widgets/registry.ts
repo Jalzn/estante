@@ -23,6 +23,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.linearSystemGeometryWidget,
       ),
   },
+  'linear-transform-2d': {
+    id: 'linear-transform-2d',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/linear-transform-2d').then(
+        (m) => m.linearTransform2dWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
