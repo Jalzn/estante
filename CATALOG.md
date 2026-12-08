@@ -9,6 +9,8 @@
 
 | Vol. | Livro (`slug`) | Domínio | Perfil | Modo | Escopo | Versão | Status | Relacionados | Artefatos |
 |---:|---|---|---|---|---|---|---|---|---|
+| 01 | `algebra-linear` — Álgebra Linear | Matemática | `academico` | `formal` | 4 cap. · 0 ap. | `0.1` | `em_producao` | — | [SPEC](books/algebra-linear/SPEC.md) · [book.yaml](books/algebra-linear/book.yaml) |
+| 02 | `transformers-llms` — Transformers e Modelos de Linguagem | Inteligência Artificial | `academico` | `construtivo` | 0 cap. · 0 ap. | `0.1` | `em_producao` | `algebra-linear` | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Perfil:** `introdutorio`, `pratico` ou `academico` (eixo de profundidade e *scaffolding*).

@@ -1,0 +1,789 @@
+id: cap03
+kind: chapter
+number: "03"
+title: 'Álgebra Matricial, Inversas e Fatoração $LU$'
+summary: 'Quatro visões do produto matricial, matrizes elementares, inversas, transposta e a fatoração $PA = LU$ com análise de FLOPs.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Na malha de sensores do [Capítulo 02](cap02), a matriz física $A$ com $n = 1\,000$ nós fica fixa enquanto a rede registra uma nova leitura $\mathbf{b}^{(t)}$ a cada segundo ao longo de um dia ($k = 86\,400$ medições). Repetir a eliminação de Gauss do zero a cada segundo refaz centenas de milhões de contas sobre a mesma matriz $A$. Calcular a inversa $A^{-1}$ custa o triplo na partida e arrisca precisão numérica. Há uma forma de gravar a eliminação uma única vez e resolver cada leitura nova em $0{,}3\%$ do tempo.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Combinações lineares ([Capítulo 01](cap01#cap01-def-comb-linear)).'
+      - 'Sistemas $A\mathbf{x} = \mathbf{b}$ e forma escalonada REF/RREF ([Capítulo 02](cap02#cap02-eq-sistema-matricial), [Definição REF/RREF](cap02#cap02-def-ref-rref)).'
+    objectives:
+      - 'Interpretar $AB$ sob quatro leituras equivalentes e provar sua associatividade.'
+      - 'Representar operações de linha por matrizes elementares e calcular $A^{-1}$ por Gauss–Jordan.'
+      - 'Justificar por que não invertemos $A$ para resolver $A\mathbf{x} = \mathbf{b}$.'
+      - 'Provar a fatoração $PA = LU$, contar seus FLOPs e aplicá-la a múltiplos lados direitos.'
+    key_terms:
+      - term: 'Produto externo'
+        role: 'Bloco $\mathbf{a}_k \mathbf{b}_k^T$ de posto no máximo $1$.'
+      - term: 'Matriz elementar'
+        role: 'Operação de linha aplicada à identidade $I_n$.'
+      - term: 'Matriz inversa ($A^{-1}$)'
+        role: 'Matriz quadrada tal que $AA^{-1} = A^{-1}A = I_n$.'
+      - term: 'Fatoração $PA = LU$'
+        role: 'Decomposição triangular inferior unitária por superior sob permutação.'
+
+  - type: heading
+    id: cap03-produto-quatro-visoes
+    level: 2
+    text: 'Quatro leituras do produto matricial'
+
+  - type: paragraph
+    text: 'Quando a malha de sensores aplica a mesma matriz $A \in \mathbb{R}^{m \times p}$ a $n$ vetores $\mathbf{b}^{(1)}, \dots, \mathbf{b}^{(n)} \in \mathbb{R}^p$, empilhamos esses vetores nas colunas de $B \in \mathbb{R}^{p \times n}$. O produto $C = AB \in \mathbb{R}^{m \times n}$ reúne todas as saídas em uma operação única.'
+
+  - type: paragraph
+    text: 'Como destaca Strang [@strang2023introduction], existem quatro leituras equivalentes de $AB$. Denotemos as colunas e linhas de $A$ por $\mathbf{a}_1, \dots, \mathbf{a}_p \in \mathbb{R}^m$ e $\boldsymbol{\alpha}_1^T, \dots, \boldsymbol{\alpha}_m^T \in \mathbb{R}^{1 \times p}$, e as colunas e linhas de $B$ por $\mathbf{b}^{(1)}, \dots, \mathbf{b}^{(n)} \in \mathbb{R}^p$ e $\mathbf{b}_1^T, \dots, \mathbf{b}_p^T \in \mathbb{R}^{1 \times n}$.'
+
+  - type: formula
+    id: cap03-eq-quatro-visoes
+    label: "(3.1)"
+    latex: |
+      \begin{aligned}
+      \text{(1) Entrada:} &\quad c_{ij} = \sum_{k=1}^{p} a_{ik} b_{kj} = \boldsymbol{\alpha}_i^T \mathbf{b}^{(j)}, \\[3pt]
+      \text{(2) Colunas:} &\quad \mathbf{c}^{(j)} = A\mathbf{b}^{(j)} = \sum_{k=1}^{p} b_{kj}\,\mathbf{a}_k, \\[3pt]
+      \text{(3) Linhas:} &\quad \mathbf{c}_i^T = \boldsymbol{\alpha}_i^T B = \sum_{k=1}^{p} a_{ik}\,\mathbf{b}_k^T, \\[3pt]
+      \text{(4) Produtos externos:} &\quad AB = \sum_{k=1}^{p} \mathbf{a}_k \mathbf{b}_k^T.
+      \end{aligned}
+    intuition: 'Multiplicar $A$ por $B$ combina colunas de $A$, combina linhas de $B$ e soma $p$ blocos de posto no máximo $1$.'
+    annotations:
+      - symbol: 'a_{ik}, b_{kj}'
+        meaning: 'Entradas de $A \in \mathbb{R}^{m \times p}$ e $B \in \mathbb{R}^{p \times n}$ (dimensão interna $p$).'
+      - symbol: '\mathbf{a}_k \mathbf{b}_k^T'
+        meaning: 'Produto externo $m \times n$ cuja entrada $(i,j)$ vale $a_{ik} b_{kj}$.'
+
+  - type: paragraph
+    text: 'Testemos em $A = \begin{bmatrix} 1 & 2 \\ 3 & 0 \end{bmatrix}$ e $B = \begin{bmatrix} 2 & -1 \\ 1 & 4 \end{bmatrix}$. Pela leitura (4):'
+
+  - type: formula
+    id: cap03-eq-teste-externo
+    label: "(3.2)"
+    latex: |
+      AB
+      = \begin{bmatrix} 1 \\ 3 \end{bmatrix}\begin{bmatrix} 2 & -1 \end{bmatrix}
+      + \begin{bmatrix} 2 \\ 0 \end{bmatrix}\begin{bmatrix} 1 & 4 \end{bmatrix}
+      = \begin{bmatrix} 2 & -1 \\ 6 & -3 \end{bmatrix}
+      + \begin{bmatrix} 2 & 8 \\ 0 & 0 \end{bmatrix}
+      = \begin{bmatrix} 4 & 7 \\ 6 & -3 \end{bmatrix}.
+    intuition: 'Cada parcela $\mathbf{a}_k \mathbf{b}_k^T$ tem colunas múltiplas de $\mathbf{a}_k$ e linhas múltiplas de $\mathbf{b}_k^T$.'
+
+  - type: paragraph
+    text: 'A primeira coluna $[4, 6]^T$ iguala $2[1, 3]^T + 1[2, 0]^T$ (leitura 2), e a primeira linha $[4, 7]$ iguala $1[2, -1] + 2[1, 4]$ (leitura 3). Essa álgebra preserva associatividade e distributividade, mas abandona comutatividade e cancelamento.'
+
+  - type: callout
+    variant: proposition
+    id: cap03-prop-associatividade
+    title: 'Associatividade e distributividade do produto matricial'
+    blocks:
+      - type: paragraph
+        text: 'Para $A \in \mathbb{R}^{m \times p}$, $B, B'' \in \mathbb{R}^{p \times q}$ e $C \in \mathbb{R}^{q \times n}$, valem $(AB)C = A(BC)$, $A(B + B'') = AB + AB''$ e $(B + B'')C = BC + B''C$.'
+    proof:
+      idea: 'Expandimos a entrada $(i,j)$ pela leitura (1) de [(3.1)](#cap03-eq-quatro-visoes) e invertemos a ordem dos somatórios finitos.'
+      collapsible: true
+      blocks:
+        - type: formula
+          latex: |
+            \bigl((AB)C\bigr)_{ij}
+            = \sum_{r=1}^{q} \left(\sum_{k=1}^{p} a_{ik} b_{kr}\right) c_{rj}
+            = \sum_{k=1}^{p} a_{ik} \left(\sum_{r=1}^{q} b_{kr} c_{rj}\right)
+            = \bigl(A(BC)\bigr)_{ij}.
+        - type: paragraph
+          text: 'Como todas as entradas coincidem, $(AB)C = A(BC)$. As distributividades seguem de modo idêntico pela linearidade dos somatórios.'
+
+  - type: paragraph
+    text: 'Por outro lado, a ordem importa: na [Equação (3.2)](#cap03-eq-teste-externo), $BA = \begin{bmatrix} -1 & 4 \\ 13 & 2 \end{bmatrix} \ne AB$. Há ainda divisores de zero: para $M = \begin{bmatrix} 1 & 0 \\ 0 & 0 \end{bmatrix}$ e $N = \begin{bmatrix} 0 & 0 \\ 0 & 1 \end{bmatrix}$, temos $MN = 0$ com $M \ne 0$ e $N \ne 0$. Assim, cancelar $A$ em $AB = AC$ exige antes provar que $A$ tem inversa.'
+
+  - type: heading
+    id: cap03-elementares-inversas-transposta
+    level: 2
+    text: 'Matrizes elementares, inversas e transposta'
+
+  - type: paragraph
+    text: 'Pela leitura (3) de [(3.1)](#cap03-eq-quatro-visoes), multiplicar $A$ à esquerda por $E$ combina linhas de $A$. Toda operação elementar do [Capítulo 02](cap02) equivale, portanto, a multiplicar à esquerda por uma **matriz elementar**, obtida aplicando essa operação à identidade $I_n$:'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Eliminação $E_{ij}(-\ell)$ ($i \ne j$)'
+        text: 'Identidade com $-\ell$ em $(i,j)$; subtrai $\ell$ vezes a linha $j$ da linha $i$.'
+      - title: 'Permutação $P_{ij}$ ($i \ne j$)'
+        text: 'Troca as linhas $i$ e $j$ de $I_n$; permuta essas mesmas linhas em $A$.'
+      - title: 'Escalonamento $D_i(c)$ ($c \ne 0$)'
+        text: 'Identidade com $c$ em $(i,i)$; multiplica a linha $i$ de $A$ por $c$.'
+
+  - type: paragraph
+    text: 'Cada operação elementar desfaz-se imediatamente aplicando a operação reversa:'
+
+  - type: formula
+    id: cap03-eq-inversas-elementares
+    label: "(3.3)"
+    latex: |
+      E_{ij}(-\ell)^{-1} = E_{ij}(+\ell), \qquad
+      P_{ij}^{-1} = P_{ij}, \qquad
+      D_i(c)^{-1} = D_i(1/c).
+    intuition: 'Desfazer uma operação elementar equivale a somar de volta o múltiplo, destrocar o par ou dividir por $c$.'
+
+  - type: paragraph
+    text: 'Essa reversibilidade motiva a definição geral de invertibilidade para matrizes quadradas [@lima2016algebra].'
+
+  - type: callout
+    variant: definition
+    id: cap03-def-inversa
+    title: 'Matriz invertível (não singular) e matriz inversa'
+    blocks:
+      - type: paragraph
+        text: 'Uma matriz $A \in \mathbb{R}^{n \times n}$ é **invertível** (ou **não singular**) se existe $B \in \mathbb{R}^{n \times n}$ tal que $AB = BA = I_n$. Chamamos $B = A^{-1}$ de **inversa** de $A$; se não existir, $A$ é **singular**.'
+
+  - type: paragraph
+    text: 'Junto à transposta $A^T$ (com $(A^T)_{ij} = a_{ji}$), quatro identidades regem a manipulação de produtos e inversas.'
+
+  - type: callout
+    variant: proposition
+    id: cap03-prop-inversa-transposta
+    title: 'Unicidade da inversa, produto e transposição'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - text: '**Unicidade:** se $AB = BA = I_n$ e $AC = CA = I_n$, então $B = C$.'
+          - text: '**Produto:** se $A, B \in \mathbb{R}^{n \times n}$ são invertíveis, $(AB)^{-1} = B^{-1}A^{-1}$.'
+          - text: '**Transposta:** para $A \in \mathbb{R}^{m \times p}$ e $B \in \mathbb{R}^{p \times n}$, $(AB)^T = B^T A^T$.'
+          - text: '**Inversa da transposta:** se $A$ é invertível, $(A^T)^{-1} = (A^{-1})^T$.'
+    proof:
+      idea: 'Associatividade resolve (1) e (2); a troca de índices na leitura (1) de [(3.1)](#cap03-eq-quatro-visoes) prova (3), e transpor $AA^{-1} = I_n$ entrega (4).'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1)** Pela associatividade, $B = B I_n = B(AC) = (BA)C = I_n C = C$. **(2)** Como $(AB)(B^{-1}A^{-1}) = A(BB^{-1})A^{-1} = I_n$ e $(B^{-1}A^{-1})(AB) = B^{-1}(A^{-1}A)B = I_n$, segue de (1) que $(AB)^{-1} = B^{-1}A^{-1}$.'
+        - type: formula
+          latex: |
+            \bigl((AB)^T\bigr)_{ij}
+            = (AB)_{ji}
+            = \sum_{k=1}^{p} a_{jk} b_{ki}
+            = \sum_{k=1}^{p} (B^T)_{ik}(A^T)_{kj}
+            = (B^T A^T)_{ij}.
+        - type: paragraph
+          text: '**(3)–(4)** A igualdade acima prova $(AB)^T = B^T A^T$. Transpondo $AA^{-1} = A^{-1}A = I_n$, obtemos $(A^{-1})^T A^T = A^T (A^{-1})^T = I_n$, logo $(A^T)^{-1} = (A^{-1})^T$.'
+
+  - type: paragraph
+    text: 'A regra $(AB)^{-1} = B^{-1}A^{-1}$ inverte a ordem dos fatores (tira-se primeiro o sapato, depois a meia). Para **matrizes simétricas** ($A^T = A$), a parte (4) implica que toda inversa de matriz simétrica também é simétrica: $(A^{-1})^T = (A^T)^{-1} = A^{-1}$.'
+
+  - type: paragraph
+    text: 'Para calcular $A^{-1}$ explicitamente, aplicamos **Gauss–Jordan** ao bloco aumentado $[A \mid I_n]$: se operações elementares $M = E_s \cdots E_1$ levam $A$ à RREF igual a $I_n$, então $M = A^{-1}$ e $M[A \mid I_n] = [I_n \mid A^{-1}]$. Em $A = \begin{bmatrix} 2 & 1 \\ 5 & 3 \end{bmatrix}$, eliminando com $L_2 \leftarrow L_2 - \frac{5}{2}L_1$, escalonando $L_2 \leftarrow 2L_2$, zerando acima ($L_1 \leftarrow L_1 - L_2$) e dividindo $L_1$ por $2$:'
+
+  - type: formula
+    id: cap03-eq-gauss-jordan
+    label: "(3.4)"
+    latex: |
+      \left[\begin{array}{cc|cc}
+      2 & 1 & 1 & 0 \\
+      5 & 3 & 0 & 1
+      \end{array}\right]
+      \longrightarrow
+      \left[\begin{array}{cc|cc}
+      2 & 1 & 1 & 0 \\
+      0 & 1 & -5 & 2
+      \end{array}\right]
+      \longrightarrow
+      \left[\begin{array}{cc|cc}
+      1 & 0 & 3 & -1 \\
+      0 & 1 & -5 & 2
+      \end{array}\right].
+    intuition: 'As mesmas operações de linha que transformam $A$ em $I_n$ transformam $I_n$ em $A^{-1}$.'
+
+  - type: paragraph
+    text: 'A conferência $AA^{-1} = I_2$ valida o cálculo. Contudo, usar $\mathbf{x} = A^{-1}\mathbf{b}$ como algoritmo numérico é uma armadilha.'
+
+  - type: callout
+    variant: pitfall
+    id: cap03-pitfall-nao-inverter
+    title: 'Por que não invertemos $A$ para resolver $A\mathbf{x} = \mathbf{b}$'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Triplo do custo'
+            text: 'Gauss–Jordan consome $\approx 2n^3$ operações em ponto flutuante, chamadas **FLOPs** (*floating-point operations*), contra $\frac{2}{3}n^3$ FLOPs da fatoração triangular; multiplicar $A^{-1}\mathbf{b}$ ainda gasta os mesmos $2n^2$ FLOPs das substituições.'
+          - title: 'Perda de esparsidade'
+            text: 'Em malhas físicas esparsas, $A^{-1}$ costuma ser completamente densa, explodindo memória [@golub2013matrix].'
+          - title: 'Menor precisão'
+            text: 'Formar $A^{-1}$ amplifica erros de arredondamento em sistemas mal condicionados ([Capítulo 19](cap19)).'
+
+  - type: paragraph
+    text: 'Antes de passarmos à fatoração triangular, teste como a transposição interage com matrizes simétricas.'
+
+  - type: checkpoint
+    id: cap03-chk-simetria-produto
+    title: 'Produto de matrizes simétricas'
+    prompt: 'Se $A$ e $B$ são simétricas $n \times n$, o produto $AB$ é necessariamente simétrico? Enuncie a condição algébrica exata para que $(AB)^T = AB$.'
+    answer:
+      - type: paragraph
+        text: 'Não necessariamente: $(AB)^T = B^T A^T = BA$, logo $(AB)^T = AB$ vale se, e somente se, $AB = BA$ ($A$ e $B$ comutam). Critério: acertou se aplicou $(AB)^T = B^T A^T$, substituiu $A^T = A, B^T = B$ e identificou $AB = BA$.'
+
+  - type: heading
+    id: cap03-fatoracao-lu
+    level: 2
+    text: 'Fatoração $LU$ e contagem de FLOPs'
+
+  - type: paragraph
+    text: 'A alternativa superior é a fatoração **LU** (*Lower–Upper*, triangular inferior–superior), formalizada por Alan Turing [@turing1948rounding]. Em vez de descartar os multiplicadores $\ell_{ij}$ da eliminação, guardamo-los abaixo da diagonal de uma matriz triangular inferior unitária $L$, mantendo o resultado escalonado na triangular superior $U$.'
+
+  - type: paragraph
+    text: 'Com $PA = LU$ pronta ($P$ registra as permutações do pivoteamento parcial), cada sistema $A\mathbf{x} = \mathbf{b}^{(t)}$ vira $LU\mathbf{x} = P\mathbf{b}^{(t)}$ e resolve-se em duas substituições triangulares: $L\mathbf{y} = P\mathbf{b}^{(t)}$ (progressiva) e $U\mathbf{x} = \mathbf{y}$ (regressiva). No diagrama abaixo, compare o bloco único $O(n^3)$ à esquerda com o laço $O(n^2)$ repetido para cada medição à direita.'
+
+  - type: diagram
+    id: cap03-diag-lu-pipeline
+    title: 'Fluxo da fatoração $PA = LU$ para múltiplos lados direitos'
+    engine: svg_asset
+    src: 'assets/diagrams/fatoracao-lu-fluxo.svg'
+    caption: 'Fatoração única $PA = LU$ em $O(n^3)$ FLOPs seguida por substituições progressiva e regressiva em $O(n^2)$ por vetor $\mathbf{b}^{(t)}$.'
+    alt: 'Fluxo em duas etapas: à esquerda, fatoração única PA = LU em cerca de 2/3 n ao cubo FLOPs; à direita, laço para b(1) até b(k) executando Pb, Ly = Pb e Ux = y em 2 n ao quadrado FLOPs por leitura.'
+
+  - type: paragraph
+    text: 'Na malha de $n = 1\,000$ sensores da abertura, o ramo esquerdo custa $\approx 6{,}67 \times 10^8$ FLOPs uma única vez e cada uma das $k = 86\,400$ medições gasta $\approx 2{,}00 \times 10^6$ FLOPs ($0{,}30\%$ do custo de refatorar). No dia inteiro, o total cai de $5{,}77 \times 10^{13}$ para $1{,}73 \times 10^{11}$ FLOPs, um ganho de $333$ vezes.'
+
+  - type: paragraph
+    text: 'Por que os multiplicadores entram em $L$ sem nenhuma mistura? Em dimensão $3$ sem trocas, temos $E_{32}(-\ell_{32})E_{31}(-\ell_{31})E_{21}(-\ell_{21})A = U$. Na ordem direta, $E_{32}(-\ell_{32})E_{21}(-\ell_{21})$ produz o termo cruzado $+\ell_{32}\ell_{21}$ na posição $(3,1)$. Mas ao inverter pela [Proposição 3.2](#cap03-prop-inversa-transposta), a ordem inverte-se e cada fator age apenas abaixo de colunas anteriores:'
+
+  - type: formula
+    id: cap03-eq-milagre-l
+    label: "(3.5)"
+    latex: |
+      L =
+      \begin{bmatrix} 1 & 0 & 0 \\ \ell_{21} & 1 & 0 \\ 0 & 0 & 1 \end{bmatrix}
+      \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \\ \ell_{31} & 0 & 1 \end{bmatrix}
+      \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \\ 0 & \ell_{32} & 1 \end{bmatrix}
+      =
+      \begin{bmatrix} 1 & 0 & 0 \\ \ell_{21} & 1 & 0 \\ \ell_{31} & \ell_{32} & 1 \end{bmatrix}.
+    intuition: 'Na ordem inversa, cada multiplicador cai na sua posição subdiagonal sem somas cruzadas.'
+
+  - type: paragraph
+    text: 'Esse mecanismo generaliza-se a qualquer $n$ e sobrevive ao pivoteamento parcial desde que cada troca de linhas também permute os multiplicadores já gravados à esquerda [@golub2013matrix; @strang2023introduction].'
+
+  - type: callout
+    variant: theorem
+    id: cap03-teo-lu
+    title: 'Teorema da Fatoração $LU$ e $PA = LU$'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - text: '**Sem permutações:** se a eliminação sobre $A \in \mathbb{R}^{n \times n}$ completa $n - 1$ etapas sem pivô nulo, existem $L$ triangular inferior unitária ($l_{ii} = 1$) com $l_{ij}$ ($i > j$) igual ao multiplicador de $(i,j)$ e $U$ triangular superior tais que $A = LU$. Se $A$ é invertível, $(L, U)$ é único.'
+          - text: '**Com pivoteamento parcial:** para toda $A \in \mathbb{R}^{n \times n}$, existem uma permutação $P$, uma triangular inferior unitária $L$ com $|l_{ij}| \le 1$ e uma triangular superior $U$ tais que $PA = LU$.'
+    proof:
+      idea: 'Agrupamos a eliminação da coluna $k$ em $M_k = I_n - \mathbf{m}_k \mathbf{e}_k^T$ (inversa $I_n + \mathbf{m}_k \mathbf{e}_k^T$). Como $\mathbf{e}_j^T \mathbf{m}_k = 0$ para $j < k$, os termos cruzados anulam-se no produto $L = M_1^{-1}\cdots M_{n-1}^{-1}$. Com pivoteamento, empurramos as permutações para a esquerda conjugando cada $M_k$.'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) Existência:** na etapa $k$ ($1 \le k \le n-1$), o pivô $u_{kk} \ne 0$ permite zerar abaixo dele multiplicando à esquerda por $M_k = I_n - \mathbf{m}_k \mathbf{e}_k^T$, com $\mathbf{m}_k = [0, \dots, 0, \ell_{k+1,k}, \dots, \ell_{n,k}]^T$. Como $\mathbf{e}_k^T \mathbf{m}_k = 0$, temos $M_k^{-1} = I_n + \mathbf{m}_k \mathbf{e}_k^T$. De $M_{n-1}\cdots M_1 A = U$ segue $A = LU$ com $L = M_1^{-1}\cdots M_{n-1}^{-1}$. Como $\mathbf{e}_j^T \mathbf{m}_k = 0$ para $j < k$, todo produto cruzado $(\mathbf{m}_j\mathbf{e}_j^T)(\mathbf{m}_k\mathbf{e}_k^T)$ anula-se:'
+        - type: formula
+          latex: |
+            L = \prod_{k=1}^{n-1}\bigl(I_n + \mathbf{m}_k \mathbf{e}_k^T\bigr)
+              = I_n + \sum_{k=1}^{n-1} \mathbf{m}_k \mathbf{e}_k^T.
+        - type: paragraph
+          text: '**Unicidade (caso invertível):** se $L_1 U_1 = L_2 U_2 = A$, então $L_2^{-1} L_1 = U_2 U_1^{-1}$ é simultaneamente triangular inferior unitária e triangular superior, logo igual a $I_n$. Portanto $L_1 = L_2$ e $U_1 = U_2$.'
+        - type: paragraph
+          text: '**(2) Com pivoteamento:** antes da coluna $k$, $P_k = P_{kr}$ coloca no pivô a entrada de maior módulo em $i \ge k$, garantindo $|\ell_{ik}| \le 1$ (ou $P_k = I_n, \mathbf{m}_k = \mathbf{0}$ se a subcoluna for nula). De $M_{n-1}P_{n-1}\cdots M_1 P_1 A = U$, definimos $P = P_{n-1}\cdots P_1$ e $\widetilde{M}_k = (P_{n-1}\cdots P_{k+1}) M_k (P_{n-1}\cdots P_{k+1})^{-1}$. Como cada $P_q$ ($q > k$) só troca linhas $\ge q > k$, $\widetilde{M}_k = I_n - \widetilde{\mathbf{m}}_k \mathbf{e}_k^T$ permuta apenas entradas subdiagonais de $\mathbf{m}_k$ mantendo $|\widetilde{\ell}_{ik}| \le 1$. O argumento de (1) aplicado a $\widetilde{M}_{n-1}\cdots \widetilde{M}_1 PA = U$ conclui $PA = LU$.'
+
+  - type: paragraph
+    text: 'Para contar FLOPs exatos, na etapa $k$ com $j = n - k$ linhas restantes calculamos $j$ multiplicadores (divisões) e atualizamos uma submatriz $j \times j$ ($2j^2$ operações). Somando de $j = 1$ a $n - 1$, junto às substituições triangulares:'
+
+  - type: formula
+    id: cap03-eq-flops-lu
+    label: "(3.6)"
+    latex: |
+      \begin{aligned}
+      \operatorname{FLOPs}(LU) &= \sum_{j=1}^{n-1}\bigl(2j^2 + j\bigr) = \frac{2}{3}n^3 - \frac{1}{2}n^2 - \frac{1}{6}n \approx \frac{2}{3}n^3, \\[3pt]
+      \operatorname{FLOPs}(L\mathbf{y} = P\mathbf{b}) &= \sum_{i=1}^{n} 2(i - 1) = n^2 - n, \\[3pt]
+      \operatorname{FLOPs}(U\mathbf{x} = \mathbf{y}) &= \sum_{i=1}^{n}\bigl(2(n - i) + 1\bigr) = n^2.
+      \end{aligned}
+    intuition: 'Fatorar custa $\approx \frac{2}{3}n^3$ FLOPs uma vez; cada nova leitura custa $2n^2 - n \approx 2n^2$ FLOPs.'
+    annotations:
+      - symbol: 'j = n - k'
+        meaning: 'Ordem da submatriz restante após eliminar a coluna $k$.'
+      - symbol: '2n^2 - n'
+        meaning: 'Total das duas substituições triangulares por vetor $\mathbf{b}^{(t)}$.'
+
+  - type: paragraph
+    text: 'Para $n = 2$, a fórmula exata retorna $\frac{16}{3} - 2 - \frac{1}{3} = 3$ FLOPs na fatoração e $(4-2) + 4 = 6$ nas substituições. A tabela compara as três estratégias em $k = 1\,000$ medições.'
+
+  - type: table
+    id: cap03-tab-flops
+    caption: 'FLOPs dominantes para resolver $A\mathbf{x} = \mathbf{b}^{(t)}$ em $k = 1\,000$ leituras.'
+    variant: comparison
+    row_headers: true
+    columns:
+      - '$n$'
+      - 'Refatorar $k$ vezes'
+      - 'Inverter $A^{-1}$ + $k$ prod.'
+      - '$PA = LU$ único + $k$ subst.'
+    align:
+      - right
+      - right
+      - right
+      - right
+    rows:
+      - - '$10$'
+        - '$8{,}67 \times 10^5$'
+        - '$2{,}02 \times 10^5$'
+        - '$2{,}01 \times 10^5$'
+      - - '$100$'
+        - '$6{,}87 \times 10^8$'
+        - '$2{,}20 \times 10^7$'
+        - '$2{,}07 \times 10^7$'
+      - - '$1\,000$'
+        - '$6{,}69 \times 10^{11}$'
+        - '$4{,}00 \times 10^9$'
+        - '$2{,}67 \times 10^9$'
+    source: 'Calculado de [(3.6)](#cap03-eq-flops-lu), verificado em `verification/cap03_verify.py`.'
+
+  - type: paragraph
+    text: 'Em todas as linhas, $PA = LU$ vence $A^{-1}$: como ambas gastam $2n^2$ FLOPs por leitura nova, o excesso inicial de $\frac{4}{3}n^3$ FLOPs da inversão nunca se recupera.'
+
+  - type: heading
+    id: cap03-pratica-computacional
+    level: 2
+    text: 'Pivoteamento parcial $PA = LU$ na prática'
+
+  - type: paragraph
+    text: 'Executemos $PA = LU$ em uma matriz $3 \times 3$ em que o pivoteamento aciona duas trocas de linha e desloca os multiplicadores gravados em $L$.'
+
+  - type: worked_example
+    id: cap03-we-pa-lu
+    kind: worked_example
+    title: 'Exemplo 3.1: Fatoração $PA = LU$ e duas leituras de sensores'
+    setup: 'Para $A = \begin{bmatrix} 2 & 3 & 3 \\ 4 & 2 & -2 \\ -2 & 3 & 3 \end{bmatrix}$, $\mathbf{b}^{(1)} = [5, -2, 1]^T$ e $\mathbf{b}^{(2)} = [5, 10, 1]^T$, fatore $PA = LU$ com pivoteamento parcial e resolva ambos os sistemas.'
+    verified_by: 'verification/cap03_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1: Coluna 1'
+        subgoal: '1. Escolher pivô e permutar'
+        text: 'Na coluna 1, $|4|$ é máximo (linha 2). Trocamos $L_1 \leftrightarrow L_2$ ($P_1 = P_{12}$) e eliminamos abaixo com $\ell_{21} = 0{,}5$ e $\ell_{31} = -0{,}5$:'
+        formula: |
+          P_1 A = \begin{bmatrix} 4 & 2 & -2 \\ 2 & 3 & 3 \\ -2 & 3 & 3 \end{bmatrix}
+          \xrightarrow[\;L_3 \leftarrow L_3 + 0{,}5\,L_1\;]{\;L_2 \leftarrow L_2 - 0{,}5\,L_1\;}
+          \begin{bmatrix} 4 & 2 & -2 \\ 0 & 2 & 4 \\ 0 & 4 & 2 \end{bmatrix}.
+      - label: 'Passo 2: Coluna 2 e troca em L'
+        subgoal: '2. Eliminar abaixo do pivô e gravar L'
+        text: 'Como $|4| > |2|$ na coluna 2, trocamos $L_2 \leftrightarrow L_3$ ($P_2 = P_{23}$) **e permutamos junto os multiplicadores da coluna 1** ($\ell_{21} = -0{,}5$, $\ell_{31} = 0{,}5$). Eliminando $2$ com $\ell_{32} = 0{,}5$, obtemos $P = P_2 P_1$, $L$ e $U$:'
+        formula: |
+          P = \begin{bmatrix} 0 & 1 & 0 \\ 0 & 0 & 1 \\ 1 & 0 & 0 \end{bmatrix}, \quad
+          L = \begin{bmatrix} 1 & 0 & 0 \\ -0{,}5 & 1 & 0 \\ 0{,}5 & 0{,}5 & 1 \end{bmatrix}, \quad
+          U = \begin{bmatrix} 4 & 2 & -2 \\ 0 & 4 & 2 \\ 0 & 0 & 3 \end{bmatrix}.
+      - label: 'Passo 3: Progressiva em b(1)'
+        subgoal: '3. Resolver Ly = Pb (progressiva)'
+        text: 'Com $P\mathbf{b}^{(1)} = [-2, 1, 5]^T$, resolvemos $L\mathbf{y}^{(1)} = P\mathbf{b}^{(1)}$: $y_1 = -2$, $y_2 = 1 + 0{,}5(-2) = 0$ e $y_3 = 5 - 0{,}5(-2) - 0{,}5(0) = 6$.'
+      - label: 'Passo 4: Regressiva em b(1)'
+        subgoal: '4. Resolver Ux = y (regressiva)'
+        text: 'De $U\mathbf{x}^{(1)} = [-2, 0, 6]^T$: $x_3 = 6/3 = 2$, $x_2 = (0 - 4)/4 = -1$ e $x_1 = (-2 + 2 + 4)/4 = 1$, dando $\mathbf{x}^{(1)} = [1, -1, 2]^T$.'
+      - label: 'Passo 5: Reuso para b(2)'
+        subgoal: '3–4. Reaproveitar P, L e U sem refatorar'
+        faded: true
+        prompt: 'Usando os mesmos $P, L, U$, calcule $P\mathbf{b}^{(2)}$, $\mathbf{y}^{(2)}$ e $\mathbf{x}^{(2)}$ para $\mathbf{b}^{(2)} = [5, 10, 1]^T$.'
+        text: 'Temos $P\mathbf{b}^{(2)} = [10, 1, 5]^T$. Progressiva: $y_1 = 10$, $y_2 = 6$, $y_3 = -3$. Regressiva: $x_3 = -1$, $x_2 = 2$, $x_1 = 1$, logo $\mathbf{x}^{(2)} = [1, 2, -1]^T$.'
+    takeaway: 'Toda troca de linhas na coluna $k$ permuta também os multiplicadores das colunas $1, \dots, k-1$; depois, novas leituras usam apenas substituições triangulares.'
+
+  - type: paragraph
+    text: 'Em Python com SciPy e NumPy [@numpy2020harris], `lu_factor` e `lu_solve` aplicam exatamente essas submetas. O script abaixo valida o [Exemplo 3.1](#cap03-we-pa-lu) e mede resíduos em uma malha sintética ($n = 120, k = 40$).'
+
+  - type: codewalk
+    id: cap03-code-pa-lu
+    title: 'Fatoração PA = LU e reuso para múltiplos lados direitos em SciPy'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import numpy as np
+      from scipy.linalg import lu, lu_factor, lu_solve
+
+      # 1. Exemplo 3.1: inspecao explicita de P, L, U
+      A = np.array([
+          [ 2.0, 3.0,  3.0],
+          [ 4.0, 2.0, -2.0],
+          [-2.0, 3.0,  3.0],
+      ])
+      P_scipy, L, U = lu(A)              # SciPy devolve A = P_scipy @ L @ U
+      P = P_scipy.T                      # logo P @ A = L @ U
+      assert np.allclose(P @ A, L @ U)
+
+      # 2. Fatoracao compacta unica e reuso para b1 e b2
+      lu_and_piv = lu_factor(A)          # custo O(n^3) uma unica vez
+      b1 = np.array([5.0, -2.0, 1.0])
+      b2 = np.array([5.0, 10.0, 1.0])
+      x1 = lu_solve(lu_and_piv, b1)      # custo O(n^2)
+      x2 = lu_solve(lu_and_piv, b2)      # custo O(n^2)
+      assert np.allclose(x1, [1.0, -1.0, 2.0])
+      assert np.allclose(x2, [1.0,  2.0, -1.0])
+
+      # 3. Malha sintetica (n=120 sensores, k=40 leituras): PA=LU vs. A^{-1}
+      rng = np.random.default_rng(42)
+      n, k = 120, 40
+      M = rng.standard_normal((n, n)) + 5.0 * np.eye(n)
+      B = rng.standard_normal((n, k))
+
+      lu_M = lu_factor(M)
+      X_lu = lu_solve(lu_M, B)           # resolve todas as k colunas de uma vez
+      X_inv = np.linalg.inv(M) @ B       # anti-padrao: inversao explicita
+
+      res_lu = np.linalg.norm(M @ X_lu - B) / np.linalg.norm(B)
+      res_inv = np.linalg.norm(M @ X_inv - B) / np.linalg.norm(B)
+      print(f"Exemplo 3.1 -> x1={x1}, x2={x2}")
+      print(f"Malha (n={n}, k={k}) -> residuo LU={res_lu:.2e}, inv={res_inv:.2e}")
+      assert res_lu < 1e-13 and res_inv < 1e-12
+    annotations:
+      - lines: "11-13"
+        note: '**1–2. Fatoração $PA = LU$:** transpõe $P_{\text{sp}}$ para obter $PA = LU$.'
+        shape: '(3, 3) -> P, L, U (3, 3)'
+        eq_ref: '#cap03-teo-lu'
+      - lines: "16-20"
+        note: '**3–4. Reuso em $O(n^2)$:** fatora uma vez e reutiliza em $\mathbf{b}^{(1)}, \mathbf{b}^{(2)}$.'
+        shape: '(3,) -> (3,)'
+        eq_ref: '#cap03-eq-flops-lu'
+      - lines: "30-35"
+        note: 'Resolve $B \in \mathbb{R}^{120 \times 40}$ sem inverter $M$ e compara resíduos.'
+        shape: '(120, 120), (120, 40) -> (120, 40)'
+        eq_ref: '#cap03-pitfall-nao-inverter'
+
+  - type: paragraph
+    text: 'Verifique agora sua substituição progressiva em um cálculo rápido no papel.'
+
+  - type: checkpoint
+    id: cap03-chk-substituicao-progressiva
+    title: 'Substituição progressiva em $L\mathbf{y} = \mathbf{b}$'
+    prompt: 'Com $P = I_3$ e multiplicadores $\ell_{21} = 2$, $\ell_{31} = -1$ e $\ell_{32} = 3$ em $L$, calcule $y_3$ em $L\mathbf{y} = \mathbf{b}$ para $\mathbf{b} = [4, 5, 1]^T$.'
+    numeric_check:
+      expected: 14
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 8'
+      traps:
+        - value: 6
+          tol_abs: 0.000001
+          feedback: 'Confira o sinal de $\ell_{31} = -1$ ao isolar $y_3$ em $-y_1 + 3y_2 + y_3 = 1$.'
+        - value: 5
+          tol_abs: 0.000001
+          feedback: 'Faltou incluir o termo $\ell_{32}y_2 = 3(-3) = -9$ na terceira equação.'
+        - value: -10
+          tol_abs: 0.000001
+          feedback: 'Multiplique $\ell_{32}$ por $y_2$ (já atualizado), e não pela entrada original $b_2 = 5$.'
+    verified_by: 'verification/cap03_verify.py::verify_checkpoint_forward'
+    answer:
+      - type: paragraph
+        text: 'Temos $y_1 = 4$, $2(4) + y_2 = 5 \implies y_2 = -3$ e $-4 + 3(-3) + y_3 = 1 \implies y_3 = 14$. Critério: acertou se usou $y_2 = -3$ (não $b_2 = 5$) chegando a $\mathbf{y} = [4, -3, 14]^T$.'
+
+  - type: heading
+    id: cap03-fronteira-exercicios
+    level: 2
+    text: 'Fronteiras da fatoração e exercícios'
+
+  - type: paragraph
+    text: 'Quando $A$ é singular, $PA = LU$ ainda existe com algum pivô $u_{ii} = 0$, mas $A^{-1}$ deixa de existir e o sistema depende da compatibilidade de $\mathbf{b}$ e das variáveis livres. Além disso, mesmo com $|l_{ij}| \le 1$, perturbações podem amplificar-se em $U$, fenômeno estudado com número de condição no [Capítulo 19](cap19).'
+
+  - type: exercise
+    id: cap03-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap03
+    title: 'Produto externo e colunas em $AB$'
+    prompt:
+      - type: paragraph
+        text: 'Dadas $A = \begin{bmatrix} 2 & -1 \\ 1 & 3 \\ 0 & 2 \end{bmatrix}$ e $B = \begin{bmatrix} 3 & 1 \\ 2 & -2 \end{bmatrix}$: (a) calcule $AB = \mathbf{a}_1\mathbf{b}_1^T + \mathbf{a}_2\mathbf{b}_2^T$ pela leitura (4) de [(3.1)](#cap03-eq-quatro-visoes); (b) confirme a primeira coluna como $3\mathbf{a}_1 + 2\mathbf{a}_2$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe colunas $\mathbf{a}_k$ de $A$ e linhas $\mathbf{b}_k^T$ de $B$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cada produto externo $\mathbf{a}_k \mathbf{b}_k^T$ tem formato $3 \times 2$.'
+    solution:
+      strategy: 'Somar os dois blocos de posto $1$ e conferir a primeira coluna.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $\mathbf{a}_1 = [2, 1, 0]^T$, $\mathbf{a}_2 = [-1, 3, 2]^T$, $\mathbf{b}_1^T = [3, 1]$ e $\mathbf{b}_2^T = [2, -2]$, os blocos são:'
+        - type: formula
+          latex: |
+            \mathbf{a}_1 \mathbf{b}_1^T = \begin{bmatrix} 6 & 2 \\ 3 & 1 \\ 0 & 0 \end{bmatrix},
+            \qquad
+            \mathbf{a}_2 \mathbf{b}_2^T = \begin{bmatrix} -2 & 2 \\ 6 & -6 \\ 4 & -4 \end{bmatrix}.
+        - type: paragraph
+          text: 'Somando ambos, $AB = \begin{bmatrix} 4 & 4 \\ 9 & -5 \\ 4 & -4 \end{bmatrix}$. **(b)** Pelas colunas de $A$, $3[2, 1, 0]^T + 2[-1, 3, 2]^T = [4, 9, 4]^T$, idêntico à primeira coluna de $AB$.'
+      audit_points:
+        - 'Usou linha (não coluna) de $B$ nos dois blocos $3 \times 2$.'
+        - 'Obteve $AB$ correto e confirmou $3\mathbf{a}_1 + 2\mathbf{a}_2 = [4, 9, 4]^T$.'
+      common_pitfall: 'Multiplicar $\mathbf{a}_k$ pela coluna de $B$ em vez da linha $\mathbf{b}_k^T$.'
+      sanity_check: 'Entrada $(2,2)$ direta: $1\cdot 1 + 3\cdot(-2) = -5$.'
+      insight: 'Somar blocos $\mathbf{a}_k \mathbf{b}_k^T$ antecipa aproximações de baixo posto na Parte V.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap03-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 15
+    source_chapters:
+      - cap02
+      - cap03
+    title: 'Fatoração $PA = LU$ e solução de $A\mathbf{x} = \mathbf{b}$'
+    prompt:
+      - type: paragraph
+        text: 'Para $A = \begin{bmatrix} 1 & 3 & 0 \\ -1 & 3 & 2 \\ 2 & -2 & 4 \end{bmatrix}$ e $\mathbf{b} = [5, -5, -10]^T$: (a) fatore $PA = LU$ com pivoteamento parcial; (b) resolva $L\mathbf{y} = P\mathbf{b}$ e $U\mathbf{x} = \mathbf{y}$ (verifique $x_3$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Troque $L_1 \leftrightarrow L_3$ primeiro.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use o [Exemplo 3.1](#cap03-we-pa-lu) e troque os multiplicadores junto na coluna $2$.'
+    numeric_check:
+      expected: -3
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 2'
+      traps:
+        - value: -0.75
+          tol_abs: 0.000001
+          feedback: 'Faltou aplicar $P$ a $\mathbf{b}$ antes de resolver $L\mathbf{y} = P\mathbf{b}$.'
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'Confira o sinal em $5x_3 = y_3$.'
+        - value: -15
+          tol_abs: 0.000001
+          feedback: 'Você parou em $y_3 = -15$; falta dividir por $u_{33} = 5$.'
+    solution:
+      strategy: 'Pivoteamento parcial sincronizando $P$ e $L$, seguido de substituições sobre $P\mathbf{b}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Trocando $L_1 \leftrightarrow L_3$, eliminamos com $\ell_{21} = -0{,}5$ e $\ell_{31} = 0{,}5$, chegando às linhas $[0, 2, 4]$ e $[0, 4, -2]$. Como $|4| > |2|$, trocamos $L_2 \leftrightarrow L_3$ junto com os multiplicadores ($\ell_{21} = 0{,}5$, $\ell_{31} = -0{,}5$) e eliminamos com $\ell_{32} = 0{,}5$:'
+        - type: formula
+          latex: |
+            P = \begin{bmatrix} 0 & 0 & 1 \\ 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix}, \quad
+            L = \begin{bmatrix} 1 & 0 & 0 \\ 0{,}5 & 1 & 0 \\ -0{,}5 & 0{,}5 & 1 \end{bmatrix}, \quad
+            U = \begin{bmatrix} 2 & -2 & 4 \\ 0 & 4 & -2 \\ 0 & 0 & 5 \end{bmatrix}.
+        - type: paragraph
+          text: '**(b)** Temos $P\mathbf{b} = [-10, 5, -5]^T$. De $L\mathbf{y} = P\mathbf{b}$: $y_1 = -10$, $y_2 = 10$, $y_3 = -15$. De $U\mathbf{x} = \mathbf{y}$: $x_3 = -3$, $x_2 = 1$, $x_1 = 2$, logo $\mathbf{x} = [2, 1, -3]^T$.'
+      audit_points:
+        - 'Aplicou $L_1 \leftrightarrow L_3$ e $L_2 \leftrightarrow L_3$ sincronizando $P$ e os multiplicadores de $L$.'
+        - 'Permutou $\mathbf{b}$ antes das substituições e obteve $\mathbf{x} = [2, 1, -3]^T$.'
+      common_pitfall: 'Omitir $P\mathbf{b}$ ou não trocar $\ell_{21}$ com $\ell_{31}$ na segunda permutação.'
+      sanity_check: 'Diretamente, $A\mathbf{x} = [5, -5, -10]^T = \mathbf{b}$.'
+      insight: 'Aqui $P$ é cíclica ($P \ne P^T$), mas ainda satisfaz $P^{-1} = P^T$.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap03-ex-03
+    number: 3
+    level: engineering
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 18
+    source_chapters:
+      - cap02
+      - cap03
+    title: 'Orçamento de FLOPs e memória na malha'
+    prompt:
+      - type: paragraph
+        text: 'Em uma malha de $n$ sensores com $k \ge 1$ leituras (custos dominantes $\frac{2}{3}n^3$ para $LU$, $2n^3$ para $A^{-1}$ e $2n^2$ por vetor):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Ache $\lim_{k \to \infty} C_{\text{rep}}/C_{LU}$ ($n$ fixo) e prove que $C_{\text{inv}} > C_{LU}$ para todos $n, k \ge 1$.'
+          - title: '(b)'
+            text: 'Para $n = 150$, ache $k^*$ em que $2k^*n^2 = \frac{2}{3}n^3$ (verifique $k^*$).'
+          - title: '(c)'
+            text: 'Se $A$ ($n = 10\,000$) for tridiagonal, compare o armazenamento de $L, U$ com o de $A^{-1}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escreva $C_{\text{rep}}$, $C_{\text{inv}}$ e $C_{LU}$ da [Tabela 3.1](#cap03-tab-flops).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Divida por $k$ em (a) e cancele $n^2$ em (b).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare entradas não nulas de $L, U$ e $A^{-1}$.'
+    numeric_check:
+      expected: 50
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 30'
+      traps:
+        - value: 150
+          tol_abs: 0.000001
+          feedback: 'Esse valor iguala $2n^3$ ($A^{-1}$), não $\frac{2}{3}n^3$ ($LU$).'
+        - value: 75
+          tol_abs: 0.000001
+          feedback: 'Dividir $\frac{2}{3}n^3$ por $2n^2$ dá $n/3$, não $n/2$.'
+        - value: 100
+          tol_abs: 0.000001
+          feedback: 'Faltou o fator $2$ em $2n^2$.'
+    solution:
+      strategy: 'Comparar as funções de FLOPs em $(n, k)$ e o crescimento de memória $O(n)$ versus $O(n^2)$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Dividindo numerador e denominador por $k$, $\frac{k(\frac{2}{3}n^3 + 2n^2)}{\frac{2}{3}n^3 + 2kn^2} \xrightarrow{k \to \infty} \frac{n}{3} + 1$. Subtraindo as expressões, $C_{\text{inv}} - C_{LU} = (2n^3 + 2kn^2) - (\frac{2}{3}n^3 + 2kn^2) = \frac{4}{3}n^3 > 0$ para quaisquer $n, k \ge 1$.'
+        - type: paragraph
+          text: '**(b)** Igualando $2k^*n^2 = \frac{2}{3}n^3$ e cancelando $2n^2$, obtemos $k^* = n/3 = 50$ para $n = 150$. **(c)** Sem trocas, $L$ e $U$ guardam apenas $\approx 30\,000$ entradas ($\sim 240\text{ KB}$) em tempo $O(n)$, enquanto $A^{-1}$ é densa com $10^8$ entradas ($\sim 800\text{ MB}$).'
+      audit_points:
+        - 'Obteve limite $\frac{n}{3} + 1$ e mostrou $C_{\text{inv}} - C_{LU} = \frac{4}{3}n^3 > 0$.'
+        - 'Calculou $k^* = 50$ e contrastou $O(n)$ versus $O(n^2)$ em memória.'
+      common_pitfall: 'Achar que $A^{-1}$ se paga para $k$ grande: o custo por vetor é $2n^2$ em ambos.'
+      sanity_check: 'Para $n = 1\,000$, $\frac{n}{3} + 1 = 334{,}3$, coerente com $333\times$ na abertura.'
+      insight: 'O limiar $k^* = n/3$ separa o regime dominado pela fatoração daquele dominado pelas substituições.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap03-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap03
+    title: 'Simetria em $LU$ e inversa da soma'
+    prompt:
+      - type: paragraph
+        text: 'Para $A, B \in \mathbb{R}^{n \times n}$ ($n \ge 2$), prove ou exiba contraexemplo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(i)'
+            text: 'Se $A$ é invertível, simétrica e $A = LU$ ($L$ unitária), então $U = DL^T$ para uma diagonal $D$, isto é, $A = LDL^T$.'
+          - title: '(ii)'
+            text: 'Se $A, B$ são invertíveis, então $A + B$ é invertível e $(A + B)^{-1} = A^{-1} + B^{-1}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escreva $U = D\widetilde{U}$ e transponha $A = LD\widetilde{U}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [Proposição 3.2](#cap03-prop-inversa-transposta) e [Teorema 3.1](#cap03-teo-lu); em (ii), teste $I_2$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $A = L(D\widetilde{U})$ com $A^T = \widetilde{U}^T(DL^T)$.'
+    solution:
+      verdict: '(i) é **verdadeira**; (ii) é **falsa** (invertibilidade e fórmula podem falhar).'
+      strategy: 'Usar unicidade de $LU$ sobre $A = A^T$ em (i) e múltiplos de $I_2$ em (ii).'
+      steps:
+        - type: paragraph
+          text: '**(i)** Como $A = LU$ é invertível, os pivôs $d_i = u_{ii}$ são não nulos. Com $D = \operatorname{diag}(d_1, \dots, d_n)$ e $\widetilde{U} = D^{-1}U$ (unitária), $A = LD\widetilde{U}$. Transpondo ($A^T = A$, $D^T = D$), temos $A = \widetilde{U}^T(DL^T)$. Como $\widetilde{U}^T$ é triangular inferior unitária, a unicidade do [Teorema 3.1](#cap03-teo-lu) dá $\widetilde{U}^T = L$ e $U = DL^T$.'
+        - type: paragraph
+          text: '**(ii)** Com $A = I_2, B = -I_2$, $A + B = 0$ é singular. Com $A = B = I_2$, $(A + B)^{-1} = \frac{1}{2}I_2 \ne 2I_2 = A^{-1} + B^{-1}$.'
+      audit_points:
+        - 'Justificou $d_i \ne 0$, verificou $\widetilde{U}^T$ unitária e invocou a unicidade de $LU$.'
+        - 'Refutou (ii) com contraexemplo explícito.'
+      common_pitfall: 'Tentar $L = U^T$ sem isolar $D$, esquecendo que $L$ tem diagonal unitária.'
+      alternative_approach:
+        title: 'Isolando $U(L^{-1})^T$'
+        steps:
+          - type: paragraph
+            text: 'De $LU = U^T L^T$, temos $U(L^{-1})^T = L^{-1}U^T$, matriz triangular superior e inferior ao mesmo tempo, logo diagonal $D$; portanto $U = DL^T$.'
+      sanity_check: 'Em $\begin{bmatrix} 2 & 4 \\ 4 & 11 \end{bmatrix}$, $L = \begin{bmatrix} 1 & 0 \\ 2 & 1 \end{bmatrix}$ e $U = \operatorname{diag}(2, 3)L^T$.'
+      insight: '$A = LDL^T$ corta FLOPs à metade ($\approx \frac{1}{3}n^3$) e prepara Cholesky no [Capítulo 15](cap15).'
+      verified_by: 'verification/cap03_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap03-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap02
+      - cap03
+    title: 'Parâmetro singular, elementares e *span*'
+    prompt:
+      - type: paragraph
+        text: 'Dada $A(\alpha) = \begin{bmatrix} 1 & 2 & -1 \\ 2 & 5 & 1 \\ -1 & 1 & \alpha \end{bmatrix}$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Escalone sem trocas via $E_{21}, E_{31}, E_{32}$ e ache o único $\alpha_0$ que zera o 3.º pivô (verifique $\alpha_0$).'
+          - title: '(b)'
+            text: 'Para $\alpha \ne \alpha_0$, mostre que $A(\alpha)$ é produto de elementares e suas colunas geram $\mathbb{R}^3$ ([Capítulo 01](cap01#cap01-def-comb-linear)).'
+          - title: '(c)'
+            text: 'Em $\alpha = \alpha_0$, calcule $M = E_{32}E_{31}E_{21}$ e extraia a equação linear para $\mathbf{b}$ estar no *span* das colunas.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $L_2 \leftarrow L_2 - 2L_1$ e $L_3 \leftarrow L_3 + L_1$, rastreando $(3,3)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (b), se a RREF ([Capítulo 02](cap02#cap02-def-ref-rref)) é $I_3$, então $E_s\cdots E_1 A(\alpha) = I_3$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em $U\mathbf{x} = M\mathbf{b}$, a última linha nula de $U$ zera a terceira entrada de $M\mathbf{b}$.'
+    numeric_check:
+      expected: 10
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 8
+          tol_abs: 0.000001
+          feedback: 'Em $L_3 + L_1$, a entrada $(3,3)$ vira $\alpha - 1$, não $\alpha + 1$.'
+        - value: 9
+          tol_abs: 0.000001
+          feedback: 'Faltou o $-1$ acumulado na coluna $1$ antes de subtrair $9$.'
+        - value: -10
+          tol_abs: 0.000001
+          feedback: 'Erro de sinal em $\alpha - 10 = 0$.'
+    solution:
+      strategy: 'Escalonar por elementares, inverter quando $\alpha \ne \alpha_0$ e ler a compatibilidade na 3.ª linha de $M$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Aplicando $E_{21}(-2)$, $E_{31}(1)$ e $E_{32}(-3)$, obtemos $U(\alpha) = \begin{bmatrix} 1 & 2 & -1 \\ 0 & 1 & 3 \\ 0 & 0 & \alpha - 10 \end{bmatrix}$, zerando em $\alpha_0 = 10$.'
+        - type: paragraph
+          text: '**(b)** Para $\alpha \ne 10$, a RREF é $I_3$, logo $A(\alpha) = E_1^{-1}\cdots E_s^{-1}$ é invertível e $\mathbf{x} = A(\alpha)^{-1}\mathbf{b}$ escreve todo $\mathbf{b} \in \mathbb{R}^3$ como combinação das colunas.'
+        - type: paragraph
+          text: '**(c)** Na ordem aplicada, $M = E_{32}(-3)E_{31}(1)E_{21}(-2) = \begin{bmatrix} 1 & 0 & 0 \\ -2 & 1 & 0 \\ 7 & -3 & 1 \end{bmatrix}$. Em $U(10)\mathbf{x} = M\mathbf{b}$, a última linha exige $7b_1 - 3b_2 + b_3 = 0$, condição necessária e suficiente para $\mathbf{b}$ estar no *span* das colunas.'
+      audit_points:
+        - 'Obteve $u_{33} = \alpha - 10$ e $\alpha_0 = 10$.'
+        - 'Ligou produto de elementares à cobertura de $\mathbb{R}^3$.'
+        - 'Calculou $M$ na ordem correta, extraindo $7b_1 - 3b_2 + b_3 = 0$.'
+      common_pitfall: 'Confundir $M$ com $L = M^{-1}$: em $M$, surge o termo cruzado $7 = 1 - 3(-2)$.'
+      sanity_check: 'As colunas de $A(10)$ satisfazem $7b_1 - 3b_2 + b_3 = 0$.'
+      insight: 'O vetor $[7, -3, 1]^T$ anuncia o espaço nulo à esquerda e os quatro subespaços da Parte II.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a Parte I com um motor completo para sistemas lineares: combinações lineares, pivoteamento parcial e fatoração $PA = LU$. Quando $A$ é retangular ou singular e $A^{-1}$ não existe, tanto os lados direitos compatíveis quanto as soluções homogêneas formam conjuntos geométricos fechados sob somas e escalares. No [Capítulo 04](cap04), formalizamos essas estruturas como espaços e subespaços vetoriais.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: strang2023introduction
+        context: 'Quatro interpretações do produto matricial, matrizes elementares e fatoração $PA = LU$.'
+      - cite: turing1948rounding
+        context: 'Introdução histórica da decomposição triangular $LU$ e análise de arredondamento.'
+      - cite: golub2013matrix
+        context: 'Algoritmo $PA = LU$, pivoteamento parcial, contagem de FLOPs e comparação com inversão.'
+      - cite: lima2016algebra
+        context: 'Rigor formal das propriedades de inversas, transpostas e operações elementares.'
+      - cite: numpy2020harris
+        context: 'Infraestrutura matricial utilizada no bloco executável de $PA = LU$.'

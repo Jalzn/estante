@@ -13,7 +13,17 @@ export interface LazyWidgetEntry {
  * registre-o aqui com `loader: () => import('./<slug>/<widget-id>').then((m) => m.<export>)`
  * e também em `app/src/widgets/registry.node.ts` (paridade 1:1 verificada por `registry.contract.test.ts`).
  */
-export const widgetManifest: Record<string, LazyWidgetEntry> = {};
+export const widgetManifest: Record<string, LazyWidgetEntry> = {
+  'linear-system-geometry': {
+    id: 'linear-system-geometry',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/linear-system-geometry').then(
+        (m) => m.linearSystemGeometryWidget,
+      ),
+  },
+};
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
 

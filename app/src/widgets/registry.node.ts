@@ -8,8 +8,11 @@
  */
 import type { z } from 'zod';
 import type { WidgetDefinition } from './types';
+import { linearSystemGeometryWidget } from './algebra-linear/linear-system-geometry';
 
-export const widgetRegistry: Record<string, WidgetDefinition<any>> = {};
+export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
+  [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
+};
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
   return widgetRegistry[id];

@@ -25,6 +25,7 @@ import './styles/base.css';
 import './styles/shelf.css';
 import './styles/reader.css';
 import './styles/blocks.css';
+import './widgets/_shared/widgets.css';
 
 import { App } from './App';
 

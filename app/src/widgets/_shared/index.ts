@@ -1,5 +1,3 @@
-import './widgets.css';
-
 export {
   clamp,
   formatIntPt,
