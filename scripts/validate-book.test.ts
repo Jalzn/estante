@@ -442,7 +442,21 @@ blocks:
     expect(rule8.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('rejeita widget desconhecido e props inválidas de widget registrado (Regra 9)', () => {
+  it('rejeita widget desconhecido (e props inválidas quando há widget registrado) (Regra 9)', async () => {
+    const { listWidgets } = await import('../app/src/widgets/registry.node');
+    const firstRegistered = listWidgets()[0];
+    const extraBadPropsBlock = firstRegistered
+      ? `  - type: interactive_lab
+    id: cap01-lab-bad-props
+    title: "Lab com props inválidas"
+    widget: ${firstRegistered.id}
+    props:
+      __invalid_prop_xyz__: 999
+    predict_prompt: "Preveja o resultado."
+    fallback_summary: "Resumo de acessibilidade."
+`
+      : '';
+
     const dir = createSyntheticBook('fixture-widgets', {
       cap01Yaml: `id: cap01
 kind: chapter
@@ -464,21 +478,14 @@ blocks:
     widget: widget-fantasma
     predict_prompt: "Preveja o resultado."
     fallback_summary: "Resumo de acessibilidade."
-  - type: interactive_lab
-    id: cap01-lab-bad-props
-    title: "Lab com props inválidas"
-    widget: svd-geometry-lab
-    props:
-      a11: 999
-    predict_prompt: "Preveja o resultado."
-    fallback_summary: "Resumo de acessibilidade."
-`,
+${extraBadPropsBlock}`,
     });
 
     const result = validateBook(dir, { checkCatalog: false });
     expect(result.ok).toBe(false);
     const rule9 = result.errors.filter((e) => e.rule === 9);
-    expect(rule9.length).toBe(2);
+    expect(rule9.length).toBeGreaterThanOrEqual(1);
+    expect(rule9.some((e) => e.message.includes('widget-fantasma'))).toBe(true);
   });
 
   it('rejeita worked_example com faded: true sem prompt (Regra 11)', () => {

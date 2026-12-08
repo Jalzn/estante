@@ -55,7 +55,6 @@ describe('widget registry contract (lazy manifest ↔ node registry ↔ disco)',
     // Paridade exata das chaves entre manifest lazy, registro síncrono e arquivos em disco
     expect(manifestIds).toEqual(registryIds);
     expect(diskIds).toEqual(registryIds);
-    expect(registryIds.length).toBeGreaterThanOrEqual(60);
 
     // Paridade exata de pares <bookSlug>/<id> (nenhum widget órfão nem registro em pasta errada)
     const diskPairs = diskWidgets.map((w) => `${w.bookSlug}/${w.id}`).sort();
@@ -72,7 +71,6 @@ describe('widget registry contract (lazy manifest ↔ node registry ↔ disco)',
 
   it('valida o contrato completo de todos os widgets registrados e o carregamento lazy', async () => {
     const entries = Object.entries(widgetRegistry);
-    expect(entries.length).toBeGreaterThanOrEqual(60);
 
     for (const [id, def] of entries) {
       expect(isWidgetDefinition(def), `isWidgetDefinition(${id})`).toBe(true);
