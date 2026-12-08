@@ -1824,6 +1824,10 @@ function runCli(argv: string[]): number {
     : targets.map((t) => resolveBookTarget(t, booksRoot));
 
   if (bookDirs.length === 0) {
+    if (runAll) {
+      console.log('[OK] Nenhum livro encontrado em books/ para auditar.');
+      return 0;
+    }
     console.error('[ERRO] Informe --all ou ao menos um <slug> de livro.');
     return 1;
   }
