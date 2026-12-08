@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { Link } from 'react-router-dom';
 import { codeToHtml } from 'shiki';
 import type { CodewalkBlock as CodewalkBlockData } from '../../schema';
-import { InlineRenderer } from '../InlineRenderer';
+import { InlineRenderer, InternalRefLink } from '../InlineRenderer';
 import type { BlockRenderContext } from './types';
 import { useTheme, type EstanteTheme } from './useTheme';
 
@@ -140,7 +140,17 @@ export function CodewalkBlock({
   const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const preWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const normalizedCode = useMemo(
     () => block.code.replace(/\r?\n$/, ''),
@@ -219,14 +229,33 @@ export function CodewalkBlock({
     });
   }, [activeLines, highlightedHtml]);
 
+  const handleCopyCode = (): void => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard
+      .writeText(normalizedCode)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1800);
+      })
+      .catch(() => {
+        // Ignora erro de permissão de clipboard
+      });
+  };
+
   const renderEqRef = (eqRef: string): JSX.Element => {
     if (eqRef.startsWith('#')) {
       const targetId = eqRef.slice(1);
       const label = context.formulaLabels?.[targetId];
       return (
-        <a className="eq-ref-link" href={eqRef}>
+        <InternalRefLink className="eq-ref-link" href={eqRef}>
           {label ? `Eq. ${label}` : `Equação ${eqRef}`}
-        </a>
+        </InternalRefLink>
       );
     }
     const hashIdx = eqRef.indexOf('#');
@@ -253,6 +282,14 @@ export function CodewalkBlock({
           >
             {block.executable ? 'executável' : 'pseudocódigo'}
           </span>
+          <button
+            type="button"
+            className="codewalk-copy-btn"
+            onClick={handleCopyCode}
+            aria-label={copied ? 'Código copiado' : 'Copiar código'}
+          >
+            {copied ? 'Copiado ✓' : 'Copiar'}
+          </button>
         </div>
       </figcaption>
 

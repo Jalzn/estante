@@ -2,98 +2,71 @@ id: cap19
 kind: chapter
 number: "19"
 title: '*FlashAttention*: *softmax online*, *tiling* em SRAM e atenção *IO-aware*'
-summary: 'Análise quantitativa da hierarquia HBM/SRAM e do gargalo de entrada e saída $\Theta(T^2)$ da atenção padrão, prova formal da *softmax online* em passada única e da atualização exata de $\mathbf{O}_i$, algoritmo *FlashAttention* por blocos (*tiling*) com recomputação $O(T)$ no *backward*, demonstração da complexidade de E/S $\Theta(T^2 d^2 / M)$ e implementação validada em PyTorch.'
+summary: 'Gargalo de entrada e saída $\Theta(T^2)$ da atenção padrão na HBM, prova da *softmax online* em passada única, *tiling* em SRAM com recomputação linear no *backward*, complexidade de E/S $\Theta(T^2 d^2 / M)$ e implementação verificada em PyTorch.'
 status: revisado
-reading_time_min: 15
+reading_time_min: 12
 blocks:
-  - type: chapter_contract
-    context: 'No [Capítulo 05](cap05) derivamos a atenção por produto interno escalonado (SDPA) e seu *Vector-Jacobian Product* (VJP) completo, e no [Capítulo 18](cap18) diagnosticamos no modelo *Roofline* como a largura de banda de memória — não os FLOPs — limita operações de baixa intensidade aritmética. Enfrentamos agora o maior gargalo prático de contextos longos no *Transformer*: como calcular a **atenção exata** sem jamais gravar as matrizes $T \times T$ na memória principal da GPU.'
-    prerequisites:
-      - 'Atenção escalonada (SDPA), máscara causal triangular e VJP da atenção ([Capítulo 05](cap05)).'
-      - 'Orçamento de ativações quadráticas e *activation checkpointing* ([Capítulo 16](cap16)).'
-      - 'Hierarquia de memória, largura de banda, intensidade aritmética e análise *Roofline* ([Capítulo 18](cap18)).'
-      - 'Aritmética de ponto flutuante (`FP32`/`BF16`/`FP16`) e estabilidade numérica da *softmax* ([Capítulo 15](cap15)).'
-    objectives:
-      - 'Quantificar o tráfego de entrada e saída (E/S) em *High-Bandwidth Memory* (HBM) da atenção padrão ($\Theta(Td + T^2)$) frente à assimetria física entre HBM e *Static Random-Access Memory* (SRAM) *on-chip*.'
-      - 'Provar formalmente que a *softmax online* em passada única e sua fusão com o acumulador $\mathbf{O}_i$ recuperam a atenção **exata** sem armazenar linhas inteiras de $\mathbf{S}$ ou $\mathbf{P}$.'
-      - 'Formular o algoritmo *FlashAttention* por blocos (*tiling*) na passagem direta e na recomputação do *backward* via estatísticas *log-sum-exp* $L_i = m_i + \log \ell_i$ e $D_i = \mathbf{g}_{\mathbf{O}, i}^\top \mathbf{o}_i$, provando a complexidade de E/S $\Theta(T^2 d^2 / M)$.'
-      - 'Implementar e verificar computacionalmente o *FlashAttention* causal em blocos em PyTorch puro, confirmando equivalência numérica com a atenção padrão e seu `autograd`.'
-    key_terms:
-      - term: 'HBM (*High-Bandwidth Memory*) e SRAM (*Static Random-Access Memory*)'
-        role: 'Os dois níveis críticos da hierarquia de memória de GPUs modernas: HBM ampla e lenta (~80 GB, ~3 TB/s) versus SRAM *on-chip* pequena e ultrarrápida (~20 MB, ~19 TB/s).'
-      - term: 'Algoritmo *IO-aware* (consciente de E/S)'
-        role: 'Projeto de algoritmo que minimiza transferências entre níveis lentos e rápidos da hierarquia de memória, em vez de otimizar apenas a contagem assintótica de FLOPs.'
-      - term: '*Softmax online* (*online normalizer calculation*)'
-        role: 'Recorrência exata em passada única que atualiza o máximo corrente $m_i$, o normalizador $\ell_i$ e a saída $\mathbf{O}_i$ por um fator de correção $e^{m_{\text{ant}} - m_{\text{novo}}} \in (0, 1]$.'
-      - term: 'Blocagem (*tiling*) em SRAM'
-        role: 'Particionamento de $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ em blocos de tamanho $B_r, B_c = \Theta(M/d)$ que cabem integralmente na SRAM para fundir multiplicação, máscara, *softmax* e acumulação.'
-      - term: 'Estatística *log-sum-exp* ($L_i = m_i + \log \ell_i$)'
-        role: 'Vetor de memória $O(T)$ salvo na passagem direta para recomputar qualquer bloco $\mathbf{P}_{ij} = \exp(\mathbf{S}_{ij} - \mathbf{L}_i)$ na SRAM durante o *backward*.'
-
   - type: paragraph
     lead: true
-    text: 'Uma GPU moderna de centro de dados executa centenas de trilhões de operações de ponto flutuante por segundo (TFLOP/s) em seus *Tensor Cores*, mas passa a maior parte do tempo de uma camada de atenção padrão **parada esperando dados**. O culpado não é o custo aritmético $O(T^2 d)$ dos produtos matriciais $\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{P}\mathbf{V}$, e sim o vaivém quadrático das matrizes intermediárias $\mathbf{S}$ e $\mathbf{P}$ ($T \times T$) entre a memória principal lenta (*High-Bandwidth Memory*, HBM) e o processador. O *FlashAttention* [@dao2022flashattention] resolve esse gargalo na raiz ao reorganizar o cálculo em blocos dentro da memória *Static Random-Access Memory* (SRAM) *on-chip*, entregando a **atenção matematicamente exata** com fração do tráfego de HBM e apenas $O(T)$ de memória auxiliar.'
+    text: 'Em uma cabeça de atenção de um modelo de 7 bilhões de parâmetros ($d = 128$, contexto $T = 4096$ em `BF16`), os tensores úteis $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ e $\mathbf{O}$ somam $4{,}0\text{ MiB}$. A atenção padrão, porém, movimenta $128{,}0\text{ MiB}$ na memória principal da GPU (*High-Bandwidth Memory*, HBM) apenas gravando e relendo intermediários. O *FlashAttention* [@dao2022flashattention] elimina esse vaivém mantendo pequenos blocos na memória rápida no chip (*Static Random-Access Memory*, SRAM) e entregando a atenção exata.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Atenção escalonada (SDPA), máscara causal e VJP ([Capítulo 05](cap05)).'
+      - 'Estabilidade da *softmax* ([Capítulo 15](cap15)), ativações quadráticas ([Capítulo 16](cap16)) e *Roofline* ([Capítulo 18](cap18)).'
+    objectives:
+      - 'Quantificar o tráfego de entrada e saída (E/S) na HBM frente à assimetria entre HBM e SRAM.'
+      - 'Provar a exatidão da *softmax online* em passada única fundida à saída.'
+      - 'Formular o *tiling* em SRAM, a recomputação linear no *backward* e sua complexidade de E/S.'
+      - 'Implementar e validar em PyTorch o núcleo causal em blocos.'
 
   - type: heading
     id: cap19-hierarquia-gargalo-es
     level: 2
-    text: 'Hierarquia de memória em GPU e o gargalo de E/S da atenção padrão'
+    text: 'Hierarquia de memória e gargalo de E/S'
 
   - type: paragraph
-    text: 'Nas últimas décadas, a velocidade aritmética das unidades de processamento gráfico (GPUs) cresceu muito mais depressa do que a largura de banda de sua memória principal. Como vimos na análise *Roofline* do [Capítulo 18](cap18), qualquer operador cuja intensidade aritmética (razão FLOPs por *byte* transferido da HBM) fique abaixo do joelho da máquina torna-se limitado por largura de banda de memória (*memory-bandwidth-bound*). Operações elemento a elemento como mascaramento, *softmax* e *dropout* têm intensidade aritmética baixíssima — e, na atenção padrão, incidem justamente sobre matrizes gigantescas de dimensão $T \times T$.'
+    text: 'Em GPUs modernas, a capacidade aritmética cresceu muito mais rápido que a banda da HBM. Pelo modelo *Roofline* ([Capítulo 18](cap18)), operadores com baixa intensidade aritmética como máscara causal, *softmax* e *dropout* ficam estrangulados por banda (*memory-bandwidth-bound*), especialmente sobre matrizes $T \times T$.'
 
   - type: paragraph
-    text: '**Convenção notacional local:** seguindo a literatura de *FlashAttention* [@dao2022flashattention], denotamos neste capítulo os *scores* escalonados (e mascarados) de uma cabeça por $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top / \sqrt{d} + \mathbf{M} \in \mathbb{R}^{T \times T}$ e a matriz de pesos pós-*softmax* por $\mathbf{P} = \operatorname{softmax}(\mathbf{S}) \in \mathbb{R}^{T \times T}$ — exatamente a mesma matriz denotada por $\mathbf{A}$ no [Capítulo 05](cap05). Também escrevemos $d$ para a dimensão por cabeça ($d_k = d_v = d$), de modo que $\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O} \in \mathbb{R}^{T \times d}$ por cabeça.'
+    text: 'Seguindo Dao et al. [@dao2022flashattention], denotamos os *scores* escalonados e mascarados por $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top / \sqrt{d} + \mathbf{M}$ e os pesos pós-*softmax* por $\mathbf{P} = \operatorname{softmax}(\mathbf{S})$ ($\mathbf{A}$ no [Capítulo 05](cap05)), com $d = d_k = d_v$ e $\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O} \in \mathbb{R}^{T \times d}$. A [Tabela 19.1](#cap19-tab-hierarquia-gpu) resume o contraste físico.'
 
   - type: table
     id: cap19-tab-hierarquia-gpu
-    caption: 'Assimetria típica da hierarquia de memória em uma GPU de centro de dados (perfil referencial da classe NVIDIA A100/H100 de 80 GB, adaptado de Dao et al. [@dao2022flashattention]).'
+    variant: comparison
+    caption: 'Hierarquia de memória em GPU típica (NVIDIA A100/H100 de 80 GB, adaptado de Dao et al. [@dao2022flashattention]).'
     columns:
-      - 'Nível de memória'
-      - 'Capacidade típica'
-      - 'Largura de banda'
-      - 'Papel no cálculo de atenção'
+      - 'Nível'
+      - 'Capacidade'
+      - 'Banda'
+      - 'Papel na atenção'
     align:
       - left
       - right
       - right
       - left
     rows:
-      - - 'SRAM *on-chip* (memória compartilhada dos *Streaming Multiprocessors*, SMs)'
-        - '~20 MB agregados (~192 KB/SM)'
+      - - 'SRAM *on-chip* (*Streaming Multiprocessors*, SMs)'
+        - '~20 MB (~192 KiB/SM)'
         - '~19 TB/s'
-        - 'Armazena blocos ativos (*tiles*) $\mathbf{Q}_i, \mathbf{K}_j, \mathbf{V}_j, \mathbf{S}_{ij}, \mathbf{O}_i$ em núcleos fundidos.'
-      - - 'HBM (*High-Bandwidth Memory*, memória principal *off-chip*)'
+        - 'Blocos ativos $\mathbf{Q}_i, \mathbf{K}_j, \mathbf{V}_j, \mathbf{S}_{ij}, \mathbf{O}_i$.'
+      - - 'HBM (*off-chip*)'
         - '~80 GB'
         - '~2,0–3,35 TB/s'
-        - 'Armazena pesos do modelo, tensores completos $\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}$ e ativações salvas.'
-      - - 'Razão de assimetria (HBM vs. SRAM)'
-        - '~4 000× maior na HBM'
-        - '~6×–10× mais rápida na SRAM'
-        - 'Transferir $\mathbf{S}$ e $\mathbf{P}$ pela HBM domina o tempo de parede em sequências longas.'
-
-  - type: callout
-    variant: intuition
-    id: cap19-int-bancada-deposito
-    title: 'A analogia da bancada de oficina e do almoxarifado — e seu limite'
-    blocks:
-      - type: paragraph
-        text: 'Pense na SRAM como uma bancada minúscula de montagem bem diante das suas mãos (~20 MB, onde você alcança qualquer peça a ~19 TB/s) e na HBM como um galpão enorme no fim do corredor (~80 GB, com corredor estreito a ~3 TB/s). A atenção padrão traz ingredientes do galpão, monta uma placa parcial ($\mathbf{S}$), carrega a placa gigante inteira de volta ao galpão, volta lá para buscá-la de novo só para lixá-la (*softmax* $\to \mathbf{P}$), devolve-a ao galpão e faz uma terceira viagem para combiná-la com $\mathbf{V}$. O *FlashAttention* mantém um pequeno recorte na bancada, executa todas as etapas de uma vez e só leva o produto final $\mathbf{O}_i$ ao galpão.'
-      - type: paragraph
-        text: '**Onde a analogia deixa de valer:** a SRAM de uma GPU não é uma bancada única e contínua; ela é fragmentada entre dezenas de *Streaming Multiprocessors* (SMs) independentes (por exemplo, $108$ SMs na A100, cada um com $\le 192\text{ KiB}$ de memória compartilhada física), exige acessos coalescidos em *warps* de 32 *threads* e sofre conflitos de banco (*bank conflicts*) se o *layout* do bloco for mal escolhido.'
+        - 'Pesos, $\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}$ e ativações.'
+      - - 'Razão HBM vs. SRAM'
+        - '~4 000× maior'
+        - '~6×–10× mais lenta'
+        - 'Gravar $\mathbf{S}$ e $\mathbf{P}$ domina o tempo.'
 
   - type: paragraph
-    text: 'Quantifiquemos exatamente o tráfego de entrada e saída (E/S) na HBM da atenção padrão na passagem direta para uma única cabeça com $\mathbf{Q}, \mathbf{K}, \mathbf{V} \in \mathbb{R}^{T \times d}$. Quando executada como três núcleos (*kernels*) separados na GPU, cada etapa lê suas entradas da HBM e grava sua saída na HBM:'
+    text: 'Imagine a SRAM como uma bancada pequena ao alcance das mãos e a HBM como um galpão no fim de um corredor estreito. A atenção padrão monta $\mathbf{S}$, devolve a placa inteira ao galpão, busca de novo para a *softmax* e faz uma terceira viagem para multiplicar por $\mathbf{V}$. O *FlashAttention* traz um recorte mínimo para a bancada e só devolve $\mathbf{O}_i$.'
 
-  - type: list
-    style: numbered
-    items:
-      - title: 'Cálculo dos *scores* ($\mathbf{S} = \mathbf{Q}\mathbf{K}^\top / \sqrt{d} + \mathbf{M}$):'
-        text: 'lê $\mathbf{Q}$ e $\mathbf{K}$ ($2Td$ elementos) e **grava $\mathbf{S}$ na HBM** ($T^2$ elementos).'
-      - title: 'Normalização *softmax* ($\mathbf{P} = \operatorname{softmax}(\mathbf{S})$):'
-        text: '**lê $\mathbf{S}$ da HBM** ($T^2$ elementos) e **grava $\mathbf{P}$ na HBM** ($T^2$ elementos).'
-      - title: 'Agregação de valores ($\mathbf{O} = \mathbf{P}\mathbf{V}$):'
-        text: '**lê $\mathbf{P}$ e $\mathbf{V}$ da HBM** ($T^2 + Td$ elementos) e grava $\mathbf{O}$ ($Td$ elementos).'
+  - type: paragraph
+    text: 'Essa imagem omite um detalhe físico relevante: a SRAM divide-se entre dezenas de SMs independentes ($108$ SMs de até $192\text{ KiB}$ na A100), sensíveis a acessos coalescidos em *warps* de 32 *threads* e conflitos de banco.'
+
+  - type: paragraph
+    text: 'Com três *kernels* separados para uma cabeça, somamos as transferências na HBM: $\mathbf{Q}\mathbf{K}^\top$ lê $2Td$ e grava $\mathbf{S}$ ($T^2$); a *softmax* lê $\mathbf{S}$ ($T^2$) e grava $\mathbf{P}$ ($T^2$); e $\mathbf{P}\mathbf{V}$ lê $\mathbf{P}, \mathbf{V}$ ($T^2 + Td$) e grava $\mathbf{O}$ ($Td$).'
 
   - type: formula
     id: cap19-eq-es-padrao
@@ -105,25 +78,23 @@ blocks:
       + \underbrace{(T^2 + Td + Td)}_{\mathbf{P}\mathbf{V}}
       = 4Td + 4T^2
       = \Theta(Td + T^2).
+    intuition: 'Quando $T \gg d$, gravar e reler $\mathbf{S}$ e $\mathbf{P}$ domina todo o tráfego de HBM.'
     annotations:
       - symbol: '4Td'
-        meaning: 'Acessos inevitáveis de leitura de $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ e escrita de $\mathbf{O}$ (limite inferior $\Omega(Td)$).'
+        meaning: 'Acessos mínimos de $\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}$.'
       - symbol: '4T^2'
-        meaning: 'Tráfego quadrático puramente intermediário (escrever $\mathbf{S}$, ler $\mathbf{S}$, escrever $\mathbf{P}$, ler $\mathbf{P}$), que domina assim que $T \gg d$.'
+        meaning: 'Vaivém intermediário de $\mathbf{S}$ e $\mathbf{P}$.'
 
   - type: paragraph
-    text: 'Para enxergar a desproporção em números concretos, tome uma cabeça do `modelo-7B` com $d = 128$ e contexto $T = 4096$ em `BF16` ($2\text{ bytes}$ por elemento): os tensores úteis $\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}$ somam apenas $4Td = 2\,097\,152$ elementos ($4{,}0\text{ MiB}$), mas o termo $4T^2$ movimenta $67\,108\,864$ elementos ($128{,}0\text{ MiB}$) — **$32\times$ mais tráfego de HBM** apenas para materializar e reler $\mathbf{S}$ e $\mathbf{P}$! Além disso, a etapa de *softmax* executa cerca de $5$ FLOPs por elemento sobre $4\text{ bytes}$ transferidos ($2\text{ B}$ lidos + $2\text{ B}$ escritos), atingindo intensidade aritmética de meros $\approx 1{,}25\text{ FLOPs/byte}$ — ordens de grandeza abaixo do joelho *Roofline* ($\sim 150$–$300\text{ FLOPs/byte}$).'
+    text: 'Para $d = 128$ e $T = 4096$ em `BF16`, $4T^2$ representa $32\times$ o tráfego de $4Td$. Na *softmax*, executam-se $\approx 5$ FLOPs para cada $4\text{ bytes}$ transferidos ($\approx 1{,}25\text{ FLOPs/byte}$), muito abaixo do joelho *Roofline* ($\sim 150$–$300\text{ FLOPs/byte}$).'
 
   - type: heading
     id: cap19-softmax-online
     level: 2
-    text: 'Da *softmax* em 3 passadas à *softmax online* em passada única'
+    text: '*Softmax online* em passada única'
 
   - type: paragraph
-    text: 'Para fundir as três etapas em um único núcleo na SRAM sem jamais gravar $\mathbf{S}$ nem $\mathbf{P}$ na HBM, precisamos enfrentar um obstáculo matemático aparente: a *softmax* acopla **todos os $T$ elementos de uma linha** por meio de seu máximo e de seu denominador.'
-
-  - type: paragraph
-    text: 'Como estudamos no [Capítulo 15](cap15), calcular $e^{s_j}$ diretamente sem subtrair o máximo da linha causa *overflow* imediato em baixa precisão (por exemplo, $e^{12} \approx 162\,755$ já estoura o limite $65\,504$ do `FP16`). Por isso, a *softmax* numericamente estável clássica exige **3 passadas** sobre um vetor de *scores* $\mathbf{s} = (s_1, \dots, s_T) \in \mathbb{R}^T$:'
+    text: 'Fundir as três etapas na SRAM esbarra no acoplamento da *softmax* ao longo de toda a linha. Como $e^{12} \approx 162\,755$ já causa *overflow* em `FP16` ([Capítulo 15](cap15)), a *softmax* estável clássica percorre $\mathbf{s} \in \mathbb{R}^T$ em três passadas:'
 
   - type: formula
     id: cap19-eq-softmax-3-passadas
@@ -134,31 +105,21 @@ blocks:
       \text{(2)}\; \ell = \sum_{j=1}^{T} e^{s_j - m},
       \qquad
       \text{(3)}\; p_j = \frac{e^{s_j - m}}{\ell}, \quad \mathbf{o} = \sum_{j=1}^{T} p_j \mathbf{v}_j.
+    intuition: 'Subtrair $m$ mantém $e^{s_j - m} \in (0, 1]$, mas parece exigir toda a linha antes de acumular $\mathbf{o}$.'
     annotations:
-      - symbol: 'm'
-        meaning: 'Máximo global da linha, garantindo $s_j - m \le 0$ e $e^{s_j - m} \in (0, 1]$ em todas as posições.'
-      - symbol: '\ell'
-        meaning: 'Denominador normalizador deslocado por $m$ (sem *overflow*).'
+      - symbol: 'm, \ell'
+        meaning: 'Máximo global e denominador normalizador estável.'
 
   - type: paragraph
-    text: 'A Equação [(19.2)](#cap19-eq-softmax-3-passadas) parece exigir que a linha inteira de tamanho $T$ permaneça acessível enquanto esperamos o máximo global $m$ e o denominador global $\ell$. A ruptura algorítmica — introduzida por Milakov e Gimelshein [@milakov2018onlinesoftmax] para o normalizador da *softmax* e estendida por Dao et al. [@dao2022flashattention] à acumulação fundida com $\mathbf{V}$ — consiste em manter estatísticas parciais por bloco e **reescalar retroativamente** o acumulador anterior sempre que um bloco novo apresenta um máximo superior.'
+    text: 'Em $T = 1$, temos $m = s_1$, $\ell = 1$ e $\mathbf{o} = \mathbf{v}_1$. Para $T$ arbitrário em blocos, Milakov e Gimelshein [@milakov2018onlinesoftmax] atualizaram $(m, \ell)$ em passada única, e Dao et al. [@dao2022flashattention] fundiram a recorrência ao acumulador $\mathbf{O}$ reescalando o passado quando o máximo cresce.'
 
   - type: callout
     variant: theorem
     id: cap19-thm-softmax-online
-    title: 'Exatidão da *softmax online* e da atualização fundida de saída $\mathbf{O}$'
+    title: 'Teorema 19.1: Exatidão da *softmax online* fundida a $\mathbf{O}$'
     blocks:
       - type: paragraph
-        text: 'Considere um bloco de $B_r$ linhas de *scores* particionado horizontalmente em dois sub-blocos de colunas $\mathbf{S} = [\mathbf{S}^{(1)},\; \mathbf{S}^{(2)}] \in \mathbb{R}^{B_r \times (n_1 + n_2)}$ e a matriz de valores correspondente particionada verticalmente em $\mathbf{V} = \begin{bmatrix} \mathbf{V}^{(1)} \\ \mathbf{V}^{(2)} \end{bmatrix} \in \mathbb{R}^{(n_1 + n_2) \times d}$. Para o primeiro bloco, sejam os vetores por linha $\mathbf{m}^{(1)}, \boldsymbol{\ell}^{(1)} \in \mathbb{R}^{B_r}$ e a saída parcial $\mathbf{O}^{(1)} \in \mathbb{R}^{B_r \times d}$ definidos linha a linha por:'
-      - type: formula
-        latex: |
-          m_i^{(1)} = \max_{1 \le j \le n_1} S_{ij}^{(1)},
-          \qquad
-          \ell_i^{(1)} = \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_i^{(1)}},
-          \qquad
-          \mathbf{O}^{(1)} = \operatorname{diag}(\boldsymbol{\ell}^{(1)})^{-1} e^{\mathbf{S}^{(1)} - \mathbf{m}^{(1)}} \mathbf{V}^{(1)},
-      - type: paragraph
-        text: 'onde a subtração de um vetor coluna de $\mathbb{R}^{B_r}$ em uma matriz de $\mathbb{R}^{B_r \times n}$ aplica-se linha a linha (*broadcasting*). Ao receber o segundo bloco com máximos locais $m_i^{(2)} = \max_{1 \le j \le n_2} S_{ij}^{(2)}$ e normalizadores locais $\ell_i^{(2)} = \sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_i^{(2)}}$, definimos as atualizações:'
+        text: 'Particione $\mathbf{S} = [\mathbf{S}^{(1)}, \mathbf{S}^{(2)}] \in \mathbb{R}^{B_r \times (n_1 + n_2)}$ e $\mathbf{V} = \begin{bmatrix} \mathbf{V}^{(1)} \\ \mathbf{V}^{(2)} \end{bmatrix}$. Dados os máximos por linha $\mathbf{m}^{(k)}$, denominadores $\boldsymbol{\ell}^{(k)}$ e a saída parcial $\mathbf{O}^{(1)} = \operatorname{diag}(\boldsymbol{\ell}^{(1)})^{-1} e^{\mathbf{S}^{(1)} - \mathbf{m}^{(1)}} \mathbf{V}^{(1)}$, defina:'
       - type: formula
         id: cap19-eq-softmax-online
         label: "(19.3)"
@@ -171,226 +132,211 @@ blocks:
             + e^{\mathbf{S}^{(2)} - \mathbf{m}_{\text{novo}}}\,\mathbf{V}^{(2)}
           \Bigr).
           \end{aligned}
+        intuition: 'O fator $\alpha = e^{\mathbf{m}^{(1)} - \mathbf{m}_{\text{novo}}} \in (0, 1]$ reescala o acumulador antigo para o novo máximo sem reler o bloco 1.'
+        annotations:
+          - symbol: 'e^{\mathbf{m}^{(1)} - \mathbf{m}_{\text{novo}}}'
+            meaning: 'Fator de correção retroativa $\alpha \in (0, 1]$.'
       - type: paragraph
-        text: 'Então: **(i)** $\mathbf{m}_{\text{novo}}$ e $\boldsymbol{\ell}_{\text{novo}}$ coincidem **exatamente** com o máximo e o denominador globais de $[\mathbf{S}^{(1)}, \mathbf{S}^{(2)}]$; **(ii)** $\mathbf{O}_{\text{novo}} = \operatorname{softmax}([\mathbf{S}^{(1)}, \mathbf{S}^{(2)}]) \mathbf{V}$ **exatamente**; e **(iii)** todo argumento de função exponencial na recorrência é $\le 0$, preservando estabilidade numérica estrita ao longo de qualquer número de blocos $T_c$ por indução.'
+        text: 'Então $(\mathbf{m}_{\text{novo}}, \boldsymbol{\ell}_{\text{novo}}, \mathbf{O}_{\text{novo}})$ coincide **exatamente** com os valores globais de $[\mathbf{S}^{(1)}, \mathbf{S}^{(2)}]$, todo expoente permanece $\le 0$, e a propriedade vale para $T_c$ blocos por indução.'
     proof:
-      collapsible: false
+      idea: 'Associatividade do máximo garante $\mathbf{m}_{\text{novo}}$ global e expoentes $\le 0$; a lei $e^a e^b = e^{a+b}$ translada cada soma para $\mathbf{m}_{\text{novo}}$, cancelando $\ell_i^{(1)}$ em $\mathbf{O}_{\text{novo}}$.'
+      collapsible: true
       blocks:
         - type: paragraph
-          text: '**Passo 1 — Máximo global e ausência de *overflow*:** para cada linha $i \in \{1, \dots, B_r\}$, pela associatividade do operador máximo sobre conjuntos finitos:'
+          text: '**1. Máximo e estabilidade:** $m_{i,\text{novo}} = \max(m_i^{(1)}, m_i^{(2)}) = \max_r S_{ir}$, logo todos os expoentes em [(19.3)](#cap19-eq-softmax-online) são $\le 0$ e cada exponencial fica em $(0, 1]$.'
+        - type: paragraph
+          text: '**2. Denominador global:** usando $e^a e^b = e^{a+b}$ linha a linha:'
         - type: formula
           latex: |
-            m_{i,\text{novo}}
-            = \max\!\bigl(m_i^{(1)},\; m_i^{(2)}\bigr)
-            = \max\!\left(\max_{1 \le j \le n_1} S_{ij}^{(1)},\; \max_{1 \le j \le n_2} S_{ij}^{(2)}\right)
-            = \max_{1 \le r \le n_1 + n_2} S_{ir}.
-        - type: paragraph
-          text: 'Como $m_i^{(1)} \le m_{i,\text{novo}}$, $m_i^{(2)} \le m_{i,\text{novo}}$ e $S_{ij}^{(2)} \le m_i^{(2)} \le m_{i,\text{novo}}$ para todo $j$, todos os expoentes $m_i^{(1)} - m_{i,\text{novo}}$, $m_i^{(2)} - m_{i,\text{novo}}$ e $S_{ij}^{(2)} - m_{i,\text{novo}}$ são $\le 0$. Logo, toda exponencial calculada reside em $(0, 1]$, impossibilitando *overflow*.'
-        - type: paragraph
-          text: '**Passo 2 — Exatidão do denominador global $\boldsymbol{\ell}_{\text{novo}}$:** expandindo a definição de $\ell_{i,\text{novo}}$ para uma linha arbitrária $i$ e aplicando a identidade algébrica $e^a e^b = e^{a+b}$:'
-        - type: formula
-          latex: |
-            \begin{aligned}
             \ell_{i,\text{novo}}
-            &= e^{m_i^{(1)} - m_{i,\text{novo}}} \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_i^{(1)}}
-             + e^{m_i^{(2)} - m_{i,\text{novo}}} \sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_i^{(2)}} \\
-            &= \sum_{j=1}^{n_1} e^{(m_i^{(1)} - m_{i,\text{novo}}) + (S_{ij}^{(1)} - m_i^{(1)})}
-             + \sum_{j=1}^{n_2} e^{(m_i^{(2)} - m_{i,\text{novo}}) + (S_{ij}^{(2)} - m_i^{(2)})} \\
-            &= \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_{i,\text{novo}}}
-             + \sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_{i,\text{novo}}}
-             = \sum_{r=1}^{n_1 + n_2} e^{S_{ir} - m_{i,\text{novo}}}.
-            \end{aligned}
+            = e^{m_i^{(1)} - m_{i,\text{novo}}} \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_i^{(1)}}
+            + e^{m_i^{(2)} - m_{i,\text{novo}}} \sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_i^{(2)}}
+            = \sum_{r=1}^{n_1 + n_2} e^{S_{ir} - m_{i,\text{novo}}}.
         - type: paragraph
-          text: 'Note que o segundo termo simplifica-se diretamente para $\sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_{i,\text{novo}}}$, dispensando multiplicar por $e^{m_i^{(2)} - m_{i,\text{novo}}}$ quando subtraímos $m_{i,\text{novo}}$ diretamente de $\mathbf{S}^{(2)}$.'
-        - type: paragraph
-          text: '**Passo 3 — Exatidão do acumulador de saída $\mathbf{O}_{\text{novo}}$:** tome a linha $i$ (vetor linha $\mathbf{o}_{i,\text{novo}}^\top \in \mathbb{R}^{1 \times d}$) da terceira igualdade em [(19.3)](#cap19-eq-softmax-online). Substituindo $\mathbf{o}_i^{(1)\top} = \frac{1}{\ell_i^{(1)}} \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_i^{(1)}} \mathbf{v}_j^{(1)\top}$, o fator $\ell_i^{(1)}$ cancela exatamente com $\frac{1}{\ell_i^{(1)}}$:'
+          text: '**3. Saída $\mathbf{O}_{\text{novo}}$ e indução:** substituindo $\mathbf{o}_i^{(1)\top} = \frac{1}{\ell_i^{(1)}} \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_i^{(1)}} \mathbf{v}_j^{(1)\top}$ em [(19.3)](#cap19-eq-softmax-online), $\ell_i^{(1)}$ cancela:'
         - type: formula
           latex: |
-            \begin{aligned}
             \mathbf{o}_{i,\text{novo}}^\top
-            &= \frac{1}{\ell_{i,\text{novo}}}
-               \left(
-                 \ell_i^{(1)} e^{m_i^{(1)} - m_{i,\text{novo}}}
-                 \cdot \frac{1}{\ell_i^{(1)}} \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_i^{(1)}} \mathbf{v}_j^{(1)\top}
-                 + \sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_{i,\text{novo}}} \mathbf{v}_j^{(2)\top}
-               \right) \\
-            &= \frac{1}{\ell_{i,\text{novo}}}
-               \left(
-                 \sum_{j=1}^{n_1} e^{S_{ij}^{(1)} - m_{i,\text{novo}}} \mathbf{v}_j^{(1)\top}
-                 + \sum_{j=1}^{n_2} e^{S_{ij}^{(2)} - m_{i,\text{novo}}} \mathbf{v}_j^{(2)\top}
-               \right) \\
-            &= \sum_{r=1}^{n_1 + n_2} \frac{e^{S_{ir} - m_{i,\text{novo}}}}{\sum_{u=1}^{n_1 + n_2} e^{S_{iu} - m_{i,\text{novo}}}} \mathbf{v}_r^\top
-             = \Bigl(\operatorname{softmax}([\mathbf{S}^{(1)}, \mathbf{S}^{(2)}])\mathbf{V}\Bigr)_i.
-            \end{aligned}
+            = \frac{1}{\ell_{i,\text{novo}}}\sum_{r=1}^{n_1 + n_2} e^{S_{ir} - m_{i,\text{novo}}} \mathbf{v}_r^\top
+            = \Bigl(\operatorname{softmax}([\mathbf{S}^{(1)}, \mathbf{S}^{(2)}])\mathbf{V}\Bigr)_i.
         - type: paragraph
-          text: '**Passo 4 — Indução para $T_c$ blocos e forma não normalizada:** para uma partição em $T_c \ge 2$ blocos $[\mathbf{S}^{(1)}, \dots, \mathbf{S}^{(T_c)}]$, a base $T_c = 2$ está provada acima. Se após $k - 1$ blocos as estatísticas $(\mathbf{m}^{(k-1)}, \boldsymbol{\ell}^{(k-1)}, \mathbf{O}^{(k-1)})$ são exatas para o prefixo $[\mathbf{S}^{(1)}, \dots, \mathbf{S}^{(k-1)}]$, aplicar [(19.3)](#cap19-eq-softmax-online) com esse prefixo no papel de bloco 1 e $\mathbf{S}^{(k)}$ no papel de bloco 2 produz o resultado exato para os $k$ primeiros blocos. Por fim, mantendo na SRAM o acumulador **não normalizado** $\tilde{\mathbf{O}}^{(k)} \triangleq \operatorname{diag}(\boldsymbol{\ell}^{(k)})\mathbf{O}^{(k)}$, a recorrência simplifica-se para $\tilde{\mathbf{O}}_{\text{novo}} = \operatorname{diag}(e^{\mathbf{m}^{(1)} - \mathbf{m}_{\text{novo}}})\tilde{\mathbf{O}}^{(1)} + e^{\mathbf{S}^{(2)} - \mathbf{m}_{\text{novo}}}\mathbf{V}^{(2)}$, realizando a divisão $\mathbf{O} = \operatorname{diag}(\boldsymbol{\ell}^{(T_c)})^{-1}\tilde{\mathbf{O}}^{(T_c)}$ **uma única vez** ao final do laço.'
+          text: 'Indução estende a $T_c$ blocos tomando o prefixo como bloco 1. Guardando $\tilde{\mathbf{O}}^{(k)} \triangleq \operatorname{diag}(\boldsymbol{\ell}^{(k)})\mathbf{O}^{(k)}$, fazemos $\tilde{\mathbf{O}}_{\text{novo}} = \operatorname{diag}(\boldsymbol{\alpha})\tilde{\mathbf{O}}^{(1)} + e^{\mathbf{S}^{(2)} - \mathbf{m}_{\text{novo}}}\mathbf{V}^{(2)}$ e dividimos por $\boldsymbol{\ell}^{(T_c)}$ apenas no final.'
+
+  - type: paragraph
+    text: 'Essa equivalência algébrica separa o *FlashAttention* das atenções aproximadas.'
 
   - type: callout
     variant: pitfall
     id: cap19-pitfall-exato-nao-aproximado
-    title: '*FlashAttention* NÃO é uma aproximação da atenção'
+    title: '*FlashAttention* não é uma aproximação'
     blocks:
       - type: paragraph
-        text: 'Um equívoco recorrente na literatura informal é agrupar *FlashAttention* junto a atenções aproximadas (esparsas, de janela local ou de *kernel* linear). Pelo Teorema 19.1, *FlashAttention* calcula a **mesma função matemática exata** $\operatorname{softmax}(\mathbf{Q}\mathbf{K}^\top / \sqrt{d} + \mathbf{M})\mathbf{V}$ da atenção padrão — os FLOPs continuam $\Theta(T^2 d)$ e não há nenhuma perda de qualidade ou alteração na distribuição de probabilidades. As diferenças residuais ($\sim 10^{-7}$ em `FP32` ou $\sim 10^{-15}$ em `FP64`) decorrem exclusivamente da ordem de soma em ponto flutuante ([Capítulo 15](cap15)), jamais de truncamento algorítmico.'
+        text: 'Pelo [Teorema 19.1](#cap19-thm-softmax-online), a saída é matematicamente idêntica à atenção padrão, mantendo $\Theta(T^2 d)$ FLOPs. Diferenças residuais ($\sim 10^{-7}$ em `FP32`, $\sim 10^{-15}$ em `FP64`) decorrem só da ordem de soma em ponto flutuante ([Capítulo 15](cap15)).'
+
+  - type: paragraph
+    text: 'Usaremos quatro submetas fixas nos exemplos e no código: **(1)** calcular *scores* e máximo do bloco, **(2)** atualizar máximo global e fator de correção, **(3)** acumular denominador e saída ponderada e **(4)** normalizar a saída final e salvar $L$.'
 
   - type: worked_example
     id: cap19-ex-trab-online-softmax
-    title: 'Exemplo 19.1: Rastreamento manual da *softmax online* em dois blocos (alinhado à animação)'
-    setup: 'Considere uma linha de consulta ($B_r = 1$) com $T = 4$ chaves particionadas em dois blocos de tamanho $B_c = 2$: Bloco 1 com *scores* $\mathbf{s}^{(1)} = [2{,}0,\; 1{,}5]$ e valores $\mathbf{V}^{(1)} = \begin{bmatrix} 1{,}0 & 0{,}0 \\ 0{,}0 & 2{,}0 \end{bmatrix}$; Bloco 2 com *scores* $\mathbf{s}^{(2)} = [3{,}0,\; 2{,}0]$ e valores $\mathbf{V}^{(2)} = \begin{bmatrix} 2{,}0 & 1{,}0 \\ -1{,}0 & 0{,}0 \end{bmatrix}$. Aplique o Teorema 19.1 para obter $(m_{\text{novo}}, \ell_{\text{novo}}, \mathbf{o}_{\text{novo}})$ sem jamais armazenar os 4 *scores* juntos.'
+    kind: worked_example
+    title: 'Exemplo 19.1: *Softmax online* em dois blocos'
+    setup: 'Para $B_r = 1, B_c = 2$: Bloco 1 com $\mathbf{s}^{(1)} = [2{,}0,\; 1{,}5]$, $\mathbf{V}^{(1)} = \begin{bmatrix} 1 & 0 \\ 0 & 2 \end{bmatrix}$; Bloco 2 com $\mathbf{s}^{(2)} = [3{,}0,\; 2{,}0]$, $\mathbf{V}^{(2)} = \begin{bmatrix} 2 & 1 \\ -1 & 0 \end{bmatrix}$. Obtenha $(m_{\text{novo}}, \ell_{\text{novo}}, \mathbf{o}_{\text{novo}})$ pelo [Teorema 19.1](#cap19-thm-softmax-online).'
     steps:
-      - label: 'Passo 1 — Processamento do Bloco 1 na SRAM'
-        text: 'Calculamos o máximo local $m_1^{(1)} = \max(2{,}0,\; 1{,}5) = 2{,}00$, os pesos não normalizados $\tilde{\mathbf{p}}^{(1)} = [e^{2{,}0 - 2{,}0},\; e^{1{,}5 - 2{,}0}] = [1{,}000000,\; 0{,}606531]$, o normalizador $\ell_1^{(1)} = 1{,}606531 \approx 1{,}61$ e a saída parcial normalizada $\mathbf{o}_1^{(1)}$:'
+      - label: 'Passo 1 — Bloco 1'
+        subgoal: '1. Calcular scores e máximo do bloco'
+        text: '$m_1^{(1)} = 2{,}00$, $\tilde{\mathbf{p}}^{(1)} = [1,\; e^{-0{,}5}] \approx [1,\; 0{,}606531]$ e $\ell_1^{(1)} = 1{,}606531 \approx 1{,}61$:'
         formula: |
-          \ell_1^{(1)} = 1 + e^{-0{,}5} \approx 1{,}606531,
-          \qquad
-          \mathbf{o}_1^{(1)} = \frac{1 \cdot [1,\; 0] + 0{,}606531 \cdot [0,\; 2]}{1{,}606531}
-          \approx [0{,}622459,\; 0{,}755081].
-      - label: 'Passo 2 — Chegada do Bloco 2, fator de correção α e novo denominador'
-        text: 'O Bloco 2 traz máximo local $\tilde{m}_{12} = \max(3{,}0,\; 2{,}0) = 3{,}00 > 2{,}00$, logo $m_{1,\text{novo}} = 3{,}00$ e o fator de reescalonamento do passado é $\alpha = e^{2{,}00 - 3{,}00} = e^{-1} \approx 0{,}367879 \approx 0{,}37$. Referenciando o Bloco 2 diretamente a $m_{1,\text{novo}} = 3{,}00$, obtemos $\tilde{\mathbf{p}}^{(2)} = [e^0,\; e^{-1}] = [1{,}000000,\; 0{,}367879]$ (soma $1{,}367879$) e o novo normalizador:'
-        formula: |
-          \ell_{1,\text{novo}}
-          = \alpha\,\ell_1^{(1)} + \tilde{\ell}^{(2)}
-          = 0{,}367879 \cdot 1{,}606531 + 1{,}367879
-          \approx 0{,}591009 + 1{,}367879
-          = 1{,}958889 \approx 1{,}96.
-      - label: 'Passo 3 — Reescalonamento exato de o₁ e conferência contra a atenção padrão'
+          \mathbf{o}_1^{(1)} = \frac{[1,\; 0] + 0{,}606531[0,\; 2]}{1{,}606531} \approx [0{,}622459,\; 0{,}755081].
+      - label: 'Passo 2 — Bloco 2 e α'
+        subgoal: '2. Atualizar máximo global e fator de correção'
+        text: 'Como $\tilde{m}_{12} = 3{,}00$, temos $m_{1,\text{novo}} = 3{,}00$, $\alpha = e^{2{,}00 - 3{,}00} \approx 0{,}367879 \approx 0{,}37$ e $\tilde{\mathbf{p}}^{(2)} = [1,\; e^{-1}] \approx [1,\; 0{,}367879]$ (soma $1{,}367879$).'
+      - label: 'Passo 3 — Acumular e normalizar'
+        subgoal: '3. Acumular denominador e saída ponderada'
         faded: true
-        prompt: 'Aplique a Equação [(19.3)](#cap19-eq-softmax-online) para calcular $\mathbf{o}_{1,\text{novo}} = \frac{1}{\ell_{1,\text{novo}}}\bigl(\alpha\,\ell_1^{(1)}\,\mathbf{o}_1^{(1)} + \tilde{\mathbf{p}}^{(2)}\mathbf{V}^{(2)}\bigr)$ e verifique que o resultado coincide com $\operatorname{softmax}([2{,}0, 1{,}5, 3{,}0, 2{,}0])\mathbf{V}$ calculado em uma só passada global.'
-        text: 'Primeiro, a contribuição do Bloco 2 é $\tilde{\mathbf{p}}^{(2)}\mathbf{V}^{(2)} = 1{,}0 \cdot [2,\; 1] + 0{,}367879 \cdot [-1,\; 0] = [1{,}632121,\; 1{,}000000]$. A contribuição reescalada do Bloco 1 é $\alpha\,\ell_1^{(1)}\,\mathbf{o}_1^{(1)} = 0{,}591009 \cdot [0{,}622459,\; 0{,}755081] = [0{,}367879,\; 0{,}446260]$ (note que $0{,}367879 = e^{-1}$ e $0{,}446260 = 2 e^{-1{,}5}$!). Somando e dividindo por $\ell_{1,\text{novo}} = 1{,}958889$:'
+        prompt: 'Aplique a [Equação (19.3)](#cap19-eq-softmax-online) para obter $\ell_{1,\text{novo}}$ e $\mathbf{o}_{1,\text{novo}}$.'
+        text: '$\ell_{1,\text{novo}} = 0{,}367879 \cdot 1{,}606531 + 1{,}367879 \approx 1{,}958889 \approx 1{,}96$. Somando $\alpha \ell_1^{(1)} \mathbf{o}_1^{(1)} \approx [0{,}367879,\; 0{,}446260]$ a $\tilde{\mathbf{p}}^{(2)}\mathbf{V}^{(2)} \approx [1{,}632121,\; 1{,}000000]$:'
         formula: |
-          \mathbf{o}_{1,\text{novo}}
-          = \frac{[0{,}367879,\; 0{,}446260] + [1{,}632121,\; 1{,}000000]}{1{,}958889}
-          = \frac{[2{,}000000,\; 1{,}446260]}{1{,}958889}
-          \approx [1{,}020987,\; 0{,}738306].
-    takeaway: 'Na atenção padrão sobre $\mathbf{s} = [2{,}0, 1{,}5, 3{,}0, 2{,}0]$, os pesos exatos são $\mathbf{p} \approx [0{,}187800,\; 0{,}113906,\; 0{,}510493,\; 0{,}187800]$ e $\mathbf{p}\mathbf{V} = [1{,}020987,\; 0{,}738306]$ — igualdade absoluta (diferença de ponto flutuante $\approx 1{,}1 \times 10^{-16}$ em `float64`)!'
+          \mathbf{o}_{1,\text{novo}} = \frac{[2{,}000000,\; 1{,}446260]}{1{,}958889} \approx [1{,}020987,\; 0{,}738306].
+    takeaway: 'A atenção padrão nos 4 *scores* devolve $\mathbf{p} \approx [0{,}1878, 0{,}1139, 0{,}5105, 0{,}1878]$ e o mesmo $[1{,}020987, 0{,}738306]$ (erro $\sim 10^{-16}$ em `float64`).'
     verified_by: "verification/cap19_verify.py::test_worked_example_19_1"
+
+  - type: paragraph
+    text: 'A animação a seguir reproduz os números do [Exemplo 19.1](#cap19-ex-trab-online-softmax) entre HBM e SRAM. Observe como $\mathbf{Q}_1$ fica fixo enquanto $(m_1, \ell_1)$ evolui de $(2{,}00, 1{,}61)$ para $(3{,}00, 1{,}96)$.'
 
   - type: animation
     id: cap19-anim-flash-tiling
-    title: '*FlashAttention*: contraste HBM vs. SRAM, *tiling* por blocos e *softmax online*'
+    title: '*FlashAttention*: HBM vs. SRAM, *tiling* e *softmax online*'
     engine: manim_video
     src: "assets/animations/flash-tiling.mp4"
     poster: "assets/animations/flash-tiling-poster.png"
     steps:
       - time_s: 0.0
-        label: "① Gargalo HBM na atenção padrão"
-        note: 'Contraste entre HBM ($\sim 80\text{ GB} \cdot 3\text{ TB/s}$) e SRAM *on-chip* ($\sim 20\text{ MB} \cdot 19\text{ TB/s}$): a atenção padrão materializa integralmente $\mathbf{S}$ e $\mathbf{P}$ ($T \times T$) na HBM com tráfego $\Theta(T^2 + Td)$.'
+        label: "① Gargalo HBM"
+        note: 'Atenção padrão grava $\mathbf{S}$ e $\mathbf{P}$ na HBM com tráfego $\Theta(T^2 + Td)$.'
       - time_s: 6.9
-        label: "② Tiling em SRAM (Bloco 1)"
-        note: '*FlashAttention* carrega os blocos $\mathbf{Q}_1, \mathbf{K}_1, \mathbf{V}_1$ na SRAM e calcula localmente $\mathbf{S}_{11}$ e o estado inicial $(m_1 = 2{,}00,\; \ell_1 = 1{,}61,\; \mathbf{O}_1^{(1)})$ sem jamais gravar $\mathbf{S}$ ou $\mathbf{P}$ na HBM.'
+        label: "② Bloco 1 em SRAM"
+        note: 'Carrega $\mathbf{Q}_1, \mathbf{K}_1, \mathbf{V}_1$ e computa $m_1 = 2{,}00$, $\ell_1 = 1{,}61$ localmente.'
       - time_s: 12.5
-        label: "③ Softmax online (Bloco 2) e escrita única"
-        note: 'Mantendo $\mathbf{Q}_1$ fixo na SRAM, carrega-se o próximo bloco $\mathbf{K}_2, \mathbf{V}_2$, atualiza-se exatamente via *softmax online* ($m_1 = 3{,}00,\; \alpha = e^{-1} = 0{,}37,\; \ell_1 = 1{,}96$, reescalonamento de $\mathbf{O}_1$) e grava-se $\mathbf{O}_1$ uma única vez na HBM.'
-    caption: 'Fluxo de memória do *FlashAttention* usando os mesmos números do Exemplo 19.1: $\mathbf{S}$ e $\mathbf{P}$ nunca deixam a SRAM, reduzindo o tráfego na HBM de $\Theta(T^2)$ para $\Theta(T^2 d^2 / M)$.'
+        label: "③ Bloco 2 e escrita única"
+        note: 'Traz $\mathbf{K}_2, \mathbf{V}_2$, atualiza $m_1 = 3{,}00, \alpha = 0{,}37, \ell_1 = 1{,}96$ e grava apenas $\mathbf{O}_1$.'
+    caption: 'Fluxo de memória do *FlashAttention* alinhado ao [Exemplo 19.1](#cap19-ex-trab-online-softmax): $\mathbf{S}$ e $\mathbf{P}$ nunca tocam a HBM.'
     alt: "Animação sobre palco escuro dividido em dois painéis: à esquerda a HBM principal (~80 GB, ~3 TB/s) armazenando blocos Q1, Q2, K1, K2, V1, V2 e O1, O2; à direita a SRAM on-chip (~20 MB, ~19 TB/s). Na primeira etapa a atenção padrão grava S e P inteiras na HBM; na segunda etapa FlashAttention carrega Q1, K1 e V1 na SRAM e computa m1 = 2,00 e l1 = 1,61; na terceira etapa mantém Q1 fixo, traz K2 e V2 com scores [3,0; 2,0], atualiza m1 = 3,00, alpha = 0,37 e l1 = 1,96 via softmax online e grava apenas O1 na HBM."
+
+  - type: paragraph
+    text: 'Repare no efeito principal: $\mathbf{S}_{11}$ e $\mathbf{S}_{12}$ nascem e desaparecem na SRAM, e somente $\mathbf{O}_1$ retorna à HBM.'
 
   - type: checkpoint
     id: cap19-chk-bloco-maior-menor
-    title: 'E quando o novo bloco tem máximo MENOR que o acumulado?'
-    prompt: 'No Exemplo 19.1, o Bloco 2 trouxe um máximo maior ($3{,}00 > 2{,}00$). Agora suponha o cenário oposto: $m^{(1)} = 3{,}00$ no Bloco 1 e $\tilde{m}^{(2)} = 1{,}00$ no Bloco 2. Qual é o valor exato do fator de reescalonamento $\alpha = e^{m^{(1)} - m_{\text{novo}}}$ aplicado a $\ell^{(1)}$ e $\mathbf{o}^{(1)}$? E qual é o maior expoente que aparece em $e^{\mathbf{s}^{(2)} - m_{\text{novo}}}$?'
+    title: 'E se o bloco novo tiver máximo menor?'
+    prompt: 'Suponha $m^{(1)} = 3{,}00$ no Bloco 1 e $\tilde{m}^{(2)} = 1{,}00$ no Bloco 2. Quanto vale $\alpha = e^{m^{(1)} - m_{\text{novo}}}$ e qual é o maior expoente em $e^{\mathbf{s}^{(2)} - m_{\text{novo}}}$?'
     answer:
       - type: paragraph
-        text: 'Como $m_{\text{novo}} = \max(3{,}00,\; 1{,}00) = 3{,}00 = m^{(1)}$, temos $\alpha = e^{3{,}00 - 3{,}00} = e^0 = 1$: o passado **não sofre nenhuma atenuação** ($\ell^{(1)}$ e $\tilde{\mathbf{o}}^{(1)}$ permanecem intactos!). Em contrapartida, todos os *scores* do Bloco 2 são subtraídos de $3{,}00$, portanto o maior expoente em $e^{\mathbf{s}^{(2)} - m_{\text{novo}}}$ é $1{,}00 - 3{,}00 = -2{,}00 \le 0$ ($e^{-2} \approx 0{,}1353$), totalmente livre de *overflow*.'
-      - type: paragraph
-        text: '**Critério de autoavaliação:** sua resposta está correta se obteve $\alpha = 1$ (zero reescalonamento do bloco anterior) e identificou que os expoentes do novo bloco ficam todos $\le -2{,}00$, mantendo a estabilidade numérica.'
+        text: 'Como $m_{\text{novo}} = 3{,}00$, temos $\alpha = e^{0} = 1$ (passado inalterado), e o maior expoente do Bloco 2 é $1{,}00 - 3{,}00 = -2{,}00 \le 0$ ($e^{-2} \approx 0{,}1353$). Critério: acertou se obteve $\alpha = 1$ e expoente máximo $-2{,}00$.'
 
   - type: heading
     id: cap19-algoritmo-tiling-recomputacao
     level: 2
-    text: 'Algoritmo *FlashAttention* por blocos (*tiling*) e recomputação no *backward*'
+    text: '*Tiling* em SRAM e recomputação no *backward*'
 
   - type: paragraph
-    text: 'Com o Teorema 19.1 em mãos, construímos agora o algoritmo completo *IO-aware*. Suponha que a memória SRAM disponível por bloco de *threads* (ou agregada no modelo simplificado de dois níveis) comporte $M$ elementos de ponto flutuante (isto é, $M = \text{capacidade em bytes} / b_{\text{elem}}$). Dividimos $\mathbf{Q}$ e $\mathbf{O}$ em $T_r = \lceil T / B_r \rceil$ blocos horizontais de $B_r$ linhas ($\mathbf{Q}_i, \mathbf{O}_i \in \mathbb{R}^{B_r \times d}$) e $\mathbf{K}, \mathbf{V}$ em $T_c = \lceil T / B_c \rceil$ blocos de $B_c$ linhas ($\mathbf{K}_j, \mathbf{V}_j \in \mathbb{R}^{B_c \times d}$).'
+    text: 'Comecemos por um modelo abstrato de dois níveis: uma memória lenta ampla e uma memória rápida de $M$ elementos. Dividimos $\mathbf{Q}, \mathbf{O}$ em $T_r = \lceil T / B_r \rceil$ blocos de $B_r$ linhas e $\mathbf{K}, \mathbf{V}$ em $T_c = \lceil T / B_c \rceil$ blocos de $B_c$ linhas.'
 
   - type: paragraph
-    text: 'Para que todos os operandos ativos ($\mathbf{Q}_i, \mathbf{K}_j, \mathbf{V}_j, \mathbf{O}_i$ e o bloco temporário $\mathbf{S}_{ij} \in \mathbb{R}^{B_r \times B_c}$) coexistam integralmente na SRAM sem despejo para a HBM, precisamos que $2 B_r d + 2 B_c d + B_r B_c \le M$. No algoritmo original [@dao2022flashattention], escolhe-se $B_c = \lceil M / (4d) \rceil$ e $B_r = \min\!\bigl(\lceil M / (4d) \rceil,\; d\bigr)$ (mais geralmente, $B_r, B_c = \Theta(M/d)$ limitado a $O(\sqrt{M})$ para que $B_r B_c \le c_0 M$).'
+    text: 'Para manter $\mathbf{Q}_i, \mathbf{K}_j, \mathbf{V}_j, \mathbf{O}_i$ e $\mathbf{S}_{ij}$ juntos na memória rápida, exigimos $2 B_r d + 2 B_c d + B_r B_c \le M$, satisfeito até fator constante por $B_c = \lceil M / (4d) \rceil$ e $B_r = \min(\lceil M / (4d) \rceil, d)$. Na GPU real, $M$ corresponde à SRAM de cada SM: na A100 ($192\text{ KiB}$), $B_r = B_c = d = 128$ ocupa $128\text{ KiB}$ em `BF16` mais $64\text{ KiB}$ em `FP32` para $\mathbf{S}_{ij}$.'
 
   - type: heading
     id: cap19-ordem-lacos
     level: 3
-    text: 'Ordem dos laços: laço externo em $\mathbf{Q}_i$ versus laço externo em $(\mathbf{K}_j, \mathbf{V}_j)$'
-
-  - type: paragraph
-    text: 'Há duas maneiras naturais de aninhar os laços sobre blocos $i \in \{1, \dots, T_r\}$ e $j \in \{1, \dots, T_c\}$:'
+    text: 'Ordem dos laços: $\mathbf{Q}$ externo vs. $(\mathbf{K}, \mathbf{V})$ externo'
 
   - type: list
     style: bullet
     items:
-      - title: 'Laço externo em $(\mathbf{K}_j, \mathbf{V}_j)$ e interno em $\mathbf{Q}_i$ (*FlashAttention* v1 [@dao2022flashattention]):'
-        text: 'cada bloco $(\mathbf{K}_j, \mathbf{V}_j)$ é carregado uma vez da HBM, mas a cada iteração $j$ o laço interno precisa ler $\mathbf{Q}_i$, **ler $\mathbf{O}_i$ parcial** da HBM e **reescrever $\mathbf{O}_i$ atualizado** na HBM — gerando $3 T_c T d$ acessos de $\mathbf{Q}, \mathbf{O}$ (além de exigir sincronização entre *warps* para escrever na mesma linha $\mathbf{O}_i$).'
-      - title: 'Laço externo em $\mathbf{Q}_i$ e interno em $(\mathbf{K}_j, \mathbf{V}_j)$ (variante *FlashAttention-2*, usada na animação e no código abaixo):'
-        text: 'cada bloco $\mathbf{Q}_i$ é carregado **uma única vez** na SRAM, o acumulador não normalizado $\tilde{\mathbf{O}}_i$ e as estatísticas $(\mathbf{m}_i, \boldsymbol{\ell}_i)$ permanecem exclusivamente na SRAM/registradores durante todo o laço sobre $j$, e $\mathbf{O}_i$ é gravado na HBM **uma única vez** ao final! Além disso, blocos de consulta diferentes $i_1 \neq i_2$ são 100% independentes — paralelizam livremente entre todos os SMs da GPU — e, sob **máscara causal**, o laço interno interrompe imediatamente para todo bloco com $j_{\text{início}} > i_{\text{fim}}$, cortando $\approx 50\%$ das leituras de $(\mathbf{K}, \mathbf{V})$ e dos FLOPs!'
+      - title: 'Laço externo em $(\mathbf{K}_j, \mathbf{V}_j)$ (*FlashAttention* v1 [@dao2022flashattention]):'
+        text: 'lê $(\mathbf{K}_j, \mathbf{V}_j)$ uma vez, mas relê $\mathbf{Q}_i$ e lê/reescreve $\mathbf{O}_i$ na HBM a cada $j$ ($3 T_c T d$ acessos).'
+      - title: 'Laço externo em $\mathbf{Q}_i$ (*FlashAttention-2*, na animação e no código):'
+        text: 'lê $\mathbf{Q}_i$ uma vez, acumula $\tilde{\mathbf{O}}_i$ na SRAM e grava $\mathbf{O}_i$ uma única vez. Blocos de consulta paralelizam livremente entre SMs, e a máscara causal interrompe o laço para $j_{\text{início}} > i_{\text{fim}}$, cortando $\approx 50\%$ das leituras KV e dos FLOPs.'
 
   - type: heading
     id: cap19-recomputacao-backward
     level: 3
-    text: 'Recomputação no *backward*: $O(T)$ de memória com $L_i = m_i + \log \ell_i$ e $D_i = \mathbf{g}_{\mathbf{O}, i}^\top \mathbf{o}_i$'
+    text: 'Recomputação no *backward* com memória linear'
 
   - type: paragraph
-    text: 'No [Capítulo 16](cap16), constatamos que no treinamento do `modelo-7B` com $B = 4$ e $T = 4096$, guardar as matrizes quadráticas de atenção das 32 camadas consumia centenas de gigabytes de ativações. Como o VJP da atenção deduzido na [Proposição 5.1](cap05#cap05-prop-vjp-sdpa) exige $\mathbf{P}$ para calcular $\mathbf{G}_{\mathbf{V}} = \mathbf{P}^\top \mathbf{G}_{\mathbf{O}}$ e $\mathbf{G}_{\mathbf{S}} = \mathbf{P} \odot (\mathbf{G}_{\mathbf{P}} - \mathbf{c}\mathbf{1}^\top)$, parece inevitável armazenar $\mathbf{P} \in \mathbb{R}^{T \times T}$ na HBM.'
-
-  - type: paragraph
-    text: 'O *FlashAttention* aplica o princípio de *activation checkpointing* ([Capítulo 16](cap16)) de modo cirúrgico: na passagem direta, **não** gravamos $\mathbf{S}$ nem $\mathbf{P}$ na HBM — gravamos apenas um único escalar por linha, a estatística **log-soma-exponencial** (*log-sum-exp*):'
+    text: 'O VJP da atenção na [Proposição 5.1](cap05#cap05-prop-vjp-sdpa) precisa de $\mathbf{P}$ para $\mathbf{G}_{\mathbf{V}} = \mathbf{P}^\top \mathbf{G}_{\mathbf{O}}$ e $\mathbf{G}_{\mathbf{S}} = \mathbf{P} \odot (\mathbf{G}_{\mathbf{P}} - \mathbf{c}\mathbf{1}^\top)$, mas salvar $\mathbf{P}$ custava centenas de gigabytes no [Capítulo 16](cap16). O *FlashAttention* grava apenas o vetor *log-sum-exp* $\mathbf{L} \in \mathbb{R}^T$:'
 
   - type: formula
     id: cap19-eq-logsumexp
     label: "(19.4)"
     latex: |
       L_i \triangleq m_i + \log \ell_i
-      = m_i + \log\!\left(\sum_{j=1}^{T} e^{S_{ij} - m_i}\right)
       = \log\!\left(\sum_{j=1}^{T} e^{S_{ij}}\right)
       \quad \Longrightarrow \quad
-      \mathbf{P}_{ij} = \exp\!\bigl(\mathbf{S}_{ij} - \mathbf{L}_i\bigr),
+      \mathbf{P}_{ij} = \exp\!\bigl(\mathbf{S}_{ij} - \mathbf{L}_i\bigr).
+    intuition: 'Um escalar $L_i$ por linha reconstrói qualquer bloco $\mathbf{P}_{ij}$ na SRAM com memória $O(T)$.'
     annotations:
-      - symbol: '\mathbf{L} \in \mathbb{R}^{T}'
-        meaning: 'Ocupa memória estritamente $O(T)$ por cabeça em vez de $O(T^2)$ — redução de $2048\times$ frente a $\mathbf{P}$ em `BF16` para $T = 4096$!'
       - symbol: '\mathbf{S}_{ij} - \mathbf{L}_i \le 0'
-        meaning: 'Como $\ell_i \ge 1 \implies \log \ell_i \ge 0 \implies L_i \ge m_i \ge S_{ij}$, a recomputação de $\mathbf{P}_{ij}$ na SRAM é automaticamente imune a *overflow*!'
+        meaning: 'Estável sem *overflow*, pois $\ell_i \ge 1 \implies L_i \ge m_i \ge S_{ij}$.'
 
   - type: paragraph
-    text: 'Falta apenas um ingrediente para tornar o *backward* completamente blocável na SRAM: o escalar de centralização por linha $c_i = \sum_{j=1}^T (\mathbf{G}_{\mathbf{P}})_{ij} P_{ij}$ da [Proposição 5.1](cap05#cap05-prop-vjp-sdpa), onde $\mathbf{G}_{\mathbf{P}} = \mathbf{G}_{\mathbf{O}} \mathbf{V}^\top$. À primeira vista, $c_i$ depende de somar sobre todas as $T$ colunas de $\mathbf{P}$ e $\mathbf{G}_{\mathbf{P}}$. Mas uma identidade algébrica simples elimina completamente essa dependência:'
+    text: 'De fato, como ao menos um termo de $\ell_i$ vale $e^0 = 1$, segue $\ell_i \ge 1$ e $L_i \ge m_i \ge S_{ij}$. Para eliminar a soma global em $c_i = \sum_j (\mathbf{G}_{\mathbf{P}})_{ij} P_{ij}$, invertemos a ordem das somas:'
 
   - type: formula
     id: cap19-eq-di-identidade
     label: "(19.5)"
     latex: |
       D_i \triangleq \operatorname{rowsum}(\mathbf{G}_{\mathbf{O}} \odot \mathbf{O})_i
-      = \mathbf{g}_{\mathbf{O}, i}^\top \mathbf{o}_i
       = \mathbf{g}_{\mathbf{O}, i}^\top \!\left(\sum_{j=1}^{T} P_{ij} \mathbf{v}_j\right)
-      = \sum_{j=1}^{T} P_{ij}\, (\mathbf{g}_{\mathbf{O}, i}^\top \mathbf{v}_j)
       = \sum_{j=1}^{T} P_{ij}\, (\mathbf{G}_{\mathbf{P}})_{ij}
       = c_i.
+    intuition: 'Trocar o produto interno com $\mathbf{V}$ substitui uma redução quadrática em $\mathbf{P}$ por um produto $O(Td)$ entre $\mathbf{G}_{\mathbf{O}}$ e $\mathbf{O}$.'
     annotations:
       - symbol: '\mathbf{D} \in \mathbb{R}^{T}'
-        meaning: 'Pré-computado em uma única varredura barata $O(Td)$ sobre $\mathbf{G}_{\mathbf{O}}$ e $\mathbf{O}$ antes do laço em blocos.'
-      - symbol: '\mathbf{G}_{\mathbf{S}, ij} = \mathbf{P}_{ij} \odot (\mathbf{G}_{\mathbf{O}, i}\mathbf{V}_j^\top - \mathbf{D}_i)'
-        meaning: 'Calculado integralmente na SRAM para cada bloco $(i, j)$, acumulando $\mathbf{G}_{\mathbf{Q}, i}$, $\mathbf{G}_{\mathbf{K}, j}$ e $\mathbf{G}_{\mathbf{V}, j}$ sem nunca gravar $\mathbf{P}$ ou $\mathbf{G}_{\mathbf{P}}$ na HBM.'
+        meaning: 'Pré-computado em $O(Td)$ antes do laço blocável do *backward*.'
+
+  - type: paragraph
+    text: 'Com $\mathbf{L}$ e $\mathbf{D}$ em mãos, cada bloco $(i, j)$ recalcula $\mathbf{S}_{ij}, \mathbf{P}_{ij}$ na SRAM e acumula os três gradientes sem nunca gravar $\mathbf{P}$ nem $\mathbf{G}_{\mathbf{P}}$ na HBM:'
+
+  - type: formula
+    id: cap19-eq-backward-blocos
+    numbered: false
+    latex: |
+      \begin{aligned}
+      \mathbf{G}_{\mathbf{S}, ij} &= \mathbf{P}_{ij} \odot \bigl(\mathbf{G}_{\mathbf{O}, i}\mathbf{V}_j^\top - \mathbf{D}_i\bigr),
+      &\qquad
+      \mathbf{G}_{\mathbf{V}, j} &\leftarrow \mathbf{G}_{\mathbf{V}, j} + \mathbf{P}_{ij}^\top \mathbf{G}_{\mathbf{O}, i}, \\[4pt]
+      \mathbf{G}_{\mathbf{Q}, i} &\leftarrow \mathbf{G}_{\mathbf{Q}, i} + \frac{1}{\sqrt{d}}\,\mathbf{G}_{\mathbf{S}, ij}\mathbf{K}_j,
+      &\qquad
+      \mathbf{G}_{\mathbf{K}, j} &\leftarrow \mathbf{G}_{\mathbf{K}, j} + \frac{1}{\sqrt{d}}\,\mathbf{G}_{\mathbf{S}, ij}^\top \mathbf{Q}_i.
+      \end{aligned}
+    intuition: 'Cada par de blocos $(i, j)$ consome $\mathbf{P}_{ij}$ na própria SRAM e soma sua contribuição parcial aos acumuladores de gradiente.'
+
+  - type: paragraph
+    text: 'Teste de sanidade: se $\mathbf{G}_{\mathbf{O}} = \mathbf{0}$, então $D_i = 0$ e os três gradientes anulam-se identicamente.'
 
   - type: checkpoint
     id: cap19-chk-por-que-backward-mais-rapido
-    title: 'Paradoxo da recomputação: mais FLOPs, menor tempo de parede?'
-    prompt: 'Na passagem reversa, o *FlashAttention* realiza **mais FLOPs** do que a atenção padrão (porque recalcula $\mathbf{S}_{ij} = \mathbf{Q}_i\mathbf{K}_j^\top / \sqrt{d}$ e $\mathbf{P}_{ij} = \exp(\mathbf{S}_{ij} - \mathbf{L}_i)$ na SRAM). Sob qual condição de *hardware* e comprimento de sequência esse trabalho aritmético extra torna o tempo real de execução **menor** — e em qual limite ele deixaria de trazer ganho?'
+    title: 'Mais FLOPs no *backward*, menor tempo?'
+    prompt: 'No *backward*, o *FlashAttention* faz **mais FLOPs** ao recomputar $\mathbf{S}_{ij}$ e $\mathbf{P}_{ij}$. Em que regime isso reduz o tempo de parede, e quando deixa de compensar?'
     answer:
       - type: paragraph
-        text: 'Enquanto a atenção padrão estiver no regime *memory-bandwidth-bound* (o caso usual em GPUs modernas para $T$ médio e longo, porque ler/gravar $\mathbf{S}, \mathbf{P}, \mathbf{G}_{\mathbf{P}}, \mathbf{G}_{\mathbf{S}}$ da HBM leva muito mais tempo do que multiplicar blocos na SRAM), trocar tráfego quadrático de HBM por uma multiplicação extra $\mathbf{Q}_i\mathbf{K}_j^\top$ nos *Tensor Cores* reduz drasticamente o tempo de parede.'
-      - type: paragraph
-        text: 'Essa vantagem desapareceria em um cenário hipotético com sequência minúscula ($T \ll d$, onde toda a matriz já cabe na cache L2/SRAM) ou em uma máquina com largura de banda HBM artificialmente ilimitada e pouquíssima capacidade computacional (regime estritamente *compute-bound* mesmo na atenção padrão). **Critério de autoavaliação:** sua resposta está completa se conectou o ganho ao regime *memory-bandwidth-bound* da atenção padrão e apontou o regime limite onde a recomputação não compensaria.'
+        text: 'Reduz o tempo enquanto a atenção padrão for *memory-bandwidth-bound*: eliminar o tráfego quadrático de HBM poupa muito mais tempo que refazer $\mathbf{Q}_i\mathbf{K}_j^\top$ na SRAM. Deixa de compensar para $T \ll d$ (já cabe em cache) ou em máquina *compute-bound*. Critério: citou o regime *memory-bandwidth-bound* e um limite onde o ganho some.'
 
   - type: heading
     id: cap19-teorema-complexidade-es
     level: 2
-    text: 'Complexidade de E/S em HBM: por que $\Theta(T^2 d^2 / M)$ vence $\Theta(T^2)$'
+    text: 'Complexidade de E/S em HBM'
 
   - type: paragraph
-    text: 'Formalizamos agora a garantia central de eficiência do *FlashAttention* [@dao2022flashattention]: qual é a contagem exata de transferências de HBM em função do comprimento $T$, da dimensão por cabeça $d$ e da capacidade de SRAM $M$?'
+    text: 'Formalizamos agora quantos acessos à HBM o *FlashAttention* executa [@dao2022flashattention].'
 
   - type: callout
     variant: theorem
     id: cap19-thm-complexidade-es
-    title: 'Complexidade de E/S em HBM do *FlashAttention*'
+    title: 'Teorema 19.2: Complexidade de E/S em HBM do *FlashAttention*'
     blocks:
       - type: paragraph
-        text: 'Sejam $T$ o comprimento da sequência, $d$ a dimensão por cabeça e $M$ a capacidade de SRAM (medida em elementos) satisfazendo $M \ge 4d$. Com blocos dimensionados na SRAM de tamanho $B_c = \lceil M / (4d) \rceil$ e $B_r = \min(\lceil M / (4d) \rceil, d)$ (algoritmo com laço externo em $(\mathbf{K}_j, \mathbf{V}_j)$), o *FlashAttention* realiza:'
+        text: 'Para sequência $T$, dimensão $d$ e SRAM de $M \ge 4d$ elementos com $B_c = \lceil M / (4d) \rceil$ e $B_r = \min(\lceil M / (4d) \rceil, d)$, o *FlashAttention* executa no *forward* (e na mesma ordem no *backward*):'
       - type: formula
         id: cap19-eq-complexidade-flash
         label: "(19.6)"
@@ -398,127 +344,112 @@ blocks:
           \text{E/S}_{\text{Flash}}(T, d, M)
           = \Theta\!\left(Td + \frac{T^2 d^2}{M}\right)
           = \Theta\!\left(\frac{T^2 d^2}{M}\right)
-          \quad \text{(para } T \gtrsim M / d\text{)}
+          \quad \text{(para } T \gtrsim M / d\text{)}.
+        intuition: 'O fator $d^2 / M$ comprime o termo quadrático de E/S conforme a razão entre a dimensão da cabeça ao quadrado e a SRAM.'
+        annotations:
+          - symbol: 'M / d^2'
+            meaning: 'Fator assintótico de redução frente a $\Theta(T^2)$.'
       - type: paragraph
-        text: 'acessos à HBM na passagem direta (e a mesma ordem assintótica na passagem reversa). Na variante com laço externo em $\mathbf{Q}_i$ e blocos de consulta $B_r$, a contagem exata na passagem direta é $2Td + 2\lceil T/B_r \rceil Td$ (sem máscara) ou $2Td + (\lceil T/B_r \rceil + 1)Td$ (com máscara causal, para $T$ múltiplo de $B_r$). Sempre que $M \gg d^2$ (equivalentemente, $B_r \gg d/2$), o *FlashAttention* realiza **estritamente menos** acessos à HBM do que os $\Theta(Td + T^2)$ da atenção padrão.'
+        text: 'Com laço externo em $\mathbf{Q}_i$ e $B_r \mid T$ ($T_r = T / B_r$), a contagem exata no *forward* é $2Td + 2 T_r Td$ (bidirecional) ou $2Td + (T_r + 1)Td$ (causal, com $B_c = B_r$). Para $M \gg d^2$, vence estritamente os $\Theta(Td + T^2)$ da [Equação (19.1)](#cap19-eq-es-padrao).'
     proof:
-      collapsible: false
+      idea: 'Mostramos que os blocos cabem em $\Theta(M)$, contamos os acessos dos laços nas variantes v1 e v2 (bidirecional e causal) e comparamos a razão frente a $4T^2$.'
+      collapsible: true
       blocks:
         - type: paragraph
-          text: '**1. Variante com laço externo em $(\mathbf{K}_j, \mathbf{V}_j)$ [@dao2022flashattention]:** particionamos $(\mathbf{K}, \mathbf{V})$ em $T_c = \lceil T / B_c \rceil$ blocos de $B_c = \lceil M / (4d) \rceil$ linhas e $(\mathbf{Q}, \mathbf{O})$ em $T_r = \lceil T / B_r \rceil$ blocos de $B_r = \min(\lceil M / (4d) \rceil, d)$ linhas. Verifiquemos primeiro que os blocos cabem na SRAM:'
+          text: '**1. Cabimento:** $2 B_c d + 2 B_r d + B_r B_c \le \frac{M}{2} + \frac{M}{2} + d \cdot \frac{M}{4d} = \frac{5}{4}M = \Theta(M)$ (trocando $4$ por $5$ ou $6$, fica $\le M$).'
+        - type: paragraph
+          text: '**2. Variante v1:** $(\mathbf{K}, \mathbf{V})$ são lidos uma vez ($2Td$); cada uma das $T_c = \Theta(Td/M)$ iterações lê $\mathbf{Q}$, lê $\mathbf{O}$ e grava $\mathbf{O}$ ($3 T_c T d$):'
         - type: formula
           latex: |
-            |\mathbf{K}_j| + |\mathbf{V}_j| + |\mathbf{Q}_i| + |\mathbf{O}_i| + |\mathbf{S}_{ij}|
-            = 2 B_c d + 2 B_r d + B_r B_c
-            \le 2\!\left(\frac{M}{4d}\right)d + 2\!\left(\frac{M}{4d}\right)d + d \cdot \frac{M}{4d}
-            = \frac{5}{4}M = \Theta(M)
+            \text{E/S}_{\text{v1}} = 2Td + 3 T_c T d + O(T_c T) = \Theta\!\left(Td + \frac{T^2 d^2}{M}\right).
         - type: paragraph
-          text: '(ajustando a constante $4$ para $5$ ou $6$, a soma fica estritamente $\le M$). Contamos agora cada transferência pela HBM:'
-        - type: list
-          style: bullet
-          items:
-            - title: 'Leitura de $\mathbf{K}$ e $\mathbf{V}$ (laço externo):'
-              text: 'cada bloco $(\mathbf{K}_j, \mathbf{V}_j)$ é lido da HBM exatamente uma vez, totalizando $2Td$ elementos.'
-            - title: 'Leitura de $\mathbf{Q}$ e leitura/escrita de $\mathbf{O}$ (laço interno):'
-              text: 'em cada uma das $T_c$ iterações externas, percorremos todos os $T_r$ blocos de consultas, lendo $\mathbf{Q}$ ($Td$), lendo $\mathbf{O}$ ($Td$) e escrevendo $\mathbf{O}$ ($Td$), mais $O(T)$ para $(\mathbf{m}, \boldsymbol{\ell})$. Isso soma $3 T_c T d + O(T_c T)$ elementos (com constante $\le 3$).'
-        - type: paragraph
-          text: 'Somando ambos os termos e substituindo $T_c = \lceil T / B_c \rceil = \Theta(Td / M)$:'
+          text: '**3. Variante v2 ($\mathbf{Q}_i$ externo):** lê $\mathbf{Q}$ ($Td$) e grava $\mathbf{O}$ ($Td$). Sem máscara, cada $i \in \{1,\dots,T_r\}$ lê todo $(\mathbf{K},\mathbf{V})$ ($2Td$), dando $2Td + 2T_r Td$. Sob máscara causal, o bloco $i$ lê $j = 1,\dots,i$ (com $B_c = B_r$):'
         - type: formula
           latex: |
-            \text{E/S}_{\text{v1}}
-            = 2Td + 3 T_c T d + O(T_c T)
-            = \Theta\!\left(Td + \frac{T}{M/(4d)} \cdot Td\right)
-            = \Theta\!\left(Td + \frac{T^2 d^2}{M}\right).
+            \text{E/S}_{\text{FA2, causal}} = 2Td + \frac{T_r(T_r + 1)}{2} \cdot 2 B_r d = 2Td + (T_r + 1)Td.
         - type: paragraph
-          text: '**2. Variante com laço externo em $\mathbf{Q}_i$ (*FlashAttention-2*):** cada bloco $\mathbf{Q}_i$ é lido uma única vez ($Td$) e cada saída final $\mathbf{O}_i$ é escrita uma única vez ($Td$, mais $T$ elementos de $\mathbf{L}$). Para cada um dos $T_r = \lceil T / B_r \rceil$ blocos de consulta, o laço interno lê todos os blocos $(\mathbf{K}_j, \mathbf{V}_j)$ (total $2Td$ sem máscara). Logo:'
-        - type: formula
-          latex: |
-            \text{E/S}_{\text{FA2, bidir}} = 2Td + 2 T_r T d = 2Td + \frac{2 T^2 d}{B_r} \quad \text{(para } B_r \mid T\text{)}.
-        - type: paragraph
-          text: 'Sob máscara causal, o bloco de consulta $i \in \{1, \dots, T_r\}$ visita apenas os $i$ blocos de chave/valor $j = 1, \dots, i$. Como $\sum_{i=1}^{T_r} i = \frac{T_r(T_r + 1)}{2}$ e cada bloco $(\mathbf{K}_j, \mathbf{V}_j)$ tem $2 B_c d$ elementos (com $B_c = B_r = T / T_r$):'
-        - type: formula
-          latex: |
-            \text{E/S}_{\text{FA2, causal}}
-            = 2Td + \frac{T_r(T_r + 1)}{2} \cdot 2 B_r d
-            = 2Td + (T_r + 1)Td.
-        - type: paragraph
-          text: '**3. Comparação com a atenção padrão:** dividindo o termo quadrático da atenção padrão ($4T^2$) pelo termo quadrático de [(19.6)](#cap19-eq-complexidade-flash), obtemos razão proporcional a $M / d^2$ (ou $2 B_r / d$ na variante bidirecional e $4 B_r / d$ na causal). Como em GPUs típicas $d \in \{64, 128\}$ ($d^2 \in \{4096, 16\,384\}$) enquanto $M$ por bloco ou agregado é muito maior que $d^2$, o ganho de tráfego HBM alcança tipicamente $4\times$ a $9\times$ (ou mais para $d = 64$), concluindo a demonstração.'
+          text: '**4. Razão frente ao padrão:** dividir $4T^2$ pelo termo quadrático dá ganho $\propto M / d^2$ (ou $4 B_r / d$ na variante causal), superior a $1$ sempre que $M \gg d^2$.'
+
+  - type: paragraph
+    text: 'Se $d$ crescer até $d^2 \approx M$, $B_r \propto M/d$ encolhe e a vantagem desaparece. Daí a preferência por $d \in \{64, 128\}$, quantificada a seguir.'
 
   - type: worked_example
     id: cap19-ex-trab-orcamento-hbm
-    title: 'Exemplo 19.2: Quantificando a redução de tráfego HBM em $T = 4096$'
-    setup: 'Compare o volume total de dados transferidos na HBM (em MiB, precisão `BF16` = $2\text{ B/elemento}$) na passagem direta de 1 cabeça com $T = 4096$ entre a atenção padrão (Equação [(19.1)](#cap19-eq-es-padrao)) e o *FlashAttention* causal com laço externo em $\mathbf{Q}_i$ (Teorema 19.2) em dois perfis de dimensão por cabeça: **(a)** $d = 128$ com $B_r = B_c = 128$ (perfil do `modelo-7B`) e **(b)** $d = 64$ com $B_r = B_c = 256$ (perfil clássico de GPT-3/BERT).'
+    kind: worked_example
+    title: 'Exemplo 19.2: Tráfego HBM em $T = 4096$'
+    setup: 'Compare o tráfego HBM (`BF16`, $2\text{ B/elem.}$) no *forward* de 1 cabeça ($T = 4096$) entre a [Equação (19.1)](#cap19-eq-es-padrao) e o *FlashAttention* causal ([Teorema 19.2](#cap19-thm-complexidade-es)) para **(a)** $d = 128, B_r = 128$ e **(b)** $d = 64, B_r = 256$.'
     steps:
-      - label: 'Passo 1 — Perfil (a): d = 128, Br = 128 (T_r = 32 blocos)'
-        text: 'Na atenção padrão, $4Td + 4T^2 = 4(4096)(128) + 4(4096)^2 = 69\,206\,016$ elementos, o que em `BF16` equivale a $138\,412\,032\text{ B} = 132{,}00\text{ MiB}$. No *FlashAttention* causal, $T_r = 4096 / 128 = 32$, logo $2Td + (T_r + 1)Td = 35\,Td = 18\,350\,080$ elementos ($35{,}00\text{ MiB}$, mais desprezíveis $16{,}0\text{ KiB}$ para gravar $\mathbf{L}$ em `FP32`). Note que cada bloco cabe em $192\text{ KiB}$ de SRAM por SM ($4 \times 128 \times 128 \times 2\text{ B} = 128\text{ KiB}$ para $\mathbf{Q}_i, \mathbf{K}_j, \mathbf{V}_j, \mathbf{O}_i$ mais $64\text{ KiB}$ para $\mathbf{S}_{ij}$ em `FP32`).'
+      - label: 'Passo 1 — d = 128, B_r = 128 (T_r = 32)'
+        subgoal: '1. Medir tráfego padrão vs. FlashAttention em d = 128'
+        text: 'Padrão: $4Td + 4T^2 = 132{,}00\text{ MiB}$. Causal ($T_r = 32$): $(2 + 33)Td = 35{,}00\text{ MiB}$ (mais $16\text{ KiB}$ de $\mathbf{L}$ em `FP32`), cabendo nos $192\text{ KiB}$/SM:'
         formula: |
-          \text{Razão}_{(a)} = \frac{132{,}00\text{ MiB}}{35{,}00\text{ MiB}} \approx 3{,}77\times
-          \qquad (\text{sem máscara: } 66{,}00\text{ MiB} \implies 2{,}00\times).
-      - label: 'Passo 2 — Perfil (b): d = 64, Br = 256 (T_r = 16 blocos)'
+          \text{Razão}_{(a)} = \frac{132{,}00}{35{,}00} \approx 3{,}77\times
+          \qquad (\text{bidirecional: } 66{,}00\text{ MiB} \implies 2{,}00\times).
+      - label: 'Passo 2 — d = 64, B_r = 256 (T_r = 16)'
+        subgoal: '2. Avaliar o efeito quadrático de reduzir d pela metade'
         faded: true
-        prompt: 'Repita o cálculo para $d = 64$ e $B_r = 256$ ($T_r = 16$): qual é o tráfego HBM da atenção padrão, do *FlashAttention* bidirecional e do *FlashAttention* causal (em MiB), e por que a economia dispara ao cortar $d$ pela metade?'
-        text: 'Para $d = 64$, $Td = 262\,144$ elementos ($0{,}50\text{ MiB}$). Na atenção padrão, $4Td + 4T^2 = 2{,}00 + 128{,}00 = 130{,}00\text{ MiB}$. Com $T_r = 16$, o *FlashAttention* bidirecional transfere $(2 + 2 \cdot 16)Td = 34Td = 17{,}00\text{ MiB}$ (**$7{,}65\times$ menos!**), e o causal transfere $(2 + 17)Td = 19Td = 9{,}50\text{ MiB}$ (**$13{,}68\times$ menos!**). Cortar $d$ pela metade reduz $Td$ por $2\times$ e simultaneamente permite dobrar $B_r$ dentro da mesma SRAM ($T_r$ cai por $2\times$), reduzindo o termo $T^2 d^2 / M$ por **$4\times$**!'
+        prompt: 'Calcule os volumes (MiB) e razões para $d = 64, B_r = 256$ e explique o salto.'
+        text: 'Com $Td = 0{,}50\text{ MiB}$, o padrão move $130{,}00\text{ MiB}$; o bidirecional move $34Td = 17{,}00\text{ MiB}$ e o causal move $19Td = 9{,}50\text{ MiB}$. Cortar $d$ por $2\times$ reduz $Td$ e $T_r$ por $2\times$ cada, encolhendo $T^2 d^2 / M$ por $4\times$:'
         formula: |
           \text{Razão}_{(b),\text{bidir}} = \frac{130{,}00}{17{,}00} \approx 7{,}65\times,
           \qquad
           \text{Razão}_{(b),\text{causal}} = \frac{130{,}00}{9{,}50} \approx 13{,}68\times.
-    takeaway: 'A dependência em $d^2 / M$ explica diretamente por que cabeças de dimensão moderada ($d = 64$ ou $128$) atingem reduções de tráfego HBM de $4\times$ a $14\times$ no *FlashAttention*, tornando o núcleo *compute-bound* mesmo em contextos longos.'
+    takeaway: 'O fator $d^2 / M$ explica economias de $4\times$ a $14\times$ em HBM para $d \in \{64, 128\}$.'
     verified_by: "verification/cap19_verify.py::test_worked_example_19_2"
+
+  - type: paragraph
+    text: 'A [Tabela 19.2](#cap19-tab-comparativo-es) contrapõe esse resultado ao *checkpointing* comum, que poupa VRAM mas mantém o gargalo de banda.'
 
   - type: table
     id: cap19-tab-comparativo-es
-    caption: 'Comparação estrutural entre atenção padrão, *activation checkpointing* sem *tiling* e *FlashAttention* (por cabeça, $T \gg d$).'
+    variant: comparison
+    caption: 'Atenção padrão, *checkpointing* sem *tiling* e *FlashAttention* (por cabeça, $T \gg d$).'
     columns:
       - 'Método'
-      - 'Memória de ativações na HBM'
-      - 'Acessos à HBM (forward)'
-      - 'FLOPs (forward + backward)'
-      - 'Exatidão matemática'
+      - 'Ativações HBM'
+      - 'Acessos HBM (*fwd*)'
+      - 'FLOPs (*fwd*+*bwd*)'
     align:
       - left
       - left
       - left
       - left
-      - center
     rows:
-      - - 'Atenção padrão (materializando $\mathbf{S}, \mathbf{P}$)'
-        - '$\Theta(T^2)$ ($\mathbf{S}, \mathbf{P}$ salvas)'
+      - - 'Atenção padrão'
+        - '$\Theta(T^2)$ ($\mathbf{S}, \mathbf{P}$)'
         - '$\Theta(Td + T^2)$'
         - '$\sim 6 T^2 d$'
-        - 'Exata'
-      - - '*Checkpointing* de atenção (sem *tiling*)'
-        - '$\Theta(Td)$ (descarta $\mathbf{S}, \mathbf{P}$)'
-        - '$\Theta(Td + T^2)$ (ainda grava $\mathbf{S}, \mathbf{P}$ temporariamente)'
-        - '$\sim 8 T^2 d$ (recomputa tudo)'
-        - 'Exata'
-      - - '*FlashAttention* (bidirecional)'
-        - '$\Theta(T)$ (apenas $\mathbf{L} \in \mathbb{R}^T$)'
+      - - '*Checkpointing* sem *tiling*'
+        - '$\Theta(Td)$'
+        - '$\Theta(Td + T^2)$'
+        - '$\sim 8 T^2 d$'
+      - - '*FlashAttention* bidirecional'
+        - '$\Theta(T)$ ($\mathbf{L}$)'
         - '$\Theta(Td + T^2 d^2 / M)$'
-        - '$\sim 8 T^2 d$ (recomputa $\mathbf{S}_{ij}, \mathbf{P}_{ij}$ na SRAM)'
-        - 'Exata'
-      - - '*FlashAttention* (causal)'
-        - '$\Theta(T)$ (apenas $\mathbf{L} \in \mathbb{R}^T$)'
-        - '$\approx \frac{1}{2}\Theta(T^2 d^2 / M)$ (pula $j > i$)'
-        - '$\sim 4 T^2 d$ (pula triângulo superior)'
-        - 'Exata'
+        - '$\sim 8 T^2 d$'
+      - - '*FlashAttention* causal'
+        - '$\Theta(T)$ ($\mathbf{L}$)'
+        - '$\approx \frac{1}{2}\Theta(T^2 d^2 / M)$'
+        - '$\sim 4 T^2 d$'
 
   - type: heading
     id: cap19-implementacao-pytorch
     level: 2
-    text: 'Implementação verificável de *FlashAttention* causal em blocos em PyTorch'
+    text: 'Implementação verificável em PyTorch'
 
   - type: paragraph
-    text: 'Embora em produção o *FlashAttention* seja compilado em *kernels* CUDA/Triton para controlar explicitamente a SRAM física de cada SM, sua lógica matemática — *tiling* em $\mathbf{Q}_i$ e $(\mathbf{K}_j, \mathbf{V}_j)$, pulo de blocos estritamente acima da diagonal causal, *softmax online* em passada única e recomputação no *backward* usando apenas $\mathbf{L}$ e $\mathbf{D}$ — pode ser implementada de forma cristalina e 100% inspecionável em PyTorch puro.'
+    text: 'Em produção o núcleo roda em CUDA ou Triton, mas o *forward* causal em blocos cabe em 60 linhas de PyTorch com as mesmas quatro submetas do [Exemplo 19.1](#cap19-ex-trab-online-softmax). O *backward* blocável completo e a bateria `float32`/`float64` contra `torch.autograd` estão em `verification/cap19_verify.py`.'
 
   - type: codewalk
     id: cap19-code-flash-attention
-    title: '*FlashAttention* causal por blocos (*forward* + *backward* com recomputação) validado contra atenção padrão e `autograd`'
+    title: '*FlashAttention* causal em blocos (`forward`) validado contra a atenção padrão'
     language: python
     executable: true
     code: |
       import math
       from typing import Tuple
       import torch
+
 
       def flash_attention_causal_forward(
           Q: torch.Tensor,
@@ -546,7 +477,6 @@ blocks:
                   j1 = min(j0 + B_c, T)
                   K_j, V_j = K[j0:j1], V[j0:j1]           # (bc, d)
                   S_ij = (Q_i @ K_j.T) * scale            # (br, bc)
-
                   if j1 > i0:
                       q_idx = torch.arange(i0, i1, device=Q.device)[:, None]
                       k_idx = torch.arange(j0, j1, device=Q.device)[None, :]
@@ -565,100 +495,38 @@ blocks:
               L[i0:i1] = m_i + torch.log(l_i)
           return O, L
 
-      def flash_attention_causal_backward(
-          Q: torch.Tensor,
-          K: torch.Tensor,
-          V: torch.Tensor,
-          O: torch.Tensor,
-          L: torch.Tensor,
-          G_O: torch.Tensor,
-          B_r: int = 16,
-          B_c: int = 16,
-      ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-          T, d = Q.shape
-          scale = 1.0 / math.sqrt(d)
-          D = (G_O * O).sum(dim=-1)                       # (T,) — Eq. (19.5)
-          G_Q = torch.zeros_like(Q)
-          G_K = torch.zeros_like(K)
-          G_V = torch.zeros_like(V)
-
-          for i0 in range(0, T, B_r):
-              i1 = min(i0 + B_r, T)
-              Q_i, G_O_i, L_i, D_i = Q[i0:i1], G_O[i0:i1], L[i0:i1], D[i0:i1]
-              G_Q_i = torch.zeros_like(Q_i)
-
-              for j0 in range(0, T, B_c):
-                  if j0 > i1 - 1:
-                      break
-                  j1 = min(j0 + B_c, T)
-                  K_j, V_j = K[j0:j1], V[j0:j1]
-                  S_ij = (Q_i @ K_j.T) * scale
-                  if j1 > i0:
-                      q_idx = torch.arange(i0, i1, device=Q.device)[:, None]
-                      k_idx = torch.arange(j0, j1, device=Q.device)[None, :]
-                      S_ij = S_ij.masked_fill(k_idx > q_idx, float("-inf"))
-
-                  P_ij = torch.exp(S_ij - L_i[:, None])   # recomputação exata!
-                  G_V[j0:j1] += P_ij.T @ G_O_i
-                  G_P_ij = G_O_i @ V_j.T
-                  G_S_ij = P_ij * (G_P_ij - D_i[:, None])
-                  G_Q_i += (G_S_ij @ K_j) * scale
-                  G_K[j0:j1] += (G_S_ij.T @ Q_i) * scale
-              G_Q[i0:i1] = G_Q_i
-          return G_Q, G_K, G_V
 
       if __name__ == "__main__":
           torch.manual_seed(42)
-          for dtype, tol_fwd, tol_bwd in [
-              (torch.float32, 1e-6, 5e-6),
-              (torch.float64, 1e-12, 1e-12),
-          ]:
-              T, d = 53, 32
-              Q = torch.randn(T, d, dtype=dtype, requires_grad=True)
-              K = torch.randn(T, d, dtype=dtype, requires_grad=True)
-              V = torch.randn(T, d, dtype=dtype, requires_grad=True)
-              G_O = torch.randn(T, d, dtype=dtype)
-
-              # Atenção padrão de referência (materializando S e P)
-              mask = torch.triu(torch.full((T, T), float("-inf"), dtype=dtype), diagonal=1)
-              P_ref = torch.softmax((Q @ K.T) / math.sqrt(d) + mask, dim=-1)
-              O_ref = P_ref @ V
-              O_ref.backward(G_O)
-
-              O_f, L_f = flash_attention_causal_forward(Q.detach(), K.detach(), V.detach(), 13, 17)
-              GQ_f, GK_f, GV_f = flash_attention_causal_backward(
-                  Q.detach(), K.detach(), V.detach(), O_f, L_f, G_O, 13, 17
-              )
-              err_O = (O_f - O_ref.detach()).abs().max().item()
-              err_G = max(
-                  (GQ_f - Q.grad).abs().max().item(),
-                  (GK_f - K.grad).abs().max().item(),
-                  (GV_f - V.grad).abs().max().item(),
-              )
-              assert err_O < tol_fwd and err_G < tol_bwd, f"Erro alto: {err_O}, {err_G}"
-              print(f"{dtype}: max|O_flash - O_ref|={err_O:.2e}, max|grad_err|={err_G:.2e} OK")
+          T, d = 53, 32
+          Q, K, V = torch.randn(T, d), torch.randn(T, d), torch.randn(T, d)
+          mask = torch.triu(torch.full((T, T), float("-inf")), diagonal=1)
+          O_ref = torch.softmax((Q @ K.T) / math.sqrt(d) + mask, dim=-1) @ V
+          O_f, L_f = flash_attention_causal_forward(Q, K, V, B_r=13, B_c=17)
+          err = (O_f - O_ref).abs().max().item()
+          assert err < 1e-6, f"Erro alto: {err}"
+          print(f"max|O_flash - O_ref| = {err:.2e}, shape(L) = {tuple(L_f.shape)} OK")
     annotations:
-      - lines: "17-23"
-        note: 'Laço externo sobre blocos de consulta $\mathbf{Q}_i$: inicializa o estado de *softmax online* $(\mathbf{m}_i, \boldsymbol{\ell}_i, \tilde{\mathbf{O}}_i)$ uma única vez por bloco de linhas.'
-        shape: 'Q_i: (br, d), m_i: (br,), l_i: (br,), O_acc: (br, d)'
-      - lines: "25-35"
-        note: 'Pulo causal (`if j0 > i1 - 1: break`) elimina integralmente todos os blocos estritamente acima da diagonal; a máscara triangular só é aplicada nos blocos que cruzam a diagonal (`j1 > i0`).'
-        shape: 'S_ij: (br, bc)'
-      - lines: "37-44"
-        note: 'Atualização exata da *softmax online* (forma não normalizada $\tilde{\mathbf{O}}$): calcula $\alpha = e^{\mathbf{m}_i - \mathbf{m}_{\text{novo}}} \in (0, 1]$ e acumula $\tilde{\mathbf{P}}_{ij}\mathbf{V}_j$ sem materializar $\mathbf{S}$ ou $\mathbf{P}$ globais.'
+      - lines: "18-24"
+        note: 'Laço externo em $\mathbf{Q}_i$: inicializa $(\mathbf{m}_i, \boldsymbol{\ell}_i, \tilde{\mathbf{O}}_i)$ uma vez por bloco.'
+        shape: 'Q_i: (br, d); m_i, l_i: (br,); O_acc: (br, d)'
+      - lines: "26-37"
+        note: '**1. Calcular scores e máximo do bloco:** pula blocos futuros (`j0 > i1 - 1`), mascara a diagonal e extrai `m_block`.'
+        shape: 'S_ij: (br, bc); m_block: (br,)'
+      - lines: "38-40"
+        note: '**2. Atualizar máximo global e fator de correção:** calcula $m_{\text{novo}}$, $\alpha \in (0, 1]$ e $\tilde{\mathbf{P}}_{ij}$.'
+        shape: 'm_new, alpha: (br,); P_tilde: (br, bc)'
+        eq_ref: "#cap19-eq-softmax-online"
+      - lines: "42-44"
+        note: '**3. Acumular denominador e saída ponderada:** reescala $\boldsymbol{\ell}_i$ e $\tilde{\mathbf{O}}_i$ por $\alpha$ e soma $\tilde{\mathbf{P}}_{ij}\mathbf{V}_j$.'
+        shape: 'l_i: (br,); O_acc: (br, d)'
         eq_ref: "#cap19-eq-softmax-online"
       - lines: "46-47"
-        note: 'Divisão única por $\boldsymbol{\ell}_i$ ao final do laço interno e gravação apenas de $\mathbf{L}_i = \mathbf{m}_i + \log \boldsymbol{\ell}_i$ ($O(T)$) para o *backward*.'
+        note: '**4. Normalizar saída final e salvar L:** divide $\tilde{\mathbf{O}}_i$ por $\boldsymbol{\ell}_i$ e grava $\mathbf{L}_i$ ($O(T)$).'
+        shape: 'O[i0:i1]: (br, d); L[i0:i1]: (br,)'
         eq_ref: "#cap19-eq-logsumexp"
-      - lines: "62"
-        note: 'Pré-cálculo $O(Td)$ do vetor $\mathbf{D} = \operatorname{rowsum}(\mathbf{G}_{\mathbf{O}} \odot \mathbf{O})$, idêntico a $\mathbf{c} = \operatorname{rowsum}(\mathbf{G}_{\mathbf{P}} \odot \mathbf{P})$ do VJP do [Capítulo 05](cap05#cap05-prop-vjp-sdpa).'
-        shape: 'D: (T,)'
-        eq_ref: "#cap19-eq-di-identidade"
-      - lines: "83-88"
-        note: 'Recomputação estável $\mathbf{P}_{ij} = \exp(\mathbf{S}_{ij} - \mathbf{L}_i)$ na SRAM e atualização em blocos dos gradientes $\mathbf{G}_{\mathbf{Q}}, \mathbf{G}_{\mathbf{K}}, \mathbf{G}_{\mathbf{V}}$ sem nunca armazenar $\mathbf{P}$ nem $\mathbf{G}_{\mathbf{P}}$.'
-        eq_ref: "#cap19-eq-logsumexp"
-      - lines: "92-121"
-        note: 'Teste com dimensões não divisíveis ($T = 53$, $B_r = 13$, $B_c = 17$): valida igualdade com a atenção padrão e `torch.autograd` com erro de saída $< 10^{-6}$ em `float32` (gradientes $< 5 \times 10^{-6}$) e $< 10^{-12}$ em `float64`.'
+      - lines: "51-60"
+        note: '*Smoke check* com $T = 53, B_r = 13, B_c = 17$ (erro $< 10^{-6}$ em `float32`).'
 
   - type: divider
     label: "Exercícios graduados"
@@ -672,240 +540,184 @@ blocks:
     id: cap19-ex-01
     number: 1
     level: warmup
-    title: '*Softmax online* em dois blocos com máximo decrescente'
+    title: '*Softmax online* com máximo decrescente'
     prompt:
       - type: paragraph
-        text: 'Considere uma linha de consulta particionada em dois blocos de duas chaves: Bloco 1 com *scores* $\mathbf{s}^{(1)} = [4{,}0,\; 2{,}0]$ e $\mathbf{V}^{(1)} = \begin{bmatrix} 2 & 1 \\ 0 & 3 \end{bmatrix}$; Bloco 2 com $\mathbf{s}^{(2)} = [2{,}0,\; 1{,}0]$ e $\mathbf{V}^{(2)} = \begin{bmatrix} -1 & 2 \\ 3 & 0 \end{bmatrix}$.'
+        text: 'Considere uma linha de consulta em dois blocos: Bloco 1 com $\mathbf{s}^{(1)} = [4{,}0,\; 2{,}0]$ e $\mathbf{V}^{(1)} = \begin{bmatrix} 2 & 1 \\ 0 & 3 \end{bmatrix}$; Bloco 2 com $\mathbf{s}^{(2)} = [2{,}0,\; 1{,}0]$ e $\mathbf{V}^{(2)} = \begin{bmatrix} -1 & 2 \\ 3 & 0 \end{bmatrix}$.'
       - type: paragraph
-        text: 'Calcule passo a passo $(m^{(1)}, \ell^{(1)}, \mathbf{o}^{(1)})$ após o Bloco 1 e $(m_{\text{novo}}, \alpha, \ell_{\text{novo}}, \mathbf{o}_{\text{novo}})$ após incorporar o Bloco 2 pela Equação [(19.3)](#cap19-eq-softmax-online). Confirme que o resultado coincide com a atenção padrão calculada diretamente sobre os 4 *scores*.'
+        text: 'Calcule $(m^{(1)}, \ell^{(1)}, \mathbf{o}^{(1)})$ e depois $(m_{\text{novo}}, \alpha, \ell_{\text{novo}}, \mathbf{o}_{\text{novo}})$ pela [Equação (19.3)](#cap19-eq-softmax-online), conferindo contra a atenção padrão nos 4 *scores*.'
     hint:
       - type: paragraph
-        text: 'Observe que $\max(\mathbf{s}^{(2)}) = 2{,}0 < m^{(1)} = 4{,}0$, portanto $m_{\text{novo}} = 4{,}0$ e $\alpha = e^{4{,}0 - 4{,}0} = 1$. Calcule $e^{-2} \approx 0{,}135335$ e $e^{-3} \approx 0{,}049787$.'
+        text: 'Como $\max(\mathbf{s}^{(2)}) = 2{,}0 < m^{(1)} = 4{,}0$, temos $\alpha = 1$. Use $e^{-2} \approx 0{,}135335$ e $e^{-3} \approx 0{,}049787$.'
     solution:
-      strategy: 'Aplicamos diretamente a recorrência da Equação (19.3), explorando que o máximo global já ocorre no primeiro bloco ($\alpha = 1$).'
+      strategy: 'Aplicamos as submetas da recorrência online, notando que o máximo já ocorre no Bloco 1.'
       steps:
         - type: paragraph
-          text: '**Bloco 1:** $m^{(1)} = 4{,}0$, $\tilde{\mathbf{p}}^{(1)} = [e^0,\; e^{-2}] = [1,\; 0{,}135335]$, $\ell^{(1)} = 1{,}135335$ e:'
-        - type: formula
-          latex: |
-            \mathbf{o}^{(1)}
-            = \frac{1 \cdot [2,\; 1] + 0{,}135335 \cdot [0,\; 3]}{1{,}135335}
-            = \frac{[2{,}000000,\; 1{,}406006]}{1{,}135335}
-            \approx [1{,}761594,\; 1{,}238406].
+          text: '**Bloco 1 (submeta 1):** $m^{(1)} = 4{,}0$, $\tilde{\mathbf{p}}^{(1)} = [1,\; e^{-2}] = [1,\; 0{,}135335]$, $\ell^{(1)} = 1{,}135335$ e $\mathbf{o}^{(1)} = ([2,\; 1] + 0{,}135335[0,\; 3]) / 1{,}135335 \approx [1{,}761594,\; 1{,}238406]$.'
         - type: paragraph
-          text: '**Bloco 2:** $\tilde{m}^{(2)} = 2{,}0 \implies m_{\text{novo}} = \max(4{,}0,\; 2{,}0) = 4{,}0$ e $\alpha = e^0 = 1$. Referenciando o Bloco 2 a $m_{\text{novo}} = 4{,}0$, temos $\tilde{\mathbf{p}}^{(2)} = [e^{-2},\; e^{-3}] = [0{,}135335,\; 0{,}049787]$ (soma $0{,}185122$) e $\ell_{\text{novo}} = 1 \cdot 1{,}135335 + 0{,}185122 = 1{,}320458$. A contribuição de valores do Bloco 2 é $0{,}135335 \cdot [-1,\; 2] + 0{,}049787 \cdot [3,\; 0] = [0{,}014026,\; 0{,}270671]$. Logo:'
+          text: '**Bloco 2 (submetas 2 e 3):** $m_{\text{novo}} = \max(4{,}0,\; 2{,}0) = 4{,}0$ e $\alpha = 1$. Com $\tilde{\mathbf{p}}^{(2)} = [e^{-2},\; e^{-3}] = [0{,}135335,\; 0{,}049787]$ (soma $0{,}185122$), temos $\ell_{\text{novo}} = 1{,}320458$ e $\tilde{\mathbf{p}}^{(2)}\mathbf{V}^{(2)} \approx [0{,}014026,\; 0{,}270671]$.'
         - type: formula
           latex: |
             \mathbf{o}_{\text{novo}}
             = \frac{[2{,}000000,\; 1{,}406006] + [0{,}014026,\; 0{,}270671]}{1{,}320458}
-            = \frac{[2{,}014026,\; 1{,}676676]}{1{,}320458}
             \approx [1{,}525248,\; 1{,}269769].
-      sanity_check: 'Os pesos globais exatos são $[1,\; e^{-2},\; e^{-2},\; e^{-3}] / 1{,}320458 \approx [0{,}757313,\; 0{,}102491,\; 0{,}102491,\; 0{,}037704]$, somando $1{,}000000$, e o produto $\mathbf{p}\mathbf{V} = [1{,}525248,\; 1{,}269769]$ coincide até a precisão de máquina.'
-      insight: 'Quando o máximo corrente não cresce, a *softmax online* não precisa sequer reescalar o acumulador anterior ($\alpha = 1$), apenas somar as novas parcelas exponenciais atenuadas por $e^{s_j - m^{(1)}}$.'
+      sanity_check: 'Os pesos globais $[1, e^{-2}, e^{-2}, e^{-3}] / 1{,}320458 \approx [0{,}7573, 0{,}1025, 0{,}1025, 0{,}0377]$ somam $1$ e dão o mesmo $\mathbf{p}\mathbf{V} \approx [1{,}525248,\; 1{,}269769]$.'
+      insight: 'Quando o máximo não cresce, o acumulador antigo não sofre reescala ($\alpha = 1$) e apenas recebe as novas parcelas atenuadas.'
       verified_by: "verification/cap19_verify.py::test_ex_19_1"
 
   - type: exercise
     id: cap19-ex-02
     number: 2
     level: fading
-    title: 'Tráfego de HBM no `modelo-7B` para $T = 8192$'
+    title: 'Tráfego HBM no `modelo-7B` para $T = 8192$'
     prompt:
       - type: paragraph
-        text: 'Considere o `modelo-7B` ($L = 32$ camadas, $H = 32$ cabeças de consulta, $d = 128$, `BF16` = $2\text{ B/elemento}$) processando um *prompt* longo de $T = 8192$ tokens na passagem direta.'
+        text: 'No `modelo-7B` ($L = 32$ camadas, $H = 32$ cabeças, $d = 128$, `BF16`) com *prompt* de $T = 8192$ tokens no *forward*:'
       - type: list
         style: numbered
         items:
-          - title: 'Passo 1 (dado):'
-            text: 'Para 1 cabeça, $Td = 8192 \times 128 = 1\,048\,576$ elementos ($2{,}00\text{ MiB}$ em `BF16`) e $T^2 = 67\,108\,864$ elementos ($128{,}00\text{ MiB}$). Pela Equação [(19.1)](#cap19-eq-es-padrao), a atenção padrão transfere $4Td + 4T^2 = 8{,}00 + 512{,}00 = 520{,}00\text{ MiB}$ por cabeça.'
-          - title: 'Passo 2 (dado):'
-            text: 'No *FlashAttention* causal com laço externo em $\mathbf{Q}_i$ e blocos $B_r = B_c = 128$, o número de blocos de consulta é $T_r = 8192 / 128 = 64$.'
-          - title: 'Passo 3 (complete):'
-            text: 'Calcule o tráfego total de HBM do *FlashAttention* causal por cabeça (em MiB), a economia multiplicativa frente à atenção padrão e o volume total transferido (em GiB) somando todas as $L \times H = 1024$ cabeças do modelo.'
+          - title: 'Dado:'
+            text: 'Por cabeça, $Td = 2{,}00\text{ MiB}$ e $T^2 = 128{,}00\text{ MiB}$, logo a atenção padrão ([Equação (19.1)](#cap19-eq-es-padrao)) transfere $520{,}00\text{ MiB}$. Com $B_r = B_c = 128$, temos $T_r = 64$.'
+          - title: 'Complete:'
+            text: 'Calcule o tráfego HBM do *FlashAttention* causal por cabeça (em MiB), a economia multiplicativa e o volume total em GiB nas $L \times H = 1024$ cabeças.'
     hint:
       - type: paragraph
-        text: 'Use a fórmula fechada causal do Teorema 19.2: $\text{E/S}_{\text{FA2, causal}} = 2Td + (T_r + 1)Td = (T_r + 3)Td$, lembrando que $Td = 2{,}00\text{ MiB}$ e $1024\text{ MiB} = 1\text{ GiB}$.'
+        text: 'Use $\text{E/S}_{\text{FA2, causal}} = (T_r + 3)Td$ do [Teorema 19.2](#cap19-thm-complexidade-es) e $1024\text{ MiB} = 1\text{ GiB}$.'
     solution:
-      strategy: 'Aplicamos a contagem exata da variante causal do Teorema 19.2 para $T_r = 64$ e escalamos de uma cabeça para as $1024$ cabeças das 32 camadas.'
+      strategy: 'Aplicamos a fórmula fechada causal para $T_r = 64$ e multiplicamos pelas $1024$ cabeças do modelo.'
       steps:
-        - type: paragraph
-          text: '**Tráfego por cabeça no *FlashAttention* causal:** substituindo $T_r = 64$ e $Td = 2{,}00\text{ MiB}$:'
         - type: formula
           latex: |
-            \text{E/S}_{\text{FA2, causal}}
-            = 2Td + (T_r + 1)Td
-            = (64 + 3) \cdot 2{,}00\text{ MiB}
-            = 67 \cdot 2{,}00\text{ MiB}
-            = 134{,}00\text{ MiB}
+            \text{E/S}_{\text{FA2, causal}} = (64 + 3) \cdot 2{,}00\text{ MiB} = 134{,}00\text{ MiB},
+            \qquad
+            \frac{520{,}00}{134{,}00} \approx 3{,}88\times.
         - type: paragraph
-          text: '(a escrita do vetor $\mathbf{L}$ em `FP32` acrescenta apenas $8192 \times 4\text{ B} = 32\text{ KiB} \approx 0{,}03\text{ MiB}$, desprezível frente a $134\text{ MiB}$). A economia multiplicativa sobre a atenção padrão é:'
-        - type: formula
-          latex: |
-            \frac{520{,}00\text{ MiB}}{134{,}00\text{ MiB}} \approx 3{,}88\times.
-        - type: paragraph
-          text: '**Total no `modelo-7B` ($L \times H = 32 \times 32 = 1024$ cabeças):** como $1024\text{ MiB} = 1\text{ GiB}$, multiplicar o custo por cabeça em MiB por $1024$ dá diretamente o valor em GiB: **$520{,}00\text{ GiB}$** na atenção padrão versus **$134{,}00\text{ GiB}$** no *FlashAttention* causal — economizando **$386{,}00\text{ GiB}$** de tráfego na HBM em uma única passagem direta de uma única sequência!'
-      sanity_check: 'Para $T \to \infty$ com $B_r = d = 128$, a razão converge para $\frac{4T^2}{T^2 d / B_r} = \frac{4 B_r}{d} = 4{,}00\times$; em $T = 8192$ ($T_r = 64$), o termo linear residual reduz levemente para $3{,}88\times$, coerente com a assíntota.'
-      insight: 'Observe que em $T = 8192$, apenas a leitura/escrita de atenção padrão de uma única sequência no `modelo-7B` exigiria $520\text{ GiB}$ de tráfego HBM ($\approx 186\text{ ms}$ em uma GPU de $3\text{ TB/s}$ só em barramento!); o *FlashAttention* reduz esse piso de memória em quase $4\times$ sem mudar um único *bit* do modelo.'
+          text: 'Como $L \times H = 1024$ cabeças e $1024\text{ MiB} = 1\text{ GiB}$, o tráfego total do modelo cai de **$520{,}00\text{ GiB}$** para **$134{,}00\text{ GiB}$**, poupando **$386{,}00\text{ GiB}$** na HBM em uma única passagem (a escrita de $\mathbf{L}$ soma apenas $32\text{ MiB}$ no modelo todo).'
+      sanity_check: 'Quando $T \to \infty$ com $B_r = d$, a razão tende a $4 B_r / d = 4{,}00\times$; em $T_r = 64$, o termo linear dá $3{,}88\times$.'
+      insight: 'Em uma GPU de $3\text{ TB/s}$, $520\text{ GiB}$ já impõem $\approx 186\text{ ms}$ só de barramento por sequência; o *tiling* corta esse piso em quase $4\times$.'
       verified_by: "verification/cap19_verify.py::test_ex_19_2"
 
   - type: exercise
     id: cap19-ex-03
     number: 3
     level: engineering
-    title: 'Projeto de *FlashDecoding*: redução associativa de *softmax online* na fase de *decode*'
+    title: '*FlashDecoding*: redução paralela sobre o *KV cache*'
     prompt:
       - type: paragraph
-        text: 'Na fase de *decode* do [Capítulo 18](cap18), temos apenas $T_q = 1$ consulta nova atendendo a um *KV cache* muito longo ($T_k \gg 1$). Paralelizar o *FlashAttention* apenas sobre blocos de consultas $\mathbf{Q}_i$ deixa quase todos os SMs da GPU ociosos (há apenas $1$ bloco de consulta por cabeça!).'
+        text: 'No *decode* ([Capítulo 18](cap18)), há apenas $T_q = 1$ consulta para um *KV cache* longo ($T_k \gg 1$), de modo que paralelizar só em $\mathbf{Q}_i$ deixa quase todos os SMs ociosos.'
       - type: list
         style: numbered
         items:
-          - title: 'Arquitetura em dois estágios (*FlashDecoding*):'
-            text: 'Particione o *KV cache* de comprimento $T_k$ em $S$ segmentos paralelos ($s = 1, \dots, S$), atribuindo cada segmento a um bloco de *threads* distinto na GPU. Especifique exatamente quais estatísticas cada segmento $s$ deve devolver e derive a fórmula de redução final (estágio 2) que combina os $S$ resultados em $\mathbf{o}_{\text{final}}$ **exato**.'
-          - title: 'Verificação numérica:'
-            text: 'Aplique sua redução a $S = 4$ segmentos com saídas locais escalares $(m^{(s)}, \ell^{(s)}, o^{(s)})$ iguais a $(1{,}0,\; 1{,}5,\; 2{,}0)$, $(2{,}5,\; 1{,}2,\; -1{,}0)$, $(2{,}0,\; 2{,}0,\; 4{,}0)$ e $(0{,}5,\; 1{,}8,\; 0{,}5)$ (ou expressas via $L^{(s)} = m^{(s)} + \log \ell^{(s)}$) e calcule $m_{\text{global}}, \ell_{\text{global}}$ e $o_{\text{final}}$.'
+          - title: 'Redução em dois estágios:'
+            text: 'Particionando o *KV cache* em $S$ segmentos paralelos, especifique o que cada segmento $s$ grava e derive a fórmula exata que combina as $S$ saídas em $\mathbf{o}_{\text{final}}$.'
+          - title: 'Cálculo numérico:'
+            text: 'Aplique a fórmula a $S = 4$ segmentos com $(m^{(s)}, \ell^{(s)}, o^{(s)})$ iguais a $(1{,}0,\; 1{,}5,\; 2{,}0)$, $(2{,}5,\; 1{,}2,\; -1{,}0)$, $(2{,}0,\; 2{,}0,\; 4{,}0)$ e $(0{,}5,\; 1{,}8,\; 0{,}5)$.'
     hint:
       - type: paragraph
-        text: 'Generalize o Teorema 19.1 de $2$ blocos para $S$ blocos simultaneamente usando $m_{\text{global}} = \max_{1 \le s \le S} m^{(s)}$, ou de forma ainda mais compacta usando apenas $(L^{(s)}, \mathbf{o}^{(s)})$ pois $e^{m^{(s)} - m_{\text{global}}} \ell^{(s)} = e^{L^{(s)} - m_{\text{global}}}$!'
+        text: 'Generalize o [Teorema 19.1](#cap19-thm-softmax-online) para $S$ blocos usando $m_{\text{global}} = \max_s m^{(s)}$ (ou diretamente $w_s = \operatorname{softmax}(L^{(1)}, \dots, L^{(S)})_s$ com $L^{(s)} = m^{(s)} + \log \ell^{(s)}$).'
     solution:
-      strategy: 'Exploramos a associatividade exata da *softmax online* para decompor a soma sobre chaves em $S$ partições paralelas independentes e fundi-las em um estágio final de custo $O(Sd)$.'
+      strategy: 'Usamos a associatividade da *softmax online* para combinar $S$ partições independentes em um estágio final de custo $O(Sd)$.'
       steps:
         - type: paragraph
-          text: '**(1) Estágio 1 (paralelo nos $S$ segmentos):** cada segmento $s \in \{1, \dots, S\}$ executa *FlashAttention* padrão sobre sua fatia $(\mathbf{K}^{(s)}, \mathbf{V}^{(s)})$ e grava na HBM apenas sua saída local $\mathbf{o}^{(s)} \in \mathbb{R}^d$ e sua estatística *log-sum-exp* escalar $L^{(s)} = m^{(s)} + \log \ell^{(s)}$ (equivalente a gravar $m^{(s)}$ e $\ell^{(s)}$).'
-        - type: paragraph
-          text: '**Estágio 2 (redução exata):** definindo $L_{\text{global}} = \log\!\left(\sum_{s=1}^S e^{L^{(s)}}\right) = L_{\max} + \log\!\left(\sum_{s=1}^S e^{L^{(s)} - L_{\max}}\right)$ (com $L_{\max} = \max_s L^{(s)}$ para estabilidade numérica), o peso exato do segmento $s$ é $w_s = e^{L^{(s)} - L_{\text{global}}} = \frac{e^{m^{(s)} - m_{\text{global}}}\ell^{(s)}}{\sum_{r=1}^S e^{m^{(r)} - m_{\text{global}}}\ell^{(r)}}$, e a saída global é simplesmente a média ponderada:'
+          text: '**(1) Estágios 1 e 2:** cada segmento $s$ computa localmente $(\mathbf{o}^{(s)}, L^{(s)})$ com $L^{(s)} = m^{(s)} + \log \ell^{(s)}$. O estágio 2 combina tudo via pesos $w_s = \operatorname{softmax}(\mathbf{L})_s$:'
         - type: formula
           latex: |
             \mathbf{o}_{\text{final}}
             = \sum_{s=1}^{S} w_s\,\mathbf{o}^{(s)}
             = \frac{\sum_{s=1}^{S} e^{m^{(s)} - m_{\text{global}}}\,\ell^{(s)}\,\mathbf{o}^{(s)}}{\sum_{s=1}^{S} e^{m^{(s)} - m_{\text{global}}}\,\ell^{(s)}}.
         - type: paragraph
-          text: '**(2) Cálculo numérico para os 4 segmentos:** temos $m_{\text{global}} = \max(1{,}0,\; 2{,}5,\; 2{,}0,\; 0{,}5) = 2{,}5$. Calculamos cada peso não normalizado $u_s = e^{m^{(s)} - 2{,}5}\ell^{(s)}$:'
-        - type: list
-          style: bullet
-          items:
-            - text: '$s = 1$: $u_1 = e^{-1{,}5} \cdot 1{,}5 \approx 0{,}223130 \cdot 1{,}5 = 0{,}334695$.'
-            - text: '$s = 2$: $u_2 = e^{0} \cdot 1{,}2 = 1{,}200000$.'
-            - text: '$s = 3$: $u_3 = e^{-0{,}5} \cdot 2{,}0 \approx 0{,}606531 \cdot 2{,}0 = 1{,}213061$.'
-            - text: '$s = 4$: $u_4 = e^{-2{,}0} \cdot 1{,}8 \approx 0{,}135335 \cdot 1{,}8 = 0{,}243604$.'
-        - type: paragraph
-          text: 'Logo $\ell_{\text{global}} = \sum_{s=1}^4 u_s \approx 2{,}991360$ ($L_{\text{global}} = 2{,}5 + \log(2{,}991360) \approx 3{,}595728$), e a saída final exata é:'
+          text: '**(2) Para $S = 4$:** $m_{\text{global}} = 2{,}5$ e $u_s = e^{m^{(s)} - 2{,}5}\ell^{(s)}$ resulta em $u = [0{,}334695,\; 1{,}200000,\; 1{,}213061,\; 0{,}243604]$, somando $\ell_{\text{global}} \approx 2{,}991360$ ($L_{\text{global}} \approx 3{,}595728$). Logo:'
         - type: formula
           latex: |
             o_{\text{final}}
-            = \frac{0{,}334695(2{,}0) + 1{,}200000(-1{,}0) + 1{,}213061(4{,}0) + 0{,}243604(0{,}5)}{2{,}991360}
-            = \frac{4{,}443438}{2{,}991360}
+            = \frac{0{,}334695(2{,}0) + 1{,}2(-1{,}0) + 1{,}213061(4{,}0) + 0{,}243604(0{,}5)}{2{,}991360}
             \approx 1{,}485424.
-      sanity_check: 'Usando a formulação compacta $w_s = \operatorname{softmax}([L^{(1)}, L^{(2)}, L^{(3)}, L^{(4)}])_s$ (com $L^{(s)} = [1{,}4055, 2{,}6823, 2{,}6931, 1{,}0878]$), obtemos exatamente $w = [0{,}111887, 0{,}401155, 0{,}405522, 0{,}081436]$, que soma $1{,}000000$ e produz o mesmo $o_{\text{final}} = 1{,}485424$!'
-      insight: 'Reduzir $S$ partições via $\mathbf{w} = \operatorname{softmax}(L^{(1)}, \dots, L^{(S)})$ é uma das identidades mais elegantes de sistemas de LLMs: transforma a *softmax* sobre chaves em um operador associativo paralelo (*Split-K / FlashDecoding*), saturando todos os SMs da GPU mesmo em *decode* de lote $B = 1$!'
+      sanity_check: 'Via $\mathbf{w} = \operatorname{softmax}(L^{(1..4)}) \approx [0{,}1119, 0{,}4012, 0{,}4055, 0{,}0814]$, a soma dos pesos é $1$ e $\mathbf{w}^\top \mathbf{o} = 1{,}485424$ exatamente.'
+      insight: 'Reduzir partições por $\operatorname{softmax}(L^{(1)}, \dots, L^{(S)})$ transforma a atenção sobre chaves em redução paralela (*Split-K*), saturando os SMs mesmo em *decode* de lote $B = 1$.'
       verified_by: "verification/cap19_verify.py::test_ex_19_3"
 
   - type: exercise
     id: cap19-ex-04
     number: 4
-    level: proof
-    title: 'Identidade de $D_i$, estabilidade de $L_i$ e economia de memória no *backward*'
+    level: interleaved
+    title: 'Síntese: *FlashAttention*, GQA e ativações no `modelo-7B`'
     prompt:
+      - type: paragraph
+        text: 'Considere o `modelo-7B` com *Grouped-Query Attention* (GQA, [Capítulo 07](cap07): $L = 32, H = 32, H_{\text{kv}} = 8, g = 4$) em treinamento com $B = 4$ e $T = 4096$ ([Capítulo 16](cap16)).'
       - type: list
         style: numbered
         items:
-          - title: 'Identidade de $D_i$:'
-            text: 'A partir das equações do VJP da atenção na [Proposição 5.1](cap05#cap05-prop-vjp-sdpa) ($\mathbf{O} = \mathbf{P}\mathbf{V}$, $\mathbf{G}_{\mathbf{P}} = \mathbf{G}_{\mathbf{O}}\mathbf{V}^\top$ e $c_i = \sum_{j=1}^T (\mathbf{G}_{\mathbf{P}})_{ij} P_{ij}$), prove rigorosamente que $c_i = \sum_{r=1}^d (\mathbf{G}_{\mathbf{O}})_{ir} O_{ir} = D_i$ para quaisquer matrizes $\mathbf{P}, \mathbf{V}, \mathbf{G}_{\mathbf{O}}$ de dimensões compatíveis.'
-          - title: 'Estabilidade da recomputação por $L_i$:'
-            text: 'Prove que, definindo $L_i = m_i + \log \ell_i$ (com $m_i = \max_j S_{ij}$ e $\ell_i = \sum_j e^{S_{ij} - m_i}$ sobre os *scores* não mascarados), temos **sempre** $S_{ij} - L_i \le 0$ para todo $j$ e $\exp(S_{ij} - L_i) = P_{ij}$ exatamente.'
-          - title: 'Economia no `modelo-7B`:'
-            text: 'Calcule em GiB a memória necessária para armazenar $\mathbf{P}$ em `BF16` versus $\mathbf{L}$ em `FP32` durante o treinamento do `modelo-7B` ($L = 32, H = 32, B = 4, T = 4096$), determinando o fator de compressão.'
+          - title: 'Memória de ativações:'
+            text: 'Calcule em GiB o tamanho de $\mathbf{P}$ (`BF16`) versus $\mathbf{L}$ (`FP32`) e a queda nas ativações totais da [Equação (16.3)](cap16#cap16-eq-ativacoes) ($78{,}00\text{ GiB}$ lineares + $256{,}00\text{ GiB}$ de atenção) com *FlashAttention*.'
+          - title: 'Fusão com GQA:'
+            text: 'Proponha como compartilhar blocos $(\mathbf{K}_j, \mathbf{V}_j)$ entre as $g = 4$ cabeças de um grupo na SRAM e quantifique a economia de leitura KV no *prefill* ([Capítulo 18](cap18)).'
     hint:
       - type: paragraph
-        text: 'No item (1), expanda $O_{ir} = \sum_j P_{ij} V_{jr}$ e troque a ordem das somas finitas sobre $r$ e $j$. No item (2), use o fato de que pelo menos um termo da soma $\ell_i$ vale $e^{m_i - m_i} = 1$, logo $\ell_i \ge 1$.'
+        text: 'Compare $B L H T^2 \cdot 2\text{ B}$ com $B L H T \cdot 4\text{ B}$ (os $256\text{ GiB}$ incluem $\mathbf{S}$ e $\mathbf{P}$). No item 2, as $g = 4$ cabeças leem a mesma fatia KV.'
     solution:
-      strategy: 'Reordenamos somas finitas para provar $D_i = c_i$, usamos a positividade dos termos exponenciais para limitar $\ell_i \ge 1$ e quantificamos diretamente os tensores de ativação.'
+      strategy: 'Quantificamos a compressão $\mathbf{P} \to \mathbf{L}$ no orçamento do [Capítulo 16](cap16) e exploramos o compartilhamento KV de GQA ([Capítulo 07](cap07)) no *tiling*.'
       steps:
-        - type: paragraph
-          text: '**(1) Prova de $D_i = c_i$:** pela definição de multiplicação matricial, $O_{ir} = \sum_{j=1}^T P_{ij} V_{jr}$ e $(\mathbf{G}_{\mathbf{P}})_{ij} = (\mathbf{G}_{\mathbf{O}}\mathbf{V}^\top)_{ij} = \sum_{r=1}^d (\mathbf{G}_{\mathbf{O}})_{ir} V_{jr}$. Substituindo na definição de $D_i$ e invertendo a ordem das somas finitas:'
-        - type: formula
-          latex: |
-            D_i
-            = \sum_{r=1}^{d} (\mathbf{G}_{\mathbf{O}})_{ir} O_{ir}
-            = \sum_{r=1}^{d} (\mathbf{G}_{\mathbf{O}})_{ir} \sum_{j=1}^{T} P_{ij} V_{jr}
-            = \sum_{j=1}^{T} P_{ij} \left(\sum_{r=1}^{d} (\mathbf{G}_{\mathbf{O}})_{ir} V_{jr}\right)
-            = \sum_{j=1}^{T} P_{ij} (\mathbf{G}_{\mathbf{P}})_{ij}
-            = c_i.
-        - type: paragraph
-          text: '**(2) Prova de $S_{ij} - L_i \le 0$ e $\exp(S_{ij} - L_i) = P_{ij}$:** seja $j^\star \in \arg\max_j S_{ij}$ um índice não mascarado onde o máximo $m_i$ é atingido. Como $e^{S_{ij} - m_i} \ge 0$ para todo $j$ (e vale $0$ se $S_{ij} = -\infty$):'
-        - type: formula
-          latex: |
-            \ell_i = e^{S_{ij^\star} - m_i} + \sum_{j \neq j^\star} e^{S_{ij} - m_i}
-            \ge e^{0} + 0 = 1
-            \implies \log \ell_i \ge 0
-            \implies L_i = m_i + \log \ell_i \ge m_i \ge S_{ij}.
-        - type: paragraph
-          text: 'Logo $S_{ij} - L_i \le 0$ para todo $j$, garantindo ausência de *overflow*. Além disso:'
-        - type: formula
-          latex: |
-            \exp(S_{ij} - L_i)
-            = \exp\!\bigl((S_{ij} - m_i) - \log \ell_i\bigr)
-            = \frac{e^{S_{ij} - m_i}}{e^{\log \ell_i}}
-            = \frac{e^{S_{ij} - m_i}}{\ell_i}
-            = P_{ij}.
-        - type: paragraph
-          text: '**(3) Economia no `modelo-7B` ($L=32, H=32, B=4, T=4096$):**'
         - type: formula
           latex: |
             \text{Mem}(\mathbf{P}, \text{BF16}) = 4 \cdot 32 \cdot 32 \cdot 4096^2 \cdot 2\text{ B} = 128{,}00\text{ GiB},
             \qquad
-            \text{Mem}(\mathbf{L}, \text{FP32}) = 4 \cdot 32 \cdot 32 \cdot 4096 \cdot 4\text{ B} = 64{,}00\text{ MiB} = 0{,}0625\text{ GiB}.
+            \text{Mem}(\mathbf{L}, \text{FP32}) = 4 \cdot 32 \cdot 32 \cdot 4096 \cdot 4\text{ B} = 0{,}0625\text{ GiB}.
         - type: paragraph
-          text: 'A razão de compressão é exatamente $\frac{128{,}00}{0{,}0625} = \mathbf{2048\times}$ (ou $4096\times$ se comparado a salvar tanto $\mathbf{S}$ quanto $\mathbf{P}$ em `BF16`, que totalizavam $256{,}00\text{ GiB}$ no [Capítulo 16](cap16)!).'
-      sanity_check: 'Algebricamente, $\frac{\text{Mem}(\mathbf{P})}{\text{Mem}(\mathbf{L})} = \frac{2 T^2}{4 T} = \frac{T}{2}$; para $T = 4096$, $4096 / 2 = 2048$, confirmando o valor numérico exato.'
-      insight: 'Armazenar apenas um escalar $L_i$ em `FP32` em vez da linha inteira $\mathbf{P}_i$ em `BF16` transforma a memória de atenção no treinamento de quadrática para linear em $T$ — desbloqueando janelas de $128\,000$ tokens em GPUs que antes estouravam a VRAM em $T = 4096$.'
+          text: 'A compressão sobre $\mathbf{P}$ é $2048\times$ ($4096\times$ sobre $\mathbf{S}$ e $\mathbf{P}$). As ativações totais caem de $334{,}00\text{ GiB}$ para $78{,}00 + 0{,}0625 = \mathbf{78{,}0625\text{ GiB}}$ (queda de **$76{,}63\%$**, ou $4{,}28\times$ menos).'
+        - type: paragraph
+          text: '**Fusão com GQA:** empilhando ou processando em sequência na SRAM as consultas das $g = 4$ cabeças contra o mesmo bloco $(\mathbf{K}_j^{(g'')}, \mathbf{V}_j^{(g'')})$, cada bloco KV é lido uma vez em vez de quatro, cortando leituras KV por até $g = 4\times$.'
+      sanity_check: 'Algebricamente, $\text{Mem}(\mathbf{P}) / \text{Mem}(\mathbf{L}) = 2T^2 / (4T) = T / 2 = 2048$.'
+      insight: 'Os ganhos multiplicam-se: GQA reduz o estado KV na arquitetura, enquanto *FlashAttention* remove a materialização quadrática na HBM.'
       verified_by: "verification/cap19_verify.py::test_ex_19_4"
 
-  - type: exercise
-    id: cap19-ex-05
-    number: 5
-    level: interleaved
-    title: 'Síntese: *FlashAttention* + GQA + orçamento de ativações no `modelo-7B`'
-    prompt:
-      - type: paragraph
-        text: 'Retome o perfil `modelo-7B` com *Grouped-Query Attention* (GQA, [Capítulo 07](cap07)): $L = 32$, $d = 4096$, $H = 32$, $H_{\text{kv}} = 8$ (fator de agrupamento $g = H / H_{\text{kv}} = 4$), $d_k = 128$, $d_{\text{ff}} = 14\,336$, em treinamento com $B = 4$ e $T = 4096$ ([Capítulo 16](cap16)).'
-      - type: list
-        style: numbered
-        items:
-          - title: 'Ativações no treinamento ([Capítulo 16](cap16)):'
-            text: 'Na Equação [(16.3)](cap16#cap16-eq-ativacoes), as ativações totais das 32 camadas sem *checkpointing* somavam $334{,}00\text{ GiB}$ ($78{,}00\text{ GiB}$ lineares + $256{,}00\text{ GiB}$ quadráticas de atenção). Quanto cai a memória total de ativações (em GiB e %) **apenas** substituindo a atenção padrão por *FlashAttention* (substituindo os $256{,}00\text{ GiB}$ por $\mathbf{L}$ em `FP32`) sem precisar ativar *activation checkpointing* nas camadas lineares?'
-          - title: 'Fusão *FlashAttention* + GQA ([Capítulo 07](cap07)):'
-            text: 'No laço externo do *FlashAttention*, em vez de processar cada cabeça de consulta $h \in \{1, \dots, 32\}$ separadamente (lendo cada bloco $(\mathbf{K}_j, \mathbf{V}_j)$ $4$ vezes da HBM para o mesmo grupo GQA), proponha como agrupar as $g = 4$ cabeças de consulta no mesmo bloco de *threads* (ou *tile*) na SRAM para reduzir ainda mais o tráfego HBM no *prefill* ([Capítulo 18](cap18)), quantificando a redução de leituras de $\mathbf{K}, \mathbf{V}$.'
-    hint:
-      - type: paragraph
-        text: 'No item (1), adicione os $64{,}00\text{ MiB} = 0{,}0625\text{ GiB}$ de $\mathbf{L}$ aos $78{,}00\text{ GiB}$ lineares e compare com $334{,}00\text{ GiB}$. No item (2), observe que as $g = 4$ cabeças do mesmo grupo leem exatamente a mesma matriz $(\mathbf{K}^{(g'')}, \mathbf{V}^{(g'')})$!'
-    solution:
-      strategy: 'Combinamos a decomposição de ativações do Capítulo 16 com o armazenamento $O(T)$ do *FlashAttention* e exploramos o compartilhamento de cabeças KV do Capítulo 07 dentro do laço de *tiling*.'
-      steps:
-        - type: paragraph
-          text: '**(1) Impacto no orçamento de ativações do `modelo-7B`:** substituindo os $256{,}00\text{ GiB}$ quadráticos ($4 B H T^2$ por camada) pelos $0{,}0625\text{ GiB}$ de $\mathbf{L}$ em `FP32` (Exercício 4), as ativações totais sem *checkpointing* caem de $334{,}00\text{ GiB}$ para:'
-        - type: formula
-          latex: |
-            \text{Ativ}_{\text{Flash}} = 78{,}00 + 0{,}0625 = 78{,}0625\text{ GiB}
-            \quad \Longrightarrow \quad
-            \text{Redução} = \frac{334{,}00 - 78{,}0625}{334{,}00} \approx 76{,}63\% \; (4{,}28\times \text{ menos!}).
-        - type: paragraph
-          text: 'Só a eliminação da materialização de $\mathbf{S}$ e $\mathbf{P}$ já remove mais de três quartos das ativações de treinamento em $T = 4096$ — e essa fração se aproxima de $100\%$ à medida que $T$ cresce para $32\,768$ ou $128\,000$!'
-        - type: paragraph
-          text: '**(2) Fusão *FlashAttention* + GQA:** em GQA com $g = H / H_{\text{kv}} = 4$, um único bloco $(\mathbf{K}_j^{(g'')}, \mathbf{V}_j^{(g'')}) \in \mathbb{R}^{B_c \times d}$ serve a 4 cabeças de consulta distintas. Se o núcleo empilhar na SRAM um bloco de tamanho efetivo $B_r'' = g \cdot (B_r / g)$ contendo as consultas das $g = 4$ cabeças do mesmo grupo (ou processar as 4 cabeças em sequência contra o mesmo bloco $(\mathbf{K}_j, \mathbf{V}_j)$ já residente na SRAM/cache L2), cada bloco $(\mathbf{K}_j, \mathbf{V}_j)$ é lido da HBM **uma única vez para as 4 cabeças** em vez de $4$ vezes — reduzindo o tráfego de leitura de $\mathbf{K}$ e $\mathbf{V}$ por um fator adicional de até **$g = 4\times$** (exatamente a mesma aritmética que eleva a intensidade aritmética do *decode* GQA no [Capítulo 18](cap18)!).'
-      sanity_check: 'Com $H_{\text{kv}} = 8$ em vez de $32$, o total de dados únicos de $(\mathbf{K}, \mathbf{V})$ no modelo cai por $4\times$; quando as 4 cabeças de consulta compartilham a leitura em SRAM, o termo dominante $(T_r + 1)Td$ de leitura KV cai pelo fator exato $1/g = 1/4$ (a menos de ajuste no tamanho de $B_r$ por cabeça para caber na mesma SRAM).'
-      insight: 'Eficiência em LLMs modernos é multiplicativa: GQA reduz o tamanho estrutural do estado KV na arquitetura ([Capítulo 07](cap07)), enquanto *FlashAttention* elimina a materialização $O(T^2)$ na hierarquia física da GPU — e fundir ambos multiplica os ganhos.'
-      verified_by: "verification/cap19_verify.py::test_ex_19_5"
+  - type: heading
+    id: cap19-sintese
+    level: 2
+    text: 'Síntese e fronteiras do *FlashAttention*'
+
+  - type: table
+    id: cap19-tab-sintese
+    variant: comparison
+    caption: 'Quatro ideias-força do *FlashAttention* e suas fronteiras práticas.'
+    columns:
+      - 'Ideia-força'
+      - 'Mecanismo'
+      - 'Quando brilha'
+      - 'Quando perde vantagem'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '*Softmax online*'
+        - 'Reescala $(m_i, \ell_i, \tilde{\mathbf{O}}_i)$ por $\alpha \in (0, 1]$ em passada única.'
+        - 'Atenção exata estável em `BF16`/`FP16`.'
+        - '$T \ll d$, quando tudo já cabe em cache.'
+      - - '*Tiling* com $\mathbf{Q}_i$ externo'
+        - 'Mantém $\mathbf{Q}_i, \tilde{\mathbf{O}}_i$ na SRAM; grava $\mathbf{O}_i$ uma vez e pula blocos futuros.'
+        - 'Pré-treinamento e *prefill* causal ($T \ge 512$).'
+        - '*Decode* ($T_q = 1$), que subutiliza SMs e pede *FlashDecoding*.'
+      - - 'Recomputação via $\mathbf{L}, \mathbf{D}$'
+        - 'Salva $L_i$ ($O(T)$) e usa $D_i = \mathbf{g}_{\mathbf{O}, i}^\top \mathbf{o}_i$ no *backward*.'
+        - 'Regime *memory-bandwidth-bound*.'
+        - 'Hardware *compute-bound* com banda irrestrita.'
+      - - 'Complexidade $\Theta(T^2 d^2 / M)$'
+        - 'Corta acessos HBM por $M / d^2$ mantendo $\Theta(T^2 d)$ FLOPs.'
+        - 'Cabeças $d \in \{64, 128\}$ ($M \gg d^2$): ganhos de $4\times$–$14\times$.'
+        - 'Cabeças largas ($d^2 \sim M$), que encolhem $B_r, B_c$.'
 
   - type: paragraph
-    text: 'Dominamos agora o núcleo *IO-aware* que tornou contextos longos viáveis tanto no pré-treinamento quanto na fase de *prefill*: provamos que a *softmax online* e o *tiling* em SRAM calculam a atenção exata reduzindo acessos à HBM para $\Theta(T^2 d^2 / M)$ e memória auxiliar para $O(T)$. Contudo, otimizar o núcleo de atenção de uma sequência isolada ainda deixa dois gargalos monumentais abertos em servidores de inferência em produção: como gerenciar o *KV cache* de dezenas ou centenas de requisições concorrentes de tamanhos imprevisíveis sem desperdiçar $60\%$–$80\%$ da VRAM em fragmentação, e como quebrar a barreira de gerar apenas um único token por leitura completa dos pesos na HBM. No próximo capítulo, resolvemos ambos os problemas com *PagedAttention*, *continuous batching* e a teoria exata da decodificação especulativa.'
+    text: 'O *tiling* em SRAM e a *softmax online* resolvem a atenção exata de uma sequência isolada. Em servidores com múltiplas requisições concorrentes, o *KV cache* ainda desperdiça até $80\%$ da VRAM em fragmentação e o *decode* lê todos os pesos por token; o [Capítulo 20](cap20) ataca ambos com *PagedAttention* e decodificação especulativa.'
 
   - type: references
     title: "Leituras e referências"
     items:
       - cite: milakov2018onlinesoftmax
-        context: 'Artigo original que deriva o cálculo incremental em passada única do máximo e do normalizador da softmax, fundamento algorítmico do Teorema 19.1.'
+        context: 'Deriva o cálculo incremental em passada única do máximo e do normalizador da softmax.'
       - cite: dao2022flashattention
-        context: 'Artigo fundador do FlashAttention: funde a softmax online com tiling em SRAM, recomputação via estatísticas log-sum-exp no backward e demonstra a complexidade de E/S em HBM Theta(T^2 d^2 / M).'
+        context: 'Artigo fundador do FlashAttention: tiling em SRAM, softmax online, recomputação via log-sum-exp e complexidade Theta(T^2 d^2 / M).'
       - cite: vaswani2017attention
-        context: 'Define a formulação original da atenção escalonada cujo resultado matemático o FlashAttention reproduz de modo exato.'
+        context: 'Formula a atenção por produto interno escalonado reproduzida de modo exato pelo FlashAttention.'
       - cite: ainslie2023gqa
-        context: 'Introduz Grouped-Query Attention (GQA), cuja reutilização de blocos KV entre grupos de consultas combina-se diretamente ao tiling em SRAM.'
+        context: 'Introduz Grouped-Query Attention (GQA), combinável ao tiling em SRAM.'

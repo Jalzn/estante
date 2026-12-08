@@ -1,7 +1,9 @@
 import type { JSX } from 'react';
 import type { SubBlock } from '../../schema';
+import { ChartBlock } from './ChartBlock';
 import { CodewalkBlock } from './CodewalkBlock';
 import { DiagramBlock } from './DiagramBlock';
+import { FigureBlock } from './FigureBlock';
 import { FormulaBlock } from './FormulaBlock';
 import { ListBlock } from './ListBlock';
 import { ParagraphBlock } from './ParagraphBlock';
@@ -14,6 +16,29 @@ export interface SubBlockRendererProps {
   context: BlockRenderContext;
 }
 
+function stripBlockId(block: SubBlock, context: BlockRenderContext): SubBlock {
+  if (!context.suppressIds || !('id' in block) || !block.id) {
+    return block;
+  }
+
+  if (block.type === 'formula') {
+    const autoNumber = block.numbered ?? Boolean(block.id);
+    const resolvedLabel =
+      block.label ??
+      (autoNumber ? context.formulaLabels?.[block.id] : undefined);
+    return {
+      ...block,
+      id: undefined,
+      label: resolvedLabel,
+    };
+  }
+
+  return {
+    ...block,
+    id: undefined,
+  };
+}
+
 export function SubBlockRenderer({
   blocks,
   context,
@@ -23,24 +48,63 @@ export function SubBlockRenderer({
       {blocks.map((block, idx) => {
         const key =
           'id' in block && typeof block.id === 'string'
-            ? block.id
+            ? `${context.suppressIds ? 'print-' : ''}${block.id}`
             : `${block.type}-${idx}`;
+        const effectiveBlock = stripBlockId(block, context);
 
-        switch (block.type) {
+        switch (effectiveBlock.type) {
           case 'paragraph':
-            return <ParagraphBlock key={key} block={block} context={context} />;
+            return (
+              <ParagraphBlock
+                key={key}
+                block={effectiveBlock}
+                context={context}
+              />
+            );
           case 'list':
-            return <ListBlock key={key} block={block} context={context} />;
+            return (
+              <ListBlock key={key} block={effectiveBlock} context={context} />
+            );
           case 'formula':
-            return <FormulaBlock key={key} block={block} context={context} />;
+            return (
+              <FormulaBlock
+                key={key}
+                block={effectiveBlock}
+                context={context}
+              />
+            );
           case 'codewalk':
-            return <CodewalkBlock key={key} block={block} context={context} />;
+            return (
+              <CodewalkBlock
+                key={key}
+                block={effectiveBlock}
+                context={context}
+              />
+            );
           case 'table':
-            return <TableBlock key={key} block={block} context={context} />;
+            return (
+              <TableBlock key={key} block={effectiveBlock} context={context} />
+            );
           case 'diagram':
-            return <DiagramBlock key={key} block={block} context={context} />;
+            return (
+              <DiagramBlock
+                key={key}
+                block={effectiveBlock}
+                context={context}
+              />
+            );
           case 'quote':
-            return <QuoteBlock key={key} block={block} context={context} />;
+            return (
+              <QuoteBlock key={key} block={effectiveBlock} context={context} />
+            );
+          case 'figure':
+            return (
+              <FigureBlock key={key} block={effectiveBlock} context={context} />
+            );
+          case 'chart':
+            return (
+              <ChartBlock key={key} block={effectiveBlock} context={context} />
+            );
         }
       })}
     </>

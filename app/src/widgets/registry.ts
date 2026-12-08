@@ -1,172 +1,597 @@
-import type { z } from 'zod';
-import { doubleDescentLabWidget } from './fundamentos-dl-mlp/double-descent-lab';
-import { initVarianceLabWidget } from './fundamentos-dl-mlp/init-variance-lab';
-import { klDivergenceLabWidget } from './fundamentos-dl-mlp/kl-divergence-lab';
-import { linearTransformLabWidget } from './fundamentos-dl-mlp/linear-transform-lab';
-import { optimizerContourLabWidget } from './fundamentos-dl-mlp/optimizer-contour-lab';
-import { reluFoldingLabWidget } from './fundamentos-dl-mlp/relu-folding-lab';
-import { svdGeometryLabWidget } from './fundamentos-dl-mlp/svd-geometry-lab';
-import { taylorHessianLabWidget } from './fundamentos-dl-mlp/taylor-hessian-lab';
-import { universalApproxLabWidget } from './fundamentos-dl-mlp/universal-approx-lab';
-import { cadreTournamentLabWidget } from './china-moderna/cadre-tournament-lab';
-import { chinaDemographicPyramidLabWidget } from './china-moderna/china-demographic-pyramid-lab';
-import { chinaInequalityLabWidget } from './china-moderna/china-inequality-lab';
-import { chinaMacroRebalanceLabWidget } from './china-moderna/china-macro-rebalance-lab';
-import { dualTrackPriceLabWidget } from './china-moderna/dual-track-price-lab';
-import { geoeconomicChokepointLabWidget } from './china-moderna/geoeconomic-chokepoint-lab';
-import { attentionCircuitLabWidget } from './transformers-llms/attention-circuit-lab';
-import { bpeTokenizerLabWidget } from './transformers-llms/bpe-tokenizer-lab';
-import { decodingSamplingLabWidget } from './transformers-llms/decoding-sampling-lab';
-import { dpoAlignmentLabWidget } from './transformers-llms/dpo-alignment-lab';
-import { kvCacheRooflineLabWidget } from './transformers-llms/kv-cache-roofline-lab';
-import { loraRankLabWidget } from './transformers-llms/lora-rank-lab';
-import { ropeRotationLabWidget } from './transformers-llms/rope-rotation-lab';
-import { scalingLawsLabWidget } from './transformers-llms/scaling-laws-lab';
-import { sdpaScaleLabWidget } from './transformers-llms/sdpa-scale-lab';
-import { unigramViterbiLabWidget } from './transformers-llms/unigram-viterbi-lab';
-import { anyresTilingLabWidget } from './vlms-multimodal/anyres-tiling-lab';
-import { contrastiveSphereLabWidget } from './vlms-multimodal/contrastive-sphere-lab';
-import { modalityGapLabWidget } from './vlms-multimodal/modality-gap-lab';
-import { mrope2dLabWidget } from './vlms-multimodal/mrope-2d-lab';
-import { spatialGroundingLabWidget } from './vlms-multimodal/spatial-grounding-lab';
-import { vcdHallucinationLabWidget } from './vlms-multimodal/vcd-hallucination-lab';
-import { vitPatchGridLabWidget } from './vlms-multimodal/vit-patch-grid-lab';
-import { vlmAlignmentLabWidget } from './vlms-multimodal/vlm-alignment-lab';
-import { vlmTokenBudgetLabWidget } from './vlms-multimodal/vlm-token-budget-lab';
-import { vqFsqLabWidget } from './vlms-multimodal/vq-fsq-lab';
-import { changeOfBasisLabWidget } from './algebra-linear/change-of-basis-lab';
-import { determinantVolumeLabWidget } from './algebra-linear/determinant-volume-lab';
-import { eigenDynamicsMarkovLabWidget } from './algebra-linear/eigen-dynamics-markov-lab';
-import { leastSquaresProjectionLabWidget } from './algebra-linear/least-squares-projection-lab';
-import { luEliminationLabWidget } from './algebra-linear/lu-elimination-lab';
-import { qrStabilityLabWidget } from './algebra-linear/qr-stability-lab';
-import { quadraticFormsConicsLabWidget } from './algebra-linear/quadratic-forms-conics-lab';
-import { brazilDemographicPensionLabWidget } from './brasil-moderno/brazil-demographic-pension-lab';
-import { brazilFiscalDebtLabWidget } from './brasil-moderno/brazil-fiscal-debt-lab';
-import { brazilInequalityTaxLabWidget } from './brasil-moderno/brazil-inequality-tax-lab';
-import { brazilProductivityTfpLabWidget } from './brasil-moderno/brazil-productivity-tfp-lab';
-import { coffeeValorizationLabWidget } from './brasil-moderno/coffee-valorization-lab';
-import { inertialInflationUrvLabWidget } from './brasil-moderno/inertial-inflation-urv-lab';
-import { bankRunLiquidityLabWidget } from './macroeconomia-bancos-centrais/bank-run-liquidity-lab';
-import { isMpPhillipsLabWidget } from './macroeconomia-bancos-centrais/is-mp-phillips-lab';
-import { openEconomyTrilemmaLabWidget } from './macroeconomia-bancos-centrais/open-economy-trilemma-lab';
-import { publicDebtRMinusGLabWidget } from './macroeconomia-bancos-centrais/public-debt-r-minus-g-lab';
-import { solowGrowthLabWidget } from './macroeconomia-bancos-centrais/solow-growth-lab';
-import { taylorRuleCbSimulatorWidget } from './macroeconomia-bancos-centrais/taylor-rule-cb-simulator';
-import { yieldCurveTransmissionLabWidget } from './macroeconomia-bancos-centrais/yield-curve-transmission-lab';
-import { genizaMediterraneanTradeLabWidget } from './magrebe-medieval/geniza-mediterranean-trade-lab';
-import { khaldunAsabiyyaFiscalLabWidget } from './magrebe-medieval/khaldun-asabiyya-fiscal-lab';
-import { maghrebImperialReachLabWidget } from './magrebe-medieval/maghreb-imperial-reach-lab';
-import { mediterraneanPortCustomsLabWidget } from './magrebe-medieval/mediterranean-port-customs-lab';
-import { transsaharanCaravanLabWidget } from './magrebe-medieval/transsaharan-caravan-lab';
-import type { WidgetDefinition } from './types';
+import type { WidgetDefinition, WidgetKind } from './types';
 
-export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
-  [linearTransformLabWidget.id]: linearTransformLabWidget,
-  [svdGeometryLabWidget.id]: svdGeometryLabWidget,
-  [taylorHessianLabWidget.id]: taylorHessianLabWidget,
-  [klDivergenceLabWidget.id]: klDivergenceLabWidget,
-  [reluFoldingLabWidget.id]: reluFoldingLabWidget,
-  [universalApproxLabWidget.id]: universalApproxLabWidget,
-  [initVarianceLabWidget.id]: initVarianceLabWidget,
-  [optimizerContourLabWidget.id]: optimizerContourLabWidget,
-  [doubleDescentLabWidget.id]: doubleDescentLabWidget,
-  [cadreTournamentLabWidget.id]: cadreTournamentLabWidget,
-  [dualTrackPriceLabWidget.id]: dualTrackPriceLabWidget,
-  [chinaMacroRebalanceLabWidget.id]: chinaMacroRebalanceLabWidget,
-  [chinaInequalityLabWidget.id]: chinaInequalityLabWidget,
-  [chinaDemographicPyramidLabWidget.id]: chinaDemographicPyramidLabWidget,
-  [geoeconomicChokepointLabWidget.id]: geoeconomicChokepointLabWidget,
-  [bpeTokenizerLabWidget.id]: bpeTokenizerLabWidget,
-  [unigramViterbiLabWidget.id]: unigramViterbiLabWidget,
-  [sdpaScaleLabWidget.id]: sdpaScaleLabWidget,
-  [ropeRotationLabWidget.id]: ropeRotationLabWidget,
-  [attentionCircuitLabWidget.id]: attentionCircuitLabWidget,
-  [scalingLawsLabWidget.id]: scalingLawsLabWidget,
-  [decodingSamplingLabWidget.id]: decodingSamplingLabWidget,
-  [kvCacheRooflineLabWidget.id]: kvCacheRooflineLabWidget,
-  [loraRankLabWidget.id]: loraRankLabWidget,
-  [dpoAlignmentLabWidget.id]: dpoAlignmentLabWidget,
-  [vitPatchGridLabWidget.id]: vitPatchGridLabWidget,
-  [contrastiveSphereLabWidget.id]: contrastiveSphereLabWidget,
-  [modalityGapLabWidget.id]: modalityGapLabWidget,
-  [anyresTilingLabWidget.id]: anyresTilingLabWidget,
-  [mrope2dLabWidget.id]: mrope2dLabWidget,
-  [vqFsqLabWidget.id]: vqFsqLabWidget,
-  [vlmAlignmentLabWidget.id]: vlmAlignmentLabWidget,
-  [spatialGroundingLabWidget.id]: spatialGroundingLabWidget,
-  [vcdHallucinationLabWidget.id]: vcdHallucinationLabWidget,
-  [vlmTokenBudgetLabWidget.id]: vlmTokenBudgetLabWidget,
-  [luEliminationLabWidget.id]: luEliminationLabWidget,
-  [changeOfBasisLabWidget.id]: changeOfBasisLabWidget,
-  [leastSquaresProjectionLabWidget.id]: leastSquaresProjectionLabWidget,
-  [qrStabilityLabWidget.id]: qrStabilityLabWidget,
-  [determinantVolumeLabWidget.id]: determinantVolumeLabWidget,
-  [quadraticFormsConicsLabWidget.id]: quadraticFormsConicsLabWidget,
-  [eigenDynamicsMarkovLabWidget.id]: eigenDynamicsMarkovLabWidget,
-  [coffeeValorizationLabWidget.id]: coffeeValorizationLabWidget,
-  [inertialInflationUrvLabWidget.id]: inertialInflationUrvLabWidget,
-  [brazilFiscalDebtLabWidget.id]: brazilFiscalDebtLabWidget,
-  [brazilInequalityTaxLabWidget.id]: brazilInequalityTaxLabWidget,
-  [brazilProductivityTfpLabWidget.id]: brazilProductivityTfpLabWidget,
-  [brazilDemographicPensionLabWidget.id]: brazilDemographicPensionLabWidget,
-  [solowGrowthLabWidget.id]: solowGrowthLabWidget,
-  [isMpPhillipsLabWidget.id]: isMpPhillipsLabWidget,
-  [taylorRuleCbSimulatorWidget.id]: taylorRuleCbSimulatorWidget,
-  [yieldCurveTransmissionLabWidget.id]: yieldCurveTransmissionLabWidget,
-  [publicDebtRMinusGLabWidget.id]: publicDebtRMinusGLabWidget,
-  [openEconomyTrilemmaLabWidget.id]: openEconomyTrilemmaLabWidget,
-  [bankRunLiquidityLabWidget.id]: bankRunLiquidityLabWidget,
-  [genizaMediterraneanTradeLabWidget.id]: genizaMediterraneanTradeLabWidget,
-  [transsaharanCaravanLabWidget.id]: transsaharanCaravanLabWidget,
-  [maghrebImperialReachLabWidget.id]: maghrebImperialReachLabWidget,
-  [mediterraneanPortCustomsLabWidget.id]: mediterraneanPortCustomsLabWidget,
-  [khaldunAsabiyyaFiscalLabWidget.id]: khaldunAsabiyyaFiscalLabWidget,
+export interface LazyWidgetEntry {
+  id: string;
+  bookSlug: string;
+  kind: WidgetKind;
+  loader: () => Promise<WidgetDefinition<any>>;
+}
+
+export const widgetManifest: Record<string, LazyWidgetEntry> = {
+  // fundamentos-dl-mlp (9)
+  'linear-transform-lab': {
+    id: 'linear-transform-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/linear-transform-lab').then(
+        (m) => m.linearTransformLabWidget,
+      ),
+  },
+  'svd-geometry-lab': {
+    id: 'svd-geometry-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/svd-geometry-lab').then(
+        (m) => m.svdGeometryLabWidget,
+      ),
+  },
+  'taylor-hessian-lab': {
+    id: 'taylor-hessian-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/taylor-hessian-lab').then(
+        (m) => m.taylorHessianLabWidget,
+      ),
+  },
+  'kl-divergence-lab': {
+    id: 'kl-divergence-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/kl-divergence-lab').then(
+        (m) => m.klDivergenceLabWidget,
+      ),
+  },
+  'relu-folding-lab': {
+    id: 'relu-folding-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/relu-folding-lab').then(
+        (m) => m.reluFoldingLabWidget,
+      ),
+  },
+  'universal-approx-lab': {
+    id: 'universal-approx-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/universal-approx-lab').then(
+        (m) => m.universalApproxLabWidget,
+      ),
+  },
+  'init-variance-lab': {
+    id: 'init-variance-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/init-variance-lab').then(
+        (m) => m.initVarianceLabWidget,
+      ),
+  },
+  'optimizer-contour-lab': {
+    id: 'optimizer-contour-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/optimizer-contour-lab').then(
+        (m) => m.optimizerContourLabWidget,
+      ),
+  },
+  'double-descent-lab': {
+    id: 'double-descent-lab',
+    bookSlug: 'fundamentos-dl-mlp',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./fundamentos-dl-mlp/double-descent-lab').then(
+        (m) => m.doubleDescentLabWidget,
+      ),
+  },
+
+  // china-moderna (6)
+  'cadre-tournament-lab': {
+    id: 'cadre-tournament-lab',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/cadre-tournament-lab').then(
+        (m) => m.cadreTournamentLabWidget,
+      ),
+  },
+  'dual-track-price-lab': {
+    id: 'dual-track-price-lab',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/dual-track-price-lab').then(
+        (m) => m.dualTrackPriceLabWidget,
+      ),
+  },
+  'china-macro-rebalance-lab': {
+    id: 'china-macro-rebalance-lab',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/china-macro-rebalance-lab').then(
+        (m) => m.chinaMacroRebalanceLabWidget,
+      ),
+  },
+  'china-inequality-lab': {
+    id: 'china-inequality-lab',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/china-inequality-lab').then(
+        (m) => m.chinaInequalityLabWidget,
+      ),
+  },
+  'china-demographic-pyramid-lab': {
+    id: 'china-demographic-pyramid-lab',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/china-demographic-pyramid-lab').then(
+        (m) => m.chinaDemographicPyramidLabWidget,
+      ),
+  },
+  'geoeconomic-chokepoint-lab': {
+    id: 'geoeconomic-chokepoint-lab',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/geoeconomic-chokepoint-lab').then(
+        (m) => m.geoeconomicChokepointLabWidget,
+      ),
+  },
+
+  // transformers-llms (10)
+  'bpe-tokenizer-lab': {
+    id: 'bpe-tokenizer-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/bpe-tokenizer-lab').then(
+        (m) => m.bpeTokenizerLabWidget,
+      ),
+  },
+  'unigram-viterbi-lab': {
+    id: 'unigram-viterbi-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/unigram-viterbi-lab').then(
+        (m) => m.unigramViterbiLabWidget,
+      ),
+  },
+  'sdpa-scale-lab': {
+    id: 'sdpa-scale-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/sdpa-scale-lab').then(
+        (m) => m.sdpaScaleLabWidget,
+      ),
+  },
+  'rope-rotation-lab': {
+    id: 'rope-rotation-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/rope-rotation-lab').then(
+        (m) => m.ropeRotationLabWidget,
+      ),
+  },
+  'attention-circuit-lab': {
+    id: 'attention-circuit-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/attention-circuit-lab').then(
+        (m) => m.attentionCircuitLabWidget,
+      ),
+  },
+  'scaling-laws-lab': {
+    id: 'scaling-laws-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/scaling-laws-lab').then(
+        (m) => m.scalingLawsLabWidget,
+      ),
+  },
+  'decoding-sampling-lab': {
+    id: 'decoding-sampling-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/decoding-sampling-lab').then(
+        (m) => m.decodingSamplingLabWidget,
+      ),
+  },
+  'kv-cache-roofline-lab': {
+    id: 'kv-cache-roofline-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/kv-cache-roofline-lab').then(
+        (m) => m.kvCacheRooflineLabWidget,
+      ),
+  },
+  'lora-rank-lab': {
+    id: 'lora-rank-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/lora-rank-lab').then(
+        (m) => m.loraRankLabWidget,
+      ),
+  },
+  'dpo-alignment-lab': {
+    id: 'dpo-alignment-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/dpo-alignment-lab').then(
+        (m) => m.dpoAlignmentLabWidget,
+      ),
+  },
+
+  // vlms-multimodal (10)
+  'vit-patch-grid-lab': {
+    id: 'vit-patch-grid-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/vit-patch-grid-lab').then(
+        (m) => m.vitPatchGridLabWidget,
+      ),
+  },
+  'contrastive-sphere-lab': {
+    id: 'contrastive-sphere-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/contrastive-sphere-lab').then(
+        (m) => m.contrastiveSphereLabWidget,
+      ),
+  },
+  'modality-gap-lab': {
+    id: 'modality-gap-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/modality-gap-lab').then(
+        (m) => m.modalityGapLabWidget,
+      ),
+  },
+  'anyres-tiling-lab': {
+    id: 'anyres-tiling-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/anyres-tiling-lab').then(
+        (m) => m.anyresTilingLabWidget,
+      ),
+  },
+  'mrope-2d-lab': {
+    id: 'mrope-2d-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/mrope-2d-lab').then((m) => m.mrope2dLabWidget),
+  },
+  'vq-fsq-lab': {
+    id: 'vq-fsq-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/vq-fsq-lab').then((m) => m.vqFsqLabWidget),
+  },
+  'vlm-alignment-lab': {
+    id: 'vlm-alignment-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/vlm-alignment-lab').then(
+        (m) => m.vlmAlignmentLabWidget,
+      ),
+  },
+  'spatial-grounding-lab': {
+    id: 'spatial-grounding-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/spatial-grounding-lab').then(
+        (m) => m.spatialGroundingLabWidget,
+      ),
+  },
+  'vcd-hallucination-lab': {
+    id: 'vcd-hallucination-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/vcd-hallucination-lab').then(
+        (m) => m.vcdHallucinationLabWidget,
+      ),
+  },
+  'vlm-token-budget-lab': {
+    id: 'vlm-token-budget-lab',
+    bookSlug: 'vlms-multimodal',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./vlms-multimodal/vlm-token-budget-lab').then(
+        (m) => m.vlmTokenBudgetLabWidget,
+      ),
+  },
+
+  // algebra-linear (7)
+  'lu-elimination-lab': {
+    id: 'lu-elimination-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/lu-elimination-lab').then(
+        (m) => m.luEliminationLabWidget,
+      ),
+  },
+  'change-of-basis-lab': {
+    id: 'change-of-basis-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/change-of-basis-lab').then(
+        (m) => m.changeOfBasisLabWidget,
+      ),
+  },
+  'least-squares-projection-lab': {
+    id: 'least-squares-projection-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/least-squares-projection-lab').then(
+        (m) => m.leastSquaresProjectionLabWidget,
+      ),
+  },
+  'qr-stability-lab': {
+    id: 'qr-stability-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/qr-stability-lab').then(
+        (m) => m.qrStabilityLabWidget,
+      ),
+  },
+  'determinant-volume-lab': {
+    id: 'determinant-volume-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/determinant-volume-lab').then(
+        (m) => m.determinantVolumeLabWidget,
+      ),
+  },
+  'quadratic-forms-conics-lab': {
+    id: 'quadratic-forms-conics-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/quadratic-forms-conics-lab').then(
+        (m) => m.quadraticFormsConicsLabWidget,
+      ),
+  },
+  'eigen-dynamics-markov-lab': {
+    id: 'eigen-dynamics-markov-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/eigen-dynamics-markov-lab').then(
+        (m) => m.eigenDynamicsMarkovLabWidget,
+      ),
+  },
+
+  // brasil-moderno (6)
+  'coffee-valorization-lab': {
+    id: 'coffee-valorization-lab',
+    bookSlug: 'brasil-moderno',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./brasil-moderno/coffee-valorization-lab').then(
+        (m) => m.coffeeValorizationLabWidget,
+      ),
+  },
+  'inertial-inflation-urv-lab': {
+    id: 'inertial-inflation-urv-lab',
+    bookSlug: 'brasil-moderno',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./brasil-moderno/inertial-inflation-urv-lab').then(
+        (m) => m.inertialInflationUrvLabWidget,
+      ),
+  },
+  'brazil-fiscal-debt-lab': {
+    id: 'brazil-fiscal-debt-lab',
+    bookSlug: 'brasil-moderno',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./brasil-moderno/brazil-fiscal-debt-lab').then(
+        (m) => m.brazilFiscalDebtLabWidget,
+      ),
+  },
+  'brazil-inequality-tax-lab': {
+    id: 'brazil-inequality-tax-lab',
+    bookSlug: 'brasil-moderno',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./brasil-moderno/brazil-inequality-tax-lab').then(
+        (m) => m.brazilInequalityTaxLabWidget,
+      ),
+  },
+  'brazil-productivity-tfp-lab': {
+    id: 'brazil-productivity-tfp-lab',
+    bookSlug: 'brasil-moderno',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./brasil-moderno/brazil-productivity-tfp-lab').then(
+        (m) => m.brazilProductivityTfpLabWidget,
+      ),
+  },
+  'brazil-demographic-pension-lab': {
+    id: 'brazil-demographic-pension-lab',
+    bookSlug: 'brasil-moderno',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./brasil-moderno/brazil-demographic-pension-lab').then(
+        (m) => m.brazilDemographicPensionLabWidget,
+      ),
+  },
+
+  // macroeconomia-bancos-centrais (7)
+  'solow-growth-lab': {
+    id: 'solow-growth-lab',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/solow-growth-lab').then(
+        (m) => m.solowGrowthLabWidget,
+      ),
+  },
+  'is-mp-phillips-lab': {
+    id: 'is-mp-phillips-lab',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/is-mp-phillips-lab').then(
+        (m) => m.isMpPhillipsLabWidget,
+      ),
+  },
+  'taylor-rule-cb-simulator': {
+    id: 'taylor-rule-cb-simulator',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/taylor-rule-cb-simulator').then(
+        (m) => m.taylorRuleCbSimulatorWidget,
+      ),
+  },
+  'yield-curve-transmission-lab': {
+    id: 'yield-curve-transmission-lab',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/yield-curve-transmission-lab').then(
+        (m) => m.yieldCurveTransmissionLabWidget,
+      ),
+  },
+  'public-debt-r-minus-g-lab': {
+    id: 'public-debt-r-minus-g-lab',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/public-debt-r-minus-g-lab').then(
+        (m) => m.publicDebtRMinusGLabWidget,
+      ),
+  },
+  'open-economy-trilemma-lab': {
+    id: 'open-economy-trilemma-lab',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/open-economy-trilemma-lab').then(
+        (m) => m.openEconomyTrilemmaLabWidget,
+      ),
+  },
+  'bank-run-liquidity-lab': {
+    id: 'bank-run-liquidity-lab',
+    bookSlug: 'macroeconomia-bancos-centrais',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./macroeconomia-bancos-centrais/bank-run-liquidity-lab').then(
+        (m) => m.bankRunLiquidityLabWidget,
+      ),
+  },
+
+  // magrebe-medieval (5)
+  'geniza-mediterranean-trade-lab': {
+    id: 'geniza-mediterranean-trade-lab',
+    bookSlug: 'magrebe-medieval',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./magrebe-medieval/geniza-mediterranean-trade-lab').then(
+        (m) => m.genizaMediterraneanTradeLabWidget,
+      ),
+  },
+  'transsaharan-caravan-lab': {
+    id: 'transsaharan-caravan-lab',
+    bookSlug: 'magrebe-medieval',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./magrebe-medieval/transsaharan-caravan-lab').then(
+        (m) => m.transsaharanCaravanLabWidget,
+      ),
+  },
+  'maghreb-imperial-reach-lab': {
+    id: 'maghreb-imperial-reach-lab',
+    bookSlug: 'magrebe-medieval',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./magrebe-medieval/maghreb-imperial-reach-lab').then(
+        (m) => m.maghrebImperialReachLabWidget,
+      ),
+  },
+  'mediterranean-port-customs-lab': {
+    id: 'mediterranean-port-customs-lab',
+    bookSlug: 'magrebe-medieval',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./magrebe-medieval/mediterranean-port-customs-lab').then(
+        (m) => m.mediterraneanPortCustomsLabWidget,
+      ),
+  },
+  'khaldun-asabiyya-fiscal-lab': {
+    id: 'khaldun-asabiyya-fiscal-lab',
+    bookSlug: 'magrebe-medieval',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./magrebe-medieval/khaldun-asabiyya-fiscal-lab').then(
+        (m) => m.khaldunAsabiyyaFiscalLabWidget,
+      ),
+  },
 };
 
-export function getWidget(id: string): WidgetDefinition<any> | undefined {
-  return widgetRegistry[id];
+const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
+
+export function hasWidget(id: string): boolean {
+  return Object.prototype.hasOwnProperty.call(widgetManifest, id);
 }
 
-export function listWidgets(): WidgetDefinition<any>[] {
-  return Object.values(widgetRegistry);
+export function getWidgetMeta(id: string): LazyWidgetEntry | undefined {
+  return hasWidget(id) ? widgetManifest[id] : undefined;
 }
 
-export type WidgetPropsValidationResult =
-  | { success: true; data: unknown }
-  | { success: false; error: string; issues: z.ZodIssue[] };
+export function listWidgetMetas(): LazyWidgetEntry[] {
+  return Object.values(widgetManifest);
+}
 
-export function validateWidgetProps(
+export function loadWidget(
   id: string,
-  props: unknown,
-): WidgetPropsValidationResult {
-  const widget = getWidget(id);
-  if (!widget) {
-    return {
-      success: false,
-      error: `Widget "${id}" não encontrado no widgetRegistry.`,
-      issues: [],
-    };
+): Promise<WidgetDefinition<any> | undefined> {
+  const entry = getWidgetMeta(id);
+  if (!entry) {
+    return Promise.resolve(undefined);
   }
 
-  const candidate = props === undefined ? {} : props;
-  const parsed = widget.propsSchema.safeParse(candidate);
-  if (!parsed.success) {
-    const details = parsed.error.issues
-      .map((issue) => {
-        const path = issue.path.length > 0 ? issue.path.join('.') : '(raiz)';
-        return `${path}: ${issue.message}`;
-      })
-      .join('; ');
-    return {
-      success: false,
-      error: `Props inválidas para o widget "${id}": ${details}`,
-      issues: parsed.error.issues,
-    };
+  const cached = widgetPromiseCache.get(id);
+  if (cached) {
+    return cached;
   }
 
-  return {
-    success: true,
-    data: parsed.data,
-  };
+  const pending = entry.loader().catch((err) => {
+    widgetPromiseCache.delete(id);
+    throw err;
+  });
+  widgetPromiseCache.set(id, pending);
+  return pending;
 }

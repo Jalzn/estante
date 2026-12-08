@@ -13,9 +13,10 @@ export interface ChartBlockProps {
 
 const VIEW_WIDTH = 680;
 const VIEW_HEIGHT = 340;
-const MARGIN = { left: 60, right: 24, top: 24, bottom: 52 };
-const PLOT_W = VIEW_WIDTH - MARGIN.left - MARGIN.right;
-const PLOT_H = VIEW_HEIGHT - MARGIN.top - MARGIN.bottom;
+const MARGIN_TOP = 24;
+const MARGIN_RIGHT = 24;
+const MARGIN_BOTTOM = 54;
+const PLOT_H = VIEW_HEIGHT - MARGIN_TOP - MARGIN_BOTTOM;
 
 const SERIES_COLORS = [
   'var(--chart-1)',
@@ -36,9 +37,100 @@ const NUMBER_FORMATTER = new Intl.NumberFormat('pt-BR', {
   maximumFractionDigits: 2,
 });
 
+const SMALL_NUMBER_FORMATTER = new Intl.NumberFormat('pt-BR', {
+  maximumFractionDigits: 3,
+});
+
+const SCI_MANTISSA_FORMATTER = new Intl.NumberFormat('pt-BR', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 2,
+});
+
+const LOG_SUBTICK_MANTISSA_FORMATTER = new Intl.NumberFormat('pt-BR', {
+  maximumFractionDigits: 1,
+});
+
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '-': '⁻',
+  '0': '⁰',
+  '1': '¹',
+  '2': '²',
+  '3': '³',
+  '4': '⁴',
+  '5': '⁵',
+  '6': '⁶',
+  '7': '⁷',
+  '8': '⁸',
+  '9': '⁹',
+};
+
+function toSuperscript(exp: number): string {
+  return String(exp)
+    .split('')
+    .map((ch) => SUPERSCRIPT_MAP[ch] ?? ch)
+    .join('');
+}
+
+function formatNumber(val: number, options?: { isLogTick?: boolean }): string {
+  if (!Number.isFinite(val)) {
+    return '—';
+  }
+  if (val === 0) {
+    return '0';
+  }
+
+  const isLogTick = options?.isLogTick ?? false;
+  const absVal = Math.abs(val);
+
+  if (isLogTick) {
+    let exp = Math.floor(Math.log10(absVal));
+    let mantissa = Number((val / 10 ** exp).toPrecision(6));
+    if (Math.abs(mantissa) >= 10) {
+      mantissa /= 10;
+      exp += 1;
+    }
+    const isPurePowerOfTen = Math.abs(Math.abs(mantissa) - 1) < 1e-5;
+    if (isPurePowerOfTen && (exp <= -2 || exp >= 4)) {
+      return `${val < 0 ? '−' : ''}10${toSuperscript(exp)}`;
+    }
+    if (absVal < 0.01 || absVal >= 1e5) {
+      const mStr = LOG_SUBTICK_MANTISSA_FORMATTER.format(mantissa);
+      return `${mStr}×10${toSuperscript(exp)}`;
+    }
+  }
+
+  if (absVal < 0.01 || absVal >= 1e5) {
+    let exp = Math.floor(Math.log10(absVal));
+    let mantissa = Number((val / 10 ** exp).toFixed(2));
+    if (Math.abs(mantissa) >= 10) {
+      mantissa = Number((mantissa / 10).toFixed(2));
+      exp += 1;
+    }
+    const mStr = SCI_MANTISSA_FORMATTER.format(mantissa);
+    return `${mStr}×10${toSuperscript(exp)}`;
+  }
+
+  if (absVal < 0.1) {
+    return SMALL_NUMBER_FORMATTER.format(val);
+  }
+  return NUMBER_FORMATTER.format(val);
+}
+
 function formatValue(val: number, unit?: string): string {
-  const formatted = NUMBER_FORMATTER.format(val);
+  const formatted = formatNumber(val);
   return unit ? `${formatted} ${unit}` : formatted;
+}
+
+function formatTickValue(val: number, unit: string | undefined, isLog: boolean): string {
+  const formatted = formatNumber(val, { isLogTick: isLog });
+  return unit ? `${formatted} ${unit}` : formatted;
+}
+
+function truncateXLabel(label: string, maxChars: number): string {
+  if (label.length <= maxChars) {
+    return label;
+  }
+  return `${label.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 function niceNumber(range: number, round: boolean): number {
@@ -74,11 +166,127 @@ function niceNumber(range: number, round: boolean): number {
   return niceFraction * 10 ** exponent;
 }
 
-function computeYScale(block: ChartBlockData): {
+interface ComputedYScale {
+  isLog: boolean;
   domainMin: number;
   domainMax: number;
+  logMin: number;
+  logMax: number;
   ticks: number[];
-} {
+}
+
+function computeLogYScale(block: ChartBlockData): ComputedYScale {
+  const positiveValues: number[] = [];
+
+  for (const series of block.series) {
+    for (const val of series.values) {
+      if (val !== null && Number.isFinite(val) && val > 0) {
+        positiveValues.push(val);
+      }
+    }
+  }
+
+  if (block.annotations) {
+    for (const ann of block.annotations) {
+      if (ann.axis === 'y' && typeof ann.at === 'number' && Number.isFinite(ann.at) && ann.at > 0) {
+        positiveValues.push(ann.at);
+      }
+    }
+  }
+
+  const safeYMin =
+    block.y_min !== undefined && Number.isFinite(block.y_min) && block.y_min > 0
+      ? block.y_min
+      : undefined;
+  const safeYMax =
+    block.y_max !== undefined && Number.isFinite(block.y_max) && block.y_max > 0
+      ? block.y_max
+      : undefined;
+
+  let dataMin = positiveValues.length > 0 ? Math.min(...positiveValues) : 1;
+  let dataMax = positiveValues.length > 0 ? Math.max(...positiveValues) : 10;
+
+  if (dataMin === dataMax) {
+    const exp = Math.floor(Math.log10(dataMin));
+    dataMin = 10 ** (exp - 1);
+    dataMax = 10 ** (exp + 1);
+  }
+
+  const rawMin = safeYMin ?? dataMin;
+  const rawMax = safeYMax ?? dataMax;
+
+  let logMin =
+    safeYMin !== undefined ? Math.log10(rawMin) : Math.floor(Math.log10(rawMin));
+  let logMax =
+    safeYMax !== undefined ? Math.log10(rawMax) : Math.ceil(Math.log10(rawMax));
+
+  if (!Number.isFinite(logMin) || !Number.isFinite(logMax)) {
+    logMin = 0;
+    logMax = 1;
+  }
+
+  if (logMax <= logMin) {
+    logMax = logMin + 1;
+  }
+
+  const span = logMax - logMin;
+  const minExp = Math.floor(logMin);
+  const maxExp = Math.ceil(logMax);
+  const ticks: number[] = [];
+
+  if (span < 2) {
+    const multipliers = [1, 2, 5];
+    for (let exp = minExp; exp <= maxExp; exp += 1) {
+      for (const m of multipliers) {
+        const val = Number((m * 10 ** exp).toPrecision(10));
+        const lv = Math.log10(val);
+        if (lv >= logMin - 1e-9 && lv <= logMax + 1e-9) {
+          ticks.push(val);
+        }
+      }
+    }
+  } else {
+    const decadeSpan = Math.max(1, maxExp - minExp);
+    let expStep = 1;
+    if (decadeSpan > 7) {
+      const minStep = Math.ceil(decadeSpan / 7);
+      const maxStep = Math.max(minStep, Math.ceil(decadeSpan / 4));
+      expStep = Math.ceil(decadeSpan / 6);
+      for (let candidate = minStep; candidate <= maxStep; candidate += 1) {
+        if (decadeSpan % candidate === 0) {
+          expStep = candidate;
+          break;
+        }
+      }
+    }
+
+    for (let exp = minExp; exp <= maxExp; exp += expStep) {
+      if (exp >= logMin - 1e-9 && exp <= logMax + 1e-9) {
+        ticks.push(10 ** exp);
+      }
+    }
+  }
+
+  const finalTicks =
+    ticks.length >= 2
+      ? ticks
+      : [10 ** logMin, 10 ** ((logMin + logMax) / 2), 10 ** logMax];
+
+  return {
+    isLog: true,
+    domainMin: 10 ** logMin,
+    domainMax: 10 ** logMax,
+    logMin,
+    logMax,
+    ticks: finalTicks,
+  };
+}
+
+function computeYScale(block: ChartBlockData): ComputedYScale {
+  if (block.y_scale === 'log') {
+    return computeLogYScale(block);
+  }
+
   const allValues: number[] = [];
 
   for (const series of block.series) {
@@ -91,7 +299,7 @@ function computeYScale(block: ChartBlockData): {
 
   if (block.annotations) {
     for (const ann of block.annotations) {
-      if (ann.axis === 'y' && typeof ann.at === 'number') {
+      if (ann.axis === 'y' && typeof ann.at === 'number' && Number.isFinite(ann.at)) {
         allValues.push(ann.at);
       }
     }
@@ -152,13 +360,57 @@ function computeYScale(block: ChartBlockData): {
 
   if (ticks.length < 2) {
     return {
+      isLog: false,
       domainMin,
       domainMax: finalMax,
+      logMin: 0,
+      logMax: 1,
       ticks: [domainMin, (domainMin + finalMax) / 2, finalMax],
     };
   }
 
-  return { domainMin, domainMax: finalMax, ticks };
+  return {
+    isLog: false,
+    domainMin,
+    domainMax: finalMax,
+    logMin: 0,
+    logMax: 1,
+    ticks,
+  };
+}
+
+function computeVisibleXIndices(labelCount: number, xTickStep: number): Set<number> {
+  const visible = new Set<number>();
+  if (labelCount <= 0) {
+    return visible;
+  }
+  if (xTickStep <= 1) {
+    for (let i = 0; i < labelCount; i += 1) {
+      visible.add(i);
+    }
+    return visible;
+  }
+
+  const indices: number[] = [];
+  for (let i = 0; i < labelCount; i += xTickStep) {
+    indices.push(i);
+  }
+
+  const lastIdx = labelCount - 1;
+  const lastShown = indices[indices.length - 1];
+  if (lastShown !== undefined && lastShown !== lastIdx) {
+    const gapToEnd = lastIdx - lastShown;
+    if (gapToEnd >= Math.ceil(xTickStep * 0.65)) {
+      indices.push(lastIdx);
+    } else if (indices.length >= 2) {
+      indices[indices.length - 1] = lastIdx;
+    }
+  }
+
+  for (const idx of indices) {
+    visible.add(idx);
+  }
+  return visible;
 }
 
 interface Point2D {
@@ -177,33 +429,84 @@ export function ChartBlock({
   const labelCount = block.labels.length;
   const seriesCount = block.series.length;
 
-  const { domainMin, domainMax, ticks } = useMemo(
+  const { isLog, domainMin, domainMax, logMin, logMax, ticks } = useMemo(
     () => computeYScale(block),
     [block],
   );
 
+  const formattedYTicks = useMemo(
+    () => ticks.map((tickVal) => formatTickValue(tickVal, block.y_unit, isLog)),
+    [ticks, block.y_unit, isLog],
+  );
+
+  const marginLeft = useMemo(() => {
+    const maxTickChars = Math.max(
+      1,
+      ...formattedYTicks.map((label) => label.length),
+    );
+    const estimatedTickWidth = Math.ceil(maxTickChars * 6.8);
+    const yLabelReserve = block.y_label ? 30 : 12;
+    return Math.min(144, Math.max(56, yLabelReserve + estimatedTickWidth + 10));
+  }, [formattedYTicks, block.y_label]);
+
+  const plotW = Math.max(120, VIEW_WIDTH - marginLeft - MARGIN_RIGHT);
+
+  const { xMaxChars, visibleXIndices, xPad } = useMemo(() => {
+    const maxChars = labelCount <= 4 ? 16 : labelCount <= 6 ? 12 : 10;
+    const maxLabelLen = Math.max(
+      1,
+      ...block.labels.map((label) => label.length),
+    );
+    const effectiveChars = Math.min(maxLabelLen, maxChars);
+    const minSlotW = Math.max(54, effectiveChars * 7.2 + 16);
+    const maxVisible = Math.max(2, Math.floor(plotW / minSlotW));
+    const step = labelCount > maxVisible ? Math.ceil(labelCount / maxVisible) : 1;
+    const pad =
+      block.kind === 'bar'
+        ? 0
+        : Math.max(14, Math.min(34, Math.ceil(effectiveChars * 3.1)));
+
+    return {
+      xMaxChars: maxChars,
+      visibleXIndices: computeVisibleXIndices(labelCount, step),
+      xPad: pad,
+    };
+  }, [block.labels, block.kind, labelCount, plotW]);
+
   const yToSvg = (v: number): number => {
-    const ratio = (v - domainMin) / (domainMax - domainMin);
-    return MARGIN.top + PLOT_H - ratio * PLOT_H;
+    if (!Number.isFinite(v)) {
+      return MARGIN_TOP + PLOT_H;
+    }
+    if (isLog) {
+      if (v <= 0) {
+        return MARGIN_TOP + PLOT_H;
+      }
+      const denom = logMax - logMin || 1;
+      const ratio = (Math.log10(v) - logMin) / denom;
+      const safeRatio = Math.max(-0.05, Math.min(1.05, ratio));
+      return MARGIN_TOP + PLOT_H - safeRatio * PLOT_H;
+    }
+    const denom = domainMax - domainMin || 1;
+    const ratio = (v - domainMin) / denom;
+    return MARGIN_TOP + PLOT_H - ratio * PLOT_H;
   };
 
-  const xPad = block.kind === 'bar' ? 0 : 14;
-  const bandW = PLOT_W / labelCount;
+  const bandW = plotW / Math.max(1, labelCount);
 
   const xCenter = (idx: number): number => {
     if (block.kind === 'bar') {
-      return MARGIN.left + (idx + 0.5) * bandW;
+      return marginLeft + (idx + 0.5) * bandW;
     }
     if (labelCount <= 1) {
-      return MARGIN.left + PLOT_W / 2;
+      return marginLeft + plotW / 2;
     }
-    return MARGIN.left + xPad + (idx / (labelCount - 1)) * (PLOT_W - 2 * xPad);
+    return marginLeft + xPad + (idx / (labelCount - 1)) * (plotW - 2 * xPad);
   };
 
-  const xTickStep = labelCount > 8 ? Math.ceil(labelCount / 7) : 1;
-
-  const baselineValue = Math.min(Math.max(0, domainMin), domainMax);
-  const baselineY = yToSvg(baselineValue);
+  const baselineValue = isLog
+    ? domainMin
+    : Math.min(Math.max(0, domainMin), domainMax);
+  const baselineY = isLog ? MARGIN_TOP + PLOT_H : yToSvg(baselineValue);
 
   const handleHitKeyDown = (
     event: KeyboardEvent<SVGRectElement>,
@@ -220,12 +523,64 @@ export function ChartBlock({
     }
   };
 
+  const tooltipAnchor = useMemo(() => {
+    if (activeIdx === null || activeIdx < 0 || activeIdx >= labelCount) {
+      return null;
+    }
+
+    const anchorX = xCenter(activeIdx);
+    const ys: number[] = [];
+    for (const series of block.series) {
+      const val = series.values[activeIdx];
+      if (val !== null && val !== undefined && Number.isFinite(val)) {
+        if (!isLog || val > 0) {
+          ys.push(yToSvg(val));
+        }
+      }
+    }
+
+    const anchorY =
+      ys.length > 0 ? Math.min(...ys) : MARGIN_TOP + PLOT_H * 0.35;
+    const rawLeftPct = (anchorX / VIEW_WIDTH) * 100;
+    const rawTopPct = (anchorY / VIEW_HEIGHT) * 100;
+
+    const placeBelow = rawTopPct < 28;
+    const align: 'left' | 'center' | 'right' =
+      rawLeftPct < 24 ? 'left' : rawLeftPct > 76 ? 'right' : 'center';
+
+    const leftPct = Math.max(10, Math.min(90, rawLeftPct));
+    const topPct = placeBelow
+      ? Math.max(10, Math.min(72, rawTopPct))
+      : Math.max(22, Math.min(82, rawTopPct));
+
+    return {
+      leftPct,
+      topPct,
+      placeBelow,
+      align,
+    };
+  }, [
+    activeIdx,
+    labelCount,
+    block.kind,
+    block.series,
+    isLog,
+    marginLeft,
+    plotW,
+    xPad,
+    bandW,
+    domainMin,
+    domainMax,
+    logMin,
+    logMax,
+  ]);
+
   const renderBars = (): JSX.Element => {
     const groupW = bandW * 0.72;
     const barGap = seriesCount > 1 ? 3 : 0;
     const barW = Math.max(
       4,
-      (groupW - barGap * (seriesCount - 1)) / seriesCount,
+      (groupW - barGap * (seriesCount - 1)) / Math.max(1, seriesCount),
     );
 
     return (
@@ -236,7 +591,12 @@ export function ChartBlock({
             <g key={catIdx}>
               {block.series.map((series, sIdx) => {
                 const val = series.values[catIdx];
-                if (val === null || val === undefined) {
+                if (
+                  val === null ||
+                  val === undefined ||
+                  !Number.isFinite(val) ||
+                  (isLog && val <= 0)
+                ) {
                   return null;
                 }
                 const yVal = yToSvg(val);
@@ -269,7 +629,9 @@ export function ChartBlock({
 
   const renderLinesAndAreas = (): JSX.Element => {
     const areaBaseY =
-      domainMin < 0 && domainMax > 0 ? baselineY : MARGIN.top + PLOT_H;
+      !isLog && domainMin < 0 && domainMax > 0
+        ? baselineY
+        : MARGIN_TOP + PLOT_H;
 
     return (
       <g className="chart-series-group">
@@ -281,7 +643,9 @@ export function ChartBlock({
           let currentSeg: Point2D[] = [];
 
           series.values.forEach((val, idx) => {
-            if (val !== null && Number.isFinite(val)) {
+            const isPlottable =
+              val !== null && Number.isFinite(val) && (!isLog || val > 0);
+            if (isPlottable) {
               currentSeg.push({
                 idx,
                 x: xCenter(idx),
@@ -394,18 +758,18 @@ export function ChartBlock({
             const ax = xCenter(xIdx);
             const rawBoxX = ax - textWidth / 2;
             const boxX = Math.max(
-              MARGIN.left + 2,
-              Math.min(VIEW_WIDTH - MARGIN.right - textWidth - 2, rawBoxX),
+              marginLeft + 2,
+              Math.min(VIEW_WIDTH - MARGIN_RIGHT - textWidth - 2, rawBoxX),
             );
-            const boxY = MARGIN.top + 4;
+            const boxY = MARGIN_TOP + 4;
 
             return (
               <g key={idx} className="chart-annotation">
                 <line
                   x1={ax}
                   x2={ax}
-                  y1={MARGIN.top}
-                  y2={MARGIN.top + PLOT_H}
+                  y1={MARGIN_TOP}
+                  y2={MARGIN_TOP + PLOT_H}
                   className="chart-annotation-line"
                 />
                 <rect
@@ -428,21 +792,25 @@ export function ChartBlock({
             );
           }
 
-          if (typeof ann.at !== 'number') {
+          if (
+            typeof ann.at !== 'number' ||
+            !Number.isFinite(ann.at) ||
+            (isLog && ann.at <= 0)
+          ) {
             return null;
           }
           const ay = yToSvg(ann.at);
-          if (ay < MARGIN.top - 1 || ay > MARGIN.top + PLOT_H + 1) {
+          if (ay < MARGIN_TOP - 1 || ay > MARGIN_TOP + PLOT_H + 1) {
             return null;
           }
-          const boxX = VIEW_WIDTH - MARGIN.right - textWidth - 4;
-          const boxY = Math.max(MARGIN.top + 2, ay - 21);
+          const boxX = VIEW_WIDTH - MARGIN_RIGHT - textWidth - 4;
+          const boxY = Math.max(MARGIN_TOP + 2, ay - 21);
 
           return (
             <g key={idx} className="chart-annotation">
               <line
-                x1={MARGIN.left}
-                x2={VIEW_WIDTH - MARGIN.right}
+                x1={marginLeft}
+                x2={VIEW_WIDTH - MARGIN_RIGHT}
                 y1={ay}
                 y2={ay}
                 className="chart-annotation-line"
@@ -473,7 +841,7 @@ export function ChartBlock({
   return (
     <figure
       id={block.id}
-      className={`block block-chart block-chart--${block.kind}`}
+      className={`block block-chart block-chart--${block.kind}${isLog ? ' block-chart--log' : ''}`}
     >
       <header className="chart-header">
         <h3 className="chart-title">
@@ -519,157 +887,195 @@ export function ChartBlock({
       </header>
 
       <div className="chart-stage">
-        <svg
-          viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-          className="chart-svg"
-          role="img"
-          aria-label={block.alt}
+        <div
+          className="chart-plot-wrap"
           onMouseLeave={() => setActiveIdx(null)}
         >
-          {/* Grades horizontais e rótulos Y */}
-          <g className="chart-grid">
-            {ticks.map((tickVal, idx) => {
-              const y = yToSvg(tickVal);
-              return (
-                <g key={idx}>
-                  <line
-                    x1={MARGIN.left}
-                    x2={VIEW_WIDTH - MARGIN.right}
-                    y1={y}
-                    y2={y}
-                    className="chart-grid-line"
-                  />
+          <svg
+            viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
+            className="chart-svg"
+            role="img"
+            aria-label={block.alt}
+          >
+            {/* Grades horizontais e rótulos Y */}
+            <g className="chart-grid">
+              {ticks.map((tickVal, idx) => {
+                const y = yToSvg(tickVal);
+                return (
+                  <g key={idx}>
+                    <line
+                      x1={marginLeft}
+                      x2={VIEW_WIDTH - MARGIN_RIGHT}
+                      y1={y}
+                      y2={y}
+                      className="chart-grid-line"
+                    />
+                    <text
+                      x={marginLeft - 8}
+                      y={y + 4}
+                      textAnchor="end"
+                      className="chart-axis-tick"
+                    >
+                      {formattedYTicks[idx]}
+                    </text>
+                  </g>
+                );
+              })}
+            </g>
+
+            {/* Linha de base y = 0 quando o domínio linear cruza zero */}
+            {!isLog && domainMin < 0 && domainMax > 0 && (
+              <line
+                x1={marginLeft}
+                x2={VIEW_WIDTH - MARGIN_RIGHT}
+                y1={baselineY}
+                y2={baselineY}
+                className="chart-zero-line"
+              />
+            )}
+
+            {/* Guia vertical ativa */}
+            {activeIdx !== null && (
+              <line
+                x1={xCenter(activeIdx)}
+                x2={xCenter(activeIdx)}
+                y1={MARGIN_TOP}
+                y2={MARGIN_TOP + PLOT_H}
+                className="chart-crosshair"
+              />
+            )}
+
+            {/* Rótulos do eixo X */}
+            <g className="chart-x-axis">
+              {block.labels.map((label, idx) => {
+                if (!visibleXIndices.has(idx)) {
+                  return null;
+                }
+                const displayLabel = truncateXLabel(label, xMaxChars);
+                const isTruncated = displayLabel !== label;
+                return (
                   <text
-                    x={MARGIN.left - 8}
-                    y={y + 4}
-                    textAnchor="end"
+                    key={idx}
+                    x={xCenter(idx)}
+                    y={MARGIN_TOP + PLOT_H + 18}
+                    textAnchor="middle"
                     className="chart-axis-tick"
                   >
-                    {formatValue(tickVal, block.y_unit)}
+                    {isTruncated && <title>{label}</title>}
+                    {displayLabel}
                   </text>
-                </g>
-              );
-            })}
-          </g>
+                );
+              })}
+            </g>
 
-          {/* Linha de base y = 0 quando o domínio cruza zero */}
-          {domainMin < 0 && domainMax > 0 && (
-            <line
-              x1={MARGIN.left}
-              x2={VIEW_WIDTH - MARGIN.right}
-              y1={baselineY}
-              y2={baselineY}
-              className="chart-zero-line"
-            />
-          )}
+            {/* Título do eixo Y */}
+            {block.y_label && (
+              <text
+                x={14}
+                y={MARGIN_TOP + PLOT_H / 2}
+                textAnchor="middle"
+                transform={`rotate(-90 14 ${MARGIN_TOP + PLOT_H / 2})`}
+                className="chart-axis-label"
+              >
+                {block.y_label}
+              </text>
+            )}
 
-          {/* Guia vertical ativa */}
-          {activeIdx !== null && (
-            <line
-              x1={xCenter(activeIdx)}
-              x2={xCenter(activeIdx)}
-              y1={MARGIN.top}
-              y2={MARGIN.top + PLOT_H}
-              className="chart-crosshair"
-            />
-          )}
+            {/* Título do eixo X */}
+            {block.x_label && (
+              <text
+                x={marginLeft + plotW / 2}
+                y={VIEW_HEIGHT - 10}
+                textAnchor="middle"
+                className="chart-axis-label"
+              >
+                {block.x_label}
+              </text>
+            )}
 
-          {/* Rótulos do eixo X */}
-          <g className="chart-x-axis">
-            {block.labels.map((label, idx) => {
-              const isLast = idx === labelCount - 1;
-              const show =
-                idx % xTickStep === 0 ||
-                (isLast &&
-                  (labelCount - 1) % xTickStep >= Math.ceil(xTickStep / 2));
-              if (!show) {
-                return null;
-              }
-              return (
-                <text
-                  key={idx}
-                  x={xCenter(idx)}
-                  y={MARGIN.top + PLOT_H + 18}
-                  textAnchor="middle"
-                  className="chart-axis-tick"
-                >
-                  {label}
-                </text>
-              );
-            })}
-          </g>
+            {/* Dados */}
+            {block.kind === 'bar' ? renderBars() : renderLinesAndAreas()}
 
-          {/* Título do eixo Y */}
-          {block.y_label && (
-            <text
-              x={16}
-              y={MARGIN.top + PLOT_H / 2}
-              textAnchor="middle"
-              transform={`rotate(-90 16 ${MARGIN.top + PLOT_H / 2})`}
-              className="chart-axis-label"
+            {/* Anotações */}
+            {renderAnnotations()}
+
+            {/* Colunas interativas acessíveis */}
+            <g className="chart-hit-layer">
+              {block.labels.map((label, idx) => {
+                const cx = xCenter(idx);
+                const prevX =
+                  idx === 0 ? marginLeft : (xCenter(idx - 1) + cx) / 2;
+                const nextX =
+                  idx === labelCount - 1
+                    ? VIEW_WIDTH - MARGIN_RIGHT
+                    : (cx + xCenter(idx + 1)) / 2;
+                const colW = Math.max(8, nextX - prevX);
+
+                const summaryText = block.series
+                  .map((s) => {
+                    const v = s.values[idx];
+                    return `${s.name}: ${v !== null && v !== undefined ? formatValue(v, block.y_unit) : 'sem dado'}`;
+                  })
+                  .join('; ');
+
+                return (
+                  <rect
+                    key={idx}
+                    x={prevX}
+                    y={MARGIN_TOP}
+                    width={colW}
+                    height={PLOT_H}
+                    fill="transparent"
+                    tabIndex={0}
+                    role="button"
+                    aria-label={`${label} — ${summaryText}`}
+                    className="chart-hit-col"
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onFocus={() => setActiveIdx(idx)}
+                    onClick={() => setActiveIdx(idx)}
+                    onKeyDown={(e) => handleHitKeyDown(e, idx)}
+                  />
+                );
+              })}
+            </g>
+          </svg>
+
+          {activeIdx !== null && tooltipAnchor && (
+            <div
+              className={`chart-tooltip chart-tooltip--align-${tooltipAnchor.align}${tooltipAnchor.placeBelow ? ' chart-tooltip--below' : ''}`}
+              style={{
+                left: `${tooltipAnchor.leftPct.toFixed(1)}%`,
+                top: `${tooltipAnchor.topPct.toFixed(1)}%`,
+              }}
+              role="tooltip"
             >
-              {block.y_label}
-            </text>
+              <div className="chart-tooltip__label">
+                {block.labels[activeIdx]}
+              </div>
+              <div className="chart-tooltip__items">
+                {block.series.map((series, sIdx) => {
+                  const val = series.values[activeIdx];
+                  const color = SERIES_COLORS[sIdx % SERIES_COLORS.length];
+                  return (
+                    <div key={sIdx} className="chart-tooltip__item">
+                      <span
+                        className="chart-tooltip__dot"
+                        style={{ backgroundColor: color }}
+                        aria-hidden="true"
+                      />
+                      <span className="chart-tooltip__name">{series.name}</span>
+                      <strong className="chart-tooltip__val">
+                        {val !== null && val !== undefined
+                          ? formatValue(val, block.y_unit)
+                          : '—'}
+                      </strong>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
-
-          {/* Título do eixo X */}
-          {block.x_label && (
-            <text
-              x={MARGIN.left + PLOT_W / 2}
-              y={VIEW_HEIGHT - 10}
-              textAnchor="middle"
-              className="chart-axis-label"
-            >
-              {block.x_label}
-            </text>
-          )}
-
-          {/* Dados */}
-          {block.kind === 'bar' ? renderBars() : renderLinesAndAreas()}
-
-          {/* Anotações */}
-          {renderAnnotations()}
-
-          {/* Colunas interativas acessíveis */}
-          <g className="chart-hit-layer">
-            {block.labels.map((label, idx) => {
-              const cx = xCenter(idx);
-              const prevX =
-                idx === 0 ? MARGIN.left : (xCenter(idx - 1) + cx) / 2;
-              const nextX =
-                idx === labelCount - 1
-                  ? VIEW_WIDTH - MARGIN.right
-                  : (cx + xCenter(idx + 1)) / 2;
-              const colW = Math.max(8, nextX - prevX);
-
-              const summaryText = block.series
-                .map((s) => {
-                  const v = s.values[idx];
-                  return `${s.name}: ${v !== null && v !== undefined ? formatValue(v, block.y_unit) : 'sem dado'}`;
-                })
-                .join('; ');
-
-              return (
-                <rect
-                  key={idx}
-                  x={prevX}
-                  y={MARGIN.top}
-                  width={colW}
-                  height={PLOT_H}
-                  fill="transparent"
-                  tabIndex={0}
-                  role="button"
-                  aria-label={`${label} — ${summaryText}`}
-                  className="chart-hit-col"
-                  onMouseEnter={() => setActiveIdx(idx)}
-                  onFocus={() => setActiveIdx(idx)}
-                  onClick={() => setActiveIdx(idx)}
-                  onKeyDown={(e) => handleHitKeyDown(e, idx)}
-                />
-              );
-            })}
-          </g>
-        </svg>
+        </div>
 
         <div className="chart-readout" aria-live="polite">
           {activeIdx !== null ? (

@@ -10,13 +10,17 @@ import {
   bookLoaders,
   books as allBookSummaries,
   collections as allLoadedCollections,
+  practiceLoaders,
 } from 'virtual:estante-catalog';
 import type {
   BookSummary,
   DocHeading,
   DocSummary,
   LoadedBook,
+  LoadedBookPractice,
   LoadedDocument,
+  PracticeDocMeta,
+  PracticeProblemIndexItem,
   SearchEntry,
 } from '../../plugins/vite-plugin-books';
 import type {
@@ -35,7 +39,10 @@ export type {
   DocHeading,
   DocSummary,
   LoadedBook,
+  LoadedBookPractice,
   LoadedDocument,
+  PracticeDocMeta,
+  PracticeProblemIndexItem,
   SearchEntry,
 };
 
@@ -47,6 +54,11 @@ const CALLOUT_VARIANT_PREFIX: Partial<Record<string, string>> = {
 
 const bookCache = new Map<string, LoadedBook>();
 const inFlightBookLoads = new Map<string, Promise<LoadedBook | undefined>>();
+const practiceCache = new Map<string, LoadedBookPractice>();
+const inFlightPracticeLoads = new Map<
+  string,
+  Promise<LoadedBookPractice | undefined>
+>();
 
 export function getAllBooks(includePreview?: boolean): BookSummary[] {
   const showPreview = includePreview ?? Boolean(import.meta.env.DEV);
@@ -171,6 +183,118 @@ export function useBook(slug: string): UseBookResult {
   return { book: undefined, loading: true, error: null };
 }
 
+export function loadBookPractice(
+  slug: string,
+): Promise<LoadedBookPractice | undefined> {
+  if (!slug) return Promise.resolve(undefined);
+
+  const cached = practiceCache.get(slug);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+
+  const inFlight = inFlightPracticeLoads.get(slug);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const loader = practiceLoaders[slug];
+  if (!loader) {
+    return Promise.resolve(undefined);
+  }
+
+  const promise = loader()
+    .then((mod) => {
+      const loaded = mod?.default;
+      if (loaded) {
+        practiceCache.set(slug, loaded);
+      }
+      return loaded;
+    })
+    .finally(() => {
+      inFlightPracticeLoads.delete(slug);
+    });
+
+  inFlightPracticeLoads.set(slug, promise);
+  return promise;
+}
+
+export function prefetchBookPractice(slug: string): void {
+  if (!slug || practiceCache.has(slug) || inFlightPracticeLoads.has(slug)) {
+    return;
+  }
+  if (!practiceLoaders[slug]) {
+    return;
+  }
+  void loadBookPractice(slug).catch(() => {
+    // Pré-carregamento silencioso: falhas serão tratadas se o usuário abrir a prática.
+  });
+}
+
+export interface UseBookPracticeResult {
+  practice: LoadedBookPractice | undefined;
+  loading: boolean;
+  error: string | null;
+}
+
+export function useBookPractice(slug: string): UseBookPracticeResult {
+  const cached = slug ? practiceCache.get(slug) : undefined;
+  const hasLoader = Boolean(slug && practiceLoaders[slug]);
+
+  const [state, setState] = useState<{
+    slug: string;
+    practice: LoadedBookPractice | undefined;
+    error: string | null;
+  }>(() => ({
+    slug,
+    practice: cached,
+    error: null,
+  }));
+
+  useEffect(() => {
+    if (!slug) return;
+    if (practiceCache.has(slug) || !practiceLoaders[slug]) return;
+
+    let cancelled = false;
+    loadBookPractice(slug)
+      .then((loaded) => {
+        if (cancelled) return;
+        setState({ slug, practice: loaded, error: null });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível carregar os cadernos de prática.';
+        setState({ slug, practice: undefined, error: message });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slug]);
+
+  if (cached) {
+    return { practice: cached, loading: false, error: null };
+  }
+
+  if (!hasLoader) {
+    return { practice: undefined, loading: false, error: null };
+  }
+
+  if (state.slug === slug) {
+    if (state.error) {
+      return { practice: undefined, loading: false, error: state.error };
+    }
+    if (state.practice) {
+      return { practice: state.practice, loading: false, error: null };
+    }
+  }
+
+  return { practice: undefined, loading: true, error: null };
+}
+
 export function getAllCollections(): CollectionItem[] {
   return allLoadedCollections;
 }
@@ -221,16 +345,12 @@ export function getStandaloneBooks<
   );
 }
 
-export function getDocOrder(book: LoadedBook): LoadedDocument[];
-export function getDocOrder(book: BookSummary): DocSummary[];
-export function getDocOrder(
-  book: LoadedBook | BookSummary,
-): LoadedDocument[] | DocSummary[] {
+export function getDocOrder(book: LoadedBook | BookSummary): DocSummary[] {
   if ('docOrder' in book) {
     return book.docOrder;
   }
 
-  const ordered: LoadedDocument[] = [];
+  const ordered: DocSummary[] = [];
   const seen = new Set<string>();
 
   for (const part of book.meta.parts) {
@@ -254,6 +374,31 @@ export function getDocOrder(
   return ordered;
 }
 
+export function getPracticeOrder(book: LoadedBook): PracticeDocMeta[] {
+  const ordered: PracticeDocMeta[] = [];
+  const seen = new Set<string>();
+
+  for (const part of book.meta.parts) {
+    if (part.practice) {
+      const practiceMeta = book.practiceMeta?.[part.practice];
+      if (practiceMeta && !seen.has(practiceMeta.id)) {
+        seen.add(practiceMeta.id);
+        ordered.push(practiceMeta);
+      }
+    }
+  }
+
+  for (const setId of book.meta.problem_sets ?? []) {
+    const practiceMeta = book.practiceMeta?.[setId];
+    if (practiceMeta && !seen.has(practiceMeta.id)) {
+      seen.add(practiceMeta.id);
+      ordered.push(practiceMeta);
+    }
+  }
+
+  return ordered;
+}
+
 export function getBookDoc(
   book: LoadedBook,
   docId: string,
@@ -261,11 +406,25 @@ export function getBookDoc(
   return book.chapters[docId] ?? book.appendices[docId];
 }
 
+export function getBookDocWithPractice(
+  book: LoadedBook,
+  practiceBundle: LoadedBookPractice | undefined,
+  docId: string,
+): LoadedDocument | undefined {
+  return (
+    book.chapters[docId] ??
+    book.appendices[docId] ??
+    practiceBundle?.practices[docId]
+  );
+}
+
 export function getPartForDoc(
   book: Pick<BookSummary, 'meta'>,
   docId: string,
 ): BookPart | undefined {
-  return book.meta.parts.find((part) => part.chapters.includes(docId));
+  return book.meta.parts.find(
+    (part) => part.chapters.includes(docId) || part.practice === docId,
+  );
 }
 
 function getNumericPrefix(docNumber: string): string {
@@ -338,13 +497,25 @@ export function computeCalloutAndFormulaLabels(
       }
     } else if (block.type === 'formula') {
       inspectFormula(block);
+    } else if (block.type === 'worked_example') {
+      for (const step of block.steps) {
+        inspectSubBlocks(step.blocks);
+      }
     } else if (block.type === 'checkpoint') {
       inspectSubBlocks(block.answer);
     } else if (block.type === 'exercise') {
       inspectSubBlocks(block.prompt);
       inspectSubBlocks(block.hint);
+      if (block.hints) {
+        for (const hintTier of block.hints) {
+          inspectSubBlocks(hintTier.blocks);
+        }
+      }
       if (block.solution) {
         inspectSubBlocks(block.solution.steps);
+        if (block.solution.alternative_approach) {
+          inspectSubBlocks(block.solution.alternative_approach.steps);
+        }
       }
     }
   }
@@ -417,15 +588,32 @@ export function formatBookCounts(
     (sum, part) => sum + part.chapters.length,
     0,
   );
+  const practiceIds = new Set<string>();
+  for (const part of book.meta.parts) {
+    if (part.practice) {
+      practiceIds.add(part.practice);
+    }
+  }
+  for (const setId of book.meta.problem_sets ?? []) {
+    practiceIds.add(setId);
+  }
+  const practiceCount = practiceIds.size;
   const appendixCount = book.meta.appendices?.length ?? 0;
 
-  const chLabel = chapterCount === 1 ? '1 capítulo' : `${chapterCount} capítulos`;
-  if (appendixCount === 0) {
-    return chLabel;
+  const segments: string[] = [
+    chapterCount === 1 ? '1 capítulo' : `${chapterCount} capítulos`,
+  ];
+  if (practiceCount > 0) {
+    segments.push(
+      practiceCount === 1 ? '1 prática' : `${practiceCount} práticas`,
+    );
   }
-  const appLabel =
-    appendixCount === 1 ? '1 apêndice' : `${appendixCount} apêndices`;
-  return `${chLabel} · ${appLabel}`;
+  if (appendixCount > 0) {
+    segments.push(
+      appendixCount === 1 ? '1 apêndice' : `${appendixCount} apêndices`,
+    );
+  }
+  return segments.join(' · ');
 }
 
 function renderTokensSimple(

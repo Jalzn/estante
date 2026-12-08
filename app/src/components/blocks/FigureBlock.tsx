@@ -74,10 +74,16 @@ export function FigureBlock({
   const openLightbox = () => setLightboxOpen(true);
   const closeLightbox = () => setLightboxOpen(false);
 
-  const hasHeader = Boolean(block.title || kind || block.year !== undefined);
+  const hasHeader = Boolean(block.title || kind);
+  const showYearInHeader = hasHeader && block.year !== undefined;
+  const showYearInFooter = !showYearInHeader && block.year !== undefined;
   const hasFooterMeta = Boolean(
-    block.credit || block.license || block.year !== undefined,
+    block.credit || block.license || showYearInFooter,
   );
+  const lightboxImgClassName =
+    themeMode === 'none'
+      ? 'figure-lightbox__img'
+      : `figure-lightbox__img figure-lightbox__img--theme-${themeMode}`;
 
   return (
     <figure
@@ -86,12 +92,12 @@ export function FigureBlock({
     >
       {hasHeader && (
         <header className="figure-header">
-          {(kind || block.year !== undefined) && (
+          {(kind || showYearInHeader) && (
             <div className="figure-header__meta">
               {kind && (
                 <span className="figure-kind-badge">{KIND_LABELS[kind]}</span>
               )}
-              {block.year !== undefined && (
+              {showYearInHeader && (
                 <span className="figure-year-badge">{String(block.year)}</span>
               )}
             </div>
@@ -204,7 +210,7 @@ export function FigureBlock({
                 <InlineRenderer text={block.credit} context={context} />
               </span>
             )}
-            {block.year !== undefined && (
+            {showYearInFooter && (
               <span className="figure-meta__item">
                 {block.credit ? ' · ' : ''}
                 {String(block.year)}
@@ -212,7 +218,7 @@ export function FigureBlock({
             )}
             {block.license && (
               <span className="figure-meta__item">
-                {block.credit || block.year !== undefined ? ' · ' : ''}
+                {block.credit || showYearInFooter ? ' · ' : ''}
                 {block.license}
               </span>
             )}
@@ -244,19 +250,29 @@ export function FigureBlock({
               src={imgSrc}
               alt={block.alt}
               loading="eager"
-              className="figure-lightbox__img"
+              className={lightboxImgClassName}
             />
             <div className="figure-lightbox__caption">
               <p className="figure-lightbox__caption-text">
                 <InlineRenderer text={block.caption} context={context} />
               </p>
-              {(block.credit || block.license) && (
+              {(block.credit || block.year !== undefined || block.license) && (
                 <p className="figure-lightbox__meta">
                   {block.credit && (
                     <InlineRenderer text={block.credit} context={context} />
                   )}
-                  {block.credit && block.license ? ' · ' : null}
-                  {block.license ?? null}
+                  {block.year !== undefined && (
+                    <>
+                      {block.credit ? ' · ' : null}
+                      {String(block.year)}
+                    </>
+                  )}
+                  {block.license && (
+                    <>
+                      {block.credit || block.year !== undefined ? ' · ' : null}
+                      {block.license}
+                    </>
+                  )}
                 </p>
               )}
             </div>

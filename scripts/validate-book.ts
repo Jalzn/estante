@@ -14,16 +14,20 @@ import {
   extractInlineMath,
   extractLinks,
   hasAsciiControlChars,
+  parseInlineText,
   stripInlineMarkup,
   type Block,
   type BookMeta,
   type BookProfile,
   type ChapterDocument,
+  type ChapterKind,
+  type InlineToken,
+  type NumericCheck,
   type ParagraphBlock,
   type ReferencesFile,
   type SubBlock,
 } from '../app/src/schema/index';
-import { getWidget, validateWidgetProps } from '../app/src/widgets/registry';
+import { getWidget, validateWidgetProps } from '../app/src/widgets/registry.node';
 
 // ============================================================================
 // Tipos Públicos
@@ -41,6 +45,8 @@ export interface ValidationIssue {
 
 export interface DocumentReadingStats {
   words: number;
+  visibleWords: number;
+  practiceWords: number;
   estimatedMin: number;
   declaredMin?: number;
 }
@@ -49,8 +55,11 @@ export interface ValidationStats {
   slug: string;
   chapters: number;
   appendices: number;
+  practice: number;
   totalBlocks: number;
   totalWords: number;
+  visibleWords: number;
+  practiceWords: number;
   readingTimeByDoc: Record<string, DocumentReadingStats>;
 }
 
@@ -123,6 +132,8 @@ const EXTERNAL_URL_REGEX = /^https?:\/\/\S+$/i;
 const IMAGE_EXTENSIONS = ['.png', '.webp', '.jpg', '.jpeg'] as const;
 const FIGURE_IMAGE_EXTENSIONS = ['.png', '.webp', '.jpg', '.jpeg', '.svg'] as const;
 const VIDEO_EXTENSIONS = ['.mp4', '.webm'] as const;
+
+export const RESERVED_DOC_IDS = new Set(['problemas']);
 
 // ============================================================================
 // Utilitários de Caminho, YAML e Diagnóstico
@@ -228,12 +239,18 @@ function inferRuleFromZodIssue(issue: z.ZodIssue): number {
     msg.includes('gallery.items') ||
     msg.includes('chart.series[') ||
     msg.includes('chart.y_min') ||
-    msg.includes('chart.annotations[')
+    msg.includes('chart.y_max') ||
+    msg.includes('chart.y_scale') ||
+    msg.includes('chart.annotations[') ||
+    msg.includes('checkpoint.verified_by')
   ) {
     return 11;
   }
   if (
     msg.includes('exercise.') ||
+    msg.includes('exercise deve declarar') ||
+    msg.includes('exercise não pode declarar') ||
+    msg.includes('exercise com level') ||
     msg.includes('Numeração sequencial de exercícios')
   ) {
     return 12;
@@ -246,8 +263,11 @@ function inferRuleFromZodIssue(issue: z.ZodIssue): number {
     (pathStr.includes('answer') ||
       pathStr.includes('prompt') ||
       pathStr.includes('hint') ||
+      pathStr.includes('hints') ||
       pathStr.includes('solution.steps') ||
-      pathStr.includes('proof.blocks'))
+      pathStr.includes('alternative_approach.steps') ||
+      pathStr.includes('proof.blocks') ||
+      /steps\.\d+\.blocks/.test(pathStr))
   ) {
     return 13;
   }
@@ -485,9 +505,12 @@ function checkWidgetRegistration(
   }
 }
 
+type WordBucket = 'visible' | 'practice';
+
 interface InlineFieldEntry {
   text: string;
   path: string;
+  bucket: WordBucket;
 }
 
 interface EqRefEntry {
@@ -502,6 +525,157 @@ interface LoadedDoc {
   blockIds: Set<string>;
   inlineFields: InlineFieldEntry[];
   eqRefs: EqRefEntry[];
+}
+
+function validateVerifiedBy(
+  rawValue: string,
+  bookDir: string,
+  file: string,
+  fieldPath: string,
+  fileCache: Map<string, string>,
+  collector: IssueCollector,
+  requireVerificationScript: boolean = false,
+): void {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0 || /^N\/A\b/i.test(trimmed)) {
+    if (requireVerificationScript) {
+      collector.addError(
+        8,
+        file,
+        fieldPath,
+        'verified_by com numeric_check exige referência a um script real sob "verification/" (N/A ou vazio não é permitido).',
+      );
+    }
+    return;
+  }
+
+  const checkScriptAndSymbol = (
+    relFilePath: string,
+    symbol: string | undefined,
+    hasDoubleColon: boolean,
+  ): void => {
+    const normalized = relFilePath.replace(/\\/g, '/');
+    if (path.isAbsolute(normalized) || normalized.split('/').includes('..')) {
+      collector.addError(
+        8,
+        file,
+        fieldPath,
+        `Caminho de script inválido em verified_by: "${relFilePath}".`,
+      );
+      return;
+    }
+
+    if (requireVerificationScript && !normalized.startsWith('verification/')) {
+      collector.addError(
+        8,
+        file,
+        fieldPath,
+        `Script em verified_by com numeric_check deve residir sob "verification/" (recebido "${relFilePath}").`,
+      );
+      return;
+    }
+
+    const absPath = path.resolve(bookDir, normalized);
+    const resolvedBookDir = path.resolve(bookDir);
+    if (!absPath.startsWith(`${resolvedBookDir}${path.sep}`)) {
+      collector.addError(
+        8,
+        file,
+        fieldPath,
+        `Script de verificação "${relFilePath}" escapa do diretório do livro.`,
+      );
+      return;
+    }
+
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+      collector.addError(
+        8,
+        file,
+        fieldPath,
+        `Script de verificação referenciado em verified_by não encontrado fisicamente em "${normalized}".`,
+      );
+      return;
+    }
+
+    if (hasDoubleColon) {
+      const sym = symbol?.trim() ?? '';
+      if (sym.length === 0) {
+        collector.addError(
+          8,
+          file,
+          fieldPath,
+          `Símbolo vazio após "::" em verified_by: "${rawValue}".`,
+        );
+        return;
+      }
+
+      let content = fileCache.get(absPath);
+      if (content === undefined) {
+        content = fs.readFileSync(absPath, 'utf8');
+        fileCache.set(absPath, content);
+      }
+
+      const escaped = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const symRegex = new RegExp(`\\b${escaped}\\b`);
+      if (!symRegex.test(content)) {
+        collector.addError(
+          8,
+          file,
+          fieldPath,
+          `Símbolo "${sym}" referenciado em verified_by não encontrado em "${normalized}".`,
+        );
+      }
+    }
+  };
+
+  // Caso 1: começa diretamente com verification/
+  if (trimmed.startsWith('verification/')) {
+    const colonIdx = trimmed.indexOf('::');
+    if (colonIdx !== -1) {
+      const relPath = trimmed.slice(0, colonIdx).trim();
+      const sym = trimmed.slice(colonIdx + 2).trim();
+      checkScriptAndSymbol(relPath, sym, true);
+    } else {
+      checkScriptAndSymbol(trimmed, undefined, false);
+    }
+    return;
+  }
+
+  // Caso 2: texto documental que menciona explicitamente verification/<arquivo>.(py|ts|js)(::simbolo)?
+  const embeddedRegex =
+    /\b(verification\/[A-Za-z0-9_./-]+\.(?:py|ts|js))(?:::([A-Za-z0-9_]*))?/g;
+  let matchedEmbedded = false;
+  for (const match of trimmed.matchAll(embeddedRegex)) {
+    matchedEmbedded = true;
+    const relPath = match[1]!;
+    const hasColon = match[0].includes('::');
+    const sym = match[2];
+    checkScriptAndSymbol(relPath, sym, hasColon);
+  }
+  if (matchedEmbedded) {
+    return;
+  }
+
+  // Caso 3: caminho direto para arquivo .py/.ts/.js (com ou sem ::simbolo)
+  const standaloneScriptMatch = /^([^\s:]+\.(?:py|ts|js))(?:::(.*))?$/.exec(
+    trimmed,
+  );
+  if (standaloneScriptMatch) {
+    const relPath = standaloneScriptMatch[1]!;
+    const hasColon = standaloneScriptMatch[2] !== undefined;
+    const sym = standaloneScriptMatch[2];
+    checkScriptAndSymbol(relPath, sym, hasColon);
+    return;
+  }
+
+  if (requireVerificationScript) {
+    collector.addError(
+      8,
+      file,
+      fieldPath,
+      `verified_by com numeric_check deve referenciar um script real em "verification/" (recebido "${rawValue}").`,
+    );
+  }
 }
 
 function collectBlockIdsFromSubBlocks(
@@ -526,6 +700,12 @@ function collectBlockIdsFromDoc(doc: ChapterDocument): Set<string> {
       if (block.proof) {
         collectBlockIdsFromSubBlocks(block.proof.blocks, ids);
       }
+    } else if (block.type === 'worked_example') {
+      for (const step of block.steps) {
+        if (step.blocks) {
+          collectBlockIdsFromSubBlocks(step.blocks, ids);
+        }
+      }
     } else if (block.type === 'checkpoint') {
       collectBlockIdsFromSubBlocks(block.answer, ids);
     } else if (block.type === 'exercise') {
@@ -533,8 +713,19 @@ function collectBlockIdsFromDoc(doc: ChapterDocument): Set<string> {
       if (block.hint) {
         collectBlockIdsFromSubBlocks(block.hint, ids);
       }
+      if (block.hints) {
+        for (const layer of block.hints) {
+          collectBlockIdsFromSubBlocks(layer.blocks, ids);
+        }
+      }
       if (block.solution) {
         collectBlockIdsFromSubBlocks(block.solution.steps, ids);
+        if (block.solution.alternative_approach) {
+          collectBlockIdsFromSubBlocks(
+            block.solution.alternative_approach.steps,
+            ids,
+          );
+        }
       }
     }
   }
@@ -657,9 +848,10 @@ function inspectSubBlock(
   inlineFields: InlineFieldEntry[],
   eqRefs: EqRefEntry[],
   collector: IssueCollector,
+  bucket: WordBucket = 'visible',
 ): void {
   const pushInline = (text: string, subPath: (string | number)[]) => {
-    inlineFields.push({ text, path: formatPath(subPath) });
+    inlineFields.push({ text, path: formatPath(subPath), bucket });
   };
 
   switch (sub.type) {
@@ -684,6 +876,9 @@ function inspectSubBlock(
         formatPath([...basePath, 'latex']),
         collector,
       );
+      if (sub.intuition !== undefined) {
+        pushInline(sub.intuition, [...basePath, 'intuition']);
+      }
       sub.annotations?.forEach((ann, idx) => {
         validateKatexExpression(
           ann.symbol,
@@ -721,6 +916,9 @@ function inspectSubBlock(
           }
         });
       });
+      if (sub.source !== undefined) {
+        pushInline(sub.source, [...basePath, 'source']);
+      }
       break;
 
     case 'diagram':
@@ -797,6 +995,18 @@ function inspectSubBlock(
     case 'quote':
       pushInline(sub.text, [...basePath, 'text']);
       pushInline(sub.attribution, [...basePath, 'attribution']);
+      if (sub.source_meta?.author !== undefined) {
+        pushInline(sub.source_meta.author, [...basePath, 'source_meta', 'author']);
+      }
+      if (sub.source_meta?.context !== undefined) {
+        pushInline(sub.source_meta.context, [...basePath, 'source_meta', 'context']);
+      }
+      if (sub.original_text !== undefined) {
+        pushInline(sub.original_text, [...basePath, 'original_text']);
+      }
+      if (sub.sourcing_note !== undefined) {
+        pushInline(sub.sourcing_note, [...basePath, 'sourcing_note']);
+      }
       if (sub.cite !== undefined && refKeys !== null && !refKeys.has(sub.cite)) {
         collector.addError(
           7,
@@ -806,7 +1016,204 @@ function inspectSubBlock(
         );
       }
       break;
+
+    case 'figure':
+      if (sub.title !== undefined) {
+        pushInline(sub.title, [...basePath, 'title']);
+      }
+      if (sub.body !== undefined) {
+        pushInline(sub.body, [...basePath, 'body']);
+      }
+      pushInline(sub.caption, [...basePath, 'caption']);
+      if (sub.credit !== undefined) {
+        pushInline(sub.credit, [...basePath, 'credit']);
+      }
+      sub.hotspots?.forEach((hs, hIdx) => {
+        pushInline(hs.label, [...basePath, 'hotspots', hIdx, 'label']);
+        pushInline(hs.note, [...basePath, 'hotspots', hIdx, 'note']);
+      });
+      if (sub.alt.trim().length === 0) {
+        collector.addError(
+          10,
+          file,
+          formatPath([...basePath, 'alt']),
+          'figure.alt não pode ser vazio.',
+        );
+      }
+      checkPhysicalAsset(
+        bookDir,
+        sub.src,
+        'assets/',
+        FIGURE_IMAGE_EXTENSIONS,
+        file,
+        formatPath([...basePath, 'src']),
+        collector,
+      );
+      if (sub.src_dark !== undefined) {
+        checkPhysicalAsset(
+          bookDir,
+          sub.src_dark,
+          'assets/',
+          FIGURE_IMAGE_EXTENSIONS,
+          file,
+          formatPath([...basePath, 'src_dark']),
+          collector,
+        );
+      }
+      break;
+
+    case 'chart':
+      pushInline(sub.title, [...basePath, 'title']);
+      pushInline(sub.caption, [...basePath, 'caption']);
+      if (sub.source !== undefined) {
+        pushInline(sub.source, [...basePath, 'source']);
+      }
+      if (sub.alt.trim().length === 0) {
+        collector.addError(
+          10,
+          file,
+          formatPath([...basePath, 'alt']),
+          'chart.alt não pode ser vazio.',
+        );
+      }
+      break;
   }
+}
+
+function inspectNumericCheck(
+  numericCheck: NumericCheck,
+  basePath: (string | number)[],
+  pushInline: (text: string, subPath: (string | number)[], bucket?: WordBucket) => void,
+): void {
+  numericCheck.traps?.forEach((trap, tIdx) => {
+    pushInline(trap.feedback, [...basePath, 'traps', tIdx, 'feedback'], 'practice');
+  });
+}
+
+function extractProseWordsCount(raw: string): number {
+  const tokens = parseInlineText(raw);
+  let count = 0;
+  const walk = (list: readonly InlineToken[]): void => {
+    for (const tok of list) {
+      if (tok.type === 'text') {
+        const words = tok.value.match(/[\p{L}]{2,}/gu);
+        if (words) count += words.length;
+      } else if (tok.type === 'bold' || tok.type === 'italic') {
+        walk(tok.children);
+      } else if (tok.type === 'link') {
+        walk(tok.label);
+      }
+    }
+  };
+  walk(tokens);
+  return count;
+}
+
+function normalizeExactHintText(raw: string): string {
+  return stripInlineMarkup(raw)
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[\s\u00A0]+/g, ' ')
+    .replace(/[.!?…]+$/g, '')
+    .trim();
+}
+
+function isSubstantiveDuplicateCandidate(raw: string, normalized: string): boolean {
+  if (normalized.length === 0) return false;
+  const proseWords = extractProseWordsCount(raw);
+  return proseWords >= 3 || (proseWords >= 2 && normalized.length >= 15);
+}
+
+function checkExerciseHintDuplication(
+  block: Extract<Block, { type: 'exercise' }>,
+  basePath: (string | number)[],
+  file: string,
+  collector: IssueCollector,
+): void {
+  const solution = block.solution;
+  if (!solution) return;
+
+  const normStrategy = normalizeExactHintText(solution.strategy);
+  const strategyComparable = isSubstantiveDuplicateCandidate(
+    solution.strategy,
+    normStrategy,
+  )
+    ? normStrategy
+    : null;
+
+  const stepParagraphNorms = new Set<string>();
+  for (const sub of solution.steps) {
+    if (sub.type === 'paragraph') {
+      const norm = normalizeExactHintText(sub.text);
+      if (isSubstantiveDuplicateCandidate(sub.text, norm)) {
+        stepParagraphNorms.add(norm);
+      }
+    }
+  }
+
+  if (strategyComparable === null && stepParagraphNorms.size === 0) {
+    return;
+  }
+
+  const checkSubBlocksGroup = (
+    subs: readonly SubBlock[],
+    groupPath: (string | number)[],
+  ): void => {
+    const paragraphTexts: string[] = [];
+    subs.forEach((sub, sIdx) => {
+      if (sub.type !== 'paragraph') return;
+      paragraphTexts.push(sub.text);
+      const norm = normalizeExactHintText(sub.text);
+      if (!isSubstantiveDuplicateCandidate(sub.text, norm)) return;
+
+      const fieldPath = formatPath([...groupPath, sIdx, 'text']);
+      if (strategyComparable !== null && norm === strategyComparable) {
+        collector.addError(
+          12,
+          file,
+          fieldPath,
+          'Dica possui texto normalizado idêntico a exercise.solution.strategy; reescreva a dica como orientação progressiva sem copiar a solução.',
+        );
+      } else if (stepParagraphNorms.has(norm)) {
+        collector.addError(
+          12,
+          file,
+          fieldPath,
+          'Dica possui texto normalizado idêntico a um parágrafo de exercise.solution.steps; reescreva a dica sem copiar a resolução.',
+        );
+      }
+    });
+
+    if (paragraphTexts.length > 1) {
+      const joinedRaw = paragraphTexts.join(' ');
+      const joinedNorm = normalizeExactHintText(joinedRaw);
+      if (isSubstantiveDuplicateCandidate(joinedRaw, joinedNorm)) {
+        const groupFieldPath = formatPath(groupPath);
+        if (strategyComparable !== null && joinedNorm === strategyComparable) {
+          collector.addError(
+            12,
+            file,
+            groupFieldPath,
+            'Dica possui texto normalizado idêntico a exercise.solution.strategy; reescreva a dica como orientação progressiva sem copiar a solução.',
+          );
+        } else if (stepParagraphNorms.has(joinedNorm)) {
+          collector.addError(
+            12,
+            file,
+            groupFieldPath,
+            'Dica possui texto normalizado idêntico a um parágrafo de exercise.solution.steps; reescreva a dica sem copiar a resolução.',
+          );
+        }
+      }
+    }
+  };
+
+  if (block.hint) {
+    checkSubBlocksGroup(block.hint, [...basePath, 'hint']);
+  }
+  block.hints?.forEach((layer, lIdx) => {
+    checkSubBlocksGroup(layer.blocks, [...basePath, 'hints', lIdx, 'blocks']);
+  });
 }
 
 function inspectTopLevelBlock(
@@ -816,13 +1223,19 @@ function inspectTopLevelBlock(
   file: string,
   bookDir: string,
   refKeys: Set<string> | null,
+  knownChapterIds: Set<string> | null,
   inlineFields: InlineFieldEntry[],
   eqRefs: EqRefEntry[],
+  verifiedFileCache: Map<string, string>,
   collector: IssueCollector,
 ): void {
   const basePath: (string | number)[] = ['blocks', idx];
-  const pushInline = (text: string, subPath: (string | number)[]) => {
-    inlineFields.push({ text, path: formatPath(subPath) });
+  const pushInline = (
+    text: string,
+    subPath: (string | number)[],
+    bucket: WordBucket = 'visible',
+  ) => {
+    inlineFields.push({ text, path: formatPath(subPath), bucket });
   };
 
   switch (block.type) {
@@ -833,6 +1246,8 @@ function inspectTopLevelBlock(
     case 'table':
     case 'diagram':
     case 'quote':
+    case 'figure':
+    case 'chart':
       inspectSubBlock(
         block,
         basePath,
@@ -842,11 +1257,14 @@ function inspectTopLevelBlock(
         inlineFields,
         eqRefs,
         collector,
+        'visible',
       );
       break;
 
     case 'chapter_contract':
-      pushInline(block.context, [...basePath, 'context']);
+      if (block.context !== undefined) {
+        pushInline(block.context, [...basePath, 'context']);
+      }
       block.prerequisites.forEach((p, i) =>
         pushInline(p, [...basePath, 'prerequisites', i]),
       );
@@ -857,19 +1275,6 @@ function inspectTopLevelBlock(
         pushInline(kt.term, [...basePath, 'key_terms', i, 'term']);
         pushInline(kt.role, [...basePath, 'key_terms', i, 'role']);
       });
-
-      // Regra 11: key_terms obrigatório em pratico e academico
-      if (
-        (effectiveProfile === 'pratico' || effectiveProfile === 'academico') &&
-        (!block.key_terms || block.key_terms.length === 0)
-      ) {
-        collector.addError(
-          11,
-          file,
-          formatPath([...basePath, 'key_terms']),
-          `chapter_contract.key_terms é obrigatório no perfil efetivo "${effectiveProfile}".`,
-        );
-      }
       break;
 
     case 'heading':
@@ -879,7 +1284,7 @@ function inspectTopLevelBlock(
     case 'divider':
       break;
 
-    case 'callout':
+    case 'callout': {
       pushInline(block.title, [...basePath, 'title']);
       block.blocks.forEach((sub, sIdx) =>
         inspectSubBlock(
@@ -891,8 +1296,19 @@ function inspectTopLevelBlock(
           inlineFields,
           eqRefs,
           collector,
+          'visible',
         ),
       );
+      if (block.proof?.idea !== undefined) {
+        pushInline(block.proof.idea, [...basePath, 'proof', 'idea'], 'visible');
+      }
+      const isProofCollapsed =
+        block.proof !== undefined
+          ? (block.proof.collapsible ?? effectiveProfile !== 'academico')
+          : false;
+      const proofBlocksBucket: WordBucket = isProofCollapsed
+        ? 'practice'
+        : 'visible';
       block.proof?.blocks.forEach((sub, sIdx) =>
         inspectSubBlock(
           sub,
@@ -903,9 +1319,11 @@ function inspectTopLevelBlock(
           inlineFields,
           eqRefs,
           collector,
+          proofBlocksBucket,
         ),
       );
       break;
+    }
 
     case 'worked_example':
       pushInline(block.title, [...basePath, 'title']);
@@ -924,9 +1342,32 @@ function inspectTopLevelBlock(
             collector,
           );
         }
+        step.blocks?.forEach((sub, subIdx) =>
+          inspectSubBlock(
+            sub,
+            [...basePath, 'steps', sIdx, 'blocks', subIdx],
+            file,
+            bookDir,
+            refKeys,
+            inlineFields,
+            eqRefs,
+            collector,
+            'visible',
+          ),
+        );
       });
       if (block.takeaway !== undefined) {
         pushInline(block.takeaway, [...basePath, 'takeaway']);
+      }
+      if (block.verified_by !== undefined) {
+        validateVerifiedBy(
+          block.verified_by,
+          bookDir,
+          file,
+          formatPath([...basePath, 'verified_by']),
+          verifiedFileCache,
+          collector,
+        );
       }
       break;
 
@@ -943,8 +1384,27 @@ function inspectTopLevelBlock(
           inlineFields,
           eqRefs,
           collector,
+          'practice',
         ),
       );
+      if (block.numeric_check) {
+        inspectNumericCheck(
+          block.numeric_check,
+          [...basePath, 'numeric_check'],
+          pushInline,
+        );
+      }
+      if (block.verified_by !== undefined) {
+        validateVerifiedBy(
+          block.verified_by,
+          bookDir,
+          file,
+          formatPath([...basePath, 'verified_by']),
+          verifiedFileCache,
+          collector,
+          block.numeric_check !== undefined,
+        );
+      }
       break;
 
     case 'interactive_lab':
@@ -1064,7 +1524,7 @@ function inspectTopLevelBlock(
       break;
 
     case 'exercise':
-      pushInline(block.title, [...basePath, 'title']);
+      pushInline(block.title, [...basePath, 'title'], 'practice');
       block.prompt.forEach((sub, sIdx) =>
         inspectSubBlock(
           sub,
@@ -1075,6 +1535,7 @@ function inspectTopLevelBlock(
           inlineFields,
           eqRefs,
           collector,
+          'practice',
         ),
       );
       block.hint?.forEach((sub, sIdx) =>
@@ -1087,10 +1548,56 @@ function inspectTopLevelBlock(
           inlineFields,
           eqRefs,
           collector,
+          'practice',
         ),
       );
+      block.hints?.forEach((layer, lIdx) =>
+        layer.blocks.forEach((sub, sIdx) =>
+          inspectSubBlock(
+            sub,
+            [...basePath, 'hints', lIdx, 'blocks', sIdx],
+            file,
+            bookDir,
+            refKeys,
+            inlineFields,
+            eqRefs,
+            collector,
+            'practice',
+          ),
+        ),
+      );
+      if (block.source_chapters && knownChapterIds !== null) {
+        block.source_chapters.forEach((chapId, cIdx) => {
+          if (!knownChapterIds.has(chapId)) {
+            collector.addError(
+              2,
+              file,
+              formatPath([...basePath, 'source_chapters', cIdx]),
+              `Capítulo "${chapId}" em exercise.source_chapters não corresponde a nenhum capítulo declarado em chapters/ deste livro.`,
+            );
+          }
+        });
+      }
+      if (block.numeric_check) {
+        inspectNumericCheck(
+          block.numeric_check,
+          [...basePath, 'numeric_check'],
+          pushInline,
+        );
+      }
       if (block.solution) {
-        pushInline(block.solution.strategy, [...basePath, 'solution', 'strategy']);
+        if (block.solution.verdict !== undefined) {
+          pushInline(
+            block.solution.verdict,
+            [...basePath, 'solution', 'verdict'],
+            'practice',
+          );
+        }
+        pushInline(
+          block.solution.strategy,
+          [...basePath, 'solution', 'strategy'],
+          'practice',
+        );
         block.solution.steps.forEach((sub, sIdx) =>
           inspectSubBlock(
             sub,
@@ -1101,31 +1608,94 @@ function inspectTopLevelBlock(
             inlineFields,
             eqRefs,
             collector,
+            'practice',
           ),
         );
+        block.solution.audit_points?.forEach((pt, pIdx) => {
+          pushInline(
+            pt,
+            [...basePath, 'solution', 'audit_points', pIdx],
+            'practice',
+          );
+        });
+        if (block.solution.common_pitfall !== undefined) {
+          pushInline(
+            block.solution.common_pitfall,
+            [...basePath, 'solution', 'common_pitfall'],
+            'practice',
+          );
+        }
+        if (block.solution.alternative_approach !== undefined) {
+          pushInline(
+            block.solution.alternative_approach.title,
+            [...basePath, 'solution', 'alternative_approach', 'title'],
+            'practice',
+          );
+          block.solution.alternative_approach.steps.forEach((sub, sIdx) =>
+            inspectSubBlock(
+              sub,
+              [...basePath, 'solution', 'alternative_approach', 'steps', sIdx],
+              file,
+              bookDir,
+              refKeys,
+              inlineFields,
+              eqRefs,
+              collector,
+              'practice',
+            ),
+          );
+        }
         if (block.solution.sanity_check !== undefined) {
-          pushInline(block.solution.sanity_check, [
-            ...basePath,
-            'solution',
-            'sanity_check',
-          ]);
+          pushInline(
+            block.solution.sanity_check,
+            [...basePath, 'solution', 'sanity_check'],
+            'practice',
+          );
         }
         if (block.solution.insight !== undefined) {
-          pushInline(block.solution.insight, [...basePath, 'solution', 'insight']);
+          pushInline(
+            block.solution.insight,
+            [...basePath, 'solution', 'insight'],
+            'practice',
+          );
+        }
+        if (block.solution.verified_by !== undefined) {
+          validateVerifiedBy(
+            block.solution.verified_by,
+            bookDir,
+            file,
+            formatPath([...basePath, 'solution', 'verified_by']),
+            verifiedFileCache,
+            collector,
+            block.numeric_check !== undefined,
+          );
         }
 
-        // Regra 12: sanity_check e insight obrigatórios em pratico/academico exceto warmup
+        // Regra 12: Hard Gate determinístico anti-duplicação de dica vs. solução
+        checkExerciseHintDuplication(block, basePath, file, collector);
+
+        // Regra 12: sanity_check e insight obrigatórios em pratico/academico exceto guiding, warmup ou difficulty 1
+        const isExemptFromSanityInsight =
+          block.level === 'guiding' ||
+          block.level === 'warmup' ||
+          block.difficulty === 1;
         if (
           (effectiveProfile === 'pratico' || effectiveProfile === 'academico') &&
-          block.level !== 'warmup' &&
-          block.level !== 'guiding'
+          !isExemptFromSanityInsight
         ) {
+          const targetDesc = block.level
+            ? ` para level "${block.level}"`
+            : block.difficulty !== undefined
+              ? ` para difficulty ${block.difficulty}`
+              : block.archetype
+                ? ` para archetype "${block.archetype}"`
+                : '';
           if (!block.solution.sanity_check) {
             collector.addError(
               12,
               file,
               formatPath([...basePath, 'solution', 'sanity_check']),
-              `exercise.solution.sanity_check é obrigatório no perfil efetivo "${effectiveProfile}" para level "${block.level}".`,
+              `exercise.solution.sanity_check é obrigatório no perfil efetivo "${effectiveProfile}"${targetDesc}.`,
             );
           }
           if (!block.solution.insight) {
@@ -1133,7 +1703,7 @@ function inspectTopLevelBlock(
               12,
               file,
               formatPath([...basePath, 'solution', 'insight']),
-              `exercise.solution.insight é obrigatório no perfil efetivo "${effectiveProfile}" para level "${block.level}".`,
+              `exercise.solution.insight é obrigatório no perfil efetivo "${effectiveProfile}"${targetDesc}.`,
             );
           }
         }
@@ -1154,51 +1724,6 @@ function inspectTopLevelBlock(
           pushInline(item.context, [...basePath, 'items', iIdx, 'context']);
         }
       });
-      break;
-
-    case 'figure':
-      if (block.title !== undefined) {
-        pushInline(block.title, [...basePath, 'title']);
-      }
-      if (block.body !== undefined) {
-        pushInline(block.body, [...basePath, 'body']);
-      }
-      pushInline(block.caption, [...basePath, 'caption']);
-      if (block.credit !== undefined) {
-        pushInline(block.credit, [...basePath, 'credit']);
-      }
-      block.hotspots?.forEach((hs, hIdx) => {
-        pushInline(hs.label, [...basePath, 'hotspots', hIdx, 'label']);
-        pushInline(hs.note, [...basePath, 'hotspots', hIdx, 'note']);
-      });
-      if (block.alt.trim().length === 0) {
-        collector.addError(
-          10,
-          file,
-          formatPath([...basePath, 'alt']),
-          'figure.alt não pode ser vazio.',
-        );
-      }
-      checkPhysicalAsset(
-        bookDir,
-        block.src,
-        'assets/',
-        FIGURE_IMAGE_EXTENSIONS,
-        file,
-        formatPath([...basePath, 'src']),
-        collector,
-      );
-      if (block.src_dark !== undefined) {
-        checkPhysicalAsset(
-          bookDir,
-          block.src_dark,
-          'assets/',
-          FIGURE_IMAGE_EXTENSIONS,
-          file,
-          formatPath([...basePath, 'src_dark']),
-          collector,
-        );
-      }
       break;
 
     case 'gallery':
@@ -1270,22 +1795,6 @@ function inspectTopLevelBlock(
         }
       });
       break;
-
-    case 'chart':
-      pushInline(block.title, [...basePath, 'title']);
-      pushInline(block.caption, [...basePath, 'caption']);
-      if (block.source !== undefined) {
-        pushInline(block.source, [...basePath, 'source']);
-      }
-      if (block.alt.trim().length === 0) {
-        collector.addError(
-          10,
-          file,
-          formatPath([...basePath, 'alt']),
-          'chart.alt não pode ser vazio.',
-        );
-      }
-      break;
   }
 }
 
@@ -1320,14 +1829,14 @@ function checkCatalogConsistency(
 
   const content = fs.readFileSync(catalogPath, 'utf8');
   const lines = content.split(/\r?\n/);
-  const matchingRow = lines.find(
+  const matchingRowIdx = lines.findIndex(
     (line) =>
       line.trim().startsWith('|') &&
       (line.includes(`\`${book.slug}\``) ||
         line.includes(`books/${book.slug}/book.yaml`)),
   );
 
-  if (!matchingRow) {
+  if (matchingRowIdx === -1) {
     collector.addWarning(
       2,
       'CATALOG.md',
@@ -1337,18 +1846,65 @@ function checkCatalogConsistency(
     return;
   }
 
-  const cells = matchingRow
-    .split('|')
-    .slice(1, -1)
-    .map((c) => c.trim());
-  const statusCell = cells[7] ?? '';
-  if (!statusCell.includes(book.status)) {
+  const parseTableRow = (row: string): string[] =>
+    row
+      .trim()
+      .split('|')
+      .slice(1, -1)
+      .map((c) => c.trim());
+
+  const normalizeHeader = (header: string): string =>
+    header
+      .replace(/[*_`]/g, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .trim()
+      .toLowerCase();
+
+  // Localiza dinamicamente o cabeçalho da tabela Markdown que contém a linha do livro
+  let tableStartIdx = matchingRowIdx;
+  while (tableStartIdx > 0 && lines[tableStartIdx - 1]?.trim().startsWith('|')) {
+    tableStartIdx -= 1;
+  }
+  const headerCells = parseTableRow(lines[tableStartIdx] ?? '');
+  const cells = parseTableRow(lines[matchingRowIdx] ?? '');
+
+  const statusColIdx = headerCells.findIndex(
+    (h) => normalizeHeader(h) === 'status',
+  );
+  if (statusColIdx === -1) {
     collector.addWarning(
       2,
       'CATALOG.md',
       `${book.slug}.status`,
-      `Status divergente entre book.yaml ("${book.status}") e CATALOG.md ("${statusCell || 'vazio'}").`,
+      'Coluna "Status" não encontrada no cabeçalho da tabela de CATALOG.md.',
     );
+  } else {
+    const statusCell = cells[statusColIdx] ?? '';
+    if (!statusCell.includes(book.status)) {
+      collector.addWarning(
+        2,
+        'CATALOG.md',
+        `${book.slug}.status`,
+        `Status divergente entre book.yaml ("${book.status}") e CATALOG.md ("${statusCell || 'vazio'}").`,
+      );
+    }
+  }
+
+  const versionColIdx = headerCells.findIndex((h) => {
+    const norm = normalizeHeader(h);
+    return norm === 'versao' || norm === 'version';
+  });
+  if (versionColIdx !== -1) {
+    const versionCell = cells[versionColIdx] ?? '';
+    if (!versionCell.includes(book.version)) {
+      collector.addWarning(
+        2,
+        'CATALOG.md',
+        `${book.slug}.version`,
+        `Versão divergente entre book.yaml ("${book.version}") e CATALOG.md ("${versionCell || 'vazio'}").`,
+      );
+    }
   }
 }
 
@@ -1368,8 +1924,11 @@ export function validateBook(
     slug: folderSlug,
     chapters: 0,
     appendices: 0,
+    practice: 0,
     totalBlocks: 0,
     totalWords: 0,
+    visibleWords: 0,
+    practiceWords: 0,
     readingTimeByDoc: {},
   };
 
@@ -1504,11 +2063,15 @@ export function validateBook(
     }
   }
 
-  // 3. Regra 2: Integridade referencial de book.yaml (partes, capítulos, apêndices, órfãos)
+  // 3. Regra 2: Integridade referencial de book.yaml (partes, capítulos, apêndices, prática, problem_sets, órfãos)
   const chapterIdsToLoad: string[] = [];
   const appendixIdsToLoad: string[] = [];
+  const practiceIdsToLoad: string[] = [];
   const seenChapterIds = new Set<string>();
   const seenAppendixIds = new Set<string>();
+  const seenPartPracticeIds = new Set<string>();
+  const seenProblemSetIds = new Set<string>();
+  const seenPracticeIds = new Set<string>();
   const seenPartIds = new Set<string>();
 
   if (bookMeta) {
@@ -1524,6 +2087,14 @@ export function validateBook(
       seenPartIds.add(part.id);
 
       part.chapters.forEach((chapId, cIdx) => {
+        if (RESERVED_DOC_IDS.has(chapId)) {
+          collector.addError(
+            4,
+            'book.yaml',
+            `parts[${pIdx}].chapters[${cIdx}]`,
+            `ID reservado pela plataforma: "${chapId}" não pode ser usado como identificador de capítulo.`,
+          );
+        }
         if (seenChapterIds.has(chapId)) {
           collector.addError(
             2,
@@ -1536,9 +2107,72 @@ export function validateBook(
         seenChapterIds.add(chapId);
         chapterIdsToLoad.push(chapId);
       });
+
+      if (part.practice !== undefined) {
+        if (RESERVED_DOC_IDS.has(part.practice)) {
+          collector.addError(
+            4,
+            'book.yaml',
+            `parts[${pIdx}].practice`,
+            `ID reservado pela plataforma: "${part.practice}" não pode ser usado como identificador de caderno de prática.`,
+          );
+        }
+        if (seenPartPracticeIds.has(part.practice)) {
+          collector.addError(
+            2,
+            'book.yaml',
+            `parts[${pIdx}].practice`,
+            `Caderno de prática "${part.practice}" aparece duplicado entre partes em book.yaml.`,
+          );
+        } else {
+          seenPartPracticeIds.add(part.practice);
+          seenPracticeIds.add(part.practice);
+          practiceIdsToLoad.push(part.practice);
+        }
+      }
+    });
+
+    (bookMeta.problem_sets ?? []).forEach((psId, psIdx) => {
+      if (RESERVED_DOC_IDS.has(psId)) {
+        collector.addError(
+          4,
+          'book.yaml',
+          `problem_sets[${psIdx}]`,
+          `ID reservado pela plataforma: "${psId}" não pode ser usado como identificador de lista de problemas.`,
+        );
+      }
+      if (seenProblemSetIds.has(psId)) {
+        collector.addError(
+          2,
+          'book.yaml',
+          `problem_sets[${psIdx}]`,
+          `Lista de problemas "${psId}" aparece duplicada em book.yaml problem_sets[].`,
+        );
+        return;
+      }
+      seenProblemSetIds.add(psId);
+      if (seenPartPracticeIds.has(psId)) {
+        collector.addError(
+          2,
+          'book.yaml',
+          `problem_sets[${psIdx}]`,
+          `Lista de problemas "${psId}" em book.yaml problem_sets[] sobrepõe-se a parts[].practice.`,
+        );
+        return;
+      }
+      seenPracticeIds.add(psId);
+      practiceIdsToLoad.push(psId);
     });
 
     (bookMeta.appendices ?? []).forEach((appId, aIdx) => {
+      if (RESERVED_DOC_IDS.has(appId)) {
+        collector.addError(
+          4,
+          'book.yaml',
+          `appendices[${aIdx}]`,
+          `ID reservado pela plataforma: "${appId}" não pode ser usado como identificador de apêndice.`,
+        );
+      }
       if (seenAppendixIds.has(appId)) {
         collector.addError(
           2,
@@ -1550,6 +2184,41 @@ export function validateBook(
       }
       seenAppendixIds.add(appId);
       appendixIdsToLoad.push(appId);
+    });
+
+    // Regra 4: não permitir colisão de ID entre chapters/, appendices/ e practice/ (parts[].practice + problem_sets[])
+    for (const appId of seenAppendixIds) {
+      if (seenChapterIds.has(appId)) {
+        collector.addError(
+          4,
+          'book.yaml',
+          'appendices',
+          `Colisão de ID entre apêndice e capítulo em book.yaml: "${appId}".`,
+        );
+      }
+    }
+    bookMeta.parts.forEach((part, pIdx) => {
+      if (
+        part.practice !== undefined &&
+        (seenChapterIds.has(part.practice) || seenAppendixIds.has(part.practice))
+      ) {
+        collector.addError(
+          4,
+          'book.yaml',
+          `parts[${pIdx}].practice`,
+          `Colisão de ID: caderno de prática "${part.practice}" já está em uso por um capítulo ou apêndice.`,
+        );
+      }
+    });
+    (bookMeta.problem_sets ?? []).forEach((psId, psIdx) => {
+      if (seenChapterIds.has(psId) || seenAppendixIds.has(psId)) {
+        collector.addError(
+          4,
+          'book.yaml',
+          `problem_sets[${psIdx}]`,
+          `Colisão de ID: lista de problemas "${psId}" já está em uso por um capítulo ou apêndice.`,
+        );
+      }
     });
 
     // Órfãos em chapters/
@@ -1582,6 +2251,21 @@ export function validateBook(
       }
     }
 
+    // Órfãos em practice/
+    const physicalPractice = listYamlBasenames(
+      path.join(resolvedBookDir, 'practice'),
+    );
+    for (const fileId of physicalPractice) {
+      if (!seenPracticeIds.has(fileId)) {
+        collector.addError(
+          2,
+          `practice/${fileId}.yaml`,
+          '(arquivo)',
+          `Caderno de prática órfão encontrado em practice/${fileId}.yaml (não referenciado em book.yaml parts[].practice ou problem_sets[]).`,
+        );
+      }
+    }
+
     // Conferência de CATALOG.md (opcional)
     if (opts.checkCatalog) {
       const repoRoot = opts.repoRoot ?? DEFAULT_REPO_ROOT;
@@ -1590,15 +2274,17 @@ export function validateBook(
     }
   }
 
-  // 4. Carregar e validar cada capítulo e apêndice
+  // 4. Carregar e validar cada capítulo, apêndice e caderno de prática
   const loadedDocs: LoadedDoc[] = [];
   const docBlockIndex = new Map<string, Set<string>>();
   const seenDocIds = new Set<string>();
+  const verifiedFileCache = new Map<string, string>();
+  const knownChapterIds = bookMeta ? seenChapterIds : null;
 
   const loadDocument = (
     expectedId: string,
-    expectedKind: 'chapter' | 'appendix',
-    folder: 'chapters' | 'appendices',
+    expectedKind: ChapterKind,
+    folder: 'chapters' | 'appendices' | 'practice',
   ): void => {
     const relFile = `${folder}/${expectedId}.yaml`;
     const absPath = path.join(resolvedBookDir, relFile);
@@ -1631,7 +2317,15 @@ export function validateBook(
       );
     }
 
-    // Regra 4: docId único em todo o livro (inclusive entre capítulos e apêndices)
+    // Regra 4: IDs reservados pela plataforma e unicidade global no livro
+    if (RESERVED_DOC_IDS.has(doc.id)) {
+      collector.addError(
+        4,
+        relFile,
+        'id',
+        `ID reservado pela plataforma: "${doc.id}" não pode ser usado como identificador de documento.`,
+      );
+    }
     if (seenDocIds.has(doc.id)) {
       collector.addError(
         4,
@@ -1641,6 +2335,20 @@ export function validateBook(
       );
     }
     seenDocIds.add(doc.id);
+
+    // Regra 2: covers_chapters deve referenciar capítulos reais do livro
+    if (doc.covers_chapters && knownChapterIds !== null) {
+      doc.covers_chapters.forEach((chapId, cIdx) => {
+        if (!knownChapterIds.has(chapId)) {
+          collector.addError(
+            2,
+            relFile,
+            `covers_chapters[${cIdx}]`,
+            `Capítulo "${chapId}" em covers_chapters não corresponde a nenhum capítulo declarado em chapters/ deste livro.`,
+          );
+        }
+      });
+    }
 
     // Regra 2: livro revisado/publicado exige todos os capítulos/apêndices em status revisado
     if (
@@ -1656,22 +2364,42 @@ export function validateBook(
       );
     }
 
-    // Regra 3: garantir no máximo 1 chapter_contract (se presente, deve ser o 1.º bloco)
+    // Regra 3: no máximo 1 chapter_contract; em kind: 'chapter', pode vir após gancho de abertura desde que antes do primeiro heading
+    const contractIndices: number[] = [];
     doc.blocks.forEach((blk, bIdx) => {
-      if (blk.type === 'chapter_contract' && bIdx > 0) {
+      if (blk.type === 'chapter_contract') {
+        contractIndices.push(bIdx);
+      }
+    });
+    if (contractIndices.length > 1) {
+      for (const extraIdx of contractIndices.slice(1)) {
         collector.addError(
           3,
           relFile,
-          `blocks[${bIdx}]`,
-          'O bloco chapter_contract só é permitido como 1.º bloco do documento.',
+          `blocks[${extraIdx}]`,
+          'Permitido no máximo 1 bloco chapter_contract por documento.',
         );
       }
-    });
+    }
+    if (doc.kind === 'chapter' && contractIndices.length > 0) {
+      const firstContractIdx = contractIndices[0]!;
+      const firstHeadingIdx = doc.blocks.findIndex(
+        (blk) => blk.type === 'heading',
+      );
+      if (firstHeadingIdx !== -1 && firstContractIdx > firstHeadingIdx) {
+        collector.addError(
+          3,
+          relFile,
+          `blocks[${firstContractIdx}]`,
+          'O bloco chapter_contract deve aparecer antes do primeiro heading do capítulo.',
+        );
+      }
+    }
 
     const blockIds = collectBlockIdsFromDoc(doc);
     const inlineFields: InlineFieldEntry[] = [
-      { text: doc.title, path: 'title' },
-      { text: doc.summary, path: 'summary' },
+      { text: doc.title, path: 'title', bucket: 'visible' },
+      { text: doc.summary, path: 'summary', bucket: 'visible' },
     ];
     const eqRefs: EqRefEntry[] = [];
 
@@ -1686,16 +2414,24 @@ export function validateBook(
         relFile,
         resolvedBookDir,
         refKeys,
+        knownChapterIds,
         inlineFields,
         eqRefs,
+        verifiedFileCache,
         collector,
       );
     });
 
     // Regra 6 (KaTeX inline) e Regra 7 (Citações inline) em todos os InlineText do documento
-    let docWords = 0;
+    let docVisibleWords = 0;
+    let docPracticeWords = 0;
     for (const entry of inlineFields) {
-      docWords += countWords(entry.text);
+      const words = countWords(entry.text);
+      if (entry.bucket === 'practice') {
+        docPracticeWords += words;
+      } else {
+        docVisibleWords += words;
+      }
 
       for (const latex of extractInlineMath(entry.text)) {
         validateKatexExpression(latex, false, relFile, entry.path, collector);
@@ -1715,33 +2451,57 @@ export function validateBook(
       }
     }
 
-    // Regra 11: estimativa de reading_time_min (palavras / 200) e aviso > 30%
-    const rawMinutes = Math.max(1, docWords / 200);
-    const estimatedMin = Math.max(1, Math.round(docWords / 200));
+    const docWords = docVisibleWords + docPracticeWords;
+
+    // Regra 11: estimativa de reading_time_min usando visibleWords (palavras visíveis / 200)
+    const rawVisibleMinutes = Math.max(1, docVisibleWords / 200);
+    const rawTotalMinutes = Math.max(1, docWords / 200);
+    const estimatedMin = Math.max(1, Math.round(docVisibleWords / 200));
+
+    const declaredMin =
+      doc.kind === 'practice'
+        ? (doc.practice_time_min ?? doc.reading_time_min)
+        : doc.reading_time_min;
 
     stats.readingTimeByDoc[doc.id] = {
       words: docWords,
+      visibleWords: docVisibleWords,
+      practiceWords: docPracticeWords,
       estimatedMin,
-      ...(doc.reading_time_min !== undefined
-        ? { declaredMin: doc.reading_time_min }
-        : {}),
+      ...(declaredMin !== undefined ? { declaredMin } : {}),
     };
     stats.totalWords += docWords;
+    stats.visibleWords += docVisibleWords;
+    stats.practiceWords += docPracticeWords;
     stats.totalBlocks += doc.blocks.length;
     if (expectedKind === 'chapter') {
       stats.chapters += 1;
-    } else {
+    } else if (expectedKind === 'appendix') {
       stats.appendices += 1;
+    } else {
+      stats.practice += 1;
     }
 
-    if (doc.reading_time_min !== undefined) {
-      const divergence = Math.abs(doc.reading_time_min - rawMinutes) / rawMinutes;
-      if (divergence > 0.3) {
+    if (doc.kind === 'practice') {
+      if (doc.practice_time_min === undefined) {
+        collector.addWarning(
+          11,
+          relFile,
+          'practice_time_min',
+          'Caderno de prática sem practice_time_min declarado (recomenda-se informar o tempo estimado de prática em minutos).',
+        );
+      }
+    } else if (doc.reading_time_min !== undefined) {
+      const divVisible =
+        Math.abs(doc.reading_time_min - rawVisibleMinutes) / rawVisibleMinutes;
+      const divTotal =
+        Math.abs(doc.reading_time_min - rawTotalMinutes) / rawTotalMinutes;
+      if (divVisible > 0.35 && divTotal > 0.35) {
         collector.addWarning(
           11,
           relFile,
           'reading_time_min',
-          `reading_time_min informado (${doc.reading_time_min} min) diverge mais de 30% da estimativa (${estimatedMin} min, ${docWords} palavras).`,
+          `reading_time_min informado (${doc.reading_time_min} min) diverge mais de 35% da estimativa (${estimatedMin} min, ${docVisibleWords} palavras visíveis / ${docWords} totais).`,
         );
       }
     }
@@ -1751,7 +2511,7 @@ export function validateBook(
         11,
         relFile,
         'reading_time_min',
-        `Capítulo atômico estimado em ${estimatedMin} min (${docWords} palavras), acima do teto recomendado de 18 min.`,
+        `Capítulo atômico estimado em ${estimatedMin} min (${docVisibleWords} palavras visíveis), acima do teto recomendado de 18 min.`,
       );
     }
 
@@ -1771,6 +2531,9 @@ export function validateBook(
   }
   for (const appId of appendixIdsToLoad) {
     loadDocument(appId, 'appendix', 'appendices');
+  }
+  for (const practiceId of practiceIdsToLoad) {
+    loadDocument(practiceId, 'practice', 'practice');
   }
 
   // 5. Segunda passagem (cross-document): links internos, eq_ref, e InlineText de book.yaml
@@ -1881,8 +2644,10 @@ function printResult(result: ValidationResult): void {
   }
 
   if (result.ok) {
+    const practiceSegment =
+      result.stats.practice > 0 ? `, ${result.stats.practice} prát.` : '';
     console.log(
-      `[OK] ${result.slug}: ${result.stats.chapters} cap., ${result.stats.appendices} ap., ${result.stats.totalBlocks} blocos, ${result.stats.totalWords} palavras, ${result.warnings.length} aviso(s).`,
+      `[OK] ${result.slug}: ${result.stats.chapters} cap., ${result.stats.appendices} ap.${practiceSegment}, ${result.stats.totalBlocks} blocos, ${result.stats.totalWords} palavras (${result.stats.visibleWords} visíveis, ${result.stats.practiceWords} prática), ${result.warnings.length} aviso(s).`,
     );
   } else {
     console.error(

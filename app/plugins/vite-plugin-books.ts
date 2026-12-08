@@ -16,6 +16,10 @@ import {
   type ChapterKind,
   type ChapterStatus,
   type CollectionItem,
+  type EpistemicMode,
+  type ExerciseArchetype,
+  type ExerciseDifficulty,
+  type ExerciseLevel,
   type ReferenceItem,
   type SubBlock,
 } from '../src/schema/blocks';
@@ -50,9 +54,49 @@ export interface LoadedDocument {
   plainSummary: string;
   status: ChapterStatus;
   readingTimeMin: number;
+  practiceTimeMin?: number;
+  coversChapters?: string[];
   profileOverride?: BookProfile | null;
+  epistemicModeOverride?: EpistemicMode | null;
   blocks: Block[];
   headings: DocHeading[];
+}
+
+export interface PracticeDocMeta {
+  id: string;
+  number: string;
+  title: string;
+  plainTitle: string;
+  summary: string;
+  scope: 'part' | 'book';
+  practiceTimeMin?: number;
+  coversChapters: string[];
+  exerciseCount: number;
+  partId?: string;
+}
+
+export interface PracticeProblemIndexItem {
+  id: string;
+  docId: string;
+  docNumber: string;
+  docTitle: string;
+  docKind: 'practice';
+  scope: 'part' | 'book';
+  partId?: string;
+  number?: number;
+  title: string;
+  plainTitle: string;
+  archetype?: ExerciseArchetype;
+  level?: ExerciseLevel;
+  difficulty?: ExerciseDifficulty;
+  paperTimeMin?: number;
+  sourceChapters: string[];
+  hasNumericOracle: boolean;
+}
+
+export interface LoadedBookPractice {
+  slug: string;
+  practices: Record<string, LoadedDocument>;
 }
 
 export interface DocSummary {
@@ -68,6 +112,7 @@ export interface BookSummary {
   meta: BookMeta;
   coverSvgContent: string;
   docOrder: DocSummary[];
+  practiceIds: string[];
 }
 
 export interface LoadedBook {
@@ -77,6 +122,8 @@ export interface LoadedBook {
   references: Record<string, ReferenceItem>;
   chapters: Record<string, LoadedDocument>;
   appendices: Record<string, LoadedDocument>;
+  practiceMeta: Record<string, PracticeDocMeta>;
+  practiceProblemIndex: PracticeProblemIndexItem[];
   searchEntries: SearchEntry[];
 }
 
@@ -94,6 +141,8 @@ const CATALOG_VIRTUAL_ID = 'virtual:estante-catalog';
 const RESOLVED_CATALOG_VIRTUAL_ID = `\0${CATALOG_VIRTUAL_ID}`;
 const BOOK_VIRTUAL_PREFIX = 'virtual:estante-book:';
 const RESOLVED_BOOK_VIRTUAL_PREFIX = `\0${BOOK_VIRTUAL_PREFIX}`;
+const PRACTICE_VIRTUAL_PREFIX = 'virtual:estante-practice:';
+const RESOLVED_PRACTICE_VIRTUAL_PREFIX = `\0${PRACTICE_VIRTUAL_PREFIX}`;
 const ASSETS_URL_PREFIX = '/books-assets/';
 
 const MIME_TYPES: Record<string, string> = {
@@ -119,14 +168,19 @@ function sanitizeSvg(rawSvg: string): string {
     .trim();
 }
 
+interface CollectTextOptions {
+  excludeSolutions?: boolean;
+}
+
 function collectSubBlockTexts(
   subBlocks: readonly SubBlock[] | undefined,
   proseOut: string[],
   codeLinesCounter: { count: number },
+  options?: CollectTextOptions,
 ): void {
   if (!subBlocks) return;
   for (const sub of subBlocks) {
-    collectBlockTexts(sub, proseOut, codeLinesCounter);
+    collectBlockTexts(sub, proseOut, codeLinesCounter, options);
   }
 }
 
@@ -134,10 +188,11 @@ function collectBlockTexts(
   block: Block | SubBlock,
   proseOut: string[],
   codeLinesCounter: { count: number },
+  options?: CollectTextOptions,
 ): void {
   switch (block.type) {
     case 'chapter_contract':
-      proseOut.push(stripInlineMarkup(block.context));
+      if (block.context) proseOut.push(stripInlineMarkup(block.context));
       for (const prereq of block.prerequisites) {
         proseOut.push(stripInlineMarkup(prereq));
       }
@@ -175,6 +230,9 @@ function collectBlockTexts(
       proseOut.push(stripInlineMarkup(block.title));
       collectSubBlockTexts(block.blocks, proseOut, codeLinesCounter);
       if (block.proof) {
+        if (block.proof.idea) {
+          proseOut.push(stripInlineMarkup(block.proof.idea));
+        }
         collectSubBlockTexts(block.proof.blocks, proseOut, codeLinesCounter);
       }
       break;
@@ -182,9 +240,29 @@ function collectBlockTexts(
     case 'quote':
       proseOut.push(stripInlineMarkup(block.text));
       proseOut.push(stripInlineMarkup(block.attribution));
+      if (block.source_meta) {
+        if (block.source_meta.author) {
+          proseOut.push(stripInlineMarkup(block.source_meta.author));
+        }
+        if (block.source_meta.date) proseOut.push(block.source_meta.date);
+        if (block.source_meta.place) proseOut.push(block.source_meta.place);
+        if (block.source_meta.genre) proseOut.push(block.source_meta.genre);
+        if (block.source_meta.context) {
+          proseOut.push(stripInlineMarkup(block.source_meta.context));
+        }
+      }
+      if (block.original_text) {
+        proseOut.push(stripInlineMarkup(block.original_text));
+      }
+      if (block.sourcing_note) {
+        proseOut.push(stripInlineMarkup(block.sourcing_note));
+      }
       break;
 
     case 'formula':
+      if (block.intuition) {
+        proseOut.push(stripInlineMarkup(block.intuition));
+      }
       if (block.annotations) {
         for (const ann of block.annotations) {
           proseOut.push(stripInlineMarkup(ann.meaning));
@@ -202,6 +280,7 @@ function collectBlockTexts(
           if (cell.length > 0) proseOut.push(stripInlineMarkup(cell));
         }
       }
+      if (block.source) proseOut.push(stripInlineMarkup(block.source));
       break;
 
     case 'worked_example':
@@ -209,7 +288,11 @@ function collectBlockTexts(
       proseOut.push(stripInlineMarkup(block.setup));
       for (const step of block.steps) {
         proseOut.push(step.label);
+        if (step.subgoal) proseOut.push(step.subgoal);
         proseOut.push(stripInlineMarkup(step.text));
+        if (step.blocks) {
+          collectSubBlockTexts(step.blocks, proseOut, codeLinesCounter);
+        }
         if (step.prompt) proseOut.push(stripInlineMarkup(step.prompt));
       }
       if (block.takeaway) proseOut.push(stripInlineMarkup(block.takeaway));
@@ -218,7 +301,9 @@ function collectBlockTexts(
     case 'checkpoint':
       proseOut.push(stripInlineMarkup(block.title));
       proseOut.push(stripInlineMarkup(block.prompt));
-      collectSubBlockTexts(block.answer, proseOut, codeLinesCounter);
+      if (!options?.excludeSolutions) {
+        collectSubBlockTexts(block.answer, proseOut, codeLinesCounter, options);
+      }
       break;
 
     case 'codewalk':
@@ -259,16 +344,55 @@ function collectBlockTexts(
 
     case 'exercise':
       proseOut.push(stripInlineMarkup(block.title));
-      collectSubBlockTexts(block.prompt, proseOut, codeLinesCounter);
-      collectSubBlockTexts(block.hint, proseOut, codeLinesCounter);
-      if (block.solution) {
-        proseOut.push(stripInlineMarkup(block.solution.strategy));
-        collectSubBlockTexts(block.solution.steps, proseOut, codeLinesCounter);
-        if (block.solution.sanity_check) {
-          proseOut.push(stripInlineMarkup(block.solution.sanity_check));
+      collectSubBlockTexts(block.prompt, proseOut, codeLinesCounter, options);
+      if (!options?.excludeSolutions) {
+        collectSubBlockTexts(block.hint, proseOut, codeLinesCounter, options);
+        if (block.hints) {
+          for (const hintTier of block.hints) {
+            collectSubBlockTexts(
+              hintTier.blocks,
+              proseOut,
+              codeLinesCounter,
+              options,
+            );
+          }
         }
-        if (block.solution.insight) {
-          proseOut.push(stripInlineMarkup(block.solution.insight));
+        if (block.solution) {
+          if (block.solution.verdict) {
+            proseOut.push(stripInlineMarkup(block.solution.verdict));
+          }
+          proseOut.push(stripInlineMarkup(block.solution.strategy));
+          collectSubBlockTexts(
+            block.solution.steps,
+            proseOut,
+            codeLinesCounter,
+            options,
+          );
+          if (block.solution.audit_points) {
+            for (const point of block.solution.audit_points) {
+              proseOut.push(stripInlineMarkup(point));
+            }
+          }
+          if (block.solution.common_pitfall) {
+            proseOut.push(stripInlineMarkup(block.solution.common_pitfall));
+          }
+          if (block.solution.alternative_approach) {
+            proseOut.push(
+              stripInlineMarkup(block.solution.alternative_approach.title),
+            );
+            collectSubBlockTexts(
+              block.solution.alternative_approach.steps,
+              proseOut,
+              codeLinesCounter,
+              options,
+            );
+          }
+          if (block.solution.sanity_check) {
+            proseOut.push(stripInlineMarkup(block.solution.sanity_check));
+          }
+          if (block.solution.insight) {
+            proseOut.push(stripInlineMarkup(block.solution.insight));
+          }
         }
       }
       break;
@@ -278,6 +402,37 @@ function collectBlockTexts(
       if (block.items) {
         for (const item of block.items) {
           if (item.context) proseOut.push(stripInlineMarkup(item.context));
+        }
+      }
+      break;
+
+    case 'figure':
+      if (block.title) proseOut.push(stripInlineMarkup(block.title));
+      proseOut.push(stripInlineMarkup(block.caption));
+      proseOut.push(block.alt);
+      if (block.body) proseOut.push(stripInlineMarkup(block.body));
+      if (block.credit) proseOut.push(stripInlineMarkup(block.credit));
+      if (block.hotspots) {
+        for (const hotspot of block.hotspots) {
+          proseOut.push(stripInlineMarkup(hotspot.label));
+          proseOut.push(stripInlineMarkup(hotspot.note));
+        }
+      }
+      break;
+
+    case 'chart':
+      proseOut.push(stripInlineMarkup(block.title));
+      if (block.x_label) proseOut.push(block.x_label);
+      if (block.y_label) proseOut.push(block.y_label);
+      proseOut.push(stripInlineMarkup(block.caption));
+      proseOut.push(block.alt);
+      if (block.source) proseOut.push(stripInlineMarkup(block.source));
+      for (const series of block.series) {
+        proseOut.push(series.name);
+      }
+      if (block.annotations) {
+        for (const ann of block.annotations) {
+          proseOut.push(ann.label);
         }
       }
       break;
@@ -407,7 +562,9 @@ function buildSearchEntriesForDocument(
       currentChunks = [];
       continue;
     }
-    collectBlockTexts(block, currentChunks, dummyCodeCounter);
+    collectBlockTexts(block, currentChunks, dummyCodeCounter, {
+      excludeSolutions: true,
+    });
   }
 
   flush();
@@ -479,7 +636,10 @@ function loadDocumentsFromDir(
       plainSummary: stripInlineMarkup(doc.summary),
       status: doc.status,
       readingTimeMin: estimateReadingTimeMin(doc),
+      practiceTimeMin: doc.practice_time_min,
+      coversChapters: doc.covers_chapters,
       profileOverride: doc.profile_override,
+      epistemicModeOverride: doc.epistemic_mode_override,
       blocks: doc.blocks,
       headings,
     };
@@ -623,7 +783,11 @@ function loadDocSummariesFromDir(
     }
 
     const kind: ChapterKind =
-      rawDoc.kind === 'appendix' ? 'appendix' : 'chapter';
+      rawDoc.kind === 'appendix'
+        ? 'appendix'
+        : rawDoc.kind === 'practice'
+          ? 'practice'
+          : 'chapter';
     const number = typeof rawDoc.number === 'string' ? rawDoc.number : '';
     const title = typeof rawDoc.title === 'string' ? rawDoc.title : rawDoc.id;
 
@@ -637,6 +801,134 @@ function loadDocSummariesFromDir(
   }
 
   return docs;
+}
+
+function loadPracticeMetaFromDir(
+  dirPath: string,
+  bookSlug: string,
+  meta: BookMeta,
+): {
+  practiceMeta: Record<string, PracticeDocMeta>;
+  practiceProblemIndex: PracticeProblemIndexItem[];
+} {
+  const practiceMeta: Record<string, PracticeDocMeta> = {};
+  const problemItemsByDoc: Record<string, PracticeProblemIndexItem[]> = {};
+  if (!fs.existsSync(dirPath)) {
+    return { practiceMeta, practiceProblemIndex: [] };
+  }
+
+  const entries = fs
+    .readdirSync(dirPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.ya?ml$/i.test(entry.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const entry of entries) {
+    const filePath = path.join(dirPath, entry.name);
+    let rawDoc: Partial<ChapterDocument>;
+    try {
+      rawDoc = parseYamlFile<Partial<ChapterDocument>>(filePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[vite-plugin-books] Erro de sintaxe YAML ignorado em books/${bookSlug}/${path.basename(dirPath)}/${entry.name}: ${msg}`,
+      );
+      continue;
+    }
+
+    if (
+      !rawDoc ||
+      typeof rawDoc.id !== 'string' ||
+      !Array.isArray(rawDoc.blocks)
+    ) {
+      continue;
+    }
+
+    const docId = rawDoc.id;
+    const number = typeof rawDoc.number === 'string' ? rawDoc.number : '';
+    const title = typeof rawDoc.title === 'string' ? rawDoc.title : docId;
+    const plainTitle = stripInlineMarkup(title);
+    const summary = typeof rawDoc.summary === 'string' ? rawDoc.summary : '';
+    const coversChapters = Array.isArray(rawDoc.covers_chapters)
+      ? rawDoc.covers_chapters.filter(
+          (ch): ch is string => typeof ch === 'string',
+        )
+      : [];
+    const partId = meta.parts?.find((p) => p.practice === docId)?.id;
+    const scope: 'part' | 'book' = partId ? 'part' : 'book';
+
+    const docProblems: PracticeProblemIndexItem[] = [];
+    for (const rawBlock of rawDoc.blocks) {
+      if (
+        rawBlock === null ||
+        typeof rawBlock !== 'object' ||
+        (rawBlock as { type?: unknown }).type !== 'exercise'
+      ) {
+        continue;
+      }
+      const ex = rawBlock as Partial<Extract<Block, { type: 'exercise' }>>;
+      if (typeof ex.id !== 'string') continue;
+      const exTitle = typeof ex.title === 'string' ? ex.title : ex.id;
+      const exSourceChapters = Array.isArray(ex.source_chapters)
+        ? ex.source_chapters.filter((ch): ch is string => typeof ch === 'string')
+        : [];
+      docProblems.push({
+        id: ex.id,
+        docId,
+        docNumber: number,
+        docTitle: plainTitle,
+        docKind: 'practice',
+        scope,
+        ...(partId ? { partId } : {}),
+        ...(typeof ex.number === 'number' ? { number: ex.number } : {}),
+        title: exTitle,
+        plainTitle: stripInlineMarkup(exTitle),
+        ...(ex.archetype ? { archetype: ex.archetype } : {}),
+        ...(ex.level ? { level: ex.level } : {}),
+        ...(ex.difficulty !== undefined ? { difficulty: ex.difficulty } : {}),
+        ...(typeof ex.paper_time_min === 'number'
+          ? { paperTimeMin: ex.paper_time_min }
+          : {}),
+        sourceChapters:
+          exSourceChapters.length > 0 ? exSourceChapters : coversChapters,
+        hasNumericOracle: Boolean(ex.numeric_check),
+      });
+    }
+
+    practiceMeta[docId] = {
+      id: docId,
+      number,
+      title,
+      plainTitle,
+      summary,
+      scope,
+      practiceTimeMin:
+        typeof rawDoc.practice_time_min === 'number'
+          ? rawDoc.practice_time_min
+          : undefined,
+      coversChapters,
+      exerciseCount: docProblems.length,
+      partId,
+    };
+    problemItemsByDoc[docId] = docProblems;
+  }
+
+  const practiceProblemIndex: PracticeProblemIndexItem[] = [];
+  const seenDocs = new Set<string>();
+
+  for (const part of meta.parts ?? []) {
+    if (part.practice && problemItemsByDoc[part.practice] && !seenDocs.has(part.practice)) {
+      seenDocs.add(part.practice);
+      practiceProblemIndex.push(...problemItemsByDoc[part.practice]!);
+    }
+  }
+  for (const setId of meta.problem_sets ?? []) {
+    if (problemItemsByDoc[setId] && !seenDocs.has(setId)) {
+      seenDocs.add(setId);
+      practiceProblemIndex.push(...problemItemsByDoc[setId]!);
+    }
+  }
+
+  return { practiceMeta, practiceProblemIndex };
 }
 
 function buildOrderedDocSummaries(
@@ -668,13 +960,41 @@ function buildOrderedDocSummaries(
   return ordered;
 }
 
-function loadCatalog(booksDir: string): EstanteCatalog {
+function buildOrderedPracticeIds(
+  meta: BookMeta,
+  practices: Record<string, DocSummary>,
+): string[] {
+  const practiceIds: string[] = [];
+  const seen = new Set<string>();
+
+  for (const part of meta.parts ?? []) {
+    if (part.practice && practices[part.practice] && !seen.has(part.practice)) {
+      seen.add(part.practice);
+      practiceIds.push(part.practice);
+    }
+  }
+
+  for (const setId of meta.problem_sets ?? []) {
+    if (practices[setId] && !seen.has(setId)) {
+      seen.add(setId);
+      practiceIds.push(setId);
+    }
+  }
+
+  return practiceIds;
+}
+
+function loadCatalog(booksDir: string): {
+  catalog: EstanteCatalog;
+  practiceSlugs: string[];
+} {
   if (!fs.existsSync(booksDir)) {
-    return { books: [], collections: [] };
+    return { catalog: { books: [], collections: [] }, practiceSlugs: [] };
   }
 
   const collections = loadCollections(booksDir);
   const books: BookSummary[] = [];
+  const practiceSlugs: string[] = [];
 
   for (const dir of listBookDirectories(booksDir)) {
     const metaInfo = loadBookMeta(dir.bookDir, dir.dirName, true);
@@ -686,17 +1006,27 @@ function loadCatalog(booksDir: string): EstanteCatalog {
       path.join(dir.bookDir, 'chapters'),
       slug,
     );
+    const practices = loadDocSummariesFromDir(
+      path.join(dir.bookDir, 'practice'),
+      slug,
+    );
     const appendices = loadDocSummariesFromDir(
       path.join(dir.bookDir, 'appendices'),
       slug,
     );
     const docOrder = buildOrderedDocSummaries(meta, chapters, appendices);
+    const practiceIds = buildOrderedPracticeIds(meta, practices);
+
+    if (Object.keys(practices).length > 0) {
+      practiceSlugs.push(slug);
+    }
 
     books.push({
       slug,
       meta,
       coverSvgContent,
       docOrder,
+      practiceIds,
     });
   }
 
@@ -704,7 +1034,7 @@ function loadCatalog(booksDir: string): EstanteCatalog {
     a.meta.volume.localeCompare(b.meta.volume, 'pt-BR', { numeric: true }),
   );
 
-  return { books, collections };
+  return { catalog: { books, collections }, practiceSlugs };
 }
 
 function loadSingleBook(bookDir: string, dirName: string): LoadedBook | null {
@@ -736,6 +1066,11 @@ function loadSingleBook(bookDir: string, dirName: string): LoadedBook | null {
   const coverSvgContent = loadCoverSvg(bookDir, meta);
   const chapters = loadDocumentsFromDir(path.join(bookDir, 'chapters'), slug);
   const appendices = loadDocumentsFromDir(path.join(bookDir, 'appendices'), slug);
+  const { practiceMeta, practiceProblemIndex } = loadPracticeMetaFromDir(
+    path.join(bookDir, 'practice'),
+    slug,
+    meta,
+  );
 
   // Build ordered search entries following parts -> chapters -> appendices
   const searchEntries: SearchEntry[] = [];
@@ -766,14 +1101,16 @@ function loadSingleBook(bookDir: string, dirName: string): LoadedBook | null {
     references,
     chapters,
     appendices,
+    practiceMeta,
+    practiceProblemIndex,
     searchEntries,
   };
 }
 
-function loadBookBySlugFromDisk(
+function findBookDirBySlug(
   booksDir: string,
   targetSlug: string,
-): LoadedBook | null {
+): { bookDir: string; dirName: string; slug: string } | null {
   if (!fs.existsSync(booksDir)) return null;
 
   // Caminho rápido: diretório com o mesmo nome do slug
@@ -781,7 +1118,7 @@ function loadBookBySlugFromDisk(
   if (fs.existsSync(path.join(directDir, 'book.yaml'))) {
     const directMeta = loadBookMeta(directDir, targetSlug, false);
     if (directMeta && directMeta.slug === targetSlug) {
-      return loadSingleBook(directDir, targetSlug);
+      return { bookDir: directDir, dirName: targetSlug, slug: directMeta.slug };
     }
   }
 
@@ -789,11 +1126,36 @@ function loadBookBySlugFromDisk(
   for (const dir of listBookDirectories(booksDir)) {
     const metaInfo = loadBookMeta(dir.bookDir, dir.dirName, false);
     if (metaInfo && metaInfo.slug === targetSlug) {
-      return loadSingleBook(dir.bookDir, dir.dirName);
+      return { bookDir: dir.bookDir, dirName: dir.dirName, slug: metaInfo.slug };
     }
   }
 
   return null;
+}
+
+function loadBookBySlugFromDisk(
+  booksDir: string,
+  targetSlug: string,
+): LoadedBook | null {
+  const found = findBookDirBySlug(booksDir, targetSlug);
+  if (!found) return null;
+  return loadSingleBook(found.bookDir, found.dirName);
+}
+
+function loadBookPracticeBySlugFromDisk(
+  booksDir: string,
+  targetSlug: string,
+): LoadedBookPractice | null {
+  const found = findBookDirBySlug(booksDir, targetSlug);
+  if (!found) return null;
+  const practices = loadDocumentsFromDir(
+    path.join(found.bookDir, 'practice'),
+    found.slug,
+  );
+  return {
+    slug: found.slug,
+    practices,
+  };
 }
 
 function serveBookAsset(
@@ -900,23 +1262,33 @@ export function booksPlugin(): Plugin {
       if (id.startsWith(BOOK_VIRTUAL_PREFIX)) {
         return `\0${id}`;
       }
+      if (id.startsWith(PRACTICE_VIRTUAL_PREFIX)) {
+        return `\0${id}`;
+      }
       return undefined;
     },
 
     load(id: string) {
       if (id === RESOLVED_CATALOG_VIRTUAL_ID) {
-        const catalog = loadCatalog(booksDir);
+        const { catalog, practiceSlugs } = loadCatalog(booksDir);
         const loaderEntries = catalog.books
           .map(
             (book) =>
               `  ${JSON.stringify(book.slug)}: () => import(${JSON.stringify(`${BOOK_VIRTUAL_PREFIX}${book.slug}`)}),`,
           )
           .join('\n');
+        const practiceLoaderEntries = practiceSlugs
+          .map(
+            (slug) =>
+              `  ${JSON.stringify(slug)}: () => import(${JSON.stringify(`${PRACTICE_VIRTUAL_PREFIX}${slug}`)}),`,
+          )
+          .join('\n');
         return [
           `export const books = ${JSON.stringify(catalog.books)};`,
           `export const collections = ${JSON.stringify(catalog.collections)};`,
           `export const bookLoaders = {\n${loaderEntries}\n};`,
-          `export default { books, collections, bookLoaders };`,
+          `export const practiceLoaders = {\n${practiceLoaderEntries}\n};`,
+          `export default { books, collections, bookLoaders, practiceLoaders };`,
           '',
         ].join('\n');
       }
@@ -925,6 +1297,12 @@ export function booksPlugin(): Plugin {
         const slug = id.slice(RESOLVED_BOOK_VIRTUAL_PREFIX.length);
         const book = loadBookBySlugFromDisk(booksDir, slug);
         return `export default ${book ? JSON.stringify(book) : 'undefined'};\n`;
+      }
+
+      if (id.startsWith(RESOLVED_PRACTICE_VIRTUAL_PREFIX)) {
+        const slug = id.slice(RESOLVED_PRACTICE_VIRTUAL_PREFIX.length);
+        const practice = loadBookPracticeBySlugFromDisk(booksDir, slug);
+        return `export default ${practice ? JSON.stringify(practice) : 'undefined'};\n`;
       }
 
       return undefined;
@@ -967,12 +1345,22 @@ export function booksPlugin(): Plugin {
               server.moduleGraph.invalidateModule(bookMod);
               invalidatedAnyBook = true;
             }
+            const practiceMod = server.moduleGraph.getModuleById(
+              `${RESOLVED_PRACTICE_VIRTUAL_PREFIX}${slug}`,
+            );
+            if (practiceMod) {
+              server.moduleGraph.invalidateModule(practiceMod);
+              invalidatedAnyBook = true;
+            }
           }
 
-          // Se book.yaml foi renomeado/removido e nenhum slug bateu, invalida livros carregados
+          // Se book.yaml foi renomeado/removido e nenhum slug bateu, invalida livros e práticas carregados
           if (!invalidatedAnyBook && path.basename(resolvedFile) === 'book.yaml') {
             for (const [modId, mod] of server.moduleGraph.idToModuleMap) {
-              if (modId.startsWith(RESOLVED_BOOK_VIRTUAL_PREFIX)) {
+              if (
+                modId.startsWith(RESOLVED_BOOK_VIRTUAL_PREFIX) ||
+                modId.startsWith(RESOLVED_PRACTICE_VIRTUAL_PREFIX)
+              ) {
                 server.moduleGraph.invalidateModule(mod);
               }
             }

@@ -1,114 +1,172 @@
 import {
   Component,
-  type CSSProperties,
   type ReactNode,
   useEffect,
   useMemo,
   useState,
 } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { widgetRegistry } from '../widgets/registry';
-import { isWidgetDefinition, type WidgetDefinition } from '../widgets/types';
+import {
+  hasWidget,
+  listWidgetMetas,
+  loadWidget,
+  type LazyWidgetEntry,
+} from '../widgets/registry';
+import {
+  isWidgetDefinition,
+  type WidgetDefinition,
+  type WidgetKind,
+} from '../widgets/types';
 
 type SandboxTheme = 'light' | 'sepia' | 'dark';
 type ViewportMode = 'desktop' | 'mobile';
 
-interface DiscoveredWidget {
+interface CatalogWidgetItem {
+  id: string;
+  bookSlug: string;
+  kind?: WidgetKind;
+  sourcePath: string;
+  isRegistered: boolean;
+}
+
+interface LoadedWidgetEntry {
   definition: WidgetDefinition<any>;
   sourcePath: string;
   isRegistered: boolean;
 }
 
-const THEME_TOKENS: Record<SandboxTheme, Record<string, string>> = {
-  light: {
-    '--paper': '#f4f2eb',
-    '--surface': '#ebe7dc',
-    '--ink': '#253b32',
-    '--muted': '#576156',
-    '--line': '#d7d9cb',
-    '--border-strong': '#737c70',
-    '--focus-ring': '#214c42',
-    '--accent': '#214c42',
-    '--accent-soft': '#e2ece7',
-    '--warn': '#9e4d34',
-    '--ok': '#1e6647',
-  },
-  sepia: {
-    '--paper': '#f2e7d3',
-    '--surface': '#e8dac1',
-    '--ink': '#2f261c',
-    '--muted': '#5d4e3c',
-    '--line': '#d9c9ad',
-    '--border-strong': '#796852',
-    '--focus-ring': '#214c42',
-    '--accent': '#214c42',
-    '--accent-soft': '#e2dcc9',
-    '--warn': '#96452c',
-    '--ok': '#1d5e41',
-  },
-  dark: {
-    '--paper': '#181d1b',
-    '--surface': '#222926',
-    '--ink': '#ebe8df',
-    '--muted': '#a6afa6',
-    '--line': '#323b37',
-    '--border-strong': '#6f7c76',
-    '--focus-ring': '#8ec3b0',
-    '--accent': '#8ec3b0',
-    '--accent-soft': '#243832',
-    '--warn': '#e59275',
-    '--ok': '#74cba2',
-  },
-};
+type DetailLoadState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'ready'; entry: LoadedWidgetEntry }
+  | { status: 'not-found' }
+  | { status: 'error'; message: string };
 
-const KIND_LABELS: Record<WidgetDefinition<any>['kind'], string> = {
+const KIND_LABELS: Record<WidgetKind, string> = {
   interactive_lab: 'Laboratório interativo',
   diagram: 'Diagrama React',
   animation: 'Animação controlada',
 };
 
-const rawWidgetModules = import.meta.glob<Record<string, unknown>>('../widgets/**/*.tsx', {
-  eager: true,
-});
+const lazyWidgetModules = import.meta.glob<Record<string, unknown>>(
+  ['../widgets/**/*.tsx', '!../widgets/_shared/**'],
+  { eager: false },
+);
 
-function discoverWidgets(): DiscoveredWidget[] {
-  const seen = new Set<string>();
-  const discovered: DiscoveredWidget[] = [];
-
-  for (const [sourcePath, mod] of Object.entries(rawWidgetModules)) {
-    const candidates: unknown[] = [];
-    if (mod && typeof mod === 'object') {
-      if ('default' in mod) {
-        candidates.push(mod.default);
-      }
-      for (const [exportKey, exportVal] of Object.entries(mod)) {
-        if (exportKey !== 'default') {
-          candidates.push(exportVal);
-        }
-      }
+function extractWidgetDefinition(
+  mod: Record<string, unknown> | undefined,
+): WidgetDefinition<any> | undefined {
+  if (!mod || typeof mod !== 'object') {
+    return undefined;
+  }
+  const candidates: unknown[] = [];
+  if ('default' in mod) {
+    candidates.push(mod.default);
+  }
+  for (const [exportKey, exportVal] of Object.entries(mod)) {
+    if (exportKey !== 'default') {
+      candidates.push(exportVal);
     }
+  }
+  for (const candidate of candidates) {
+    if (isWidgetDefinition(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
 
-    for (const candidate of candidates) {
-      if (!isWidgetDefinition(candidate)) {
-        continue;
-      }
-      const compositeKey = `${candidate.bookSlug}/${candidate.id}`;
-      if (seen.has(compositeKey)) {
-        continue;
-      }
-      seen.add(compositeKey);
-      discovered.push({
-        definition: candidate,
+function parseGlobPath(path: string): { bookSlug: string; id: string } | null {
+  const match = /^\.\.\/widgets\/([^/]+)\/([^/]+)\.tsx$/.exec(path);
+  if (!match) {
+    return null;
+  }
+  return { bookSlug: match[1], id: match[2] };
+}
+
+function buildCatalog(): CatalogWidgetItem[] {
+  const items = new Map<string, CatalogWidgetItem>();
+
+  const registeredMetas: LazyWidgetEntry[] = listWidgetMetas();
+  for (const meta of registeredMetas) {
+    const expectedPath = `../widgets/${meta.bookSlug}/${meta.id}.tsx`;
+    items.set(`${meta.bookSlug}/${meta.id}`, {
+      id: meta.id,
+      bookSlug: meta.bookSlug,
+      kind: meta.kind,
+      sourcePath: expectedPath,
+      isRegistered: true,
+    });
+  }
+
+  for (const sourcePath of Object.keys(lazyWidgetModules)) {
+    const parsed = parseGlobPath(sourcePath);
+    if (!parsed) {
+      continue;
+    }
+    const key = `${parsed.bookSlug}/${parsed.id}`;
+    if (!items.has(key)) {
+      items.set(key, {
+        id: parsed.id,
+        bookSlug: parsed.bookSlug,
         sourcePath,
-        isRegistered: Boolean(widgetRegistry[candidate.id]),
+        isRegistered: hasWidget(parsed.id),
       });
     }
   }
 
-  return discovered.sort((a, b) => {
-    const bySlug = a.definition.bookSlug.localeCompare(b.definition.bookSlug);
-    return bySlug !== 0 ? bySlug : a.definition.id.localeCompare(b.definition.id);
+  return Array.from(items.values()).sort((a, b) => {
+    const bySlug = a.bookSlug.localeCompare(b.bookSlug);
+    return bySlug !== 0 ? bySlug : a.id.localeCompare(b.id);
   });
+}
+
+async function resolveSandboxWidget(
+  slug: string,
+  widgetId: string,
+): Promise<LoadedWidgetEntry | undefined> {
+  if (hasWidget(widgetId)) {
+    const def = await loadWidget(widgetId);
+    if (def && def.bookSlug === slug) {
+      return {
+        definition: def,
+        sourcePath: `../widgets/${def.bookSlug}/${def.id}.tsx`,
+        isRegistered: true,
+      };
+    }
+  }
+
+  const directPath = `../widgets/${slug}/${widgetId}.tsx`;
+  const directLoader = lazyWidgetModules[directPath];
+  if (directLoader) {
+    const mod = await directLoader();
+    const def = extractWidgetDefinition(mod);
+    if (def) {
+      return {
+        definition: def,
+        sourcePath: directPath,
+        isRegistered: hasWidget(def.id),
+      };
+    }
+  }
+
+  const bookPrefix = `../widgets/${slug}/`;
+  for (const [sourcePath, loader] of Object.entries(lazyWidgetModules)) {
+    if (!sourcePath.startsWith(bookPrefix) || sourcePath === directPath) {
+      continue;
+    }
+    const mod = await loader();
+    const def = extractWidgetDefinition(mod);
+    if (def && def.bookSlug === slug && def.id === widgetId) {
+      return {
+        definition: def,
+        sourcePath,
+        isRegistered: hasWidget(def.id),
+      };
+    }
+  }
+
+  return undefined;
 }
 
 interface BoundaryProps {
@@ -144,18 +202,20 @@ class WidgetErrorBoundary extends Component<BoundaryProps, BoundaryState> {
           role="alert"
           style={{
             padding: '1rem',
-            borderRadius: '8px',
+            borderRadius: 'var(--radius-md)',
             border: '1px solid var(--warn)',
-            background: 'var(--surface)',
+            background: 'var(--warn-soft)',
             color: 'var(--ink)',
           }}
         >
-          <strong style={{ color: 'var(--warn)' }}>Erro em tempo de execução no widget:</strong>
+          <strong style={{ color: 'var(--warn)' }}>
+            Erro em tempo de execução no widget:
+          </strong>
           <pre
             style={{
               margin: '0.5rem 0 0',
               whiteSpace: 'pre-wrap',
-              fontFamily: "'IBM Plex Mono', monospace",
+              fontFamily: 'var(--font-mono)',
               fontSize: '0.82rem',
             }}
           >
@@ -170,40 +230,66 @@ class WidgetErrorBoundary extends Component<BoundaryProps, BoundaryState> {
 
 export function SandboxPage() {
   const { slug, widgetId } = useParams<{ slug?: string; widgetId?: string }>();
-  const discovered = useMemo(() => discoverWidgets(), []);
+  const catalog = useMemo(() => buildCatalog(), []);
 
   const [theme, setTheme] = useState<SandboxTheme>('light');
   const [viewport, setViewport] = useState<ViewportMode>('desktop');
   const [simulatedStep, setSimulatedStep] = useState<number | undefined>(undefined);
-
-  const selectedEntry = useMemo(() => {
-    if (!slug || !widgetId) {
-      return undefined;
-    }
-    return discovered.find(
-      (entry) => entry.definition.bookSlug === slug && entry.definition.id === widgetId,
-    );
-  }, [discovered, slug, widgetId]);
+  const [detailState, setDetailState] = useState<DetailLoadState>({ status: 'idle' });
 
   const [propsJson, setPropsJson] = useState<string>('');
   const [lastValidProps, setLastValidProps] = useState<Record<string, unknown>>({});
 
   useEffect(() => {
-    if (!selectedEntry) {
+    if (!slug || !widgetId) {
+      setDetailState({ status: 'idle' });
       setPropsJson('');
       setLastValidProps({});
       setSimulatedStep(undefined);
       return;
     }
-    const defaults = selectedEntry.definition.defaultProps as Record<string, unknown>;
-    setPropsJson(JSON.stringify(defaults, null, 2));
-    setLastValidProps(defaults);
-    setSimulatedStep(undefined);
-  }, [selectedEntry]);
+
+    let cancelled = false;
+    setDetailState({ status: 'loading' });
+
+    resolveSandboxWidget(slug, widgetId)
+      .then((entry) => {
+        if (cancelled) {
+          return;
+        }
+        if (!entry) {
+          setDetailState({ status: 'not-found' });
+          return;
+        }
+        const defaults = entry.definition.defaultProps as Record<string, unknown>;
+        setPropsJson(JSON.stringify(defaults, null, 2));
+        setLastValidProps(defaults);
+        setSimulatedStep(undefined);
+        setDetailState({ status: 'ready', entry });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) {
+          return;
+        }
+        const message =
+          err instanceof Error ? err.message : 'Erro desconhecido ao carregar o widget.';
+        setDetailState({ status: 'error', message });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, widgetId]);
+
+  const selectedEntry = detailState.status === 'ready' ? detailState.entry : undefined;
 
   const validation = useMemo(() => {
     if (!selectedEntry) {
-      return { ok: true as const, parsedProps: {} as Record<string, unknown>, errors: [] as string[] };
+      return {
+        ok: true as const,
+        parsedProps: {} as Record<string, unknown>,
+        errors: [] as string[],
+      };
     }
     let jsonObj: unknown;
     try {
@@ -212,7 +298,7 @@ export function SandboxPage() {
       const msg = err instanceof Error ? err.message : 'JSON inválido.';
       return {
         ok: false as const,
-        parsedProps: lastValidProps,
+        parsedProps: null,
         errors: [`Erro de sintaxe JSON: ${msg}`],
       };
     }
@@ -225,7 +311,7 @@ export function SandboxPage() {
       });
       return {
         ok: false as const,
-        parsedProps: lastValidProps,
+        parsedProps: null,
         errors,
       };
     }
@@ -235,26 +321,23 @@ export function SandboxPage() {
       parsedProps: result.data as Record<string, unknown>,
       errors: [] as string[],
     };
-  }, [selectedEntry, propsJson, lastValidProps]);
+  }, [selectedEntry, propsJson]);
 
   useEffect(() => {
     if (validation.ok && selectedEntry) {
       setLastValidProps(validation.parsedProps);
     }
-  }, [validation.ok, validation.parsedProps, selectedEntry]);
+  }, [validation, selectedEntry]);
 
   const groupedByBook = useMemo(() => {
-    const groups = new Map<string, DiscoveredWidget[]>();
-    for (const item of discovered) {
-      const key = item.definition.bookSlug;
-      const list = groups.get(key) ?? [];
+    const groups = new Map<string, CatalogWidgetItem[]>();
+    for (const item of catalog) {
+      const list = groups.get(item.bookSlug) ?? [];
       list.push(item);
-      groups.set(key, list);
+      groups.set(item.bookSlug, list);
     }
     return Array.from(groups.entries());
-  }, [discovered]);
-
-  const previewThemeStyle = THEME_TOKENS[theme] as CSSProperties;
+  }, [catalog]);
 
   const renderedProps = useMemo(() => {
     const base = validation.ok ? validation.parsedProps : lastValidProps;
@@ -288,11 +371,10 @@ export function SandboxPage() {
       className="sbx-shell"
       data-theme={theme}
       style={{
-        ...previewThemeStyle,
         minHeight: '100vh',
         background: 'var(--paper)',
         color: 'var(--ink)',
-        fontFamily: "'DM Sans', system-ui, -apple-system, sans-serif",
+        fontFamily: 'var(--font-sans)',
       }}
     >
       <style>{`
@@ -319,17 +401,17 @@ export function SandboxPage() {
           flex-wrap: wrap;
         }
         .sbx-brand-title {
-          font-family: 'Lora', 'Source Serif 4', Georgia, serif;
+          font-family: var(--font-display);
           font-size: 1.15rem;
           font-weight: 700;
           color: var(--ink);
           text-decoration: none;
         }
         .sbx-pill {
-          font-family: 'IBM Plex Mono', ui-monospace, monospace;
+          font-family: var(--font-mono);
           font-size: 0.74rem;
           padding: 0.18rem 0.5rem;
-          border-radius: 999px;
+          border-radius: var(--radius-pill);
           background: var(--accent-soft);
           color: var(--accent);
           border: 1px solid var(--accent);
@@ -343,7 +425,7 @@ export function SandboxPage() {
         .sbx-seg {
           display: inline-flex;
           border: 1px solid var(--border-strong);
-          border-radius: 7px;
+          border-radius: var(--radius-sm);
           overflow: hidden;
           background: var(--paper);
         }
@@ -363,7 +445,7 @@ export function SandboxPage() {
         }
         .sbx-seg-btn[aria-pressed="true"] {
           background: var(--accent);
-          color: var(--paper);
+          color: var(--accent-ink);
         }
         .sbx-seg-btn:focus-visible,
         .sbx-action-btn:focus-visible,
@@ -386,7 +468,7 @@ export function SandboxPage() {
         .sbx-card {
           background: var(--surface);
           border: 1px solid var(--line);
-          border-radius: 10px;
+          border-radius: var(--radius-md);
           padding: 1rem;
           display: flex;
           flex-direction: column;
@@ -404,7 +486,7 @@ export function SandboxPage() {
           color: var(--ok);
           border: 1px solid var(--ok);
           padding: 0.1rem 0.45rem;
-          border-radius: 999px;
+          border-radius: var(--radius-pill);
         }
         .sbx-badge-warn {
           font-size: 0.72rem;
@@ -412,7 +494,7 @@ export function SandboxPage() {
           color: var(--warn);
           border: 1px solid var(--warn);
           padding: 0.1rem 0.45rem;
-          border-radius: 999px;
+          border-radius: var(--radius-pill);
         }
         .sbx-link {
           color: var(--accent);
@@ -434,7 +516,7 @@ export function SandboxPage() {
         .sbx-stage-outer {
           background: var(--surface);
           border: 1px solid var(--line);
-          border-radius: 10px;
+          border-radius: var(--radius-md);
           padding: 1rem;
           overflow-x: auto;
         }
@@ -442,8 +524,8 @@ export function SandboxPage() {
           margin: 0 auto;
           background: var(--paper);
           color: var(--ink);
-          border-radius: 10px;
-          transition: width 180ms ease;
+          border-radius: var(--radius-md);
+          transition: width var(--transition-fast);
         }
         .sbx-viewport-frame[data-mode="desktop"] {
           width: 100%;
@@ -458,7 +540,7 @@ export function SandboxPage() {
         .sbx-editor-card {
           background: var(--surface);
           border: 1px solid var(--line);
-          border-radius: 10px;
+          border-radius: var(--radius-md);
           padding: 1rem;
           display: flex;
           flex-direction: column;
@@ -468,11 +550,11 @@ export function SandboxPage() {
           width: 100%;
           min-height: 240px;
           padding: 0.75rem;
-          border-radius: 8px;
+          border-radius: var(--radius-sm);
           border: 1px solid var(--border-strong);
           background: var(--paper);
           color: var(--ink);
-          font-family: 'IBM Plex Mono', ui-monospace, monospace;
+          font-family: var(--font-mono);
           font-size: 0.82rem;
           line-height: 1.5;
           resize: vertical;
@@ -480,7 +562,7 @@ export function SandboxPage() {
         .sbx-action-btn {
           min-height: 36px;
           padding: 0.35rem 0.75rem;
-          border-radius: 6px;
+          border-radius: var(--radius-sm);
           border: 1px solid var(--border-strong);
           background: var(--paper);
           color: var(--ink);
@@ -495,7 +577,7 @@ export function SandboxPage() {
         .sbx-error-list {
           margin: 0;
           padding: 0.65rem 0.85rem 0.65rem 1.4rem;
-          border-radius: 8px;
+          border-radius: var(--radius-sm);
           border: 1px solid var(--warn);
           background: var(--paper);
           color: var(--warn);
@@ -504,7 +586,7 @@ export function SandboxPage() {
         }
         .sbx-ok-banner {
           padding: 0.5rem 0.75rem;
-          border-radius: 8px;
+          border-radius: var(--radius-sm);
           border: 1px solid var(--ok);
           background: var(--paper);
           color: var(--ok);
@@ -567,17 +649,17 @@ export function SandboxPage() {
           <section>
             <h1
               style={{
-                fontFamily: "'Lora', 'Source Serif 4', Georgia, serif",
+                fontFamily: 'var(--font-display)',
                 fontSize: '1.6rem',
                 margin: '0 0 0.4rem',
               }}
             >
-              Widgets descobertos automaticamente ({discovered.length})
+              Widgets descobertos sob demanda ({catalog.length})
             </h1>
             <p style={{ color: 'var(--muted)', margin: '0 0 1.25rem', maxWidth: '72ch' }}>
-              Todos os arquivos em <code>app/src/widgets/**/*.tsx</code> que exportam um{' '}
-              <code>WidgetDefinition</code> aparecem aqui automaticamente, mesmo antes de serem
-              adicionados ao <code>registry.ts</code>.
+              Todos os widgets registrados em <code>registry.ts</code> e arquivos em{' '}
+              <code>app/src/widgets/**/*.tsx</code> (exceto <code>_shared/</code>) aparecem aqui e
+              são carregados de forma assíncrona apenas quando abertos.
             </p>
 
             {groupedByBook.length === 0 ? (
@@ -590,39 +672,47 @@ export function SandboxPage() {
                   <h2
                     style={{
                       fontSize: '1.05rem',
-                      fontFamily: "'IBM Plex Mono', monospace",
+                      fontFamily: 'var(--font-mono)',
                       margin: '0 0 0.5rem',
                       color: 'var(--muted)',
                     }}
                   >
-                    Livro: {bookSlug}
+                    Livro: {bookSlug} ({entries.length})
                   </h2>
                   <div className="sbx-grid">
                     {entries.map((entry) => (
-                      <article key={entry.definition.id} className="sbx-card">
+                      <article key={`${entry.bookSlug}/${entry.id}`} className="sbx-card">
                         <div className="sbx-card-meta">
-                          <span className="sbx-pill">{KIND_LABELS[entry.definition.kind]}</span>
+                          {entry.kind && (
+                            <span className="sbx-pill">{KIND_LABELS[entry.kind]}</span>
+                          )}
                           {entry.isRegistered ? (
                             <span className="sbx-badge-ok">Registrado</span>
                           ) : (
                             <span className="sbx-badge-warn">Descoberta automática</span>
                           )}
                         </div>
-                        <h3 style={{ margin: '0.15rem 0', fontSize: '1.05rem' }}>
-                          {entry.definition.title}
+                        <h3
+                          style={{
+                            margin: '0.15rem 0',
+                            fontSize: '1.02rem',
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                        >
+                          {entry.id}
                         </h3>
                         <div
                           style={{
-                            fontFamily: "'IBM Plex Mono', monospace",
-                            fontSize: '0.78rem',
+                            fontFamily: 'var(--font-mono)',
+                            fontSize: '0.76rem',
                             color: 'var(--muted)',
                           }}
                         >
-                          id: {entry.definition.id}
+                          {entry.sourcePath}
                         </div>
                         <div style={{ marginTop: 'auto', paddingTop: '0.4rem' }}>
                           <Link
-                            to={`/sandbox/${entry.definition.bookSlug}/${entry.definition.id}`}
+                            to={`/sandbox/${entry.bookSlug}/${entry.id}`}
                             className="sbx-link"
                           >
                             Abrir no Sandbox →
@@ -635,11 +725,35 @@ export function SandboxPage() {
               ))
             )}
           </section>
-        ) : !selectedEntry ? (
+        ) : detailState.status === 'loading' || detailState.status === 'idle' ? (
+          <section className="sbx-card" role="status" aria-busy="true">
+            <h1 style={{ margin: 0, fontSize: '1.25rem' }}>
+              Carregando widget <code>{slug}/{widgetId}</code>…
+            </h1>
+            <p style={{ margin: '0.4rem 0 0', color: 'var(--muted)' }}>
+              Importando módulo sob demanda.
+            </p>
+          </section>
+        ) : detailState.status === 'error' ? (
+          <section className="sbx-card" role="alert">
+            <h1 style={{ margin: 0, fontSize: '1.35rem', color: 'var(--danger)' }}>
+              Falha ao carregar widget
+            </h1>
+            <p style={{ margin: '0.4rem 0', color: 'var(--muted)' }}>
+              Não foi possível importar <code>{slug}/{widgetId}</code>: {detailState.message}
+            </p>
+            <div>
+              <Link to="/sandbox" className="sbx-link">
+                Ver índice completo do Sandbox
+              </Link>
+            </div>
+          </section>
+        ) : detailState.status === 'not-found' || !selectedEntry ? (
           <section className="sbx-card">
             <h1 style={{ margin: 0, fontSize: '1.35rem' }}>Widget não encontrado</h1>
             <p style={{ margin: '0.4rem 0', color: 'var(--muted)' }}>
-              Não foi possível localizar <code>{slug}/{widgetId}</code> entre os widgets descobertos.
+              Não foi possível localizar <code>{slug}/{widgetId}</code> entre os widgets
+              registrados ou descobertos.
             </p>
             <div>
               <Link to="/sandbox" className="sbx-link">
@@ -669,7 +783,7 @@ export function SandboxPage() {
                 </div>
                 <h1
                   style={{
-                    fontFamily: "'Lora', 'Source Serif 4', Georgia, serif",
+                    fontFamily: 'var(--font-display)',
                     fontSize: '1.45rem',
                     margin: 0,
                   }}
@@ -703,11 +817,19 @@ export function SandboxPage() {
                   }}
                 >
                   <span>
-                    Pré-visualização ({theme === 'light' ? 'Claro' : theme === 'sepia' ? 'Sépia' : 'Escuro'} ·{' '}
+                    Pré-visualização (
+                    {theme === 'light' ? 'Claro' : theme === 'sepia' ? 'Sépia' : 'Escuro'} ·{' '}
                     {viewport === 'desktop' ? 'Desktop' : 'Mobile 390px'})
                   </span>
                   {selectedEntry.definition.kind === 'animation' && (
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.35rem',
+                        flexWrap: 'wrap',
+                      }}
+                    >
                       <span>Etapa (activeStepIndex):</span>
                       {[undefined, 0, 1, 2, 3].map((step) => (
                         <button
@@ -718,7 +840,7 @@ export function SandboxPage() {
                             simulatedStep === step
                               ? {
                                   background: 'var(--accent)',
-                                  color: 'var(--paper)',
+                                  color: 'var(--accent-ink)',
                                   borderColor: 'var(--accent)',
                                 }
                               : undefined
@@ -736,9 +858,10 @@ export function SandboxPage() {
                   className="sbx-viewport-frame"
                   data-theme={theme}
                   data-mode={viewport}
-                  style={previewThemeStyle}
                 >
-                  <WidgetErrorBoundary resetKey={`${selectedEntry.definition.id}:${propsJson}`}>
+                  <WidgetErrorBoundary
+                    resetKey={`${selectedEntry.definition.id}:${propsJson}`}
+                  >
                     {WidgetComponent ? <WidgetComponent {...renderedProps} /> : null}
                   </WidgetErrorBoundary>
                 </div>
@@ -798,5 +921,3 @@ export function SandboxPage() {
     </div>
   );
 }
-
-export default SandboxPage;

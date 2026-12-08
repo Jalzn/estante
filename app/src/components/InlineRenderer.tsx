@@ -148,12 +148,14 @@ export function CiteLink({
   );
 }
 
-function InternalRefLink({
+export function InternalRefLink({
   href,
   children,
+  className,
 }: {
   href: string;
   children: ReactNode;
+  className?: string;
 }): JSX.Element {
   const [preview, setPreview] = useState<CrossRefPreviewData | null>(null);
 
@@ -197,7 +199,7 @@ function InternalRefLink({
     <>
       <a
         ref={triggerRef}
-        className="inline-crossref"
+        className={className ?? 'inline-crossref'}
         href={href}
         aria-describedby={open && preview ? popoverId : undefined}
         onClick={handleClick}

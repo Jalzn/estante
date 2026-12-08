@@ -7,7 +7,9 @@ potencias J_k(lambda)^m, sensibilidade numerica e exercicios do cap18.yaml.
 Compatibilidade estrita: Python 3.9+ e NumPy 2.0+ (sem union types X | Y).
 """
 
+import json
 import math
+import os
 import numpy as np
 
 
@@ -225,6 +227,47 @@ def verify_checkpoint_18_2():
     assert np.allclose(eigs_upper, 0.0, atol=1e-15)
 
 
+def verify_checkpoint_jordan():
+    """Verifica numeric_check de cap18-chk-perturbacao-jordan (|lambda| = 0.01 para k = 6)."""
+    eps = 1e-12
+    j6_pert = jordan_block(0.0, 6).real
+    j6_pert[5, 0] = eps
+    eigs_6 = np.linalg.eigvals(j6_pert)
+    radius_6 = float(np.mean(np.abs(eigs_6)))
+    assert abs(radius_6 - 0.01) < 1e-9
+
+    # Valida tambem os traps (k = 3 -> 1e-4, k = 2 -> 1e-6, superior -> 0)
+    j3_pert = jordan_block(0.0, 3).real
+    j3_pert[2, 0] = eps
+    assert np.allclose(np.abs(np.linalg.eigvals(j3_pert)), 1e-4, rtol=1e-6)
+
+    j2_pert = jordan_block(0.0, 2).real
+    j2_pert[1, 0] = eps
+    assert np.allclose(np.abs(np.linalg.eigvals(j2_pert)), 1e-6, rtol=1e-6)
+
+    # Valida contra ESTANTE_NUMERIC_CHECKS_JSON quando presente
+    raw = os.environ.get("ESTANTE_NUMERIC_CHECKS_JSON")
+    if raw:
+        payload = json.loads(raw)
+        entries = []
+        if isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, dict):
+                    bid = item.get("blockId") or item.get("block_id") or item.get("id")
+                    if bid is not None and "expected" in item:
+                        entries.append((str(bid), float(item["expected"])))
+        elif isinstance(payload, dict):
+            for bid, val in payload.items():
+                if isinstance(val, dict) and "expected" in val:
+                    entries.append((str(bid), float(val["expected"])))
+                elif isinstance(val, (int, float)):
+                    entries.append((str(bid), float(val)))
+        for bid, yaml_expected in entries:
+            if bid == "cap18-chk-perturbacao-jordan":
+                assert abs(radius_6 - yaml_expected) <= 1e-9
+    return radius_6
+
+
 def verify_codewalk_18():
     """Valida todos os calculos e saidas numericas do codewalk do cap18."""
     a_mat = np.array(
@@ -384,6 +427,7 @@ def main():
     verify_worked_example_18_2()
     verify_worked_example_18_3()
     verify_checkpoint_18_2()
+    verify_checkpoint_jordan()
     cond_p = verify_codewalk_18()
     verify_exercise_1()
     verify_exercise_2()

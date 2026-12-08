@@ -1,13 +1,15 @@
 """Verificacao computacional do Capitulo 12: Geometria dos MLPs ReLU.
 
 Valida numericamente:
-- Exemplo trabalhado 6.1 (particao exata em R^2, colapso afim e padrao impossivel);
+- Exemplo trabalhado 12.1 (particao exata em R^2, colapso afim e padrao impossivel);
 - Teorema de Zaslavsky (recorrencia e contagem exata em 1 camada oculta);
 - Tabela comparativa de orcamento fixo N = 24 neuronios (rasa vs. profunda, Montufar et al.);
-- Bloco codewalk executavel (amostragem em grade 2D comparando profundidade 1 vs. 2);
+- Bloco codewalk executavel (colapso afim local e amostragem em grade 2D: profundidade 1 vs. 2);
 - Checkpoint de 10 retas em R^2 e checkpoint de vieses nulos (arranjo central);
-- Exercicios 6.1 a 6.5.
+- Exercicios 12.1 a 12.5.
 """
+
+from __future__ import annotations
 
 import math
 import numpy as np
@@ -81,7 +83,7 @@ def verify_worked_example_1() -> None:
     grid_1d = np.linspace(-2.0, 2.0, 201)
     gx, gy = np.meshgrid(grid_1d, grid_1d)
     pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
-    Z = np.einsum("ij,kj->ik", pts, W1) + b1
+    Z = pts @ W1.T + b1
     # Excluir pontos exatamente sobre hiperplanos
     mask_interior = np.all(np.abs(Z) > 1e-9, axis=1)
     patterns = (Z[mask_interior] > 0.0).astype(int)
@@ -139,14 +141,30 @@ def verify_codewalk_regions_2d() -> None:
     gx, gy = np.meshgrid(xs, xs)
     X = np.stack([gx.ravel(), gy.ravel()], axis=1)
 
-    def count_regions(weights, biases) -> int:
-        H = X
+    def forward_patterns(X_in: np.ndarray, weights, biases):
+        H = X_in
         patterns = []
         for W, b in zip(weights, biases):
-            Z = np.einsum("ij,kj->ik", H, W) + b
-            patterns.append((Z > 0.0).astype(np.uint8))
-            H = np.maximum(0.0, Z)
-        full_pattern = np.concatenate(patterns, axis=1)
+            Z = H @ W.T + b
+            mask = (Z > 0.0).astype(np.uint8)
+            patterns.append(mask)
+            H = mask * Z
+        return H, np.concatenate(patterns, axis=1)
+
+    def local_affine_map(x: np.ndarray, weights, biases):
+        h = x
+        A = np.eye(x.shape[0])
+        c = np.zeros(x.shape[0])
+        for W, b in zip(weights, biases):
+            z = W @ h + b
+            D = np.diag((z > 0.0).astype(float))
+            A = D @ W @ A
+            c = D @ (W @ c + b)
+            h = np.maximum(0.0, z)
+        return A, c
+
+    def count_regions(weights, biases) -> int:
+        _, full_pattern = forward_patterns(X, weights, biases)
         return int(np.unique(full_pattern, axis=0).shape[0])
 
     # Rede rasa: L=1, m=8 (total 8 neuronios ocultos)
@@ -170,8 +188,15 @@ def verify_codewalk_regions_2d() -> None:
 
     assert teto_zaslavsky == 37
     assert lb_montufar == 44
+    assert reg_shallow == 20
+    assert reg_deep == 16
     assert 1 <= reg_shallow <= teto_zaslavsky
     assert reg_deep >= 1
+
+    x0 = np.array([0.4, -0.3])
+    h_direct, _ = forward_patterns(x0[None, :], W_deep, b_deep)
+    A_loc, c_loc = local_affine_map(x0, W_deep, b_deep)
+    assert np.allclose(h_direct[0], A_loc @ x0 + c_loc)
     print(
         f"[codewalk cap12] seed=7: rasa (1x8) = {reg_shallow} / teto {teto_zaslavsky}; "
         f"profunda (2x4) = {reg_deep} (LB Montufar = {lb_montufar})"
@@ -278,7 +303,7 @@ def verify_ex_04() -> None:
     W = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]])
     rng = np.random.default_rng(42)
     pts = rng.normal(0.0, 1.0, size=(50000, 3))
-    signs = (np.einsum("ij,kj->ik", pts, W) > 0.0).astype(np.uint8)
+    signs = (pts @ W.T > 0.0).astype(np.uint8)
     assert np.unique(signs, axis=0).shape[0] == 14
 
 
@@ -323,4 +348,4 @@ if __name__ == "__main__":
     verify_ex_03()
     verify_ex_04()
     verify_ex_05()
-    print("cap06_verify.py: TODAS AS ASSERCOES PASSARAM COM SUCESSO.")
+    print("cap12_verify.py: TODAS AS ASSERCOES PASSARAM COM SUCESSO.")

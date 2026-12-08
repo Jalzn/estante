@@ -2,15 +2,18 @@
 
 Valida 100% dos teoremas (softmax online exata, complexidade de E/S HBM), exemplos
 trabalhados (incluindo alinhamento com os números da animação flash-tiling.mp4),
-codewalk executável em PyTorch (forward + backward), soluções dos 5 exercícios e
-integridade YAML/assets/bibliográfica de chapters/cap19.yaml.
+codewalk executável em PyTorch (forward), passagem reversa blocável completa contra
+torch.autograd em float32/float64, identidades de recomputação (L_i e D_i = c_i),
+soluções dos 4 exercícios e integridade YAML/assets/bibliográfica de chapters/cap19.yaml.
 """
+from __future__ import annotations
 
 import math
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Tuple
 import numpy as np
 import torch
 import yaml
@@ -22,6 +25,96 @@ CAP19_PATH = BOOK_DIR / "chapters" / "cap19.yaml"
 REFS_PATH = BOOK_DIR / "references.yaml"
 
 
+def flash_attention_causal_forward(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    B_r: int = 16,
+    B_c: int = 16,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Passagem direta causal blocável do FlashAttention (laço externo em Q_i)."""
+    T, d = Q.shape
+    scale = 1.0 / math.sqrt(d)
+    O = torch.zeros_like(Q)
+    L = torch.empty((T,), dtype=Q.dtype, device=Q.device)
+
+    for i0 in range(0, T, B_r):
+        i1 = min(i0 + B_r, T)
+        Q_i = Q[i0:i1]
+        br = i1 - i0
+        m_i = torch.full((br,), float("-inf"), dtype=Q.dtype, device=Q.device)
+        l_i = torch.zeros((br,), dtype=Q.dtype, device=Q.device)
+        O_acc = torch.zeros((br, d), dtype=Q.dtype, device=Q.device)
+
+        for j0 in range(0, T, B_c):
+            if j0 > i1 - 1:
+                break
+            j1 = min(j0 + B_c, T)
+            K_j, V_j = K[j0:j1], V[j0:j1]
+            S_ij = (Q_i @ K_j.T) * scale
+            if j1 > i0:
+                q_idx = torch.arange(i0, i1, device=Q.device)[:, None]
+                k_idx = torch.arange(j0, j1, device=Q.device)[None, :]
+                S_ij = S_ij.masked_fill(k_idx > q_idx, float("-inf"))
+
+            m_block = S_ij.max(dim=-1).values
+            m_new = torch.maximum(m_i, m_block)
+            alpha = torch.exp(m_i - m_new)
+            P_tilde = torch.exp(S_ij - m_new[:, None])
+
+            l_i = alpha * l_i + P_tilde.sum(dim=-1)
+            O_acc = alpha[:, None] * O_acc + P_tilde @ V_j
+            m_i = m_new
+
+        O[i0:i1] = O_acc / l_i[:, None]
+        L[i0:i1] = m_i + torch.log(l_i)
+    return O, L
+
+
+def flash_attention_causal_backward(
+    Q: torch.Tensor,
+    K: torch.Tensor,
+    V: torch.Tensor,
+    O: torch.Tensor,
+    L: torch.Tensor,
+    G_O: torch.Tensor,
+    B_r: int = 16,
+    B_c: int = 16,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Passagem reversa causal blocável com recomputação via L e D."""
+    T, d = Q.shape
+    scale = 1.0 / math.sqrt(d)
+    D = (G_O * O).sum(dim=-1)
+    G_Q = torch.zeros_like(Q)
+    G_K = torch.zeros_like(K)
+    G_V = torch.zeros_like(V)
+
+    for i0 in range(0, T, B_r):
+        i1 = min(i0 + B_r, T)
+        Q_i, G_O_i, L_i, D_i = Q[i0:i1], G_O[i0:i1], L[i0:i1], D[i0:i1]
+        G_Q_i = torch.zeros_like(Q_i)
+
+        for j0 in range(0, T, B_c):
+            if j0 > i1 - 1:
+                break
+            j1 = min(j0 + B_c, T)
+            K_j, V_j = K[j0:j1], V[j0:j1]
+            S_ij = (Q_i @ K_j.T) * scale
+            if j1 > i0:
+                q_idx = torch.arange(i0, i1, device=Q.device)[:, None]
+                k_idx = torch.arange(j0, j1, device=Q.device)[None, :]
+                S_ij = S_ij.masked_fill(k_idx > q_idx, float("-inf"))
+
+            P_ij = torch.exp(S_ij - L_i[:, None])
+            G_V[j0:j1] += P_ij.T @ G_O_i
+            G_P_ij = G_O_i @ V_j.T
+            G_S_ij = P_ij * (G_P_ij - D_i[:, None])
+            G_Q_i += (G_S_ij @ K_j) * scale
+            G_K[j0:j1] += (G_S_ij.T @ Q_i) * scale
+        G_Q[i0:i1] = G_Q_i
+    return G_Q, G_K, G_V
+
+
 def test_theorem_19_1_online_softmax() -> None:
     """Valida Teorema 19.1: exatidão da softmax online em partição arbitrária multi-bloco."""
     rng = np.random.default_rng(1901)
@@ -29,14 +122,12 @@ def test_theorem_19_1_online_softmax() -> None:
     S = rng.normal(0.0, 2.5, size=(8, T))
     V = rng.normal(0.0, 1.0, size=(T, d))
 
-    # Referência global em 3 passadas
     m_ref = S.max(axis=1, keepdims=True)
     exp_ref = np.exp(S - m_ref)
     l_ref = exp_ref.sum(axis=1, keepdims=True)
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         O_ref = (exp_ref / l_ref) @ V
 
-    # Online softmax em partições desiguais
     splits = [0, 7, 19, 31, 48, 64]
     m_cur = np.full((8, 1), -np.inf)
     l_cur = np.zeros((8, 1))
@@ -58,6 +149,63 @@ def test_theorem_19_1_online_softmax() -> None:
     print(f"[Teorema 19.1] max|O_online - O_ref|={np.max(np.abs(O_cur - O_ref)):.2e} OK.")
 
 
+def test_backward_identities_and_autograd() -> None:
+    """Valida Eqs. (19.4)-(19.5) (L_i, D_i = c_i) e forward+backward em float32/float64."""
+    rng = np.random.default_rng(1904)
+    T, d = 32, 16
+    S = rng.normal(0.0, 3.0, size=(T, T))
+    mask = np.triu(np.full((T, T), -np.inf), k=1)
+    S_m = S + mask
+    V = rng.normal(0.0, 1.0, size=(T, d))
+    G_O = rng.normal(0.0, 1.0, size=(T, d))
+
+    m = S_m.max(axis=1, keepdims=True)
+    l = np.exp(S_m - m).sum(axis=1, keepdims=True)
+    L = m + np.log(l)
+    assert np.all(l >= 1.0 - 1e-15)
+    assert np.all(S_m - L <= 1e-15)
+
+    P = np.exp(S_m - L)
+    P_ref = np.exp(S_m - m) / l
+    assert np.allclose(P, P_ref, atol=1e-14)
+
+    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+        O = P @ V
+        G_P = G_O @ V.T
+    D = (G_O * O).sum(axis=1)
+    c = (G_P * P).sum(axis=1)
+    assert np.allclose(D, c, atol=1e-13)
+
+    torch.manual_seed(42)
+    for dtype, tol_fwd, tol_bwd in [
+        (torch.float32, 1e-6, 5e-6),
+        (torch.float64, 1e-12, 1e-12),
+    ]:
+        T_t, d_t = 53, 32
+        Q_t = torch.randn(T_t, d_t, dtype=dtype, requires_grad=True)
+        K_t = torch.randn(T_t, d_t, dtype=dtype, requires_grad=True)
+        V_t = torch.randn(T_t, d_t, dtype=dtype, requires_grad=True)
+        G_O_t = torch.randn(T_t, d_t, dtype=dtype)
+
+        mask_t = torch.triu(torch.full((T_t, T_t), float("-inf"), dtype=dtype), diagonal=1)
+        P_t = torch.softmax((Q_t @ K_t.T) / math.sqrt(d_t) + mask_t, dim=-1)
+        O_ref_t = P_t @ V_t
+        O_ref_t.backward(G_O_t)
+
+        O_f, L_f = flash_attention_causal_forward(Q_t.detach(), K_t.detach(), V_t.detach(), 13, 17)
+        GQ_f, GK_f, GV_f = flash_attention_causal_backward(
+            Q_t.detach(), K_t.detach(), V_t.detach(), O_f, L_f, G_O_t, 13, 17
+        )
+        err_O = (O_f - O_ref_t.detach()).abs().max().item()
+        err_G = max(
+            (GQ_f - Q_t.grad).abs().max().item(),
+            (GK_f - K_t.grad).abs().max().item(),
+            (GV_f - V_t.grad).abs().max().item(),
+        )
+        assert err_O < tol_fwd and err_G < tol_bwd, f"Erro alto em {dtype}: {err_O}, {err_G}"
+        print(f"[Backward {dtype}] max|O_err|={err_O:.2e}, max|grad_err|={err_G:.2e} OK.")
+
+
 def test_worked_example_19_1() -> None:
     """Valida Exemplo 19.1 e alinhamento exato com a animação flash-tiling.mp4."""
     s1 = np.array([2.0, 1.5], dtype=np.float64)
@@ -72,7 +220,7 @@ def test_worked_example_19_1() -> None:
 
     assert math.isclose(m1, 2.0, abs_tol=1e-12)
     assert math.isclose(l1, 1.60653066, abs_tol=1e-6)
-    assert round(l1, 2) == 1.61  # número exibido na animação
+    assert round(l1, 2) == 1.61
     assert np.allclose(o1, [0.62245933, 0.75508134], atol=1e-6)
 
     m_new = max(m1, float(s2.max()))
@@ -84,12 +232,11 @@ def test_worked_example_19_1() -> None:
 
     assert math.isclose(m_new, 3.0, abs_tol=1e-12)
     assert math.isclose(alpha, 0.36787944, abs_tol=1e-6)
-    assert round(alpha, 2) == 0.37  # número exibido na animação
+    assert round(alpha, 2) == 0.37
     assert math.isclose(l_new, 1.95888904, abs_tol=1e-6)
-    assert round(l_new, 2) == 1.96  # número exibido na animação
+    assert round(l_new, 2) == 1.96
     assert np.allclose(o_new, [1.02098687, 0.73830640], atol=1e-6)
 
-    # Referência global
     s_all = np.concatenate([s1, s2])
     V_all = np.vstack([V1, V2])
     p_all = np.exp(s_all - s_all.max())
@@ -103,7 +250,6 @@ def test_worked_example_19_1() -> None:
 def test_worked_example_19_2() -> None:
     """Valida Exemplo 19.2: tráfego HBM em T=4096 para d=128 (Br=128) e d=64 (Br=256)."""
     T = 4096
-    # Perfil (a): d=128, Br=128 -> Tr=32
     d_a, Br_a = 128, 128
     Tr_a = T // Br_a
     std_a_mib = (4 * T * d_a + 4 * T * T) * 2 / MIB
@@ -113,10 +259,8 @@ def test_worked_example_19_2() -> None:
     assert math.isclose(fa_nc_a_mib, 66.0, abs_tol=1e-12)
     assert math.isclose(fa_c_a_mib, 35.0, abs_tol=1e-12)
     assert math.isclose(std_a_mib / fa_c_a_mib, 3.77142857, abs_tol=1e-5)
-    # Checagem SRAM por SM: 4 * 128 * 128 * 2B + 128 * 128 * 4B = 192 KiB
     assert (4 * 128 * 128 * 2 + 128 * 128 * 4) == 192 * 1024
 
-    # Perfil (b): d=64, Br=256 -> Tr=16
     d_b, Br_b = 64, 256
     Tr_b = T // Br_b
     std_b_mib = (4 * T * d_b + 4 * T * T) * 2 / MIB
@@ -197,7 +341,6 @@ def test_ex_19_3() -> None:
     assert math.isclose(l_global, 2.99136007, abs_tol=1e-6)
     assert math.isclose(o_final, 1.48542362, abs_tol=1e-6)
 
-    # Verifica equivalência com formulação compacta via L^(s) = m^(s) + log(l^(s))
     L_s = m + np.log(l)
     w = np.exp(L_s - L_s.max())
     w /= w.sum()
@@ -208,55 +351,27 @@ def test_ex_19_3() -> None:
 
 
 def test_ex_19_4() -> None:
-    """Valida Exercício 4 (proof): identidade D_i = c_i, estabilidade S_ij - L_i <= 0 e memória."""
-    rng = np.random.default_rng(1904)
-    T, d = 32, 16
-    S = rng.normal(0.0, 3.0, size=(T, T))
-    # Máscara causal
-    mask = np.triu(np.full((T, T), -np.inf), k=1)
-    S_m = S + mask
-    V = rng.normal(0.0, 1.0, size=(T, d))
-    G_O = rng.normal(0.0, 1.0, size=(T, d))
-
-    m = S_m.max(axis=1, keepdims=True)
-    l = np.exp(S_m - m).sum(axis=1, keepdims=True)
-    L = m + np.log(l)
-    assert np.all(l >= 1.0 - 1e-15)
-    assert np.all(S_m - L <= 1e-15)
-
-    P = np.exp(S_m - L)
-    P_ref = np.exp(S_m - m) / l
-    assert np.allclose(P, P_ref, atol=1e-14)
-
-    with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-        O = P @ V
-        G_P = G_O @ V.T
-    D = (G_O * O).sum(axis=1)
-    c = (G_P * P).sum(axis=1)
-    assert np.allclose(D, c, atol=1e-13)
-
-    # Memória no modelo-7B (L=32, H=32, B=4, T=4096)
+    """Valida Exercício 4 (interleaved): compressão P->L, ativações modelo-7B e GQA."""
     mem_P_gib = 4 * 32 * 32 * (4096 ** 2) * 2 / GIB
     mem_L_gib = 4 * 32 * 32 * 4096 * 4 / GIB
     assert math.isclose(mem_P_gib, 128.0, abs_tol=1e-12)
     assert math.isclose(mem_L_gib, 0.0625, abs_tol=1e-12)
     assert math.isclose(mem_P_gib / mem_L_gib, 2048.0, abs_tol=1e-12)
-    print("[Exercício 19.4] D_i = c_i, S_ij - L_i <= 0 e compressão 2048x OK.")
 
-
-def test_ex_19_5() -> None:
-    """Valida Exercício 5 (interleaved): ativações modelo-7B com FlashAttention + GQA."""
     ativ_lin = 78.0
     ativ_quad = 256.0
     ativ_tot = ativ_lin + ativ_quad
-    ativ_flash = ativ_lin + 0.0625
+    ativ_flash = ativ_lin + mem_L_gib
     red_pct = (ativ_tot - ativ_flash) / ativ_tot * 100.0
     ratio = ativ_tot / ativ_flash
     assert math.isclose(ativ_tot, 334.0, abs_tol=1e-12)
     assert math.isclose(ativ_flash, 78.0625, abs_tol=1e-12)
     assert math.isclose(red_pct, 76.628, abs_tol=1e-2)
     assert math.isclose(ratio, 4.2786, abs_tol=1e-3)
-    print(f"[Exercício 19.5] Ativações 334 -> {ativ_flash:.4f} GiB (-{red_pct:.2f}%, {ratio:.2f}x) OK.")
+    print(
+        f"[Exercício 19.4] P->L (2048x), ativações 334 -> {ativ_flash:.4f} GiB "
+        f"(-{red_pct:.2f}%, {ratio:.2f}x) OK."
+    )
 
 
 def test_codewalk_cap19() -> None:
@@ -283,7 +398,10 @@ def test_codewalk_cap19() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"Falha no codewalk {cw.get('id')}:\n{proc.stderr}"
-        print(f"[Codewalk {cw.get('id')}] ({n_lines} linhas) saída:\n  " + proc.stdout.strip().replace("\n", "\n  "))
+        print(
+            f"[Codewalk {cw.get('id')}] ({n_lines} linhas) saída:\n  "
+            + proc.stdout.strip().replace("\n", "\n  ")
+        )
 
 
 def test_yaml_and_assets_cap19() -> None:
@@ -321,13 +439,13 @@ def test_yaml_and_assets_cap19() -> None:
 
 def main() -> None:
     test_theorem_19_1_online_softmax()
+    test_backward_identities_and_autograd()
     test_worked_example_19_1()
     test_worked_example_19_2()
     test_ex_19_1()
     test_ex_19_2()
     test_ex_19_3()
     test_ex_19_4()
-    test_ex_19_5()
     test_codewalk_cap19()
     test_yaml_and_assets_cap19()
     print("=== TODAS AS VERIFICAÇÕES DO CAPÍTULO 19 PASSARAM (EXIT 0) ===")

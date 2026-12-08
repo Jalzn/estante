@@ -2,46 +2,34 @@ id: cap18
 kind: chapter
 number: "18"
 title: 'Alinhamento por preferências visuais: *RLHF-V* e DPO multimodal'
-summary: 'Por que o SFT multimodal ainda produz alucinações visuais plausíveis, como o *RLHF-V* (DDPO) concentra o gradiente nos segmentos corrigidos com peso $w_{\text{corr}} > 1$, a construção de negativos visuais difíceis em DPO multimodal e a prova formal do *likelihood displacement* visual com termos auxiliares de ancoragem.'
+summary: 'Por que o SFT multimodal ainda alucina, como a DDPO do *RLHF-V* concentra o gradiente em segmentos corrigidos e como provar e conter o *likelihood displacement* visual.'
 status: revisado
-reading_time_min: 18
+reading_time_min: 13
 profile_override: null
+epistemic_mode_override: null
 blocks:
-  - type: chapter_contract
-    context: 'Nos [Capítulos 16](cap16) e [17](cap17), treinamos Modelos Visão-Linguagem (*Vision-Language Models*, VLMs) em estágios via *Visual Instruction Tuning* e os adaptamos com eficiência por meio de *CoOp*/*CoCoOp* e *Low-Rank Adaptation* (LoRA). Contudo, mesmo após ajuste fino supervisionado em alta resolução, VLMs frequentemente inventam objetos coerentes com o contexto linguístico, mas ausentes na imagem — exigindo alinhamento contrastivo direto por preferências visuais.'
-    prerequisites:
-      - 'Estágios de pré-treino multimodal, projetores visão–linguagem e mascaramento de perda no *Supervised Fine-Tuning* (SFT) ([Capítulo 16](cap16)).'
-      - 'Adaptação de baixo posto (*LoRA*) e contagem de parâmetros em `perfil-vlm-7b` ([Capítulo 17](cap17) e [Capítulo 09](cap09)).'
-      - '*Direct Preference Optimization* (DPO), divergência de Kullback–Leibler (KL) e otimização de políticas com política de referência $\pi_{\text{ref}}$ (Volume 03, `transformers-llms`).'
-      - 'Cálculo matricial, produtos internos de gradientes e função logística $\sigma(z) = (1 + e^{-z})^{-1}$ (Volume 01, `fundamentos-dl-mlp`).'
-    objectives:
-      - 'Demonstrar matematicamente por que a entropia cruzada do SFT multimodal não fornece sinal contrastivo negativo direcionado contra alucinações visuais plausíveis sob o *language prior*.'
-      - 'Formular a extensão multimodal da perda DPO sobre tuplas $(\mathbf{I}, x, y_w, y_l)$ e derivar a perda ponderada por segmentos da *Dense Direct Preference Optimization* (DDPO) do *RLHF-V* com sua normalização e gradiente exato.'
-      - 'Provar formalmente a condição de *likelihood displacement* visual e erosão do ganho visual líquido $S_{\text{vis}}$, derivando os limiares analíticos de termos auxiliares de ancoragem (NLL em $y_w$ e contraste de imagem corrompida).'
-      - 'Implementar e validar em PyTorch puro a perda `ddpo_rlhfv_loss` e um experimento reprodutível de *likelihood displacement* visual com e sem ancoragem auxiliar.'
-    key_terms:
-      - term: '*RLHF-V* e *Dense Direct Preference Optimization* (DDPO)'
-        role: 'Paradigma de alinhamento multimodal baseado em correções humanas finas em nível de segmento, concentrando o gradiente nos trechos visualmente editados.'
-      - term: 'Peso de segmento corrigido ($w_{\text{corr}} > 1$)'
-        role: 'Multiplicador aplicado aos tokens corrigidos em relação aos tokens inalterados ($w = 1$), aumentando a fração de massa de gradiente $\rho_{\text{corr}}$ alocada à fidelidade visual.'
-      - term: 'Negativos visuais difíceis (*hard visual negatives*)'
-        role: 'Respostas rejeitadas $y_l$ sintaticamente fluentes que diferem de $y_w$ apenas em contagem, cor, relação espacial ou presença de objeto, forçando o modelo a consultar $\mathbf{I}$.'
-      - term: '*Likelihood displacement* visual'
-        role: 'Patologia da otimização de margem na qual $\Delta_{\text{vis}} = \delta_w - \delta_l$ cresce enquanto $\log \pi_\theta(y_w \mid \mathbf{I}, x)$ diminui e a política reduz sua dependência da imagem.'
-      - term: 'Ganho visual líquido ($S_{\text{vis}}$)'
-        role: 'Diferença $\log \pi_\theta(y_w \mid \mathbf{I}, x) - \log \pi_\theta(y_w \mid \mathbf{I}_{\text{corta}}, x)$ que quantifica quanto a evidência visual íntegra sustenta a resposta correta frente a uma imagem corrompida.'
-
   - type: paragraph
     lead: true
-    text: 'Considere um VLM recém-saído do *Visual Instruction Tuning* [@liu2023llava; @liu2023llava15] recebendo a fotografia de uma sala de estar com duas poltronas de madeira e uma mesa de centro vazia. Solicitado a descrever a cena em detalhes, o modelo produz quatro frases impecáveis em estilo e gramática — três rigorosamente verdadeiras e uma quarta afirmando que há “um vaso de flores azuis sobre a mesa”. Nenhuma flor existe na imagem: a distribuição condicional do Grande Modelo de Linguagem (*Large Language Model*, LLM) simplesmente preencheu a lacuna com uma coocorrência estatística de alta probabilidade no texto (*language prior*). Por que aumentar o volume de dados de SFT não elimina esse comportamento, e como a otimização de preferências em nível de segmento resolve — ou, se mal calibrada, agrava — o problema?'
+    text: 'Mostre a um Modelo Visão-Linguagem (*Vision-Language Model*, VLM) após o ajuste supervisionado uma sala com duas poltronas e uma mesa vazia. Ele gera quatro frases fluentes, mas afirma ver “um vaso de flores azuis sobre a mesa”. Ao corrigi-lo comparando a versão fiel com a alucinação quase idêntica, surge um paradoxo: a perda despenca enquanto a probabilidade da própria descrição correta também cai, e o modelo passa a ignorar a imagem. Por que a otimização de preferências se volta contra a resposta certa?'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Pré-treino multimodal e mascaramento no *Supervised Fine-Tuning* (SFT) ([Capítulo 16](cap16)).'
+      - 'Adaptação *LoRA* e orçamento do `perfil-vlm-7b` ([Capítulos 09](cap09) e [17](cap17)).'
+      - '*Direct Preference Optimization* (DPO), divergência KL e gradientes (*Transformers e Grandes Modelos de Linguagem* e *Fundamentos Matemáticos do Aprendizado Profundo*).'
+    objectives:
+      - 'Demonstrar por que a entropia cruzada do SFT não fornece contraste contra alucinações visuais.'
+      - 'Derivar a perda *Dense Direct Preference Optimization* (DDPO) do *RLHF-V* com peso $w_{\text{corr}} > 1$.'
+      - 'Provar a condição de *likelihood displacement* visual e os limiares das âncoras auxiliares.'
+      - 'Implementar em PyTorch a perda DDPO ancorada, revertendo a queda do ganho visual $S_{\text{vis}}$.'
 
   - type: heading
     id: cap18-limite-sft-multimodal
     level: 2
-    text: 'Por que o SFT multimodal ainda produz infidelidade visual'
+    text: 'Por que o SFT ainda alucina'
 
   - type: paragraph
-    text: 'No *Supervised Fine-Tuning* (SFT) multimodal estudado no [Capítulo 16](cap16), ajustamos uma política autorregressiva $\pi_\theta(y \mid \mathbf{I}, x)$ minimizando a log-verossimilhança negativa (*Negative Log-Likelihood*, NLL) exclusivamente sobre respostas positivas $(\mathbf{I}, x, y^*)$:'
+    text: 'No SFT multimodal ([Capítulo 16](cap16)), treinamos $\pi_\theta(y \mid \mathbf{I}, x)$ minimizando a log-verossimilhança negativa (*Negative Log-Likelihood*, NLL) apenas sobre respostas corretas $(\mathbf{I}, x, y^*)$. O gradiente dessa perda nos *logits* $\mathbf{z}_t$ expõe a raiz da infidelidade visual:'
 
   - type: formula
     id: cap18-eq-sft-loss
@@ -52,53 +40,37 @@ blocks:
       \qquad
       \frac{\partial \mathcal{L}_{\text{SFT}}}{\partial \mathbf{z}_t}
       = \mathbf{p}_t - \mathbf{e}_{y_t^*}
+    intuition: 'A entropia cruzada eleva o token alvo e rebaixa todos os demais proporcionalmente à probabilidade atual, sem distinguir absurdos sintáticos de alucinações visuais plausíveis.'
     annotations:
-      - symbol: '\mathbf{z}_t \in \mathbb{R}^{V}'
-        meaning: 'Vetor de *logits* no passo $t$ produzido pela projeção de *unembedding* $\mathbf{W}_U \mathbf{h}_t$.'
       - symbol: '\mathbf{p}_t = \operatorname{softmax}(\mathbf{z}_t)'
-        meaning: 'Distribuição condicional prevista pela política sobre o vocabulário de tamanho $V$.'
+        meaning: 'Distribuição prevista sobre o vocabulário no passo $t$.'
       - symbol: '\mathbf{e}_{y_t^*}'
-        meaning: 'Vetor canônico (*one-hot*) no índice do token alvo verdadeiro $y_t^*$.'
+        meaning: 'Vetor *one-hot* do token verdadeiro $y_t^*$.'
 
   - type: paragraph
-    text: 'Inspecione o gradiente na Equação [(18.1)](#cap18-eq-sft-loss). Para o token correto $y_t^*$, a derivada é $p_t(y_t^*) - 1 < 0$, elevando seu *logit*. Para **qualquer outro token** $v \neq y_t^*$, a penalidade é simplesmente $+p_t(v)$: a descida de gradiente empurra todos os tokens não observados para baixo na proporção exata da probabilidade que a política já lhes atribui, sem distinguir uma palavra sintaticamente absurda de uma alucinação visualmente plausível.'
+    text: 'Teste a Equação [(18.1)](#cap18-eq-sft-loss): se $p_t(y_t^*) = 0{,}80$ e um objeto inexistente tem $p_t(\text{“vaso”}) = 0{,}05$, a penalidade sobre “vaso” é apenas $+0{,}05$. Mesmo em bases amplas de *Visual Instruction Tuning* [@liu2023llava; @liu2023llava15], restam dois vieses estruturais: a ausência de sinal negativo explícito (omitir “vaso” numa legenda não prova que o vaso inexiste) e o viés de exposição em gerações longas, onde a atenção migra dos *patches* visuais para o *language prior*, como mede o protocolo *POPE* [@li2023pope].'
 
   - type: paragraph
-    text: 'Essa assimetria gera dois efeitos estruturais que persistem mesmo em conjuntos enormes de instruções visuais:'
+    text: 'Treinar apenas com SFT lembra formar um radiologista lendo só laudos corretos sem jamais sublinhar em vermelho a fratura que ele inventou. O alinhamento por preferências introduz esse contraste negativo explícito.'
 
-  - type: list
-    style: bullet
-    items:
-      - title: 'Ausência de sinal negativo contrastivo'
-        text: 'Durante o SFT, o modelo nunca observa pares explícitos mostrando que “dois gatos” é fiel à imagem $\mathbf{I}$ enquanto “três gatos” ou “um vaso sobre a mesa” violam a evidência visual daquela mesma cena. Quando uma legenda de referência simplesmente omite mencionar vasos, a ausência da palavra “vaso” no alvo não instrui o modelo de que o objeto inexiste — apenas que aquele redator não o citou.'
-      - title: 'Viés de exposição (*exposure bias*) em gerações longas'
-        text: 'No treino com *teacher forcing*, o prefixo $y_{<t}^*$ é sempre verdadeiro. Na inferência autorregressiva, à medida que a resposta se alonga, os tokens textuais acumulam cada vez mais massa de atenção em relação aos *patches* visuais, amplificando o *language prior* e induzindo continuações fluentes porém descoladas de $\mathbf{I}$ — fenômeno mensurado sistematicamente em protocolos de sondagem de objetos como o *POPE* [@li2023pope].'
-
-  - type: callout
-    variant: intuition
-    id: cap18-intuicao-sft-vs-contraste
-    title: 'Estudar apenas redações-modelo vs. receber correções sublinhadas — e o limite da analogia'
-    blocks:
-      - type: paragraph
-        text: 'Treinar um VLM apenas com SFT assemelha-se a preparar um estudante para laudos radiológicos lendo apenas dezenas de laudos corretos, sem jamais sublinhar em vermelho o trecho específico em que o próprio estudante afirmou ver uma fratura inexistente. O alinhamento por preferências visuais introduz exatamente esse contraste negativo explícito entre o que é fiel e o que foi fabricado.'
-      - type: paragraph
-        text: '**Onde a analogia deixa de valer:** em um estudante humano, riscar a frase errada “há três gatos” não o faz desaprender a frase correta “há dois gatos”. Em uma rede neural com parâmetros e representações compartilhadas, porém, penalizar $y_l$ quando $y_w$ e $y_l$ compartilham quase todo o vocabulário gera acoplamento direto de gradientes — fenômeno que formalizaremos na análise do *likelihood displacement* visual.'
+  - type: paragraph
+    text: 'A imagem ajuda até aqui, mas falha em um ponto central: riscar um erro no caderno não apaga o acerto do estudante. Numa rede neural, penalizar uma frase alucinada quase igual à correta acopla os dois gradientes e pode degradar a própria resposta fiel.'
 
   - type: heading
     id: cap18-dpo-multimodal-negativos
     level: 2
-    text: 'DPO multimodal e a construção de negativos visuais difíceis'
+    text: 'DPO multimodal e negativos visuais difíceis'
 
   - type: paragraph
-    text: 'No Volume 03 (`transformers-llms`), vimos que o *Direct Preference Optimization* (DPO) [@rafailov2023dpo] elimina o treinamento separado de um modelo de recompensa (*Reward Model*) ao explorar a relação fechada entre a política ótima sob restrição KL e a recompensa implícita $r_\theta(\mathbf{I}, x, y) = \beta \log \frac{\pi_\theta(y \mid \mathbf{I}, x)}{\pi_{\text{ref}}(y \mid \mathbf{I}, x)} + \beta \log Z(\mathbf{I}, x)$. Estendendo essa parametrização diretamente para tuplas multimodais $(\mathbf{I}, x, y_w, y_l)$, onde $\mathbf{I} \in \mathbb{R}^{C \times H \times W}$ é a imagem, $x$ é a instrução, $y_w$ é a resposta visualmente fiel (preferida) e $y_l$ é a resposta alucinada ou imprecisa (rejeitada), o termo de partição $Z(\mathbf{I}, x)$ cancela-se na diferença entre $y_w$ e $y_l$ condicionadas à **mesma** imagem $\mathbf{I}$.'
+    text: 'Em *Transformers e Grandes Modelos de Linguagem*, o *Direct Preference Optimization* (DPO) [@rafailov2023dpo] dispensa o modelo de recompensa ao usar a política de referência $\pi_{\text{ref}}$. Em tuplas $(\mathbf{I}, x, y_w, y_l)$ condicionadas à mesma imagem $\mathbf{I}$, a função de partição $Z(\mathbf{I}, x)$ cancela-se na diferença entre a resposta fiel $y_w$ e a rejeitada $y_l$.'
 
   - type: callout
     variant: definition
     id: cap18-def-dpo-multimodal
-    title: 'Objetivo DPO multimodal e margem de preferência visual'
+    title: 'Objetivo DPO multimodal e margem visual'
     blocks:
       - type: paragraph
-        text: 'Dada uma política de referência fixa $\pi_{\text{ref}}$ (usualmente o ponto de parada após SFT multimodal) e um coeficiente de regularização KL $\beta > 0$, definimos as razões logarítmicas de verossimilhança condicionadas à imagem $\mathbf{I}$:'
+        text: 'Para referência fixa $\pi_{\text{ref}}$ e coeficiente KL $\beta > 0$, definimos as razões logarítmicas e a margem visual:'
       - type: formula
         id: cap18-eq-delta-wl
         label: "(18.2)"
@@ -108,8 +80,7 @@ blocks:
           \delta_l(\theta) = \log \frac{\pi_\theta(y_l \mid \mathbf{I}, x)}{\pi_{\text{ref}}(y_l \mid \mathbf{I}, x)},
           \qquad
           \Delta_{\text{vis}}(\theta) = \delta_w(\theta) - \delta_l(\theta)
-      - type: paragraph
-        text: 'A perda **DPO multimodal** minimiza a log-verossimilhança negativa de Bradley–Terry induzida pela margem visual $\Delta_{\text{vis}}(\theta)$:'
+        intuition: '$\Delta_{\text{vis}}$ mede em *nats* o ganho relativo de preferência por $y_w$ sobre $y_l$ em relação a $\pi_{\text{ref}}$.'
       - type: formula
         id: cap18-eq-dpo-mm
         label: "(18.3)"
@@ -117,97 +88,91 @@ blocks:
           \mathcal{L}_{\text{DPO-MM}}(\theta)
           = -\mathbb{E}_{(\mathbf{I}, x, y_w, y_l) \sim \mathcal{D}}
           \Bigl[\log \sigma\!\bigl(\beta\,\Delta_{\text{vis}}(\theta)\bigr)\Bigr]
-          = \mathbb{E}_{(\mathbf{I}, x, y_w, y_l) \sim \mathcal{D}}
-          \Bigl[\operatorname{softplus}\!\bigl(-\beta\,\Delta_{\text{vis}}(\theta)\bigr)\Bigr]
+          = \mathbb{E}\Bigl[\operatorname{softplus}\!\bigl(-\beta\,\Delta_{\text{vis}}(\theta)\bigr)\Bigr]
+        intuition: 'A *softplus* concentra o gradiente onde a política ainda prefere a alucinação e satura quando a margem é ampla.'
         annotations:
           - symbol: '\beta > 0'
-            meaning: 'Força da restrição KL em torno de $\pi_{\text{ref}}$; valores menores permitem desvios maiores da política inicial.'
-          - symbol: '\Delta_{\text{vis}}(\theta)'
-            meaning: 'Margem de preferência visual em *nats*; positiva quando $\pi_\theta$ eleva a preferência relativa por $y_w$ sobre $y_l$ em relação a $\pi_{\text{ref}}$.'
+            meaning: 'Força da restrição KL em torno de $\pi_{\text{ref}}$.'
           - symbol: '\sigma(-\beta \Delta_{\text{vis}})'
-            meaning: 'Peso dinâmico do gradiente: próximo de $1$ quando a política ainda prefere a alucinação ($\Delta_{\text{vis}} < 0$) e exponencialmente pequeno quando a margem já é ampla.'
+            meaning: 'Peso do gradiente: perto de $1$ se $\Delta_{\text{vis}} < 0$ e quase $0$ se $\beta\Delta_{\text{vis}} \gg 1$.'
 
   - type: paragraph
-    text: 'A eficácia da Equação [(18.3)](#cap18-eq-dpo-mm) depende criticamente de **como o par $(y_w, y_l)$ é construído**. Se $y_w$ for uma descrição longa e bem redigida e $y_l$ for uma resposta curta, mal formatada ou uma recusa genérica, o modelo consegue maximizar $\Delta_{\text{vis}}$ explorando exclusivamente sinais textuais — comprimento, vocabulário ou estilo — sem sequer consultar os *patches* visuais de $\mathbf{I}$.'
+    text: 'Checagem rápida na Equação [(18.3)](#cap18-eq-dpo-mm): em $\pi_\theta = \pi_{\text{ref}}$, temos $\Delta_{\text{vis}} = 0$, perda $\log 2 \approx 0{,}693$ e peso $\sigma(0) = 0{,}5$. Na prática, tudo depende de $(y_w, y_l)$: se $y_w$ for longa e $y_l$ for vaga, o modelo maximiza $\Delta_{\text{vis}}$ por estilo sem consultar $\mathbf{I}$.'
 
   - type: paragraph
-    text: 'Para forçar o gradiente a atravessar o projetor visão–linguagem e as cabeças de atenção sobre $\mathbf{I}$, o alinhamento multimodal moderno constrói **negativos visuais difíceis** (*hard visual negatives*): pares nos quais $y_w$ e $y_l$ possuem fluência, comprimento e estrutura sintática virtualmente idênticos, divergindo apenas em proposições verificáveis na imagem (em espírito análogo aos pares composicionais de *MMVP* [@tong2024mmvp]). A tabela a seguir sistematiza as quatro classes principais de perturbação visual controlada:'
+    text: 'Por isso, usam-se **negativos visuais difíceis** (*hard visual negatives*): pares idênticos em fluência que divergem apenas em um fato verificável na cena, como nos pares composicionais do *MMVP* [@tong2024mmvp].'
 
   - type: table
     id: cap18-tab-negativos-visuais
-    caption: 'Taxonomia de negativos visuais difíceis (*hard visual negatives*) versus negativos estilísticos ingênuos em DPO multimodal.'
+    variant: comparison
+    row_headers: true
+    caption: 'Negativos visuais difíceis versus negativos estilísticos em DPO multimodal.'
     columns:
-      - 'Classe do negativo'
-      - 'Trecho fiel ($y_w$)'
-      - 'Trecho rejeitado ($y_l$)'
-      - 'Sinal aprendido pela política'
+      - 'Classe'
+      - 'Fiel ($y_w$)'
+      - 'Rejeitado ($y_l$)'
+      - 'Sinal aprendido'
     align:
       - left
       - left
       - left
       - left
     rows:
-      - - '**Presença de objeto**'
-        - '“A mesa de centro está vazia entre as duas poltronas.”'
-        - '“Há um vaso de flores azuis sobre a mesa de centro.”'
-        - 'Suprime objetos sugeridos apenas por coocorrência do *language prior*.'
-      - - '**Contagem exata**'
-        - '“Três ciclistas aguardam atrás da faixa de pedestres.”'
-        - '“Quatro ciclistas aguardam atrás da faixa de pedestres.”'
-        - 'Penaliza arredondamento perceptual e exige enumeração espacial nos *patches*.'
-      - - '**Atributo / cor**'
-        - '“O ônibus urbano possui carroceria verde-escura.”'
-        - '“O ônibus urbano possui carroceria amarela.”'
-        - 'Desacopla atributos típicos de classe da evidência cromática real da cena.'
-      - - '**Relação espacial**'
-        - '“A caneca está à esquerda do teclado mecânico.”'
-        - '“A caneca está à direita do teclado mecânico.”'
-        - 'Exige preservação da topologia 2D (*2D-RoPE* / *M-RoPE*) ao gerar preposições.'
-      - - '*Negativo estilístico (evitar)*'
-        - '“Na imagem há duas poltronas de madeira e uma mesa limpa...”'
-        - '“Não consigo ver bem a foto, desculpe.”'
-        - 'Atalho textual puro: separável sem inspecionar $\mathbf{I}$; zero ganho de fidelidade visual.'
+      - - 'Objeto'
+        - '“A mesa está vazia.”'
+        - '“Há um vaso azul na mesa.”'
+        - 'Suprime coocorrências do *prior*.'
+      - - 'Contagem'
+        - '“Três ciclistas na faixa.”'
+        - '“Quatro ciclistas na faixa.”'
+        - 'Exige enumeração nos *patches*.'
+      - - 'Atributo'
+        - '“Ônibus verde-escuro.”'
+        - '“Ônibus amarelo.”'
+        - 'Desacopla cor típica da real.'
+      - - 'Espacial'
+        - '“Caneca à esquerda do teclado.”'
+        - '“Caneca à direita do teclado.”'
+        - 'Exige topologia 2D (*M-RoPE*).'
+      - - '*Estilo (evitar)*'
+        - '“Há duas poltronas e...”'
+        - '“Não consigo ver bem.”'
+        - 'Atalho textual; ignora $\mathbf{I}$.'
 
   - type: checkpoint
     id: cap18-chk-negativos-estilisticos
-    title: 'Diagnóstico de atalho em pares estilísticos'
-    prompt: 'Suponha que um conjunto de preferências multimodais contenha $50\,000$ pares nos quais $y_w$ tem em média $120$ tokens detalhados e $y_l$ tem em média $25$ tokens vagos. Se treinarmos DPO multimodal padrão nesse conjunto, o que acontecerá com a perda $\mathcal{L}_{\text{DPO-MM}}$ no treino e com a taxa de alucinação de objetos em *POPE* [@li2023pope]?'
+    title: 'Diagnóstico de atalho estilístico'
+    prompt: 'Num conjunto de $50\,000$ pares em que $y_w$ tem média de $120$ tokens detalhados e $y_l$ tem $25$ tokens vagos, o que ocorre com $\mathcal{L}_{\text{DPO-MM}}$ e com as alucinações no *POPE* [@li2023pope]?'
     answer:
       - type: paragraph
-        text: 'A perda $\mathcal{L}_{\text{DPO-MM}}$ cairá rapidamente para próximo de zero, mas a taxa de alucinação em *POPE* tenderá a permanecer alta ou até **piorar**. Como a soma de log-probabilidades (ou o próprio padrão lexical de verbosidade) distingue $y_w$ de $y_l$ independentemente da imagem $\mathbf{I}$, a política aprende um viés de comprimento/detalhamento (*verbosity bias*): gerar descrições cada vez mais longas eleva a chance de inventar objetos inexistentes.'
-      - type: paragraph
-        text: '*Critério de autoavaliação:* sua resposta é satisfatória se (i) previu queda rápida da perda de treino sem melhora em alucinação, (ii) identificou o atalho textual de comprimento/estilo como separador independente de $\mathbf{I}$ e (iii) explicou que maior verbosidade amplia a superfície de alucinação.'
+        text: '$\mathcal{L}_{\text{DPO-MM}}$ cai rápido para perto de zero, mas as alucinações no *POPE* permanecem altas ou pioram. O modelo aprende um viés de verbosidade independente de $\mathbf{I}$, e respostas mais longas ampliam a chance de inventar objetos. *Critério:* previu queda da perda sem ganho visual e identificou o atalho de comprimento.'
 
   - type: heading
     id: cap18-rlhfv-ddpo
     level: 2
-    text: 'RLHF-V: correção humana em nível de segmento e DDPO'
+    text: 'RLHF-V: correções em segmento e DDPO'
 
   - type: paragraph
-    text: 'Mesmo quando construímos negativos visuais difíceis, surge uma dificuldade prática e algorítmica na Equação [(18.3)](#cap18-eq-dpo-mm). Em descrições longas de $80$ ou $150$ tokens, um VLM raramente erra a resposta inteira: em geral, $85\%$ dos tokens descrevem fielmente a cena e apenas um segmento curto de $3$ a $10$ tokens introduz uma alucinação (por exemplo, trocar “duas xícaras” por “três copos de suco”). Na DPO padrão, **todos os tokens recebem peso idêntico $1$**, diluindo o sinal corretivo em meio a dezenas de palavras irrelevantes.'
+    text: 'Numa resposta de $100$ tokens, o VLM costuma acertar $90\%$ da cena e alucinar apenas $3$ a $10$ tokens. Na DPO uniforme [(18.3)](#cap18-eq-dpo-mm), esse erro fica diluído em dezenas de palavras já corretas.'
 
   - type: paragraph
-    text: 'Para resolver essa diluição, Yu et al. [@yu2024rlhfv] introduziram o ***RLHF-V*** (*Reinforcement Learning from Human Feedback — Vision*), combinando um protocolo de anotação corretiva densa com a ***Dense Direct Preference Optimization* (DDPO)**. Em vez de pedir que avaliadores ranqueiem duas respostas inteiras geradas independentemente (que diferem em estilo, ordem e comprimento), o *RLHF-V* coleta a geração inicial $y_l$ do próprio VLM e pede ao anotador humano que **edite diretamente apenas os segmentos incorretos**, produzindo uma resposta fiel minimamente alterada $y_w$.'
-
-  - type: paragraph
-    text: 'Por construção, o alinhamento por edição particiona cada sequência em dois conjuntos disjuntos de posições de tokens: os **segmentos inalterados** $\mathcal{U}(y)$ (comuns a $y_w$ e $y_l$, que recebem peso unitário $w_t = 1$) e os **segmentos corrigidos** $\mathcal{C}(y)$ (onde ocorreu substituição, remoção de objeto alucinado ou correção de atributo, que recebem peso ampliado $w_t = w_{\text{corr}} > 1$).'
+    text: 'Yu et al. [@yu2024rlhfv] resolveram essa diluição no ***RLHF-V*** com ***Dense Direct Preference Optimization* (DDPO)**. Partindo da saída $y_l$ do próprio VLM, anotadores editam só os segmentos errados para produzir $y_w$, particionando os tokens em inalterados $\mathcal{U}(y)$ (peso $1$) e corrigidos $\mathcal{C}(y)$ (peso $w_{\text{corr}} > 1$).'
 
   - type: callout
     variant: definition
     id: cap18-def-ddpo
-    title: 'Log-probabilidade ponderada por segmentos e perda DDPO (*RLHF-V*)'
+    title: 'Log-probabilidade ponderada e perda DDPO (*RLHF-V*)'
     blocks:
       - type: paragraph
-        text: 'Dada a partição $\mathcal{U}(y) \sqcup \mathcal{C}(y) = \{1, \dots, |y|\}$ e um peso de segmento corrigido $w_{\text{corr}} \ge 1$, definimos o peso do token $t$ como $w_t = 1$ se $t \in \mathcal{U}(y)$ e $w_t = w_{\text{corr}}$ se $t \in \mathcal{C}(y)$, com fator de normalização total:'
+        text: 'Com $w_t = 1$ em $\mathcal{U}(y)$ e $w_t = w_{\text{corr}} \ge 1$ em $\mathcal{C}(y)$, definimos o normalizador $Z(y)$ e a fração de massa corretiva $\rho_{\text{corr}}(y)$:'
       - type: formula
         id: cap18-eq-ddpo-z
         label: "(18.4)"
         latex: |
-          Z(y) = \sum_{t=1}^{|y|} w_t = |\mathcal{U}(y)| + w_{\text{corr}}\,|\mathcal{C}(y)|,
+          Z(y) = |\mathcal{U}(y)| + w_{\text{corr}}\,|\mathcal{C}(y)|,
           \qquad
-          \rho_{\text{corr}}(y) = \frac{w_{\text{corr}}\,|\mathcal{C}(y)|}{|\mathcal{U}(y)| + w_{\text{corr}}\,|\mathcal{C}(y)|}
-      - type: paragraph
-        text: 'A **log-probabilidade média ponderada por segmentos** $\bar{\ell}_w(\theta; y \mid \mathbf{I}, x)$ e a **perda DDPO** [@yu2024rlhfv] são definidas por:'
+          \rho_{\text{corr}}(y) = \frac{w_{\text{corr}}\,|\mathcal{C}(y)|}{Z(y)}
+        intuition: 'Dividir por $Z(y)$ redistribui o peso para os tokens corrigidos sem inflar a norma total nem premiar textos longos.'
       - type: formula
         id: cap18-eq-ddpo-logp
         label: "(18.5)"
@@ -217,93 +182,76 @@ blocks:
               \sum_{t \in \mathcal{U}(y)} \log \pi_\theta(y_t \mid \mathbf{I}, x, y_{<t})
               + w_{\text{corr}} \sum_{t \in \mathcal{C}(y)} \log \pi_\theta(y_t \mid \mathbf{I}, x, y_{<t})
             \right)
+        intuition: 'Cada token corrigido pesa $w_{\text{corr}}$ vezes mais do que um inalterado na média logarítmica.'
       - type: formula
         id: cap18-eq-ddpo-loss
         label: "(18.6)"
         latex: |
           \mathcal{L}_{\text{DDPO}}(\theta)
-          = -\mathbb{E}_{(\mathbf{I}, x, y_w, y_l)}\!\Bigl[
-              \log \sigma\!\bigl(\beta\,\Delta_{\text{DDPO}}(\theta)\bigr)
-            \Bigr],
+          = -\mathbb{E}\!\Bigl[\log \sigma\!\bigl(\beta\,\Delta_{\text{DDPO}}(\theta)\bigr)\Bigr],
           \qquad
           \Delta_{\text{DDPO}}(\theta) = \bar{\delta}_w(\theta) - \bar{\delta}_l(\theta)
+        intuition: 'Mantém a perda logística da DPO sobre margens médias por unidade de peso de token.'
         annotations:
           - symbol: '\bar{\delta}_w(\theta)'
-            meaning: 'Razão logarítmica ponderada $\bar{\ell}_w(\theta; y_w \mid \mathbf{I}, x) - \bar{\ell}_w(\theta_{\text{ref}}; y_w \mid \mathbf{I}, x)$.'
-          - symbol: 'Z(y)'
-            meaning: 'Normalização por peso total: garante que elevar $w_{\text{corr}}$ redistribua a massa de gradiente para $\mathcal{C}(y)$ sem inflar artificialmente a escala efetiva de $\beta$ nem favorecer respostas mais longas.'
-          - symbol: '\rho_{\text{corr}}(y)'
-            meaning: 'Fração exata da massa de ponderação alocada aos tokens visualmente corrigidos.'
+            meaning: 'Razão ponderada $\bar{\ell}_w(\theta; y_w) - \bar{\ell}_w(\theta_{\text{ref}}; y_w)$; pela normalização, $\beta$ opera em $0{,}5$–$2{,}5$.'
 
   - type: paragraph
-    text: 'Observe cuidadosamente o papel da normalização por $1/Z(y)$ nas Equações [(18.4)](#cap18-eq-ddpo-z)–[(18.5)](#cap18-eq-ddpo-logp). Em DPO por soma bruta de tokens, a margem $\Delta_{\text{vis}}$ escala linearmente com $|y|$ e usa valores típicos $\beta_{\text{seq}} \in [0{,}05;\; 0{,}2]$; na DDPO normalizada por $Z(y)$, $\bar{\delta}_w$ e $\bar{\delta}_l$ medem deslocamentos médios **por unidade de peso de token**, de modo que a escala equivalente do coeficiente é $\beta_{\text{norm}} \approx \bar{Z}\,\beta_{\text{seq}}$ (tipicamente $\beta \in [0{,}5;\; 2{,}5]$). Além disso, ao derivar $\mathcal{L}_{\text{DDPO}}(\theta)$ pela regra da cadeia usando $\frac{d}{dz}\bigl(-\log \sigma(z)\bigr) = -\sigma(-z)$, obtemos o gradiente ponderado exato:'
+    text: 'Derivando [(18.6)](#cap18-eq-ddpo-loss) com $\frac{d}{dz}(-\log\sigma(z)) = -\sigma(-z)$, obtemos o gradiente exato da DDPO:'
 
   - type: formula
     id: cap18-eq-ddpo-grad
     label: "(18.7)"
     latex: |
       \nabla_\theta \mathcal{L}_{\text{DDPO}}(\theta)
-      = -\beta\,\sigma\!\bigl(-\beta\,\Delta_{\text{DDPO}}(\theta)\bigr)\!\left[
-          \frac{1}{Z(y_w)}\sum_{t=1}^{|y_w|} w_t^{(w)} \nabla_\theta \log \pi_\theta(y_{w,t} \mid \mathbf{I}, x, y_{w,<t})
-          - \frac{1}{Z(y_l)}\sum_{t=1}^{|y_l|} w_t^{(l)} \nabla_\theta \log \pi_\theta(y_{l,t} \mid \mathbf{I}, x, y_{l,<t})
+      = -\beta\,\sigma\!\bigl(-\beta\,\Delta_{\text{DDPO}}\bigr)\!\left[
+          \frac{1}{Z(y_w)}\sum_{t=1}^{|y_w|} w_t^{(w)} \nabla_\theta \log \pi_\theta(y_{w,t} \mid \cdot)
+          - \frac{1}{Z(y_l)}\sum_{t=1}^{|y_l|} w_t^{(l)} \nabla_\theta \log \pi_\theta(y_{l,t} \mid \cdot)
         \right]
+    intuition: 'Concentra o gradiente sobre as edições visuais mantendo a escala global controlada por $1/Z(y)$.'
 
   - type: paragraph
-    text: 'A Equação [(18.7)](#cap18-eq-ddpo-grad) torna transparente o ganho de eficiência amostral relatado por Yu et al. [@yu2024rlhfv]: ao elevar $w_{\text{corr}}$ acima de $1$, a razão de peso entre um token corrigido e um token inalterado multiplica-se por $w_{\text{corr}}$, concentrando a atualização de parâmetros exatamente sobre as decisões visuais onde a política errou, enquanto a normalização por $Z(y)$ preserva a estabilidade da escala do gradiente.'
+    text: 'Teste de limite: em $w_{\text{corr}} = 1$, $Z(y) = |y|$ recupera a DPO média uniforme; quando $w_{\text{corr}}$ cresce, $\rho_{\text{corr}} \to 100\%$. Nos exemplos e no código a seguir, organizamos todo o fluxo em quatro submetas: (1) ponderar e normalizar segmentos, (2) calcular margem e perda DDPO, (3) diagnosticar acoplamento de gradientes e (4) calibrar âncoras auxiliares.'
 
   - type: worked_example
     id: cap18-ex-ddpo-pesos
-    title: 'Exemplo 18.1: Redistribuição de gradiente e margem na DDPO ($w_{\text{corr}} = 1$ vs. $w_{\text{corr}} = 3$)'
-    setup: 'Considere um par editado no protocolo *RLHF-V* em que tanto $y_w$ quanto $y_l$ possuem $|\mathcal{U}| = 10$ tokens inalterados e $|\mathcal{C}| = 4$ tokens no segmento visual corrigido (mesma partição do laboratório interativo deste capítulo). Suponha $\beta = 2{,}0$ (escala normalizada por token) e que, no passo atual, as somas das diferenças $\log \pi_\theta - \log \pi_{\text{ref}}$ valham: nos tokens inalterados, $\sum_{t \in \mathcal{U}} \delta_t^{(w)} = \sum_{t \in \mathcal{U}} \delta_t^{(l)} = -0{,}50$; nos $4$ tokens corrigidos, $\sum_{t \in \mathcal{C}} \delta_t^{(w)} = +1{,}80$ (em $y_w$) e $\sum_{t \in \mathcal{C}} \delta_t^{(l)} = -2{,}20$ (em $y_l$). Calcule $Z$, $\rho_{\text{corr}}$, $\bar{\delta}_w$, $\bar{\delta}_l$, $\Delta_{\text{DDPO}}$, $\mathcal{L}_{\text{DDPO}}$ e o peso de gradiente $\sigma(-\beta\Delta_{\text{DDPO}})$ para $w_{\text{corr}} = 1{,}0$ e $w_{\text{corr}} = 3{,}0$.'
+    kind: worked_example
+    title: 'Exemplo 18.1: Redistribuição de gradiente na DDPO ($w_{\text{corr}} = 1$ vs. $3$)'
+    setup: 'Num par *RLHF-V* com $|\mathcal{U}| = 10$ e $|\mathcal{C}| = 4$ (mesma partição do [laboratório](#cap18-lab-vlm-alignment)), tome $\beta = 2{,}0$ e somas de $\log \pi_\theta - \log \pi_{\text{ref}}$ iguais a $-0{,}50$ em $\mathcal{U}$ (ambas), $+1{,}80$ em $\mathcal{C}(y_w)$ e $-2{,}20$ em $\mathcal{C}(y_l)$. Compare $w_{\text{corr}} = 1{,}0$ e $3{,}0$.'
     verified_by: "verification/cap18_verify.py::ex_18_1"
     steps:
       - label: 'Passo 1 — Caso uniforme ($w_{\text{corr}} = 1{,}0$)'
-        text: 'Calculamos o denominador $Z$, a fração de peso nos tokens corrigidos $\rho_{\text{corr}}$ e as razões logarítmicas médias:'
+        subgoal: '1. Ponderar e normalizar segmentos'
+        text: 'Pela Equação [(18.4)](#cap18-eq-ddpo-z):'
         formula: |
-          \begin{gathered}
-          Z = 10 + 1 \cdot 4 = 14,
-          \qquad
-          \rho_{\text{corr}} = \frac{4}{14} \approx 28{,}57\% \\
-          \bar{\delta}_w = \frac{-0{,}50 + 1{,}80}{14} = \frac{1{,}30}{14} \approx +0{,}0929,
-          \qquad
-          \bar{\delta}_l = \frac{-0{,}50 - 2{,}20}{14} = \frac{-2{,}70}{14} \approx -0{,}1929
-          \end{gathered}
-      - label: 'Passo 2 — Margem, perda e peso de gradiente em $w_{\text{corr}} = 1{,}0$'
-        text: 'Subtraímos $\bar{\delta}_w - \bar{\delta}_l$ e avaliamos $\mathcal{L}_{\text{DDPO}} = \log(1 + e^{-\beta \Delta_{\text{DDPO}}})$ com $\beta = 2{,}0$:'
+          Z = 14, \quad \rho_{\text{corr}} = \frac{4}{14} \approx 28{,}57\%, \quad
+          \bar{\delta}_w = \frac{1{,}30}{14} \approx +0{,}0929, \quad \bar{\delta}_l = \frac{-2{,}70}{14} \approx -0{,}1929
+      - label: 'Passo 2 — Margem e perda ($w_{\text{corr}} = 1{,}0$)'
+        subgoal: '2. Calcular margem e perda DDPO'
+        text: 'Com $\beta = 2{,}0$:'
         formula: |
-          \begin{gathered}
-          \Delta_{\text{DDPO}}(1{,}0) = \frac{1{,}30 - (-2{,}70)}{14} = \frac{4{,}00}{14} \approx 0{,}2857,
-          \qquad
-          \beta \Delta_{\text{DDPO}} \approx 0{,}5714 \\
-          \mathcal{L}_{\text{DDPO}}(1{,}0) = \log(1 + e^{-0{,}5714}) \approx 0{,}4477,
-          \qquad
-          \sigma(-0{,}5714) \approx 0{,}3609
-          \end{gathered}
-      - label: 'Passo 3 — Caso ponderado por segmento ($w_{\text{corr}} = 3{,}0$)'
+          \Delta_{\text{DDPO}}(1{,}0) = \frac{4{,}00}{14} \approx 0{,}2857, \quad
+          \mathcal{L}_{\text{DDPO}} = \log(1 + e^{-0{,}5714}) \approx 0{,}4477, \quad \sigma(-0{,}5714) \approx 0{,}3609
+      - label: 'Passo 3 — Caso ponderado ($w_{\text{corr}} = 3{,}0$)'
+        subgoal: '2. Calcular margem e perda DDPO'
         faded: true
-        prompt: 'Agora repita o cálculo para $w_{\text{corr}} = 3{,}0$: obtenha $Z$, $\rho_{\text{corr}}$, $\bar{\delta}_w$, $\bar{\delta}_l$, $\Delta_{\text{DDPO}}(3{,}0)$, a nova perda $\mathcal{L}_{\text{DDPO}}(3{,}0)$ e o peso $\sigma(-\beta \Delta_{\text{DDPO}})$, comparando a concentração de sinal nos $4$ tokens corrigidos.'
-        text: 'Com $w_{\text{corr}} = 3{,}0$, o fator de normalização sobe para $Z = 10 + 3 \cdot 4 = 22$ e a fração de gradiente alocada ao segmento visual quase dobra para $\rho_{\text{corr}} = 12/22 \approx 54{,}55\%$. As médias ponderadas tornam-se $\bar{\delta}_w = (-0{,}50 + 3 \cdot 1{,}80)/22 = 4{,}90/22 \approx +0{,}2227$ e $\bar{\delta}_l = (-0{,}50 + 3 \cdot (-2{,}20))/22 = -7{,}10/22 \approx -0{,}3227$:'
+        prompt: 'Recalcule $Z$, $\rho_{\text{corr}}$, $\bar{\delta}_w$, $\bar{\delta}_l$, $\Delta_{\text{DDPO}}(3{,}0)$, $\mathcal{L}_{\text{DDPO}}(3{,}0)$ e $\sigma(-\beta\Delta_{\text{DDPO}})$.'
+        text: 'Com $w_{\text{corr}} = 3{,}0$, $Z = 22$, $\rho_{\text{corr}} = 12/22 \approx 54{,}55\%$, $\bar{\delta}_w = 4{,}90/22 \approx +0{,}2227$ e $\bar{\delta}_l = -7{,}10/22 \approx -0{,}3227$:'
         formula: |
-          \begin{gathered}
-          \Delta_{\text{DDPO}}(3{,}0) = \frac{4{,}90 - (-7{,}10)}{22} = \frac{12{,}00}{22} \approx 0{,}5455,
-          \qquad
-          \beta \Delta_{\text{DDPO}} \approx 1{,}0909 \\
-          \mathcal{L}_{\text{DDPO}}(3{,}0) = \log(1 + e^{-1{,}0909}) \approx 0{,}2896,
-          \qquad
-          \sigma(-1{,}0909) \approx 0{,}2514
-          \end{gathered}
-    takeaway: 'Elevar $w_{\text{corr}}$ de $1{,}0$ para $3{,}0$ praticamente dobrou a fração de massa de gradiente nos $4$ tokens corrigidos ($28{,}57\% \to 54{,}55\%$) e aumentou tanto $\bar{\delta}_w$ quanto $\Delta_{\text{DDPO}}$ ($0{,}2857 \to 0{,}5455$), isolando a correção visual do ruído nos $10$ tokens inalterados.'
+          \Delta_{\text{DDPO}}(3{,}0) = \frac{12{,}00}{22} \approx 0{,}5455, \quad
+          \mathcal{L}_{\text{DDPO}} = \log(1 + e^{-1{,}0909}) \approx 0{,}2896, \quad \sigma(-1{,}0909) \approx 0{,}2514
+    takeaway: 'Subir $w_{\text{corr}}$ de $1$ para $3$ quase dobrou $\rho_{\text{corr}}$ ($28{,}57\% \to 54{,}55\%$) e ampliou $\Delta_{\text{DDPO}}$ ($0{,}2857 \to 0{,}5455$).'
 
   - type: heading
     id: cap18-likelihood-displacement-visual
     level: 2
-    text: 'O fenômeno de *likelihood displacement* visual e termos auxiliares de ancoragem'
+    text: '*Likelihood displacement* visual e ancoragem'
 
   - type: paragraph
-    text: 'A construção de negativos visuais difíceis — onde $y_w$ (“Há dois gatos cinzas no sofá azul.”) e $y_l$ (“Há três gatos cinzas no sofá azul.”) são quase idênticos em forma e significado — resolve o atalho estilístico, mas desencadeia uma patologia sutil da otimização de margem conhecida como ***likelihood displacement*** (deslocamento de verossimilhança). Como a Equação [(18.3)](#cap18-eq-dpo-mm) depende **apenas da diferença** $\Delta_{\text{vis}} = \delta_w - \delta_l$, a perda pode diminuir substancialmente mesmo quando $\delta_w$ torna-se **negativo**, bastando que $\delta_l$ caia ainda mais depressa!'
+    text: 'Negativos difíceis bloqueiam atalhos de estilo, mas revelam o ***likelihood displacement***: como a Equação [(18.3)](#cap18-eq-dpo-mm) depende só da diferença $\Delta_{\text{vis}} = \delta_w - \delta_l$, a perda pode cair com $\delta_w < 0$, bastando $\delta_l$ cair ainda mais rápido.'
 
   - type: paragraph
-    text: 'Em VLMs, essa queda simultânea de $\log \pi_\theta(y_w \mid \mathbf{I}, x)$ acarreta uma consequência ainda mais grave do que em LLMs puramente textuais: a **erosão do ganho visual líquido**. Para medir se a política realmente utiliza a imagem $\mathbf{I}$ para sustentar $y_w$, definimos uma contraparte visualmente corrompida ou recortada $\mathbf{I}_{\text{corta}}$ (na qual a região contendo o objeto crítico foi mascarada ou removida) e o **ganho visual líquido**:'
+    text: 'Em VLMs, derrubar $\log\pi_\theta(y_w \mid \mathbf{I}, x)$ pode reduzir a sensibilidade à própria imagem. Medimos essa ancoragem comparando $\mathbf{I}$ com uma versão com o objeto crítico mascarado ($\mathbf{I}_{\text{corta}}$) pelo **ganho visual líquido**:'
 
   - type: formula
     id: cap18-eq-ganho-visual
@@ -311,28 +259,29 @@ blocks:
     latex: |
       S_{\text{vis}}(\theta; \mathbf{I}, \mathbf{I}_{\text{corta}}, x, y_w)
       = \log \pi_\theta(y_w \mid \mathbf{I}, x) - \log \pi_\theta(y_w \mid \mathbf{I}_{\text{corta}}, x)
+    intuition: 'Quantos *nats* a evidência visual íntegra acrescenta à resposta correta frente à cena mascarada.'
     annotations:
       - symbol: '\mathbf{I}_{\text{corta}}'
-        meaning: 'Imagem com a evidência visual crítica suprimida (recorte, mascaramento ou ruído destrutivo).'
+        meaning: 'Imagem com a região visual crítica suprimida.'
       - symbol: 'S_{\text{vis}} > 0'
-        meaning: 'Indica ancoragem visual genuína: a presença da evidência íntegra em $\mathbf{I}$ torna $y_w$ estritamente mais provável do que sem ela.'
+        meaning: 'Indica uso genuíno da imagem; $S_{\text{vis}} \le 0$ denuncia descolamento visual.'
 
   - type: paragraph
-    text: 'Demonstraremos agora, sob análise de primeira ordem de um passo de descida de gradiente, exatamente quando a otimização da DPO multimodal provoca simultaneamente *likelihood displacement* ($\delta \ell_w < 0$) e queda do ganho visual líquido ($\delta S_{\text{vis}} < 0$), bem como dois termos auxiliares restauram ambos os sinais.'
+    text: 'Se o VLM responde apenas pelo texto, mascarar o objeto não altera a saída e $S_{\text{vis}} \approx 0$. Para não confundir com $\delta_w, \delta_l$ de [(18.2)](#cap18-eq-delta-wl), usamos ponto superior ($\dot{\ell}_w, \dot{\ell}_l, \dot{\Delta}_{\text{vis}}, \dot{S}_{\text{vis}}$) para variações de primeira ordem após um passo $\Delta\theta$.'
 
   - type: callout
     variant: theorem
     id: cap18-thm-likelihood-displacement
-    title: 'Condição de *likelihood displacement* visual, erosão de $S_{\text{vis}}$ e limiares de ancoragem'
+    title: 'Condição de *likelihood displacement* visual, erosão de $S_{\text{vis}}$ e âncoras'
     blocks:
       - type: paragraph
-        text: 'Seja $\theta \in \mathbb{R}^P$ o vetor de parâmetros da política em um passo de treino da DPO multimodal [(18.3)](#cap18-eq-dpo-mm). Denotemos os gradientes de log-verossimilhança por $\mathbf{g}_w = \nabla_\theta \log \pi_\theta(y_w \mid \mathbf{I}, x)$, $\mathbf{g}_l = \nabla_\theta \log \pi_\theta(y_l \mid \mathbf{I}, x)$ e $\mathbf{g}_{w,\text{corta}} = \nabla_\theta \log \pi_\theta(y_w \mid \mathbf{I}_{\text{corta}}, x)$, e consideremos uma atualização de descida de gradiente $\theta'' = \theta - \eta \nabla_\theta \mathcal{L}_{\text{DPO-MM}}(\theta) = \theta + \alpha(\mathbf{g}_w - \mathbf{g}_l)$, onde $\alpha = \eta \beta \sigma(-\beta \Delta_{\text{vis}}) > 0$ é o passo efetivo suficientemente pequeno. Então:'
+        text: 'Sejam $\mathbf{g}_w = \nabla_\theta\log\pi_\theta(y_w \mid \mathbf{I}, x)$, $\mathbf{g}_l = \nabla_\theta\log\pi_\theta(y_l \mid \mathbf{I}, x)$, $\mathbf{g}_{w,\text{corta}} = \nabla_\theta\log\pi_\theta(y_w \mid \mathbf{I}_{\text{corta}}, x)$ e $\mathbf{g}_{\text{vis}} = \mathbf{g}_w - \mathbf{g}_{w,\text{corta}}$. Sob um passo DPO $\Delta\theta = \alpha(\mathbf{g}_w - \mathbf{g}_l)$ com $\alpha = \eta c_{\text{DPO}} = \eta\beta\sigma(-\beta\Delta_{\text{vis}}) > 0$ pequeno:'
       - type: list
         style: numbered
         items:
-          - text: '**Expansão da margem com queda de verossimilhança (*likelihood displacement*):** a variação de primeira ordem da margem é sempre não negativa, $\delta \Delta_{\text{vis}} = \alpha \|\mathbf{g}_w - \mathbf{g}_l\|_2^2 + O(\alpha^2) \ge 0$, mas a variação de $\log \pi_\theta(y_w \mid \mathbf{I}, x)$ satisfaz $\delta \ell_w < 0$ se e somente se:'
-          - text: '**Erosão do ganho visual líquido:** a variação de primeira ordem de $S_{\text{vis}}$ é $\delta S_{\text{vis}} = \alpha \langle \mathbf{g}_w - \mathbf{g}_{w,\text{corta}},\, \mathbf{g}_w - \mathbf{g}_l \rangle + O(\alpha^2)$, tornando-se estritamente negativa sempre que a direção diferencial da DPO possuir projeção negativa sobre o gradiente de evidência visual $\mathbf{g}_{\text{vis}} = \mathbf{g}_w - \mathbf{g}_{w,\text{corta}}$.'
-          - text: '**Ancoragem auxiliar (NLL + contraste de imagem):** acrescentando o objetivo auxiliar $\mathcal{L}_{\text{anc}}(\theta) = \mathcal{L}_{\text{DPO-MM}}(\theta) + \lambda_{\text{NLL}}\bigl(-\log \pi_\theta(y_w \mid \mathbf{I}, x)\bigr) + \lambda_{\text{img}}\bigl(-\log \sigma(\beta \Delta_{\text{img}})\bigr)$, com $\Delta_{\text{img}} = \delta_w - \delta_{w,\text{corta}}$, o termo $\lambda_{\text{NLL}}$ garante $\delta \ell_w > 0$ (com $\lambda_{\text{img}} = 0$) sempre que $\lambda_{\text{NLL}} > c_{\text{DPO}}\!\left(\frac{\langle \mathbf{g}_w, \mathbf{g}_l \rangle}{\|\mathbf{g}_w\|_2^2} - 1\right)$, onde $c_{\text{DPO}} = \beta \sigma(-\beta\Delta_{\text{vis}})$; e o termo $\lambda_{\text{img}}$ injeta uma contribuição estritamente positiva $+\eta \lambda_{\text{img}} c_{\text{img}} \|\mathbf{g}_{\text{vis}}\|_2^2 > 0$ diretamente sobre $\delta S_{\text{vis}}$, onde $c_{\text{img}} = \beta \sigma(-\beta\Delta_{\text{img}})$.'
+          - text: '***Displacement*:** $\dot{\Delta}_{\text{vis}} = \alpha\|\mathbf{g}_w - \mathbf{g}_l\|_2^2 \ge 0$, mas $\dot{\ell}_w < 0$ se e somente se valer a Equação [(18.9)](#cap18-eq-cond-displacement).'
+          - text: '**Erosão de $S_{\text{vis}}$:** $\dot{S}_{\text{vis}} = \alpha\langle \mathbf{g}_{\text{vis}}, \mathbf{g}_w - \mathbf{g}_l \rangle < 0$ sempre que $\mathbf{g}_w - \mathbf{g}_l$ se opuser a $\mathbf{g}_{\text{vis}}$.'
+          - text: '**Âncoras:** em $\mathcal{L}_{\text{anc}} = \mathcal{L}_{\text{DPO-MM}} + \lambda_{\text{NLL}}(-\log\pi_\theta(y_w \mid \mathbf{I}, x)) + \lambda_{\text{img}}(-\log\sigma(\beta\Delta_{\text{img}}))$ ($\Delta_{\text{img}} = \delta_w - \delta_{w,\text{corta}}$, $c_{\text{img}} = \beta\sigma(-\beta\Delta_{\text{img}})$), $\lambda_{\text{NLL}} > c_{\text{DPO}}(\frac{\langle\mathbf{g}_w,\mathbf{g}_l\rangle}{\|\mathbf{g}_w\|_2^2} - 1)$ garante $\dot{\ell}_w > 0$ (com $\lambda_{\text{img}} = 0$), e $\lambda_{\text{img}}$ soma $+\eta\lambda_{\text{img}}c_{\text{img}}\|\mathbf{g}_{\text{vis}}\|_2^2 > 0$ a $\dot{S}_{\text{vis}}$.'
       - type: formula
         id: cap18-eq-cond-displacement
         label: "(18.9)"
@@ -340,41 +289,31 @@ blocks:
           \langle \mathbf{g}_w, \mathbf{g}_l \rangle > \|\mathbf{g}_w\|_2^2
           \quad \Longleftrightarrow \quad
           \cos(\mathbf{g}_w, \mathbf{g}_l) > \frac{\|\mathbf{g}_w\|_2}{\|\mathbf{g}_l\|_2}
+        intuition: 'Quando $\mathbf{g}_w$ e $\mathbf{g}_l$ apontam quase juntos e $\|\mathbf{g}_l\|_2 > \|\mathbf{g}_w\|_2$, subtrair $\mathbf{g}_l$ empurra os pesos contra $y_w$.'
     proof:
-      collapsible: false
+      idea: 'Expansões de primeira ordem ao longo de $\Delta\theta = \alpha(\mathbf{g}_w - \mathbf{g}_l)$ mostram que a margem cresce com $\|\mathbf{g}_w - \mathbf{g}_l\|_2^2$ enquanto $\dot{\ell}_w$ e $\dot{S}_{\text{vis}}$ ficam negativos sob forte acoplamento textual; projetar o gradiente ancorado sobre $\mathbf{g}_w$ e $\mathbf{g}_{\text{vis}}$ fornece os dois limiares positivos.'
+      collapsible: true
       blocks:
         - type: paragraph
-          text: '**Parte 1 (Margem e *likelihood displacement*):** Derivando a Equação [(18.3)](#cap18-eq-dpo-mm) para uma amostra $(\mathbf{I}, x, y_w, y_l)$ e lembrando que $\pi_{\text{ref}}$ é constante em relação a $\theta$, temos $\nabla_\theta \Delta_{\text{vis}} = \mathbf{g}_w - \mathbf{g}_l$ e portanto $\nabla_\theta \mathcal{L}_{\text{DPO-MM}} = -\beta \sigma(-\beta\Delta_{\text{vis}})(\mathbf{g}_w - \mathbf{g}_l)$. Assim, o passo de descida de gradiente é $\Delta \theta = \theta'' - \theta = \alpha(\mathbf{g}_w - \mathbf{g}_l)$ com $\alpha = \eta \beta \sigma(-\beta\Delta_{\text{vis}}) > 0$.'
-        - type: paragraph
-          text: 'Expandindo $\log \pi_{\theta''}(y_w \mid \mathbf{I}, x)$ e $\log \pi_{\theta''}(y_l \mid \mathbf{I}, x)$ em série de Taylor de primeira ordem em torno de $\theta$:'
+          text: '**(1)** Derivando [(18.3)](#cap18-eq-dpo-mm), $\Delta\theta = \alpha(\mathbf{g}_w - \mathbf{g}_l)$. Em primeira ordem:'
         - type: formula
           latex: |
-            \begin{aligned}
-            \delta \ell_w &= \langle \mathbf{g}_w,\, \Delta \theta \rangle + O(\alpha^2)
-              = \alpha\bigl(\|\mathbf{g}_w\|_2^2 - \langle \mathbf{g}_w, \mathbf{g}_l \rangle\bigr) + O(\alpha^2), \\
-            \delta \ell_l &= \langle \mathbf{g}_l,\, \Delta \theta \rangle + O(\alpha^2)
-              = \alpha\bigl(\langle \mathbf{g}_w, \mathbf{g}_l \rangle - \|\mathbf{g}_l\|_2^2\bigr) + O(\alpha^2).
-            \end{aligned}
+            \dot{\ell}_w = \alpha\bigl(\|\mathbf{g}_w\|_2^2 - \langle \mathbf{g}_w, \mathbf{g}_l \rangle\bigr),
+            \qquad
+            \dot{\ell}_l = \alpha\bigl(\langle \mathbf{g}_w, \mathbf{g}_l \rangle - \|\mathbf{g}_l\|_2^2\bigr).
         - type: paragraph
-          text: 'Subtraindo as duas equações, a variação da margem satisfaz $\delta \Delta_{\text{vis}} = \delta \ell_w - \delta \ell_l = \alpha\bigl(\|\mathbf{g}_w\|_2^2 - 2\langle \mathbf{g}_w, \mathbf{g}_l \rangle + \|\mathbf{g}_l\|_2^2\bigr) + O(\alpha^2) = \alpha \|\mathbf{g}_w - \mathbf{g}_l\|_2^2 + O(\alpha^2) > 0$ sempre que $\mathbf{g}_w \neq \mathbf{g}_l$. Contudo, o coeficiente de primeira ordem de $\delta \ell_w$ é negativo precisamente quando $\|\mathbf{g}_w\|_2^2 - \langle \mathbf{g}_w, \mathbf{g}_l \rangle < 0$, isto é, $\langle \mathbf{g}_w, \mathbf{g}_l \rangle > \|\mathbf{g}_w\|_2^2$. Dividindo ambos os lados por $\|\mathbf{g}_w\|_2 \|\mathbf{g}_l\|_2 > 0$, obtemos a condição equivalente $\cos(\mathbf{g}_w, \mathbf{g}_l) > \|\mathbf{g}_w\|_2 / \|\mathbf{g}_l\|_2$. Note que, por Cauchy–Schwarz ($\cos \le 1$), isso exige simultaneamente alta similaridade direcional entre $\mathbf{g}_w$ e $\mathbf{g}_l$ (típica de pares com grande sobreposição textual) e norma maior no gradiente rejeitado ($\|\mathbf{g}_l\|_2 > \|\mathbf{g}_w\|_2$, típica quando $y_l$ tem menor probabilidade ou maior sensibilidade sob o *language prior*).'
+          text: 'Subtraindo, $\dot{\Delta}_{\text{vis}} = \alpha\|\mathbf{g}_w - \mathbf{g}_l\|_2^2 \ge 0$, mas $\dot{\ell}_w < 0 \iff \langle \mathbf{g}_w, \mathbf{g}_l \rangle > \|\mathbf{g}_w\|_2^2$. Dividindo por $\|\mathbf{g}_w\|_2\|\mathbf{g}_l\|_2$ obtém-se [(18.9)](#cap18-eq-cond-displacement).'
         - type: paragraph
-          text: '**Parte 2 (Erosão do ganho visual líquido):** Aplicando Taylor de primeira ordem à Equação [(18.8)](#cap18-eq-ganho-visual), com $\mathbf{g}_{\text{vis}} = \mathbf{g}_w - \mathbf{g}_{w,\text{corta}}$:'
+          text: '**(2)** Por [(18.8)](#cap18-eq-ganho-visual), $\dot{S}_{\text{vis}} = \alpha\langle \mathbf{g}_{\text{vis}}, \mathbf{g}_w - \mathbf{g}_l \rangle$. Decompondo $\mathbf{g}_\bullet = a_\bullet\mathbf{g}_{\text{txt}} + \mathbf{u}_\bullet$ ($\mathbf{u}_\bullet \perp \mathbf{g}_{\text{txt}}$):'
         - type: formula
           latex: |
-            \delta S_{\text{vis}}
-            = \langle \mathbf{g}_w - \mathbf{g}_{w,\text{corta}},\, \Delta \theta \rangle + O(\alpha^2)
-            = \alpha \langle \mathbf{g}_{\text{vis}},\, \mathbf{g}_w - \mathbf{g}_l \rangle + O(\alpha^2).
-        - type: paragraph
-          text: 'Para enxergar a origem multimodal da erosão, decompomos cada gradiente em uma direção textual compartilhada $\mathbf{g}_{\text{txt}}$ (suporte linguístico do prefixo e da classe semântica) e um componente de contraste visual: $\mathbf{g}_w = a_w \mathbf{g}_{\text{txt}} + \mathbf{u}_w$, $\mathbf{g}_l = a_l \mathbf{g}_{\text{txt}} + \mathbf{u}_l$ e $\mathbf{g}_{w,\text{corta}} = a_c \mathbf{g}_{\text{txt}} + \mathbf{u}_c$, com $\mathbf{u}_\bullet \perp \mathbf{g}_{\text{txt}}$. Então $\mathbf{g}_w - \mathbf{g}_l = (a_w - a_l)\mathbf{g}_{\text{txt}} + (\mathbf{u}_w - \mathbf{u}_l)$ e $\mathbf{g}_{\text{vis}} = (a_w - a_c)\mathbf{g}_{\text{txt}} + (\mathbf{u}_w - \mathbf{u}_c)$, logo:'
-        - type: formula
-          latex: |
-            \langle \mathbf{g}_{\text{vis}},\, \mathbf{g}_w - \mathbf{g}_l \rangle
+            \langle \mathbf{g}_{\text{vis}}, \mathbf{g}_w - \mathbf{g}_l \rangle
             = (a_w - a_c)(a_w - a_l)\|\mathbf{g}_{\text{txt}}\|_2^2
-            + \langle \mathbf{u}_w - \mathbf{u}_c,\, \mathbf{u}_w - \mathbf{u}_l \rangle.
+            + \langle \mathbf{u}_w - \mathbf{u}_c, \mathbf{u}_w - \mathbf{u}_l \rangle.
         - type: paragraph
-          text: 'Quando a imagem íntegra reforça o suporte ao conceito de $y_w$ ($a_w > a_c$), mas a alucinação $y_l$ domina o gradiente textual compartilhado ($a_l > a_w$), o primeiro termo $(a_w - a_c)(a_w - a_l)\|\mathbf{g}_{\text{txt}}\|_2^2$ é **estritamente negativo**. Sempre que esse acoplamento textual negativo supera o termo puramente visual $\langle \mathbf{u}_w - \mathbf{u}_c, \mathbf{u}_w - \mathbf{u}_l \rangle$, temos $\delta S_{\text{vis}} < 0$: a atualização amplia $\Delta_{\text{vis}}$ empurrando a política na direção contrária ao próprio subespaço que sustentava a resposta visual correta.'
+          text: 'Se $a_w > a_c$ (imagem ajuda $y_w$) e $a_l > a_w$ (alucinação domina o eixo textual), o primeiro termo é negativo e pode tornar $\dot{S}_{\text{vis}} < 0$.'
         - type: paragraph
-          text: '**Parte 3 (Limiar das âncoras auxiliares):** O gradiente da perda ancorada $\mathcal{L}_{\text{anc}}$ é:'
+          text: '**(3)** O gradiente negativo da perda ancorada é:'
         - type: formula
           id: cap18-eq-ancora-completa
           label: "(18.10)"
@@ -382,296 +321,182 @@ blocks:
             -\nabla_\theta \mathcal{L}_{\text{anc}}(\theta)
             = c_{\text{DPO}}(\mathbf{g}_w - \mathbf{g}_l)
             + \lambda_{\text{NLL}}\,\mathbf{g}_w
-            + \lambda_{\text{img}}\,c_{\text{img}}\,\mathbf{g}_{\text{vis}},
+            + \lambda_{\text{img}}\,c_{\text{img}}\,\mathbf{g}_{\text{vis}}
+          intuition: 'Combina contraste textual ($c_{\text{DPO}}$), piso de verossimilhança ($\lambda_{\text{NLL}}$) e contraste de imagem ($\lambda_{\text{img}}$).'
         - type: paragraph
-          text: 'onde $c_{\text{DPO}} = \beta \sigma(-\beta\Delta_{\text{vis}}) > 0$ e $c_{\text{img}} = \beta \sigma(-\beta\Delta_{\text{img}}) > 0$. Para $\lambda_{\text{img}} = 0$, a variação de $\log \pi_\theta(y_w \mid \mathbf{I}, x)$ por unidade de $\eta$ vale $\langle \mathbf{g}_w,\, c_{\text{DPO}}(\mathbf{g}_w - \mathbf{g}_l) + \lambda_{\text{NLL}}\mathbf{g}_w \rangle = (c_{\text{DPO}} + \lambda_{\text{NLL}})\|\mathbf{g}_w\|_2^2 - c_{\text{DPO}}\langle \mathbf{g}_w, \mathbf{g}_l \rangle$. Impondo positividade estrita e isolando $\lambda_{\text{NLL}}$, segue $\lambda_{\text{NLL}} > c_{\text{DPO}}\!\left(\frac{\langle \mathbf{g}_w, \mathbf{g}_l \rangle}{\|\mathbf{g}_w\|_2^2} - 1\right)$. De forma análoga, projetando a atualização completa sobre $\mathbf{g}_{\text{vis}}$, o termo $\lambda_{\text{img}}$ adiciona $+\eta \lambda_{\text{img}} c_{\text{img}} \|\mathbf{g}_{\text{vis}}\|_2^2 > 0$ diretamente a $\delta S_{\text{vis}}$, garantindo restauração do ganho visual sempre que $\mathbf{g}_{\text{vis}} \neq \mathbf{0}$.'
+          text: 'Com $\lambda_{\text{img}} = 0$, impor $\langle \mathbf{g}_w, -\nabla\mathcal{L}_{\text{anc}} \rangle > 0$ isola $\lambda_{\text{NLL}} > c_{\text{DPO}}(\frac{\langle\mathbf{g}_w,\mathbf{g}_l\rangle}{\|\mathbf{g}_w\|_2^2} - 1)$. Projetando sobre $\mathbf{g}_{\text{vis}}$, o termo $\lambda_{\text{img}}$ soma $+\eta\lambda_{\text{img}}c_{\text{img}}\|\mathbf{g}_{\text{vis}}\|_2^2 > 0$ a $\dot{S}_{\text{vis}}$.'
+
+  - type: paragraph
+    text: 'Pela Equação [(18.9)](#cap18-eq-cond-displacement), se $\mathbf{g}_w \perp \mathbf{g}_l$ ($\cos = 0$), nunca há *displacement*. O problema surge quando prefixos compartilhados aproximam $\mathbf{g}_w$ e $\mathbf{g}_l$ com $\|\mathbf{g}_l\|_2 > \|\mathbf{g}_w\|_2$, como quantifica o exemplo abaixo.'
 
   - type: worked_example
     id: cap18-ex-displacement-ancora
-    title: 'Exemplo 18.2: Diagnóstico numérico de *likelihood displacement* visual e calibração de $(\lambda_{\text{NLL}}, \lambda_{\text{img}})$'
-    setup: 'Em um modelo sintético de projeção em $\mathbb{R}^2$ (onde o eixo $1$ representa a direção de *prior* textual compartilhada e o eixo $2$ representa a direção visual ortogonal), suponha que, no passo atual, $\mathbf{g}_w = (1{,}0;\; 0{,}6)$, $\mathbf{g}_l = (1{,}8;\; 0{,}2)$ e $\mathbf{g}_{w,\text{corta}} = (0{,}4;\; 0{,}4)$, com $\beta = 0{,}20$ e $\Delta_{\text{vis}} = \Delta_{\text{img}} = 0$ (logo $c_{\text{DPO}} = c_{\text{img}} = 0{,}20 \times 0{,}5 = 0{,}10$). Verifique o Teorema 18.1 e calcule os pesos mínimos das âncoras auxiliares.'
+    kind: worked_example
+    title: 'Exemplo 18.2: Diagnóstico em $\mathbb{R}^2$ e calibração de $(\lambda_{\text{NLL}}, \lambda_{\text{img}})$'
+    setup: 'Em $\mathbb{R}^2$ (eixo $1$: *prior* textual; eixo $2$: sinal visual), tome $\mathbf{g}_w = (1{,}0;\; 0{,}6)$, $\mathbf{g}_l = (1{,}8;\; 0{,}2)$, $\mathbf{g}_{w,\text{corta}} = (0{,}4;\; 0{,}4)$, $\beta = 0{,}20$ e $\Delta_{\text{vis}} = \Delta_{\text{img}} = 0$ ($c_{\text{DPO}} = c_{\text{img}} = 0{,}10$). Aplique o [Teorema 18.1](#cap18-thm-likelihood-displacement).'
     verified_by: "verification/cap18_verify.py::ex_18_2"
     steps:
-      - label: 'Passo 1 — Normas, cosseno e condição de *likelihood displacement*'
-        text: 'Calculamos $\|\mathbf{g}_w\|_2^2$, $\|\mathbf{g}_l\|_2^2$ e o produto interno $\langle \mathbf{g}_w, \mathbf{g}_l \rangle$:'
+      - label: 'Passo 1 — Normas e cosseno'
+        subgoal: '3. Diagnosticar acoplamento de gradientes'
+        text: 'Avaliamos as normas e o produto interno:'
         formula: |
-          \|\mathbf{g}_w\|_2^2 = 1{,}0^2 + 0{,}6^2 = 1{,}36,
-          \qquad
-          \|\mathbf{g}_l\|_2^2 = 1{,}8^2 + 0{,}2^2 = 3{,}28,
-          \qquad
-          \langle \mathbf{g}_w, \mathbf{g}_l \rangle = 1{,}0 \cdot 1{,}8 + 0{,}6 \cdot 0{,}2 = 1{,}92
-        
-      - label: 'Passo 2 — Variações de $\Delta_{\text{vis}}$, $\ell_w$ e $S_{\text{vis}}$ sem âncoras'
-        text: 'Como $\cos(\mathbf{g}_w, \mathbf{g}_l) = 1{,}92/\sqrt{1{,}36 \cdot 3{,}28} \approx 0{,}9091 > \sqrt{1{,}36/3{,}28} \approx 0{,}6439$, a Equação [(18.9)](#cap18-eq-cond-displacement) é satisfeita. Com $\mathbf{g}_w - \mathbf{g}_l = (-0{,}8;\; 0{,}4)$ e $\mathbf{g}_{\text{vis}} = \mathbf{g}_w - \mathbf{g}_{w,\text{corta}} = (0{,}6;\; 0{,}2)$, as taxas por unidade de $\alpha$ são:'
+          \|\mathbf{g}_w\|_2^2 = 1{,}36, \quad \|\mathbf{g}_l\|_2^2 = 3{,}28, \quad \langle \mathbf{g}_w, \mathbf{g}_l \rangle = 1{,}92
+      - label: 'Passo 2 — Variações sem âncoras'
+        subgoal: '3. Diagnosticar acoplamento de gradientes'
+        text: 'Como $\cos \approx 0{,}9091 > \sqrt{1{,}36/3{,}28} \approx 0{,}6439$, vale [(18.9)](#cap18-eq-cond-displacement). Com $\mathbf{g}_w - \mathbf{g}_l = (-0{,}8;\; 0{,}4)$ e $\mathbf{g}_{\text{vis}} = (0{,}6;\; 0{,}2)$:'
         formula: |
-          \frac{\delta \Delta_{\text{vis}}}{\alpha} = (-0{,}8)^2 + 0{,}4^2 = +0{,}80,
-          \qquad
-          \frac{\delta \ell_w}{\alpha} = 1{,}36 - 1{,}92 = -0{,}56,
-          \qquad
-          \frac{\delta S_{\text{vis}}}{\alpha} = 0{,}6(-0{,}8) + 0{,}2(0{,}4) = -0{,}40
-      - label: 'Passo 3 — Limiares mínimos de ancoragem $\lambda_{\text{NLL}}^*$ e $\lambda_{\text{img}}^*$'
+          \frac{\dot{\Delta}_{\text{vis}}}{\alpha} = +0{,}80, \quad
+          \frac{\dot{\ell}_w}{\alpha} = -0{,}56, \quad
+          \frac{\dot{S}_{\text{vis}}}{\alpha} = -0{,}40
+      - label: 'Passo 3 — Limiares e combinação de âncoras'
+        subgoal: '4. Calibrar âncoras auxiliares'
         faded: true
-        prompt: 'Usando $c_{\text{DPO}} = c_{\text{img}} = 0{,}10$, calcule (a) o limiar mínimo $\lambda_{\text{NLL}}^*$ para restaurar $\delta \ell_w > 0$ com $\lambda_{\text{img}} = 0$, (b) o limiar mínimo $\lambda_{\text{img}}^*$ para restaurar $\delta S_{\text{vis}} > 0$ com $\lambda_{\text{NLL}} = 0$ e (c) as três taxas $(\delta \ell_w, \delta S_{\text{vis}}, \delta \Delta_{\text{vis}})/\eta$ sob a escolha combinada $\lambda_{\text{NLL}} = 0{,}06$ e $\lambda_{\text{img}} = 0{,}50$.'
-        text: 'Pela Parte 3 do Teorema 18.1, com $\|\mathbf{g}_{\text{vis}}\|_2^2 = 0{,}6^2 + 0{,}2^2 = 0{,}40$, obtemos $\lambda_{\text{NLL}}^* = 0{,}10 \cdot \frac{0{,}56}{1{,}36} \approx 0{,}0412$ e $\lambda_{\text{img}}^* = \frac{0{,}10 \cdot 0{,}40}{0{,}10 \cdot 0{,}40} = 1{,}00$. Para a combinação $\lambda_{\text{NLL}} = 0{,}06$ e $\lambda_{\text{img}} = 0{,}50$, o vetor de atualização por unidade de $\eta$ é $\mathbf{d} = 0{,}10(-0{,}8;\; 0{,}4) + 0{,}06(1{,}0;\; 0{,}6) + 0{,}05(0{,}6;\; 0{,}2) = (0{,}01;\; 0{,}086)$, produzindo crescimento simultâneo nos três indicadores:'
+        prompt: 'Calcule $\lambda_{\text{NLL}}^*$ ($\lambda_{\text{img}}=0$), $\lambda_{\text{img}}^*$ ($\lambda_{\text{NLL}}=0$) e $(\dot{\ell}_w, \dot{S}_{\text{vis}}, \dot{\Delta}_{\text{vis}})/\eta$ para $\lambda_{\text{NLL}} = 0{,}06$ e $\lambda_{\text{img}} = 0{,}50$.'
+        text: 'Com $\|\mathbf{g}_{\text{vis}}\|_2^2 = 0{,}40$, o [Teorema 18.1](#cap18-thm-likelihood-displacement) dá $\lambda_{\text{NLL}}^* = 0{,}10\cdot\frac{0{,}56}{1{,}36} \approx 0{,}0412$ e $\lambda_{\text{img}}^* = 1{,}00$. Para $(\lambda_{\text{NLL}}, \lambda_{\text{img}}) = (0{,}06;\; 0{,}50)$, $\mathbf{d} = (0{,}01;\; 0{,}086)$ torna as três derivadas positivas:'
         formula: |
-          \frac{\delta \ell_w}{\eta} = \langle \mathbf{g}_w, \mathbf{d} \rangle = +0{,}0616 > 0,
-          \qquad
-          \frac{\delta S_{\text{vis}}}{\eta} = \langle \mathbf{g}_{\text{vis}}, \mathbf{d} \rangle = +0{,}0232 > 0,
-          \qquad
-          \frac{\delta \Delta_{\text{vis}}}{\eta} = \langle \mathbf{g}_w - \mathbf{g}_l, \mathbf{d} \rangle = +0{,}0264 > 0
-    takeaway: 'O exemplo comprova que expandir a margem DPO ($+0{,}80$) pode simultaneamente reduzir $\log \pi_\theta(y_w \mid \mathbf{I}, x)$ ($-0{,}56$) e degradar o ganho visual $S_{\text{vis}}$ ($-0{,}40$); combinar ancoragem NLL moderada e contraste de imagem corrompida torna todas as três derivadas positivas.'
+          \frac{\dot{\ell}_w}{\eta} = +0{,}0616, \quad
+          \frac{\dot{S}_{\text{vis}}}{\eta} = +0{,}0232, \quad
+          \frac{\dot{\Delta}_{\text{vis}}}{\eta} = +0{,}0264
+    takeaway: 'A margem pode crescer ($+0{,}80$) enquanto $\ell_w$ ($-0{,}56$) e $S_{\text{vis}}$ ($-0{,}40$) caem; ancoragem moderada restaura os três sinais.'
+
+  - type: paragraph
+    text: 'No [laboratório interativo](#cap18-lab-vlm-alignment) abaixo, observe na partição $10/4$ do [Exemplo 18.1](#cap18-ex-ddpo-pesos) como baixar $\beta$ e $w_{\text{corr}}$ eleva $\Delta_{\text{vis}}$ enquanto inverte $\delta_w$ e $S_{\text{vis}}$.'
 
   - type: interactive_lab
     id: cap18-lab-vlm-alignment
-    title: 'Laboratório interativo: DDPO (*RLHF-V*), peso de segmento e *likelihood displacement* visual'
+    title: 'Laboratório: DDPO (*RLHF-V*), peso de segmento e *displacement* visual'
     widget: "vlm-alignment-lab"
     props:
       beta: 0.1
       segmentWeight: 2.0
       visualMargin: 1.2
-    predict_prompt: 'Antes de mover os controles, faça uma previsão falsificável: partindo do cenário `Alinhado` ($\beta = 0{,}25$, $w_{\text{corr}} = 3{,}0$, $\Delta_{\text{vis}} = 1{,}8$), se reduzirmos $\beta$ para $0{,}06$, derrubarmos $w_{\text{corr}}$ para $1{,}0$ e elevarmos a margem para $\Delta_{\text{vis}} = 2{,}6$, o deslocamento $\delta_w$ e o ganho visual $S_{\text{vis}}$ permanecerão positivos ou inverterão de sinal?'
-    instructions: 'Alterne entre os três cenários (`Alinhado`, `Negativo difícil` e `Likelihood displacement`) e ajuste manualmente $\beta$, $w_{\text{corr}}$ e $\Delta_{\text{vis}}$ para inspecionar a fração de gradiente nos $4$ tokens corrigidos ($\rho_{\text{corr}}$), a perda $\mathcal{L}_{\text{DDPO}}$, o peso $\sigma(-\beta\Delta_{\text{vis}})$ e a sensibilidade visual $S_{\text{vis}}$ entre $\mathbf{I}$ e $\mathbf{I}_{\text{corta}}$.'
-    fallback_summary: 'O laboratório compara três regimes em uma sequência de 10 tokens inalterados e 4 corrigidos: no regime Alinhado (beta = 0,25, w_corr = 3,0, Delta_vis = 1,8), 54,55% do gradiente concentra-se nos tokens corrigidos, com delta_w = +0,64 e ganho visual S_vis = +1,68 nats; no regime Negativo difícil (Delta_vis = -1,6), o peso de gradiente sobe para 0,56 com alta perda; já no regime Likelihood displacement (beta = 0,06, w_corr = 1,0, Delta_vis = +2,6), o foco no segmento cai para 28,57%, delta_w despenca para -0,93 e S_vis torna-se negativo (-0,39 nats), evidenciando descolamento da imagem.'
+    predict_prompt: 'Saindo de `Alinhado` ($\beta=0{,}25$, $w_{\text{corr}}=3{,}0$, $\Delta_{\text{vis}}=1{,}8$) para $\beta=0{,}06$, $w_{\text{corr}}=1{,}0$ e $\Delta_{\text{vis}}=2{,}6$, os sinais de $\delta_w$ e $S_{\text{vis}}$ permanecem positivos ou invertem?'
+    instructions: 'Compare `Alinhado`, `Negativo difícil` e `Likelihood displacement` ajustando $\beta$, $w_{\text{corr}}$ e $\Delta_{\text{vis}}$ para monitorar $\rho_{\text{corr}}$, $\mathcal{L}_{\text{DDPO}}$ e $S_{\text{vis}}$.'
+    fallback_summary: 'Em 10 tokens inalterados e 4 corrigidos: Alinhado (beta=0,25, w=3,0, Delta=1,8) dá rho_corr=54,55%, delta_w=+0,64 e S_vis=+1,68; Likelihood displacement (beta=0,06, w=1,0, Delta=2,6) derruba rho_corr para 28,57%, delta_w para -0,93 e S_vis para -0,39 nats.'
+
+  - type: paragraph
+    text: 'O laboratório torna visível a previsão do [Teorema 18.1](#cap18-thm-likelihood-displacement): em `Likelihood displacement`, $\rho_{\text{corr}}$ cai para $28{,}57\%$, $\delta_w$ vai a $-0{,}93$ e $S_{\text{vis}}$ torna-se negativo ($-0{,}39\text{ nats}$) mesmo com margem $+2{,}6$. As âncoras corrigem esse desvio, mas exigem calibração cuidadosa.'
 
   - type: callout
     variant: pitfall
     id: cap18-pitfall-over-anchoring
-    title: 'Armadilha dupla: ancoragem excessiva e corrupção trivial de $\mathbf{I}_{\text{corta}}$'
+    title: 'Ancoragem excessiva e corrupção trivial de $\mathbf{I}_{\text{corta}}$'
     blocks:
       - type: paragraph
-        text: 'Os termos auxiliares da Equação [(18.10)](#cap18-eq-ancora-completa) possuem janelas de calibração estritas. Se $\lambda_{\text{NLL}}$ for excessivo ($\lambda_{\text{NLL}} \gg c_{\text{DPO}}$), o termo $-\log \pi_\theta(y_w \mid \mathbf{I}, x)$ domina a direção da atualização, anulando o contraste negativo contra $y_l$ e regredindo o treinamento para SFT padrão — note no Exemplo 18.2 que adicionar $\lambda_{\text{NLL}} = 0{,}06$ já reduziu a taxa de crescimento da margem de $0{,}080$ para $0{,}0264$.'
-      - type: paragraph
-        text: 'De modo análogo, se $\mathbf{I}_{\text{corta}}$ for construída apenas com ruído gaussiano extremo ou tela preta uniforme, o codificador visual distingue facilmente imagens fora de distribuição sem precisar localizar o objeto pertinente; preferem-se corrupções semanticamente focalizadas (mascaramento da caixa delimitadora do objeto mencionado ou troca por outra imagem do mesmo domínio).'
+        text: 'Se $\lambda_{\text{NLL}} \gg c_{\text{DPO}}$ em [(18.10)](#cap18-eq-ancora-completa), o treino regrede ao SFT (no [Exemplo 18.2](#cap18-ex-displacement-ancora), $\lambda_{\text{NLL}}=0{,}06$ já derrubou a taxa da margem de $0{,}080$ para $0{,}0264$). Além disso, usar tela preta ou ruído pesado em $\mathbf{I}_{\text{corta}}$ cria atalho fora de distribuição; prefira mascarar a região do objeto mencionado.'
+
+  - type: paragraph
+    text: 'Antes da implementação, diferencie o mecanismo geométrico da DDPO da compensação trazida pela âncora NLL.'
 
   - type: checkpoint
     id: cap18-chk-ancoragem-vs-ddpo
-    title: 'DDPO ($w_{\text{corr}} > 1$) versus ancoragem NLL ($\lambda_{\text{NLL}} > 0$)'
-    prompt: 'Com base na condição do Teorema 18.1 ($\cos(\mathbf{g}_w, \mathbf{g}_l) > \|\mathbf{g}_w\|_2 / \|\mathbf{g}_l\|_2$), qual é a diferença geométrica fundamental entre reduzir o *likelihood displacement* elevando $w_{\text{corr}}$ na DDPO versus adicionando o termo $\lambda_{\text{NLL}}$?'
+    title: 'DDPO ($w_{\text{corr}} > 1$) versus âncora NLL ($\lambda_{\text{NLL}} > 0$)'
+    prompt: 'Pelo [Teorema 18.1](#cap18-thm-likelihood-displacement), qual é a diferença geométrica entre conter o *displacement* elevando $w_{\text{corr}}$ versus adicionando $\lambda_{\text{NLL}}$?'
     answer:
       - type: paragraph
-        text: 'Elevar $w_{\text{corr}}$ na DDPO ataca a **causa** do deslocamento: ao diminuir o peso relativo dos tokens inalterados $\mathcal{U}$ (onde $\nabla_\theta \log \pi_\theta(y_{w,t}) \approx \nabla_\theta \log \pi_\theta(y_{l,t})$), reduz diretamente a similaridade de cosseno $\cos(\mathbf{g}_w, \mathbf{g}_l)$ entre os gradientes efetivos de $y_w$ e $y_l$. Já o termo $\lambda_{\text{NLL}}$ atua como **compensação posterior**: mantém $\cos(\mathbf{g}_w, \mathbf{g}_l)$ inalterado, mas injeta uma componente positiva $+\lambda_{\text{NLL}}\mathbf{g}_w$ para impedir que $\delta \ell_w$ fique negativo.'
-      - type: paragraph
-        text: '*Critério de autoavaliação:* sua resposta é satisfatória se conectou $w_{\text{corr}} > 1$ à redução do alinhamento $\cos(\mathbf{g}_w, \mathbf{g}_l)$ via supressão do prefixo compartilhado e diferenciou isso do termo corretivo $+\lambda_{\text{NLL}}\mathbf{g}_w$.'
+        text: 'Elevar $w_{\text{corr}}$ reduz o peso do prefixo comum $\mathcal{U}$ e diminui diretamente $\cos(\mathbf{g}_w, \mathbf{g}_l)$. Já $\lambda_{\text{NLL}}$ não altera o cosseno, mas soma $+\lambda_{\text{NLL}}\mathbf{g}_w$ para manter $\dot{\ell}_w > 0$. *Critério:* ligou $w_{\text{corr}}$ à queda de $\cos(\mathbf{g}_w, \mathbf{g}_l)$ e $\lambda_{\text{NLL}}$ à compensação aditiva.'
 
   - type: heading
     id: cap18-implementacao-ddpo-displacement
     level: 2
-    text: 'Implementação verificável em PyTorch: `ddpo_rlhfv_loss` e experimento de ancoragem'
+    text: 'Implementação verificável em PyTorch'
 
   - type: paragraph
-    text: 'O código executável a seguir em PyTorch puro implementa integralmente a perda ponderada por segmentos `ddpo_rlhfv_loss` — com suporte opcional às âncoras $\lambda_{\text{NLL}}$ e $\lambda_{\text{img}}$ — e constrói um experimento sintético determinístico no qual uma cabeça de *unembedding* congelada $\mathbf{W}_U$ acopla os tokens de $y_w$ e $y_l$. Esse acoplamento reproduz fielmente o Teorema 18.1: sob DPO padrão ($w_{\text{corr}} = 1{,}0$, $\lambda_{\text{NLL}} = \lambda_{\text{img}} = 0$), a margem cresce para $+1{,}90$, mas $\log \pi_\theta(y_w \mid \mathbf{I})$ cai $-0{,}18$ *nats* e o ganho visual $S_{\text{vis}}$ encolhe pela metade ($0{,}124 \to 0{,}065$); ao ativar DDPO com ancoragem ($w_{\text{corr}} = 3{,}0$, $\lambda_{\text{NLL}} = 0{,}45$, $\lambda_{\text{img}} = 0{,}60$), tanto a margem ($+2{,}10$) quanto $\delta \ell_w$ ($+0{,}82$) e $S_{\text{vis}}$ ($0{,}561$) avançam simultaneamente.'
+    text: 'O código executável abaixo implementa `ddpo_rlhfv_loss` e um teste mínimo em PyTorch puro com matriz $\mathbf{W}_U \in \mathbb{R}^{5 \times 3}$ congelada onde os tokens $2$ ($y_w$) e $3$ ($y_l$) têm alto cosseno e $\|\mathbf{w}_3\|_2 > \|\mathbf{w}_2\|_2$. A suíte completa de testes vive em `verification/cap18_verify.py`.'
 
   - type: codewalk
     id: cap18-code-ddpo-displacement
-    title: 'Perda DDPO (*RLHF-V*) e experimento controlado de *likelihood displacement* visual em PyTorch puro'
+    title: 'Perda `ddpo_rlhfv_loss` e teste de *displacement* em PyTorch puro'
     language: "python"
     executable: true
     code: |
-      from typing import Dict, Optional, Tuple
+      from __future__ import annotations
       import torch
-      import torch.nn as nn
       import torch.nn.functional as F
 
-
       def ddpo_rlhfv_loss(
-          logp_w: torch.Tensor,
-          logp_l: torch.Tensor,
-          ref_logp_w: torch.Tensor,
-          ref_logp_l: torch.Tensor,
-          mask_unchanged_w: torch.Tensor,
-          mask_corrected_w: torch.Tensor,
-          mask_unchanged_l: torch.Tensor,
-          mask_corrected_l: torch.Tensor,
-          beta: float = 0.8,
-          w_corr: float = 3.0,
-          lambda_nll: float = 0.0,
-          logp_w_crop: Optional[torch.Tensor] = None,
-          ref_logp_w_crop: Optional[torch.Tensor] = None,
-          lambda_img: float = 0.0,
-      ) -> Tuple[torch.Tensor, Dict[str, float]]:
-          weights_w = mask_unchanged_w + w_corr * mask_corrected_w
-          weights_l = mask_unchanged_l + w_corr * mask_corrected_l
+          lp_w: torch.Tensor, lp_l: torch.Tensor, ref_w: torch.Tensor, ref_l: torch.Tensor,
+          m_uw: torch.Tensor, m_cw: torch.Tensor, m_ul: torch.Tensor, m_cl: torch.Tensor,
+          beta: float = 0.8, w_corr: float = 3.0, lam_nll: float = 0.0,
+          lp_c: torch.Tensor | None = None, ref_c: torch.Tensor | None = None,
+          lam_img: float = 0.0,
+      ) -> torch.Tensor:
+          w_w = m_uw + w_corr * m_cw
+          w_l = m_ul + w_corr * m_cl
+          z_w, z_l = w_w.sum(dim=-1).clamp_min(1e-8), w_l.sum(dim=-1).clamp_min(1e-8)
+          dw = ((lp_w - ref_w) * w_w).sum(dim=-1) / z_w
+          dl = ((lp_l - ref_l) * w_l).sum(dim=-1) / z_l
+          loss = F.softplus(-beta * (dw - dl)).mean()
+          if lam_nll > 0.0:
+              loss = loss - lam_nll * ((lp_w * w_w).sum(dim=-1) / z_w).mean()
+          if lam_img > 0.0 and lp_c is not None and ref_c is not None:
+              dc = ((lp_c - ref_c) * w_w).sum(dim=-1) / z_w
+              loss = loss + lam_img * F.softplus(-beta * (dw - dc)).mean()
+          return loss
 
-          z_w = weights_w.sum(dim=-1).clamp_min(1e-8)
-          z_l = weights_l.sum(dim=-1).clamp_min(1e-8)
+      W_U = torch.tensor([
+          [1.2, 0.0, 0.0], [0.0, 1.2, 0.0],
+          [1.0, 0.0, 0.55], [1.9, 0.0, 0.15], [-1.0, -0.5, 0.2],
+      ])
+      X_T = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.9, 0.1]])
+      X_V = torch.tensor([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.8]])
+      F_FULL = torch.cat([X_T, X_V], dim=-1)
+      F_CROP = torch.cat([X_T, torch.zeros_like(X_V)], dim=-1)
+      Y_W, Y_L = torch.tensor([0, 1, 0, 2]), torch.tensor([0, 1, 0, 3])
+      M_U, M_C = torch.tensor([1.0, 1.0, 1.0, 0.0]), torch.tensor([0.0, 0.0, 0.0, 1.0])
+      W0 = torch.tensor([[0.9, 0.0, 0.35, 0.0], [0.0, 0.9, 0.0, 0.1], [0.1, 0.0, 0.45, 0.35]])
+      B0 = torch.tensor([0.1, 0.0, 0.0])
 
-          delta_w = ((logp_w - ref_logp_w) * weights_w).sum(dim=-1) / z_w
-          delta_l = ((logp_l - ref_logp_l) * weights_l).sum(dim=-1) / z_l
-          margin = delta_w - delta_l
-
-          loss_ddpo = F.softplus(-beta * margin).mean()
-          total_loss = loss_ddpo
-
-          if lambda_nll > 0.0:
-              nll_w = -(logp_w * weights_w).sum(dim=-1) / z_w
-              total_loss = total_loss + lambda_nll * nll_w.mean()
-
-          if lambda_img > 0.0 and logp_w_crop is not None and ref_logp_w_crop is not None:
-              delta_w_crop = ((logp_w_crop - ref_logp_w_crop) * weights_w).sum(dim=-1) / z_w
-              margin_img = delta_w - delta_w_crop
-              loss_img = F.softplus(-beta * margin_img).mean()
-              total_loss = total_loss + lambda_img * loss_img
-
-          metrics = {
-              "loss_total": float(total_loss.detach()),
-              "loss_ddpo": float(loss_ddpo.detach()),
-              "margin": float(margin.mean().detach()),
-              "delta_w": float(delta_w.mean().detach()),
-              "delta_l": float(delta_l.mean().detach()),
-          }
-          return total_loss, metrics
-
-
-      class FrozenHeadMultimodalPolicy(nn.Module):
-          def __init__(self) -> None:
-              super().__init__()
-              self.adapter = nn.Linear(4, 3, bias=True)
-              w_u = torch.tensor(
-                  [
-                      [1.2, 0.0, 0.0],    # tok 0: prefixo compartilhado
-                      [0.0, 1.2, 0.0],    # tok 1: prefixo compartilhado
-                      [1.0, 0.0, 0.55],   # tok 2: objeto fiel (y_w)
-                      [1.9, 0.0, 0.15],   # tok 3: alucinação próxima (y_l)
-                      [-1.0, -0.5, 0.2],  # tok 4: outro token do vocabulário
-                  ],
-                  dtype=torch.float32,
-              )
-              self.register_buffer("w_u", w_u)
-
-          def forward(self, feat: torch.Tensor) -> torch.Tensor:
-              return torch.matmul(self.adapter(feat), self.w_u.t())
-
-
-      def run_displacement_demo(
-          w_corr: float,
-          lambda_nll: float,
-          lambda_img: float,
-      ) -> Dict[str, float]:
-          x_txt = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.9, 0.1]]])
-          x_vis_full = torch.tensor([[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.8]]])
-          feat_full = torch.cat([x_txt, x_vis_full], dim=-1)
-          feat_crop = torch.cat([x_txt, torch.zeros_like(x_vis_full)], dim=-1)
-
-          y_w = torch.tensor([[0, 1, 0, 2]], dtype=torch.long)
-          y_l = torch.tensor([[0, 1, 0, 3]], dtype=torch.long)
-          mask_u = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
-          mask_c = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
-
-          ref_model = FrozenHeadMultimodalPolicy()
+      def run_demo(w_corr: float, lam_nll: float, lam_img: float) -> dict[str, float]:
+          W, b = W0.clone().requires_grad_(True), B0.clone().requires_grad_(True)
+          lp = lambda p, q, x, y: F.log_softmax(F.linear(x, p, q) @ W_U.t(), -1).gather(-1, y[:, None]).squeeze(-1)
+          opt = torch.optim.SGD([W, b], lr=0.25)
           with torch.no_grad():
-              ref_model.adapter.weight.copy_(
-                  torch.tensor(
-                      [
-                          [0.9, 0.0, 0.35, 0.0],
-                          [0.0, 0.9, 0.0, 0.1],
-                          [0.1, 0.0, 0.45, 0.35],
-                      ]
-                  )
-              )
-              ref_model.adapter.bias.copy_(torch.tensor([0.1, 0.0, 0.0]))
-
-          policy = FrozenHeadMultimodalPolicy()
-          policy.load_state_dict(ref_model.state_dict())
-          opt = torch.optim.SGD(policy.adapter.parameters(), lr=0.25)
-
-          def tok_lp(model: nn.Module, feat: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
-              return F.log_softmax(model(feat), dim=-1).gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
-
-          with torch.no_grad():
-              ref_w = tok_lp(ref_model, feat_full, y_w)
-              ref_l = tok_lp(ref_model, feat_full, y_l)
-              ref_w_crop = tok_lp(ref_model, feat_crop, y_w)
-
+              rw, rl, rc = lp(W0, B0, F_FULL, Y_W), lp(W0, B0, F_FULL, Y_L), lp(W0, B0, F_CROP, Y_W)
           for _ in range(25):
               opt.zero_grad()
-              lp_w = tok_lp(policy, feat_full, y_w)
-              lp_l = tok_lp(policy, feat_full, y_l)
-              lp_w_crop = tok_lp(policy, feat_crop, y_w)
-              loss, _ = ddpo_rlhfv_loss(
-                  lp_w, lp_l, ref_w, ref_l,
-                  mask_u, mask_c, mask_u, mask_c,
-                  beta=0.8, w_corr=w_corr,
-                  lambda_nll=lambda_nll,
-                  logp_w_crop=lp_w_crop,
-                  ref_logp_w_crop=ref_w_crop,
-                  lambda_img=lambda_img,
+              loss = ddpo_rlhfv_loss(
+                  lp(W, b, F_FULL, Y_W), lp(W, b, F_FULL, Y_L), rw, rl,
+                  M_U, M_C, M_U, M_C, w_corr=w_corr, lam_nll=lam_nll,
+                  lp_c=lp(W, b, F_CROP, Y_W), ref_c=rc, lam_img=lam_img,
               )
               loss.backward()
               opt.step()
-
           with torch.no_grad():
-              fin_w = tok_lp(policy, feat_full, y_w)
-              fin_l = tok_lp(policy, feat_full, y_l)
-              fin_w_crop = tok_lp(policy, feat_crop, y_w)
+              fw, fl, fc = lp(W, b, F_FULL, Y_W), lp(W, b, F_FULL, Y_L), lp(W, b, F_CROP, Y_W)
               return {
-                  "delta_w": float((fin_w - ref_w).sum()),
-                  "margin": float(((fin_w - ref_w) - (fin_l - ref_l)).sum()),
-                  "init_s_vis": float((ref_w - ref_w_crop).sum()),
-                  "fin_s_vis": float((fin_w - fin_w_crop).sum()),
+                  "delta_w": float((fw - rw).sum()), "margin": float(((fw - rw) - (fl - rl)).sum()),
+                  "init_s_vis": float((rw - rc).sum()), "s_vis": float((fw - fc).sum()),
               }
 
-
       if __name__ == "__main__":
-          plain = run_displacement_demo(w_corr=1.0, lambda_nll=0.0, lambda_img=0.0)
-          anchored = run_displacement_demo(w_corr=3.0, lambda_nll=0.45, lambda_img=0.60)
-          assert plain["margin"] > 1.5 and plain["delta_w"] < -0.10
-          assert plain["fin_s_vis"] < plain["init_s_vis"]
-          assert anchored["margin"] > 1.5 and anchored["delta_w"] > 0.50
-          assert anchored["fin_s_vis"] > 3.0 * plain["init_s_vis"]
-          print("DPO padrão   :", {k: round(v, 4) for k, v in plain.items()})
-          print("DDPO ancorada:", {k: round(v, 4) for k, v in anchored.items()})
+          plain, anchored = run_demo(1.0, 0.0, 0.0), run_demo(3.0, 0.45, 0.60)
+          assert plain["margin"] > 1.5 and plain["delta_w"] < -0.10 and plain["s_vis"] < plain["init_s_vis"]
+          assert anchored["delta_w"] > 0.50 and anchored["s_vis"] > 3.0 * anchored["init_s_vis"]
+          print("DPO padrão   :", {k: round(v, 3) for k, v in plain.items()})
+          print("DDPO ancorada:", {k: round(v, 3) for k, v in anchored.items()})
     annotations:
-      - lines: "23-31"
-        note: 'Combina as máscaras binárias de tokens inalterados e corrigidos com o peso $w_{\text{corr}}$ e calcula a normalização $Z(y)$ e as razões $\bar{\delta}_w, \bar{\delta}_l$.'
-        shape: "(B, T) -> (B,)"
+      - lines: "12-16"
+        note: '**1. Ponderar e normalizar segmentos:** usa máscaras separadas `(m_uw, m_cw)` e `(m_ul, m_cl)` (suportando $C_w \neq C_l$) para calcular $Z(y_w), Z(y_l)$ e $\bar{\delta}_w, \bar{\delta}_l$.'
+        shape: "(T,) -> escalar"
         eq_ref: "#cap18-eq-ddpo-logp"
-      - lines: "36-44"
-        note: 'Adiciona a âncora de verossimilhança NLL sobre $y_w$ ($\lambda_{\text{NLL}}$) e o termo contrastivo entre imagem íntegra e imagem corrompida ($\lambda_{\text{img}}$).'
-        shape: "(B,) -> escalar"
+      - lines: "17"
+        note: '**2. Calcular margem e perda DDPO:** aplica `softplus` sobre $-\beta(\bar{\delta}_w - \bar{\delta}_l)$.'
+        shape: "escalar"
+        eq_ref: "#cap18-eq-ddpo-loss"
+      - lines: "18-22"
+        note: '**4. Calibrar âncoras auxiliares:** soma NLL ponderada ($\lambda_{\text{NLL}}$) e contraste de imagem ($\lambda_{\text{img}}$).'
+        shape: "escalar"
         eq_ref: "#cap18-eq-ancora-completa"
-      - lines: "56-73"
-        note: 'Política sintética com *unembedding* congelado $\mathbf{W}_U$ onde as linhas $2$ ($y_w$) e $3$ ($y_l$) têm alto cosseno e $\|\mathbf{w}_3\|_2 > \|\mathbf{w}_2\|_2$, reproduzindo o acoplamento do Teorema 18.1.'
-        shape: "(B, T, 4) -> (B, T, 5)"
+      - lines: "25-28"
+        note: '**3. Diagnosticar acoplamento de gradientes:** linhas $2$ ($y_w$) e $3$ ($y_l$) de $\mathbf{W}_U$ satisfazem o [Teorema 18.1](#cap18-thm-likelihood-displacement).'
+        shape: "(5, 3)"
         eq_ref: "#cap18-eq-cond-displacement"
-      - lines: "145-153"
-        note: 'Asserções determinísticas comprovam *likelihood displacement* + erosão de $S_{\text{vis}}$ na DPO padrão e reversão completa sob DDPO ancorada.'
+      - lines: "60-63"
+        note: 'Asserções determinísticas comprovam $\delta_w < 0$ e erosão `s_vis < init_s_vis` na DPO padrão e reversão sob DDPO ancorada.'
 
-  - type: table
-    id: cap18-tab-metodos-alinhamento
-    caption: 'Síntese comparativa dos regimes de pós-treino para fidelidade visual em VLMs.'
-    columns:
-      - 'Regime'
-      - 'Sinal de supervisão'
-      - 'Concentração no erro visual'
-      - 'Risco de *likelihood displacement*'
-      - 'Custo extra de *forward*'
-    align:
-      - left
-      - left
-      - center
-      - center
-      - center
-    rows:
-      - - '**SFT multimodal**'
-        - 'Apenas $y^*$ positivo'
-        - 'Nula (sem negativo)'
-        - 'Não se aplica'
-        - '$1\times$ ($\pi_\theta$)'
-      - - '**DPO multimodal padrão**'
-        - 'Pares $(y_w, y_l)$ em nível de resposta'
-        - 'Baixa (diluída por $|y|$)'
-        - 'Alto em negativos próximos'
-        - '$2\times$ ($\pi_\theta$ e $\pi_{\text{ref}}$ em $y_w, y_l$)'
-      - - '**DDPO (*RLHF-V*)**'
-        - 'Edição humana em segmento ($w_{\text{corr}} > 1$)'
-        - 'Alta ($\rho_{\text{corr}}$ elevada)'
-        - 'Moderado / reduzido'
-        - '$2\times$ (mesmo custo da DPO)'
-      - - '**DDPO + ancoragem ($\lambda_{\text{NLL}}, \lambda_{\text{img}}$)**'
-        - 'Segmento + NLL em $y_w$ + contraste $\mathbf{I}$ vs. $\mathbf{I}_{\text{corta}}$'
-        - 'Máxima (texto e imagem)'
-        - 'Controlado (garantia de $S_{\text{vis}}$)'
-        - '$+1$ passada em $(\mathbf{I}_{\text{corta}}, y_w)$'
+  - type: paragraph
+    text: 'Na execução, a DPO padrão ($w_{\text{corr}}=1$, sem âncoras) eleva a margem para $+1{,}90$, mas derruba $\delta_w$ para $-0{,}18$ e corta $S_{\text{vis}}$ pela metade ($0{,}124 \to 0{,}065$). A DDPO ancorada ($w_{\text{corr}}=3$, $\lambda_{\text{NLL}}=0{,}45$, $\lambda_{\text{img}}=0{,}60$) eleva margem ($+2{,}10$), $\delta_w$ ($+0{,}82$) e $S_{\text{vis}}$ ($0{,}561$) juntos.'
 
   - type: heading
     id: cap18-exercicios
@@ -682,253 +507,179 @@ blocks:
     id: cap18-ex-01
     number: 1
     level: warmup
-    title: 'Cálculo direto da perda DDPO e da fração de gradiente corrigido'
+    title: 'Inversão de $w_{\text{corr}}$ para uma fração alvo de gradiente'
     prompt:
       - type: paragraph
-        text: 'Em um exemplo editado no protocolo *RLHF-V*, $y_w$ e $y_l$ possuem cada um $|\mathcal{U}| = 12$ tokens inalterados e $|\mathcal{C}| = 3$ tokens corrigidos. Adote $w_{\text{corr}} = 4{,}0$ e $\beta = 1{,}5$. As somas das razões logarítmicas $\log \pi_\theta - \log \pi_{\text{ref}}$ são: nos tokens inalterados, $-0{,}36$ em ambas as respostas; nos tokens corrigidos, $+1{,}20$ em $y_w$ e $-1{,}50$ em $y_l$. Calcule $Z$, $\rho_{\text{corr}}$, $\bar{\delta}_w$, $\bar{\delta}_l$, $\Delta_{\text{DDPO}}$, $\mathcal{L}_{\text{DDPO}}$ e $\sigma(-\beta\Delta_{\text{DDPO}})$.'
+        text: 'Em uma legenda *RLHF-V* com $|\mathcal{U}| = 18$ tokens inalterados e $|\mathcal{C}| = 3$ corrigidos: (a) ache $w_{\text{corr}}$ exato para $\rho_{\text{corr}} = 50\%$ e para $\rho_{\text{corr}} = 75\%$; (b) explique por que elevar $w_{\text{corr}}$ não explode a escala global do gradiente na Equação [(18.7)](#cap18-eq-ddpo-grad).'
     hint:
       - type: paragraph
-        text: 'Aplique diretamente as Equações [(18.4)](#cap18-eq-ddpo-z)–[(18.6)](#cap18-eq-ddpo-loss). Note que os $12$ tokens inalterados somam igualmente em $\bar{\delta}_w$ e $\bar{\delta}_l$, portanto cancelam-se em $\Delta_{\text{DDPO}}$ porque $Z(y_w) = Z(y_l)$.'
+        text: 'Isole $w_{\text{corr}}$ em [(18.4)](#cap18-eq-ddpo-z) e verifique a soma $\sum_t w_t / Z(y)$.'
     solution:
-      strategy: 'Calculamos primeiro o fator de normalização $Z$ e a fração $\rho_{\text{corr}}$, depois as médias ponderadas $\bar{\delta}_w$ e $\bar{\delta}_l$, e por fim a margem, a perda *softplus* e o peso sigmoide do gradiente.'
+      strategy: 'Invertemos a definição de $\rho_{\text{corr}}$ em função de $|\mathcal{U}|/|\mathcal{C}|$ e checamos a soma unitária dos pesos normalizados.'
       steps:
         - type: paragraph
-          text: '**1. Fator de normalização e fração corrigida:**'
+          text: '**(a) Inversão de $\rho_{\text{corr}}$ (submeta 1):** multiplicando ambos os lados de $\frac{w_{\text{corr}}|\mathcal{C}|}{|\mathcal{U}| + w_{\text{corr}}|\mathcal{C}|} = \rho$ pelo denominador e isolando $w_{\text{corr}}$, obtemos:'
         - type: formula
           latex: |
-            Z = 12 + 4{,}0 \cdot 3 = 24,
-            \qquad
-            \rho_{\text{corr}} = \frac{4{,}0 \cdot 3}{24} = \frac{12}{24} = 50{,}0\%
+            w_{\text{corr}} = \frac{\rho}{1 - \rho}\cdot\frac{|\mathcal{U}|}{|\mathcal{C}|}
+            = \frac{\rho}{1 - \rho}\cdot\frac{18}{3} = 6\,\frac{\rho}{1 - \rho}.
         - type: paragraph
-          text: '**2. Razões logarítmicas ponderadas e margem:**'
-        - type: formula
-          latex: |
-            \begin{gathered}
-            \bar{\delta}_w = \frac{-0{,}36 + 4{,}0 \cdot 1{,}20}{24} = \frac{4{,}44}{24} = +0{,}185,
-            \qquad
-            \bar{\delta}_l = \frac{-0{,}36 + 4{,}0 \cdot (-1{,}50)}{24} = \frac{-6{,}36}{24} = -0{,}265 \\
-            \Delta_{\text{DDPO}} = 0{,}185 - (-0{,}265) = 0{,}450
-            \end{gathered}
+          text: 'Substituindo os alvos pedidos: para $\rho = 0{,}50$, resulta $w_{\text{corr}} = 6{,}0$ (com normalizador $Z = 18 + 18 = 36$); para $\rho = 0{,}75$, resulta $w_{\text{corr}} = 6 \times 3 = 18{,}0$ (com $Z = 18 + 54 = 72$).'
         - type: paragraph
-          text: '**3. Perda DDPO e peso dinâmico do gradiente com $\beta = 1{,}5$:** temos $\beta \Delta_{\text{DDPO}} = 1{,}5 \times 0{,}450 = 0{,}675$, logo:'
-        - type: formula
-          latex: |
-            \mathcal{L}_{\text{DDPO}} = \log\!\bigl(1 + e^{-0{,}675}\bigr) \approx 0{,}4116,
-            \qquad
-            \sigma(-0{,}675) = \frac{1}{1 + e^{0{,}675}} \approx 0{,}3374
-      sanity_check: 'Como $Z(y_w) = Z(y_l) = 24$, confira que $\Delta_{\text{DDPO}} = \frac{w_{\text{corr}}(1{,}20 - (-1{,}50))}{24} = \frac{4 \times 2{,}70}{24} = \frac{10{,}80}{24} = 0{,}450$ exatos; e como $\beta \Delta_{\text{DDPO}} > 0$, a perda deve ficar abaixo de $\log 2 \approx 0{,}6931$ e $\sigma(-\beta\Delta) < 0{,}5$, ambos satisfeitos.'
-      insight: 'Com apenas $3$ tokens corrigidos em $15$ ($20\%$ da sequência), escolher $w_{\text{corr}} = 4{,}0$ eleva sua participação na massa do gradiente exatamente para $50\%$, mantendo a escala total de $\Delta_{\text{DDPO}}$ bem controlada.'
+          text: '**(b) Estabilidade:** em [(18.7)](#cap18-eq-ddpo-grad), $\sum_t w_t / Z(y) = 1$ sempre. Aumentar $w_{\text{corr}}$ transfere peso de $\mathcal{U}$ para $\mathcal{C}$ sem multiplicar a norma do gradiente.'
+      sanity_check: '$\frac{3 \times 6}{18 + 18} = 0{,}50$ e $\frac{3 \times 18}{18 + 54} = 0{,}75$.'
+      insight: 'O peso necessário escala linearmente com $|\mathcal{U}|/|\mathcal{C}|$: legendas mais longas exigem $w_{\text{corr}}$ maior para manter metade do gradiente no erro visual.'
       verified_by: "verification/cap18_verify.py::ex_18_exercise_1"
 
   - type: exercise
     id: cap18-ex-02
     number: 2
-    level: fading
-    title: 'Completamento guiado: diagnosticando *likelihood displacement* visual em $\mathbb{R}^2$'
+    level: diagnosis
+    title: 'Caso limite sem *displacement* e auditoria de negativos cegos'
     prompt:
       - type: paragraph
-        text: 'Em um passo de treino de DPO multimodal com $\beta = 0{,}25$ e margem atual $\Delta_{\text{vis}} = 0{,}80$, os gradientes locais são $\mathbf{g}_w = (1{,}2;\; 0{,}5)$, $\mathbf{g}_l = (2{,}0;\; 0{,}1)$ e $\mathbf{g}_{w,\text{corta}} = (0{,}5;\; 0{,}3)$. Já calculamos para você os dois primeiros valores:'
-      - type: list
-        style: bullet
-        items:
-          - text: '$\|\mathbf{g}_w\|_2^2 = 1{,}2^2 + 0{,}5^2 = 1{,}69$ e $\langle \mathbf{g}_w, \mathbf{g}_l \rangle = 1{,}2 \cdot 2{,}0 + 0{,}5 \cdot 0{,}1 = 2{,}45$.'
-          - text: '$\mathbf{g}_w - \mathbf{g}_l = (-0{,}8;\; 0{,}4)$ e $\mathbf{g}_{\text{vis}} = \mathbf{g}_w - \mathbf{g}_{w,\text{corta}} = (0{,}7;\; 0{,}2)$.'
-      - type: paragraph
-        text: '**Complete a análise:** (a) calcule $\delta \Delta_{\text{vis}} / \alpha$, $\delta \ell_w / \alpha$ e $\delta S_{\text{vis}} / \alpha$, decidindo se há *likelihood displacement* visual e erosão de $S_{\text{vis}}$; (b) calcule $c_{\text{DPO}} = \beta \sigma(-\beta \Delta_{\text{vis}})$ e o limiar mínimo $\lambda_{\text{NLL}}^*$ para restaurar $\delta \ell_w > 0$.'
+        text: '(a) Com $\mathbf{g}_w = (1{,}0;\; 0{,}8)$, $\mathbf{g}_l = (0{,}4;\; -0{,}5)$ e $\mathbf{g}_{w,\text{corta}} = (0{,}2;\; 0{,}1)$, use o [Teorema 18.1](#cap18-thm-likelihood-displacement) para testar *displacement* e calcular $(\dot{\Delta}_{\text{vis}}, \dot{\ell}_w, \dot{S}_{\text{vis}})/\alpha$ sem âncoras. (b) Se $y_l$ for gerado por um LLM cego (sem imagem) e $y_w$ por humanos, identifique dois atalhos e como o *RLHF-V* os elimina.'
     hint:
       - type: paragraph
-        text: 'Use as três projeções do Teorema 18.1: $\delta \ell_w / \alpha = \|\mathbf{g}_w\|_2^2 - \langle \mathbf{g}_w, \mathbf{g}_l \rangle$, $\delta S_{\text{vis}} / \alpha = \langle \mathbf{g}_{\text{vis}}, \mathbf{g}_w - \mathbf{g}_l \rangle$ e $\lambda_{\text{NLL}}^* = c_{\text{DPO}}\!\left(\frac{\langle \mathbf{g}_w, \mathbf{g}_l \rangle}{\|\mathbf{g}_w\|_2^2} - 1\right)$.'
+        text: 'Avalie $\langle\mathbf{g}_w, \mathbf{g}_l\rangle$ em [(18.9)](#cap18-eq-cond-displacement) e compare a distribuição de um LLM cego com a de $\pi_{\text{ref}}$.'
     solution:
-      strategy: 'Avaliamos diretamente os produtos internos já preparados no enunciado para verificar os sinais de $\delta \Delta_{\text{vis}}$, $\delta \ell_w$ e $\delta S_{\text{vis}}$, e em seguida calculamos o fator sigmoide $c_{\text{DPO}}$ para obter o limiar $\lambda_{\text{NLL}}^*$.'
+      strategy: 'Verificamos a ortogonalidade de $(\mathbf{g}_w, \mathbf{g}_l)$ para confirmar o regime seguro e diagnosticamos os vieses de estilo e *off-policy*.'
       steps:
         - type: paragraph
-          text: '**(a) Diagnóstico de primeira ordem por unidade de $\alpha$:**'
+          text: '**(a) Regime seguro (submeta 3):** temos $\|\mathbf{g}_w\|_2^2 = 1{,}0^2 + 0{,}8^2 = 1{,}64$, $\|\mathbf{g}_l\|_2^2 = 0{,}4^2 + (-0{,}5)^2 = 0{,}41$ e $\langle\mathbf{g}_w, \mathbf{g}_l\rangle = 1{,}0(0{,}4) + 0{,}8(-0{,}5) = 0$. Como $\cos(\mathbf{g}_w, \mathbf{g}_l) = 0 < \|\mathbf{g}_w\|_2/\|\mathbf{g}_l\|_2 = 2{,}0$, a Equação [(18.9)](#cap18-eq-cond-displacement) não é satisfeita e não ocorre *displacement*. Com $\mathbf{g}_w - \mathbf{g}_l = (0{,}6;\; 1{,}3)$ e $\mathbf{g}_{\text{vis}} = (0{,}8;\; 0{,}7)$:'
         - type: formula
           latex: |
-            \begin{gathered}
-            \frac{\delta \Delta_{\text{vis}}}{\alpha} = (-0{,}8)^2 + 0{,}4^2 = +0{,}80 > 0,
-            \qquad
-            \frac{\delta \ell_w}{\alpha} = 1{,}69 - 2{,}45 = -0{,}76 < 0 \\
-            \frac{\delta S_{\text{vis}}}{\alpha} = 0{,}7(-0{,}8) + 0{,}2(0{,}4) = -0{,}56 + 0{,}08 = -0{,}48 < 0
-            \end{gathered}
+            \frac{\dot{\Delta}_{\text{vis}}}{\alpha} = +2{,}05, \qquad
+            \frac{\dot{\ell}_w}{\alpha} = +1{,}64 > 0, \qquad
+            \frac{\dot{S}_{\text{vis}}}{\alpha} = +1{,}39 > 0.
         - type: paragraph
-          text: 'Portanto, **ocorrem ambos os fenômenos**: a margem cresce ($+0{,}80$), enquanto a log-verossimilhança de $y_w$ cai ($-0{,}76$) e o ganho visual $S_{\text{vis}}$ degrada-se ($-0{,}48$).'
-        - type: paragraph
-          text: '**(b) Fator $c_{\text{DPO}}$ e limiar mínimo $\lambda_{\text{NLL}}^*$:** para $\beta \Delta_{\text{vis}} = 0{,}25 \times 0{,}80 = 0{,}20$, temos $\sigma(-0{,}20) = (1 + e^{0{,}20})^{-1} \approx 0{,}45017$, donde:'
-        - type: formula
-          latex: |
-            c_{\text{DPO}} = 0{,}25 \times 0{,}45017 \approx 0{,}11254,
-            \qquad
-            \lambda_{\text{NLL}}^* = 0{,}11254 \times \frac{2{,}45 - 1{,}69}{1{,}69} = 0{,}11254 \times \frac{0{,}76}{1{,}69} \approx 0{,}0506
-      sanity_check: 'Verifique a substituição direta no limiar: $c_{\text{DPO}}(-0{,}76) + \lambda_{\text{NLL}}^*(1{,}69) = -0{,}08553 + 0{,}08553 = 0$; qualquer $\lambda_{\text{NLL}} > 0{,}0506$ torna $\delta \ell_w > 0$ estritamente positivo.'
-      insight: 'Observe que $\lambda_{\text{NLL}}^*$ diminui conforme a margem $\Delta_{\text{vis}}$ cresce (pois $c_{\text{DPO}} = \beta \sigma(-\beta \Delta_{\text{vis}})$ decai), mostrando que o risco de deslocamento é mais agudo nos estágios iniciais ou em negativos difíceis ainda mal separados.'
+          text: '**(b) LLM cego vs. *RLHF-V*:** (1) atalho estilístico por marcadores de incerteza (“sem ver a foto...”) separáveis sem $\mathbf{I}$; (2) negativos *off-policy* que não cobrem os erros reais de $\pi_{\text{ref}}$. Editar minimamente $y_l \sim \pi_{\text{ref}}$ iguala o estilo e mira os modos reais de alucinação.'
+      sanity_check: 'Com $\mathbf{g}_w \perp \mathbf{g}_l$, $-\alpha\mathbf{g}_l$ tem projeção zero sobre $\mathbf{g}_w$, logo $\dot{\ell}_w/\alpha = \|\mathbf{g}_w\|_2^2 = 1{,}64$.'
+      insight: 'Quando os negativos são *on-policy* e a DDPO reduz o alinhamento entre $\mathbf{g}_w$ e $\mathbf{g}_l$, a DPO eleva $\ell_w$ e $S_{\text{vis}}$ mesmo sem âncoras.'
       verified_by: "verification/cap18_verify.py::ex_18_exercise_2"
 
   - type: exercise
     id: cap18-ex-03
     number: 3
-    level: application
-    title: 'Projeto de negativos visuais difíceis para auditoria de gráficos e cenas técnicas'
+    level: proof
+    title: 'Resíduo de prefixo quando $C_w \neq C_l$ e limite $w_{\text{corr}} \to \infty$'
     prompt:
       - type: paragraph
-        text: 'Sua equipe está alinhando um VLM para responder perguntas sobre fotografias de prateleiras de varejo e gráficos de barras industriais. Um engenheiro propõe gerar $y_l$ automaticamente pedindo a um LLM cego (sem acesso à imagem) que responda à mesma pergunta usando apenas o texto do *prompt*, e usar as respostas corretas de humanos como $y_w$.'
-      - type: paragraph
-        text: '(a) Identifique duas falhas estruturais desse esquema de construção de pares que induzem atalhos textuais sem melhorar a fidelidade visual; (b) proponha um protocolo de construção de negativos visuais difíceis (*hard visual negatives*) em três etapas que elimine esses atalhos e especifique como rotular as máscaras $\mathcal{U}$ e $\mathcal{C}$ para DDPO.'
+        text: 'Na DDPO [(18.7)](#cap18-eq-ddpo-grad), suponha prefixo compartilhado $\mathcal{U}$ ($|\mathcal{U}| = U$, gradiente total $U\bar{\mathbf{g}}_{\mathcal{U}}$) mas segmentos corrigidos com $C_w \neq C_l$. Prove que: (a) sob $Z(y) = U + wC$, o prefixo deixa coeficiente residual $R(w) = U\left|\frac{1}{U+wC_w} - \frac{1}{U+wC_l}\right|$; (b) $R(w)$ tem máximo único em $w^* = U/\sqrt{C_w C_l}$ (avalie para $U=20, C_w=2, C_l=6$); (c) para $w \to \infty$, $R(w) = O(1/w) \to 0$ e a direção tende a $\frac{1}{C_w}\mathbf{G}_{\mathcal{C},w} - \frac{1}{C_l}\mathbf{G}_{\mathcal{C},l}$.'
     hint:
       - type: paragraph
-        text: 'Compare o estilo e o vocabulário de um LLM cego (que frequentemente responde com incerteza ou generalidades) com o de um anotador vendo a imagem, e pense em como a edição mínima do protocolo *RLHF-V* neutraliza diferenças de superfície.'
+        text: 'Separe $\bar{\mathbf{g}}_{\mathcal{U}}$ em [(18.7)](#cap18-eq-ddpo-grad) e minimize $\phi(w) = (U + wC_w)(U + wC_l)/w$.'
     solution:
-      strategy: 'Diagnosticamos os atalhos de superfície gerados por respostas de fontes heterogêneas (humano vs. LLM cego) e desenhamos um protocolo baseado em edição mínima controlada sobre gerações da própria política $\pi_{\text{ref}}$.'
+      strategy: 'Isolamos o coeficiente de $\bar{\mathbf{g}}_{\mathcal{U}}$, minimizamos seu recíproco por derivada primeira e tomamos $w \to \infty$.'
       steps:
         - type: paragraph
-          text: '**(a) Duas falhas estruturais do esquema proposto:**'
-        - type: list
-          style: numbered
-          items:
-            - text: '**Descasamento de distribuição e estilo (*distribution/style shortcut*):** o LLM cego tende a emitir marcadores de incerteza (“sem ver a imagem...”, “em geral...”) ou estruturas genéricas que nunca aparecem em $y_w$ escrito por humanos. A DPO aprende um classificador estilístico separando “texto confiante de humano” de “texto hesitante de LLM cego” sem precisar atender aos *patches* visuais.'
-            - text: '**Negativos fora da política (*off-policy*):** os erros reais da política $\pi_{\text{ref}}$ em prateleiras e gráficos (trocar $4$ por $5$ itens, inverter duas barras adjacentes ou confundir cores da legenda) não coincidem com as respostas genéricas de um LLM cego. O gradiente contrastivo nunca penaliza os modos de alucinação efetivamente produzidos por $\pi_{\text{ref}}$.'
+          text: '**(a) Resíduo:** o colchete de [(18.7)](#cap18-eq-ddpo-grad) decompõe-se em:'
+        - type: formula
+          latex: |
+            \mathbf{D}(w)
+            = \left(\frac{1}{U+wC_w} - \frac{1}{U+wC_l}\right)U\bar{\mathbf{g}}_{\mathcal{U}}
+            + \frac{w}{U+wC_w}\mathbf{G}_{\mathcal{C},w}
+            - \frac{w}{U+wC_l}\mathbf{G}_{\mathcal{C},l},
         - type: paragraph
-          text: '**(b) Protocolo de negativos visuais difíceis em 3 etapas com máscaras DDPO:**'
-        - type: list
-          style: numbered
-          items:
-            - text: '**Amostragem *on-policy*:** gere $y_{\text{raw}} \sim \pi_{\text{ref}}(\cdot \mid \mathbf{I}, x)$ diretamente do VLM após SFT, capturando seus erros perceptuais reais (contagem de produtos, leitura de barras, atributos de embalagem).'
-            - text: '**Edição mínima verificada (ou perturbação estruturada):** corrija exclusivamente os trechos falsos em $y_{\text{raw}}$ (produzindo $y_w$ a partir de $y_l = y_{\text{raw}}$), ou, quando $y_{\text{raw}}$ estiver correta, aplique perturbações controladas em um único fato verificável (contagem $\pm 1$, cor de rótulo, relação espacial esquerda/direita ou valor de barra) mantendo idênticos o prefixo, o tom e a estrutura sintática.'
-            - text: '**Extração de máscaras $\mathcal{U}$ e $\mathcal{C}$:** compute o alinhamento de diferença em nível de token (*diff* mínimo) entre $y_w$ e $y_l$, marcando tokens idênticos com máscara $1$ em $\mathcal{U}$ ($w_t = 1$) e os trechos substituídos/inseridos com máscara $1$ em $\mathcal{C}$ ($w_t = w_{\text{corr}} \in [2;\; 4]$), acrescentando pares $(\mathbf{I}_{\text{corta}}, y_w)$ com a região da barra ou prateleira mascarada para ancoragem $\lambda_{\text{img}}$.'
-      sanity_check: 'Teste mental de cegueira: entregue os pares $(y_w, y_l)$ resultantes a um leitor humano **sem mostrar a imagem** — se ele não conseguir adivinhar qual é $y_w$ com acurácia acima de $50\%$ apenas lendo o texto, os atalhos estilísticos foram eliminados com sucesso.'
-      insight: 'A qualidade de um conjunto de preferências multimodais mede-se pela impossibilidade de separá-lo sem visão: quanto mais indistinguíveis $y_w$ e $y_l$ forem no domínio puramente textual, mais o gradiente da DDPO é forçado a atravessar a representação visual.'
-      verified_by: "N/A — exercício conceitual (critério de indistinguibilidade textual do protocolo RLHF-V)"
+          text: 'donde $R(w) = \frac{Uw|C_l - C_w|}{(U+wC_w)(U+wC_l)} > 0$ para $C_w \neq C_l$.'
+        - type: paragraph
+          text: '**(b) Máximo $w^*$:** minimizando $\phi(w) = \frac{U^2}{w} + U(C_w + C_l) + C_w C_l w$, temos $\phi^{\prime}(w) = -U^2/w^2 + C_w C_l = 0$ e $\phi^{\prime\prime}(w) = 2U^2/w^3 > 0$, dando $w^* = U/\sqrt{C_w C_l}$. Para $U=20, C_w=2, C_l=6$, $w^* \approx 5{,}7735$ e $R(w^*) \approx 0{,}2679 > R(1) \approx 0{,}1399$.'
+        - type: paragraph
+          text: '**(c) Limite $w \to \infty$:** dividindo por $w$, $R(w) = O(1/w) \to 0$ e $\mathbf{D}(w) \to \frac{1}{C_w}\mathbf{G}_{\mathcal{C},w} - \frac{1}{C_l}\mathbf{G}_{\mathcal{C},l}$.'
+      sanity_check: 'Em $w=100$, $R(100) \approx 0{,}0587 < R(1)$ e $w/(U+wC_w) \approx 0{,}4545 \to 0{,}50$.'
+      insight: 'Em edições muito assimétricas ($C_l \gg C_w$), pesos próximos de $w^*$ amplificam o viés do prefixo, favorecendo edições de comprimento equilibrado.'
+      verified_by: "verification/cap18_verify.py::ex_18_exercise_3"
 
   - type: exercise
     id: cap18-ex-04
     number: 4
-    level: proof
-    title: 'Resíduo de prefixo sob normalização $1/Z(y)$ quando $|y_w| \neq |y_l|$ e comportamento limite $w_{\text{corr}} \to \infty$'
+    level: interleaved
+    title: 'Orçamento de *LoRA* + projetor sob *RLHF-V* no `perfil-vlm-7b`'
     prompt:
       - type: paragraph
-        text: 'Suponha que um par $(y_w, y_l)$ na DDPO compartilhe um prefixo inalterado $\mathcal{U}$ de comprimento $U = |\mathcal{U}|$ no qual a soma dos gradientes de log-probabilidade seja idêntica em ambas as respostas, $\mathbf{G}_{\mathcal{U}} = \sum_{t \in \mathcal{U}} \nabla_\theta \log \pi_\theta(y_t \mid \mathbf{I}, x, y_{<t})$, mas os segmentos corrigidos tenham comprimentos distintos $C_w = |\mathcal{C}(y_w)| \neq C_l = |\mathcal{C}(y_l)|$ (por exemplo, $y_l$ alucinou uma frase extra com $C_l = 6$ tokens substituída por $C_w = 2$ tokens em $y_w$).'
-      - type: paragraph
-        text: '**Prove que:** (a) sob normalização por $Z(y) = U + w C$, o gradiente do prefixo compartilhado **não se cancela** na Equação [(18.7)](#cap18-eq-ddpo-grad), deixando um resíduo proporcional a $R(w) = U\left|\frac{1}{U + w C_w} - \frac{1}{U + w C_l}\right|$; (b) a função $R(w)$ não é monótona em $w > 0$ — derive seu ponto de máximo exato $w^*$ em função de $U, C_w, C_l$ e avalie $w^*$ para $U = 20, C_w = 2, C_l = 6$; (c) no limite $w \to \infty$, $R(w) = O(1/w) \to 0$ e a direção de gradiente da DDPO converge para a diferença das médias estritamente sobre os segmentos corrigidos.'
+        text: 'Considere *RLHF-V* ($w_{\text{corr}}=3{,}0$, $\lambda_{\text{img}}=0{,}3$) sobre o `perfil-vlm-7b` ([Capítulos 09](cap09) e [17](cap17): $L=32$, $d=4096$, $H=32$, $H_{\text{kv}}=8$, $d_k=128$, $d_v=1152$, projetor MLP sem viés $4d_v \to d \to d$), com ViT congelado, projetor descongelado e *LoRA* ($r=16$) [@hu2022lora] em $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$. (a) Calcule os parâmetros treináveis totais; (b) estime a memória de estados em `FP32` ($16\text{ B/parâmetro}$); (c) justifique congelar o ViT e usar taxa menor no projetor ([Capítulos 16](cap16), [17](cap17) e 18).'
     hint:
       - type: paragraph
-        text: 'Escreva a diferença entre os termos de $y_w$ e $y_l$ na Equação [(18.7)](#cap18-eq-ddpo-grad) separando $\mathbf{G}_{\mathcal{U}}$, $\mathbf{G}_{\mathcal{C},w}$ e $\mathbf{G}_{\mathcal{C},l}$. Para maximizar $R(w) = \frac{U w |C_l - C_w|}{(U + w C_w)(U + w C_l)}$, derive o numerador/denominador ou minimize o recíproco $\frac{(U + w C_w)(U + w C_l)}{w}$.'
+        text: 'Em GQA, $d_{\text{kv}} = 8 \times 128 = 1024$; cada adaptador em $\mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ adiciona $r(d_{\text{in}} + d_{\text{out}})$ parâmetros.'
     solution:
-      strategy: 'Decompomos o colchete da Equação [(18.7)](#cap18-eq-ddpo-grad) nas parcelas de $\mathcal{U}$ e $\mathcal{C}$, simplificamos o coeficiente escalar de $\mathbf{G}_{\mathcal{U}}$ para identificar $R(w)$, usamos a desigualdade das médias (ou derivada primeira) para achar o máximo exato $w^*$, e tomamos o limite $w \to \infty$.'
+      strategy: 'Contamos *LoRA* com $d_{\text{kv}}=1024$ mais o projetor MLP, convertemos para `MiB` e conectamos o congelamento do ViT à estabilidade visual.'
       steps:
         - type: paragraph
-          text: '**(a) Decomposição do gradiente e resíduo de prefixo:** denotando $Z_w = U + w C_w$, $Z_l = U + w C_l$, $\mathbf{G}_{\mathcal{C},w} = \sum_{t \in \mathcal{C}(y_w)} \nabla_\theta \log \pi_\theta(y_{w,t} \mid \cdot)$ e $\mathbf{G}_{\mathcal{C},l} = \sum_{t \in \mathcal{C}(y_l)} \nabla_\theta \log \pi_\theta(y_{l,t} \mid \cdot)$, o colchete da Equação [(18.7)](#cap18-eq-ddpo-grad) escreve-se:'
+          text: '**(a) Parâmetros:** por camada, $P_{\text{LoRA/cam}} = 2 \cdot 16(8192) + 2 \cdot 16(5120) = 425\,984$. No modelo:'
         - type: formula
           latex: |
-            \mathbf{D}(w)
-            = \left(\frac{1}{U + w C_w} - \frac{1}{U + w C_l}\right)\mathbf{G}_{\mathcal{U}}
-            + \frac{w}{U + w C_w}\mathbf{G}_{\mathcal{C},w}
-            - \frac{w}{U + w C_l}\mathbf{G}_{\mathcal{C},l}.
+            P_{\text{LoRA}} = 13\,631\,488, \quad
+            P_{\text{proj}} = 4608\cdot 4096 + 4096^2 = 35\,651\,584, \quad
+            P_{\text{total}} = 49\,283\,072.
         - type: paragraph
-          text: 'Como $\mathbf{G}_{\mathcal{U}} = U \bar{\mathbf{g}}_{\mathcal{U}}$ (onde $\bar{\mathbf{g}}_{\mathcal{U}}$ é o gradiente médio por token no prefixo), a magnitude escalar do coeficiente multiplicando $\bar{\mathbf{g}}_{\mathcal{U}}$ é exatamente:'
-        - type: formula
-          latex: |
-            R(w) = U\left|\frac{1}{U + w C_w} - \frac{1}{U + w C_l}\right|
-            = \frac{U w |C_l - C_w|}{(U + w C_w)(U + w C_l)}.
+          text: '**(b) Memória de estados AdamW (`FP32`):** a $16\text{ bytes/parâmetro}$ (peso mestre, gradiente e momentos $m, v$), obtemos $M = (49\,283\,072 \times 16)/1024^2 = 752{,}0\text{ MiB} \approx 0{,}734\text{ GiB}$.'
         - type: paragraph
-          text: 'Sempre que $C_w \neq C_l$ e $U, w > 0$, temos $R(w) > 0$: o prefixo compartilhado não se cancela!'
-        - type: paragraph
-          text: '**(b) Ponto de máximo exato $w^*$:** maximizar $R(w)$ em $w > 0$ equivale a minimizar o denominador dividido por $w$:'
-        - type: formula
-          latex: |
-            \phi(w) = \frac{(U + w C_w)(U + w C_l)}{w}
-            = \frac{U^2}{w} + U(C_w + C_l) + C_w C_l\, w.
-        - type: paragraph
-          text: 'Derivando em relação a $w$ e igualando a zero (ou aplicando MA–MG em $U^2/w + C_w C_l w$):'
-        - type: formula
-          latex: |
-            \phi'(w) = -\frac{U^2}{w^2} + C_w C_l = 0
-            \quad \Longrightarrow \quad
-            w^* = \frac{U}{\sqrt{C_w C_l}}.
-        - type: paragraph
-          text: 'Como $\phi''''(w) = 2 U^2 / w^3 > 0$, $w^*$ é o único mínimo global de $\phi(w)$ e, portanto, o único máximo global de $R(w)$. Para $U = 20$, $C_w = 2$ e $C_l = 6$, obtemos $w^* = 20 / \sqrt{12} \approx 5{,}7735$, onde $R(1) \approx 0{,}1399 < R(5) \approx 0{,}2667 < R(w^*) \approx 0{,}2679$.'
-        - type: paragraph
-          text: '**(c) Comportamento limite quando $w \to \infty$:** dividindo numerador e denominador por $w$ em $\mathbf{D}(w)$:'
-        - type: formula
-          latex: |
-            \lim_{w \to \infty} R(w)
-            = \lim_{w \to \infty} \frac{U |C_l - C_w|}{w\!\left(\frac{U}{w} + C_w\right)\!\left(\frac{U}{w} + C_l\right)} = 0,
-            \qquad
-            \lim_{w \to \infty} \mathbf{D}(w)
-            = \frac{1}{C_w}\mathbf{G}_{\mathcal{C},w} - \frac{1}{C_l}\mathbf{G}_{\mathcal{C},l}.
-        - type: paragraph
-          text: 'Logo, no limite de grande peso corretivo, o resíduo de prefixo desaparece na taxa $O(1/w)$ e a direção de gradiente restringe-se exclusivamente à diferença entre as médias dos gradientes nos segmentos corrigidos.'
-      sanity_check: 'Para $U = 20, C_w = 2, C_l = 6$ e $w = 100$, confira que $R(100) = 20(1/220 - 1/620) \approx 0{,}0587 < R(1) \approx 0{,}1399$, e que o coeficiente de $\mathbf{G}_{\mathcal{C},w}$ vale $100/220 \approx 0{,}4545$, aproximando-se de $1/C_w = 0{,}50$.'
-      insight: 'Essa demonstração revela um cuidado sutil de engenharia na DDPO normalizada: em edições muito assimétricas ($C_l \gg C_w$), valores moderados de $w_{\text{corr}}$ próximos de $w^* = U/\sqrt{C_w C_l}$ podem temporariamente ampliar o viés residual do prefixo; por isso, implementações cuidadosas frequentemente combinam $w_{\text{corr}}$ com mascaramento ou alinhamento de comprimento dos segmentos.'
+          text: '**(c) Justificativa multimodal:** congelar o ViT evita que gradientes esparsos de preferência degradem a geometria densa dos *patches* ([Capítulo 16](cap16)) e permite reutilizar os *embeddings* visuais entre $\pi_\theta$ e $\pi_{\text{ref}}$; já o *LoRA* ancora o LLM próximo à referência enquanto o projetor com taxa reduzida ajusta o fluxo visual sob $\lambda_{\text{img}}$ sem deriva catastrófica.'
+      sanity_check: '$49\,283\,072 / 65\,536 = 752$ exatos, abaixo de $0{,}7\%$ de um modelo $7\text{B}$.'
+      insight: 'O projetor ($35{,}65\text{ M}$) custa $2{,}6\times$ mais parâmetros do que todo o *LoRA* das $32$ camadas ($13{,}63\text{ M}$).'
       verified_by: "verification/cap18_verify.py::ex_18_exercise_4"
 
-  - type: exercise
-    id: cap18-ex-05
-    number: 5
-    level: interleaved
-    title: 'Síntese intercalada (Capítulos 16, 17 e 18): orçamento de *LoRA* multimodal sob *RLHF-V* no `perfil-vlm-7b`'
-    prompt:
-      - type: paragraph
-        text: 'Deseja-se executar alinhamento *RLHF-V* (DDPO com $w_{\text{corr}} = 3{,}0$ e âncora visual $\lambda_{\text{img}} = 0{,}3$) sobre o modelo de referência `perfil-vlm-7b` ($L = 32$, $d = 4096$, $H = 32$, $H_{\text{kv}} = 8$, $d_k = 128$, codificador visual com $d_v = 1152$ e projetor MLP de $2$ camadas sem viés após *spatial merge* $2 \times 2$, isto é, $4 d_v \to d \to d$). Para economizar memória e evitar colapso das características visuais pré-treinadas, mantém-se o codificador ViT congelado, descongelam-se todos os pesos do projetor MLP e aplicam-se adaptadores *LoRA* de posto $r = 16$ [@hu2022lora] sobre as projeções $\mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_O$ das $32$ camadas do LLM.'
-      - type: paragraph
-        text: '(a) Calcule exatamente o total de parâmetros treináveis nos adaptadores *LoRA* do LLM, no projetor MLP e a soma global; (b) estime a memória exigida pelos estados de treinamento em `FP32` (pesos mestres + gradientes + momentos $m, v$ do AdamW, totalizando $16\text{ bytes/parâmetro}$); (c) justifique, integrando as lições dos [Capítulos 16](cap16), [17](cap17) e 18, por que manter o ViT congelado e usar uma taxa de aprendizado diferencial menor no projetor ajuda a conter o *likelihood displacement* visual.'
-    hint:
-      - type: paragraph
-        text: 'Em GQA com $H_{\text{kv}} = 8$ e $d_k = 128$, a dimensão de projeção de chaves e valores é $d_{\text{kv}} = H_{\text{kv}} d_k = 1024$ (não $4096$). Para cada matriz $\mathbf{W} \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$, um adaptador *LoRA* de posto $r$ adiciona $r(d_{\text{in}} + d_{\text{out}})$ parâmetros.'
-    solution:
-      strategy: 'Contamos os parâmetros de *LoRA* levando em conta as dimensões reais de GQA ($d_{\text{kv}} = 1024$), somamos as duas matrizes densas do projetor MLP após *spatial merge* $2 \times 2$, convertemos para memória em `MiB` e conectamos a escolha arquitetural às dinâmicas de gradiente de pós-treino.'
-      steps:
-        - type: paragraph
-          text: '**(a) Contagem exata de parâmetros treináveis:** em cada camada do LLM, temos $d = 4096$ e $d_{\text{kv}} = 8 \times 128 = 1024$. Com posto $r = 16$:'
-        - type: formula
-          latex: |
-            \begin{aligned}
-            P_{\text{LoRA/camada}} &= 2 \cdot r(d + d) + 2 \cdot r(d + d_{\text{kv}}) \\
-            &= 2 \cdot 16(8192) + 2 \cdot 16(5120)
-            = 262\,144 + 163\,840 = 425\,984.
-            \end{aligned}
-        - type: paragraph
-          text: 'Multiplicando pelas $L = 32$ camadas e somando o projetor MLP ($4 d_v = 4608 \to 4096 \to 4096$):'
-        - type: formula
-          latex: |
-            \begin{aligned}
-            P_{\text{LoRA}} &= 32 \times 425\,984 = 13\,631\,488, \\
-            P_{\text{proj}} &= 4608 \times 4096 + 4096 \times 4096
-              = 18\,874\,368 + 16\,777\,216 = 35\,651\,584, \\
-            P_{\text{total}} &= 13\,631\,488 + 35\,651\,584 = 49\,283\,072 \approx 49{,}28\text{ M}.
-            \end{aligned}
-        - type: paragraph
-          text: '**(b) Memória dos estados de treinamento em `FP32`:** a $16\text{ bytes/parâmetro}$ (peso mestre + gradiente + momentos $m, v$ do AdamW):'
-        - type: formula
-          latex: |
-            M_{\text{AdamW}} = \frac{49\,283\,072 \times 16}{1024^2} = 752{,}0\text{ MiB} \approx 0{,}734\text{ GiB}.
-        - type: paragraph
-          text: '**(c) Justificativa multimodal ([Capítulos 16](cap16), [17](cap17) e 18):**'
-        - type: list
-          style: bullet
-          items:
-            - text: '**Congelamento do ViT:** a perda DDPO opera apenas sobre supervisão textual esparsa (alguns tokens corrigidos por imagem). Propagar gradientes ruidosos de preferência até o codificador visual degradaria rapidamente a geometria densa de *patches* pré-treinada ([Capítulo 16](cap16)); além disso, congelar o ViT permite reutilizar os *embeddings* visuais entre $\pi_\theta$ e $\pi_{\text{ref}}$ sem duplicar o custo do codificador.'
-            - text: '**Adaptação de baixo posto + projetor calibrado:** manter o *unembedding* e o corpo do LLM ancorados via *LoRA* restringe a norma das atualizações em torno de $\pi_{\text{ref}}$ (agindo como regularização implícita complementar a $\beta$), enquanto descongelar o projetor com taxa de aprendizado moderada permite reponderar o fluxo de sinais visuais sob a âncora $\lambda_{\text{img}}$, aumentando $S_{\text{vis}}$ sem sofrer deriva catastrófica.'
-      sanity_check: 'Verifique que $49\,283\,072 \times 16 = 788\,529\,152\text{ bytes}$ e que $788\,529\,152 / 1\,048\,576 = 752{,}0$ exatos (pois $49\,283\,072$ é múltiplo de $65\,536 = 2^{16}$!). Além disso, $49{,}28\text{ M}$ representa menos de $0{,}7\%$ dos $\sim 7\text{ B}$ parâmetros do modelo completo.'
-      insight: 'Note que, no `perfil-vlm-7b`, descongelar o projetor MLP ($35{,}65\text{ M}$) custa $2{,}6\times$ mais parâmetros treináveis do que aplicar *LoRA* $r=16$ em todas as projeções de atenção das $32$ camadas do LLM ($13{,}63\text{ M}$) — reforçando a importância de contabilizar o conector no orçamento de memória e de taxa de aprendizado.'
-      verified_by: "verification/cap18_verify.py::ex_18_exercise_5"
+  - type: heading
+    id: cap18-sintese-alinhamento
+    level: 2
+    text: 'Síntese dos regimes de alinhamento'
+
+  - type: table
+    id: cap18-tab-metodos-alinhamento
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação operacional dos regimes de pós-treino para fidelidade visual.'
+    columns:
+      - 'Regime'
+      - 'Supervisão'
+      - 'Foco visual'
+      - 'Custo extra'
+      - 'Quando falha'
+    align:
+      - left
+      - left
+      - center
+      - center
+      - left
+    rows:
+      - - 'SFT multimodal'
+        - 'Apenas $y^*$'
+        - 'Nulo'
+        - '$1\times$'
+        - 'Alucina sob *language prior* e viés de exposição.'
+      - - 'DPO-MM padrão'
+        - 'Pares $(y_w, y_l)$'
+        - 'Baixo'
+        - '$2\times$'
+        - 'Atalhos de estilo ou *likelihood displacement*.'
+      - - 'DDPO (*RLHF-V*)'
+        - 'Edição ($w_{\text{corr}} > 1$)'
+        - 'Alto'
+        - '$2\times$'
+        - 'Degrada $S_{\text{vis}}$ se $C_w \neq C_l$ extremo ou $\mathbf{g}_l$ domina.'
+      - - 'DDPO ancorada'
+        - 'Segmento + NLL + $\mathbf{I}_{\text{corta}}$'
+        - 'Máximo'
+        - '$+1$ *forward*'
+        - 'Regrede ao SFT se $\lambda_{\text{NLL}} \gg c_{\text{DPO}}$ ou $\mathbf{I}_{\text{corta}}$ trivial.'
 
   - type: paragraph
-    text: 'Neste capítulo, demonstramos por que a entropia cruzada do SFT não basta para ancorar VLMs à evidência visual, derivamos a perda ponderada por segmentos DDPO do *RLHF-V*, provamos formalmente a geometria do *likelihood displacement* visual e verificamos em PyTorch como termos auxiliares de ancoragem restauram tanto $\log \pi_\theta(y_w \mid \mathbf{I}, x)$ quanto o ganho visual $S_{\text{vis}}$. O alinhamento por preferências humanas, porém, esbarra em um limite estrutural quando avançamos de descrições visuais para **problemas de raciocínio matemático, leitura fina de gráficos e OCR denso**: rotular preferências sobre cadeias dedutivas longas é caro, lento e propenso a erros humanos. Quando a resposta final admite verificação programática exata, abre-se um novo paradigma — o aprendizado por reforço com recompensas verificáveis (*RLVR*) e o raciocínio visual ativo (*thinking with images*), temas do [Capítulo 19](cap19).'
+    text: 'Preferências em segmento contêm alucinações descritivas, mas rotular cadeias longas de geometria, gráficos e OCR denso é caro e ruidoso. Quando a resposta admite checagem programática exata, avançamos no [Capítulo 19](cap19) para recompensas verificáveis (*RLVR*) e raciocínio visual ativo.'
 
   - type: references
     title: "Leituras e referências"
     items:
       - cite: yu2024rlhfv
-        context: 'Introduz o paradigma *RLHF-V*, o protocolo de correção humana em nível de segmento e a formulação original da perda DDPO para mitigação de alucinações visuais.'
+        context: 'Introduz o *RLHF-V*, a edição em segmento e a perda DDPO.'
       - cite: rafailov2023dpo
-        context: 'Estabelece a derivação da *Direct Preference Optimization* (DPO) que fundamenta a extensão multimodal e a análise do gradiente ponderado por $\sigma(-\beta\Delta)$.'
+        context: 'Deriva a *Direct Preference Optimization* (DPO) base da extensão multimodal.'
       - cite: liu2023llava
-        context: 'Consolida o *Visual Instruction Tuning* (SFT multimodal), ponto de partida $\pi_{\text{ref}}$ para o alinhamento por preferências visuais.'
+        context: 'Consolida o *Visual Instruction Tuning* (SFT multimodal).'
       - cite: liu2023llava15
-        context: 'Define o conector MLP de duas camadas e a receita de ajuste fino utilizada como linha de base em estudos de fidelidade visual.'
+        context: 'Define o conector MLP de duas camadas usado como linha de base.'
       - cite: li2023pope
-        context: 'Propõe o protocolo *POPE* para medir alucinação de existência de objetos, revelando os limites do SFT sob forte *language prior*.'
+        context: 'Propõe o protocolo *POPE* para sondagem de alucinação de objetos.'
       - cite: tong2024mmvp
-        context: 'Demonstra falhas sistemáticas em pares visualmente contrastivos, motivando o projeto rigoroso de negativos visuais difíceis.'
+        context: 'Demonstra falhas em pares contrastivos, motivando negativos difíceis.'
       - cite: hu2022lora
-        context: 'Base da adaptação de baixo posto (*LoRA*) utilizada no exercício intercalado de orçamento de pós-treino multimodal.'
+        context: 'Base da adaptação *LoRA* no orçamento de pós-treino multimodal.'

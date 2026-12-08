@@ -4,14 +4,15 @@ Valida:
 1. Exemplo 18.1 (DDPO / RLHF-V com pesos de segmento).
 2. Exemplo 18.2 (Teorema 18.1: likelihood displacement visual, erosão de S_vis e âncoras).
 3. Cenários do laboratório interativo vlm-alignment-lab.
-4. Exercícios 18.1 a 18.5 (todos os cálculos numéricos e provas simbólicas/numéricas).
-5. Codewalk executável em PyTorch puro (ddpo_rlhfv_loss + experimento sintético).
+4. Exercícios 18.1 a 18.4 (inversão de w_corr, regime sem displacement, resíduo de prefixo, orçamento LoRA).
+5. Codewalk executável enxuto em PyTorch puro (ddpo_rlhfv_loss + demo de displacement vs. ancoragem).
 """
 
+from __future__ import annotations
+
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 
@@ -199,86 +200,87 @@ def verify_lab_scenarios() -> Dict[str, Dict[str, float]]:
 
 
 def ex_18_exercise_1() -> Dict[str, float]:
-    """Exercício 18.1 (warmup): cálculo direto de DDPO com 12 inalterados e 3 corrigidos."""
-    n_u, n_c = 12, 3
-    w_corr = 4.0
-    beta = 1.5
-    sum_u_w, sum_c_w = -0.36, 1.20
-    sum_u_l, sum_c_l = -0.36, -1.50
+    """Exercício 18.1 (warmup): inversão de rho_corr para achar w_corr exato."""
+    n_u, n_c = 18, 3
 
-    Z = n_u + w_corr * n_c  # 24
-    rho_corr = (w_corr * n_c) / Z  # 12/24 = 0.50
-    delta_w = (sum_u_w + w_corr * sum_c_w) / Z  # 4.44 / 24 = 0.185
-    delta_l = (sum_u_l + w_corr * sum_c_l) / Z  # -6.36 / 24 = -0.265
-    margin = delta_w - delta_l  # 0.45
-    loss = softplus_neg(beta * margin)
-    grad_w = sigmoid(-beta * margin)
+    def w_for_target(rho: float) -> float:
+        # (n_c * w) / (n_u + n_c * w) = rho  =>  w = (rho / (1 - rho)) * (n_u / n_c)
+        return (rho / (1.0 - rho)) * (n_u / n_c)
 
-    assert math.isclose(Z, 24.0, rel_tol=1e-9)
-    assert math.isclose(rho_corr, 0.50, rel_tol=1e-9)
-    assert math.isclose(delta_w, 0.185, rel_tol=1e-9)
-    assert math.isclose(delta_l, -0.265, rel_tol=1e-9)
-    assert math.isclose(margin, 0.45, rel_tol=1e-9)
+    w_50 = w_for_target(0.50)
+    w_75 = w_for_target(0.75)
+
+    rho_50 = (n_c * w_50) / (n_u + n_c * w_50)
+    rho_75 = (n_c * w_75) / (n_u + n_c * w_75)
+    z_50 = n_u + n_c * w_50
+    z_75 = n_u + n_c * w_75
+
+    assert math.isclose(w_50, 6.0, rel_tol=1e-9)
+    assert math.isclose(w_75, 18.0, rel_tol=1e-9)
+    assert math.isclose(rho_50, 0.50, rel_tol=1e-9)
+    assert math.isclose(rho_75, 0.75, rel_tol=1e-9)
+    assert math.isclose(z_50, 36.0, rel_tol=1e-9)
+    assert math.isclose(z_75, 72.0, rel_tol=1e-9)
     return {
-        "Z": Z,
-        "rho_pct": rho_corr * 100.0,
-        "delta_w": delta_w,
-        "delta_l": delta_l,
-        "margin": margin,
-        "loss": loss,
-        "grad_w": grad_w,
+        "w_50": w_50,
+        "z_50": z_50,
+        "w_75": w_75,
+        "z_75": z_75,
     }
 
 
 def ex_18_exercise_2() -> Dict[str, float]:
-    """Exercício 18.2 (fading): diagnóstico numérico de displacement e âncora."""
-    g_w = torch.tensor([1.2, 0.5], dtype=torch.float64)
-    g_l = torch.tensor([2.0, 0.1], dtype=torch.float64)
-    g_w_crop = torch.tensor([0.5, 0.3], dtype=torch.float64)
+    """Exercício 18.2 (diagnosis): caso limite ortogonal sem likelihood displacement."""
+    g_w = torch.tensor([1.0, 0.8], dtype=torch.float64)
+    g_l = torch.tensor([0.4, -0.5], dtype=torch.float64)
+    g_w_crop = torch.tensor([0.2, 0.1], dtype=torch.float64)
 
-    g_diff = g_w - g_l      # (-0.8, 0.4)
-    g_vis = g_w - g_w_crop  # (0.7, 0.2)
+    g_diff = g_w - g_l      # (0.6, 1.3)
+    g_vis = g_w - g_w_crop  # (0.8, 0.7)
 
-    norm_gw2 = float(torch.dot(g_w, g_w))     # 1.69
-    dot_wl = float(torch.dot(g_w, g_l))       # 2.45
-    d_ell_w = float(torch.dot(g_w, g_diff))   # -0.76
-    d_margin = float(torch.dot(g_diff, g_diff))  # 0.80
-    d_svis = float(torch.dot(g_vis, g_diff))  # -0.48
-    beta = 0.25
-    c_dpo = beta * sigmoid(-beta * 0.8)
-    lam_nll_star = c_dpo * (-d_ell_w) / norm_gw2
+    norm_gw2 = float(torch.dot(g_w, g_w))        # 1.64
+    norm_gl2 = float(torch.dot(g_l, g_l))        # 0.41
+    dot_wl = float(torch.dot(g_w, g_l))          # 0.0
+    cos_wl = dot_wl / math.sqrt(norm_gw2 * norm_gl2)
+    norm_ratio = math.sqrt(norm_gw2 / norm_gl2)  # 2.0
 
-    assert math.isclose(norm_gw2, 1.69, rel_tol=1e-9)
-    assert math.isclose(dot_wl, 2.45, rel_tol=1e-9)
-    assert math.isclose(d_ell_w, -0.76, rel_tol=1e-9)
-    assert math.isclose(d_margin, 0.80, rel_tol=1e-9)
-    assert math.isclose(d_svis, -0.48, rel_tol=1e-9)
+    d_ell_w = float(torch.dot(g_w, g_diff))      # +1.64 > 0
+    d_margin = float(torch.dot(g_diff, g_diff))  # +2.05 > 0
+    d_svis = float(torch.dot(g_vis, g_diff))     # +1.39 > 0
+
+    assert math.isclose(norm_gw2, 1.64, rel_tol=1e-9)
+    assert math.isclose(norm_gl2, 0.41, rel_tol=1e-9)
+    assert math.isclose(dot_wl, 0.0, abs_tol=1e-12)
+    assert math.isclose(cos_wl, 0.0, abs_tol=1e-12)
+    assert math.isclose(norm_ratio, 2.0, rel_tol=1e-9)
+    assert cos_wl < norm_ratio
+    assert math.isclose(d_ell_w, 1.64, rel_tol=1e-9)
+    assert math.isclose(d_margin, 2.05, rel_tol=1e-9)
+    assert math.isclose(d_svis, 1.39, rel_tol=1e-9)
     return {
         "norm_gw2": norm_gw2,
+        "norm_gl2": norm_gl2,
         "dot_wl": dot_wl,
+        "cos_wl": cos_wl,
+        "norm_ratio": norm_ratio,
         "d_ell_w": d_ell_w,
         "d_margin": d_margin,
         "d_svis": d_svis,
-        "c_dpo": c_dpo,
-        "lam_nll_star": lam_nll_star,
     }
 
 
-def ex_18_exercise_4() -> Dict[str, float]:
-    """Exercício 18.4 (proof): cancelamento imperfeito de prefixo quando |C_w| != |C_l|."""
-    # Verifica numericamente a fórmula analítica do resíduo de prefixo
+def ex_18_exercise_3() -> Dict[str, float]:
+    """Exercício 18.3 (proof): cancelamento imperfeito de prefixo quando |C_w| != |C_l|."""
     U = 20
     C_w = 2
     C_l = 6
-    g_u = 1.0  # gradiente médio por token no prefixo comum
+    g_u = 1.0
     res_w1 = U * abs(1.0 / (U + 1.0 * C_w) - 1.0 / (U + 1.0 * C_l)) * g_u
     res_w5 = U * abs(1.0 / (U + 5.0 * C_w) - 1.0 / (U + 5.0 * C_l)) * g_u
     res_w100 = U * abs(1.0 / (U + 100.0 * C_w) - 1.0 / (U + 100.0 * C_l)) * g_u
 
-    # Peso relativo do segmento corrigido em y_w quando w -> inf tende a 1/C_w
     corr_coeff_w1 = 1.0 / (U + C_w)
     corr_coeff_w100 = 100.0 / (U + 100.0 * C_w)
-    # Máximo analítico do resíduo de prefixo ocorre em w* = U / sqrt(C_w * C_l)
     w_star = U / math.sqrt(C_w * C_l)
     res_wstar = U * abs(1.0 / (U + w_star * C_w) - 1.0 / (U + w_star * C_l)) * g_u
     assert res_wstar >= res_w5 >= res_w1
@@ -296,22 +298,17 @@ def ex_18_exercise_4() -> Dict[str, float]:
     }
 
 
-def ex_18_exercise_5() -> Dict[str, float]:
-    """Exercício 18.5 (interleaved): orçamento LoRA + projetor no perfil-vlm-7b durante RLHF-V."""
-    # perfil-vlm-7b: LLM L=32, d=4096, H=32, H_kv=8, d_k=128 (d_kv = 1024), d_ff=14336
-    # LoRA rank r=16 em Q, K, V, O das 32 camadas do LLM
+def ex_18_exercise_4() -> Dict[str, float]:
+    """Exercício 18.4 (interleaved): orçamento LoRA + projetor no perfil-vlm-7b durante RLHF-V."""
     L = 32
     d = 4096
     d_kv = 8 * 128  # 1024
     r = 16
-    # Por camada: Q (d->d): 2*r*d; O (d->d): 2*r*d; K (d->d_kv): r*(d+d_kv); V (d->d_kv): r*(d+d_kv)
     lora_per_layer = 2 * (r * (d + d)) + 2 * (r * (d + d_kv))
     lora_llm_total = L * lora_per_layer
-    # Projetor MLP 2 camadas com spatial merge 2x2: 4*d_v = 4608 -> d = 4096 -> d = 4096 (sem bias)
     d_v = 1152
     proj_params = (4 * d_v) * d + d * d
     total_trainable = lora_llm_total + proj_params
-    # Memória de estados do otimizador AdamW (m, v em FP32 = 8 bytes/param) + grad FP32 (4 bytes) + mestre FP32 (4 bytes) = 16 bytes/param
     adamw_bytes = total_trainable * 16
     adamw_mib = adamw_bytes / (1024.0 ** 2)
 
@@ -319,6 +316,7 @@ def ex_18_exercise_5() -> Dict[str, float]:
     assert lora_llm_total == 13631488
     assert proj_params == 35651584
     assert total_trainable == 49283072
+    assert math.isclose(adamw_mib, 752.0, rel_tol=1e-9)
     return {
         "lora_per_layer": float(lora_per_layer),
         "lora_llm_total": float(lora_llm_total),
@@ -329,183 +327,104 @@ def ex_18_exercise_5() -> Dict[str, float]:
 
 
 def verify_codewalk_cap18() -> Dict[str, float]:
-    """Executa exatamente a lógica do codewalk executável do Capítulo 18."""
+    """Executa exatamente a lógica do codewalk executável enxuto do Capítulo 18."""
     torch.manual_seed(42)
 
     def ddpo_rlhfv_loss(
         logp_w: torch.Tensor,
         logp_l: torch.Tensor,
-        ref_logp_w: torch.Tensor,
-        ref_logp_l: torch.Tensor,
-        mask_unchanged_w: torch.Tensor,
-        mask_corrected_w: torch.Tensor,
-        mask_unchanged_l: torch.Tensor,
-        mask_corrected_l: torch.Tensor,
-        beta: float = 0.5,
+        ref_w: torch.Tensor,
+        ref_l: torch.Tensor,
+        mask_u_w: torch.Tensor,
+        mask_c_w: torch.Tensor,
+        mask_u_l: torch.Tensor,
+        mask_c_l: torch.Tensor,
+        beta: float = 0.8,
         w_corr: float = 3.0,
         lambda_nll: float = 0.0,
-        logp_w_crop: Optional[torch.Tensor] = None,
-        ref_logp_w_crop: Optional[torch.Tensor] = None,
+        logp_crop: Optional[torch.Tensor] = None,
+        ref_crop: Optional[torch.Tensor] = None,
         lambda_img: float = 0.0,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        weights_w = mask_unchanged_w + w_corr * mask_corrected_w
-        weights_l = mask_unchanged_l + w_corr * mask_corrected_l
-
-        z_w = weights_w.sum(dim=-1).clamp_min(1e-8)
-        z_l = weights_l.sum(dim=-1).clamp_min(1e-8)
-
-        delta_w = ((logp_w - ref_logp_w) * weights_w).sum(dim=-1) / z_w
-        delta_l = ((logp_l - ref_logp_l) * weights_l).sum(dim=-1) / z_l
-        margin = delta_w - delta_l
-
-        loss_ddpo = F.softplus(-beta * margin).mean()
-        total_loss = loss_ddpo
-
+    ) -> torch.Tensor:
+        w_w = mask_u_w + w_corr * mask_c_w
+        w_l = mask_u_l + w_corr * mask_c_l
+        z_w = w_w.sum(dim=-1).clamp_min(1e-8)
+        z_l = w_l.sum(dim=-1).clamp_min(1e-8)
+        delta_w = ((logp_w - ref_w) * w_w).sum(dim=-1) / z_w
+        delta_l = ((logp_l - ref_l) * w_l).sum(dim=-1) / z_l
+        loss = F.softplus(-beta * (delta_w - delta_l)).mean()
         if lambda_nll > 0.0:
-            nll_w = -(logp_w * weights_w).sum(dim=-1) / z_w
-            total_loss = total_loss + lambda_nll * nll_w.mean()
+            loss = loss - lambda_nll * ((logp_w * w_w).sum(dim=-1) / z_w).mean()
+        if lambda_img > 0.0 and logp_crop is not None and ref_crop is not None:
+            delta_crop = ((logp_crop - ref_crop) * w_w).sum(dim=-1) / z_w
+            loss = loss + lambda_img * F.softplus(-beta * (delta_w - delta_crop)).mean()
+        return loss
 
-        if lambda_img > 0.0 and logp_w_crop is not None and ref_logp_w_crop is not None:
-            delta_w_crop = ((logp_w_crop - ref_logp_w_crop) * weights_w).sum(dim=-1) / z_w
-            margin_img = delta_w - delta_w_crop
-            loss_img = F.softplus(-beta * margin_img).mean()
-            total_loss = total_loss + lambda_img * loss_img
+    w_u = torch.tensor([
+        [1.2, 0.0, 0.0], [0.0, 1.2, 0.0],
+        [1.0, 0.0, 0.55], [1.9, 0.0, 0.15], [-1.0, -0.5, 0.2],
+    ])
+    x_txt = torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.9, 0.1]])
+    x_vis = torch.tensor([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.8]])
+    feat_full = torch.cat([x_txt, x_vis], dim=-1)
+    feat_crop = torch.cat([x_txt, torch.zeros_like(x_vis)], dim=-1)
+    y_w, y_l = torch.tensor([0, 1, 0, 2]), torch.tensor([0, 1, 0, 3])
+    mask_u, mask_c = torch.tensor([1.0, 1.0, 1.0, 0.0]), torch.tensor([0.0, 0.0, 0.0, 1.0])
+    w_init = torch.tensor([[0.9, 0.0, 0.35, 0.0], [0.0, 0.9, 0.0, 0.1], [0.1, 0.0, 0.45, 0.35]])
+    b_init = torch.tensor([0.1, 0.0, 0.0])
 
-        metrics = {
-            "loss_total": float(total_loss.detach()),
-            "loss_ddpo": float(loss_ddpo.detach()),
-            "margin": float(margin.mean().detach()),
-            "delta_w": float(delta_w.mean().detach()),
-            "delta_l": float(delta_l.mean().detach()),
-        }
-        return total_loss, metrics
+    def tok_lp(W: torch.Tensor, b: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        logits = F.linear(x, W, b) @ w_u.t()
+        return F.log_softmax(logits, dim=-1).gather(-1, y[:, None]).squeeze(-1)
 
-    # Experimento sintético: adaptador multimodal treinável acoplado a um unembedding congelado W_U
-    # Os tokens 2 (objeto real, y_w) e 3 (alucinação, y_l) compartilham alta similaridade em W_U,
-    # reproduzindo exatamente o mecanismo do Teorema 18.1 (likelihood displacement visual).
-    class FrozenHeadMultimodalPolicy(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            # Adaptador multimodal treinável: recebe [texto (2D), visão (2D)] -> estado oculto (3D)
-            self.adapter = nn.Linear(4, 3, bias=True)
-            # Matriz de unembedding W_U congelada (V=5, d=3)
-            w_u = torch.tensor(
-                [
-                    [1.2, 0.0, 0.0],   # tok 0: prefixo compartilhado
-                    [0.0, 1.2, 0.0],   # tok 1: prefixo compartilhado
-                    [1.0, 0.0, 0.55],  # tok 2: resposta visual fiel (y_w)
-                    [1.9, 0.0, 0.15],  # tok 3: alucinação semanticamente próxima (y_l)
-                    [-1.0, -0.5, 0.2], # tok 4: outro token do vocabulário
-                ],
-                dtype=torch.float32,
-            )
-            self.register_buffer("w_u", w_u)
-
-        def forward(self, feat: torch.Tensor) -> torch.Tensor:
-            h = self.adapter(feat)
-            return torch.matmul(h, self.w_u.t())
-
-    def run_displacement_experiment(
-        w_corr: float,
-        lambda_nll: float,
-        lambda_img: float,
-    ) -> Dict[str, float]:
-        # Sequência T=4: 3 tokens de prefixo inalterados + 1 token visual corrigido
-        x_txt = torch.tensor(
-            [[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.9, 0.1]]],
-            dtype=torch.float32,
-        )
-        x_vis_full = torch.tensor(
-            [[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.8]]],
-            dtype=torch.float32,
-        )
-        x_vis_crop = torch.zeros_like(x_vis_full)
-
-        feat_full = torch.cat([x_txt, x_vis_full], dim=-1)  # (1, 4, 4)
-        feat_crop = torch.cat([x_txt, x_vis_crop], dim=-1)  # (1, 4, 4)
-
-        y_w = torch.tensor([[0, 1, 0, 2]], dtype=torch.long)
-        y_l = torch.tensor([[0, 1, 0, 3]], dtype=torch.long)
-        mask_u = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
-        mask_c = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
-
-        ref_model = FrozenHeadMultimodalPolicy()
+    def run_demo(w_corr: float, lam_nll: float, lam_img: float) -> Dict[str, float]:
+        W = w_init.clone().requires_grad_(True)
+        b = b_init.clone().requires_grad_(True)
+        opt = torch.optim.SGD([W, b], lr=0.25)
         with torch.no_grad():
-            ref_model.adapter.weight.copy_(
-                torch.tensor(
-                    [
-                        [0.9, 0.0, 0.35, 0.0],
-                        [0.0, 0.9, 0.0, 0.1],
-                        [0.1, 0.0, 0.45, 0.35],
-                    ]
-                )
-            )
-            ref_model.adapter.bias.copy_(torch.tensor([0.1, 0.0, 0.0]))
-
-        policy = FrozenHeadMultimodalPolicy()
-        policy.load_state_dict(ref_model.state_dict())
-        opt = torch.optim.SGD(policy.adapter.parameters(), lr=0.25)
-
-        def token_logprobs(
-            model: nn.Module, feat: torch.Tensor, targets: torch.Tensor
-        ) -> torch.Tensor:
-            logp = F.log_softmax(model(feat), dim=-1)
-            return logp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-
-        with torch.no_grad():
-            ref_w = token_logprobs(ref_model, feat_full, y_w)
-            ref_l = token_logprobs(ref_model, feat_full, y_l)
-            ref_w_crop = token_logprobs(ref_model, feat_crop, y_w)
-
+            ref_w, ref_l = tok_lp(w_init, b_init, feat_full, y_w), tok_lp(w_init, b_init, feat_full, y_l)
+            ref_crop = tok_lp(w_init, b_init, feat_crop, y_w)
         for _ in range(25):
             opt.zero_grad()
-            lp_w = token_logprobs(policy, feat_full, y_w)
-            lp_l = token_logprobs(policy, feat_full, y_l)
-            lp_w_crop = token_logprobs(policy, feat_crop, y_w)
-            loss, _ = ddpo_rlhfv_loss(
-                lp_w, lp_l, ref_w, ref_l,
-                mask_u, mask_c, mask_u, mask_c,
-                beta=0.8, w_corr=w_corr,
-                lambda_nll=lambda_nll,
-                logp_w_crop=lp_w_crop,
-                ref_logp_w_crop=ref_w_crop,
-                lambda_img=lambda_img,
+            loss = ddpo_rlhfv_loss(
+                tok_lp(W, b, feat_full, y_w), tok_lp(W, b, feat_full, y_l),
+                ref_w, ref_l, mask_u, mask_c, mask_u, mask_c, beta=0.8, w_corr=w_corr,
+                lambda_nll=lam_nll, logp_crop=tok_lp(W, b, feat_crop, y_w),
+                ref_crop=ref_crop, lambda_img=lam_img,
             )
             loss.backward()
             opt.step()
-
         with torch.no_grad():
-            fin_w = token_logprobs(policy, feat_full, y_w)
-            fin_l = token_logprobs(policy, feat_full, y_l)
-            fin_w_crop = token_logprobs(policy, feat_crop, y_w)
+            fin_w, fin_l = tok_lp(W, b, feat_full, y_w), tok_lp(W, b, feat_full, y_l)
+            fin_crop = tok_lp(W, b, feat_crop, y_w)
             return {
-                "delta_logp_w": float((fin_w - ref_w).sum()),
-                "delta_logp_l": float((fin_l - ref_l).sum()),
-                "fin_margin": float(((fin_w - ref_w) - (fin_l - ref_l)).sum()),
-                "init_s_vis": float((ref_w - ref_w_crop).sum()),
-                "fin_s_vis": float((fin_w - fin_w_crop).sum()),
+                "delta_w": float((fin_w - ref_w).sum()),
+                "delta_l": float((fin_l - ref_l).sum()),
+                "margin": float(((fin_w - ref_w) - (fin_l - ref_l)).sum()),
+                "init_s_vis": float((ref_w - ref_crop).sum()),
+                "fin_s_vis": float((fin_w - fin_crop).sum()),
             }
 
-    res_plain = run_displacement_experiment(w_corr=1.0, lambda_nll=0.0, lambda_img=0.0)
-    res_anchored = run_displacement_experiment(w_corr=3.0, lambda_nll=0.45, lambda_img=0.60)
+    res_plain = run_demo(1.0, 0.0, 0.0)
+    res_anchored = run_demo(3.0, 0.45, 0.60)
 
-    assert res_plain["fin_margin"] > 0.5, f"Esperava margem positiva, obteve {res_plain}"
-    assert res_plain["delta_logp_w"] < -0.05, f"Esperava likelihood displacement, obteve {res_plain}"
+    assert res_plain["margin"] > 1.0, f"Esperava margem positiva, obteve {res_plain}"
+    assert res_plain["delta_w"] < -0.10, f"Esperava likelihood displacement, obteve {res_plain}"
     assert res_plain["fin_s_vis"] < res_plain["init_s_vis"], f"Esperava queda de S_vis, obteve {res_plain}"
 
-    assert res_anchored["fin_margin"] > 0.5, f"Esperava margem positiva ancorada, obteve {res_anchored}"
-    assert res_anchored["delta_logp_w"] > 0.1, f"Esperava delta_logp_w positivo, obteve {res_anchored}"
-    assert res_anchored["fin_s_vis"] > res_plain["init_s_vis"], f"Esperava ganho em S_vis, obteve {res_anchored}"
+    assert res_anchored["margin"] > 1.0, f"Esperava margem positiva ancorada, obteve {res_anchored}"
+    assert res_anchored["delta_w"] > 0.50, f"Esperava delta_w positivo, obteve {res_anchored}"
+    assert res_anchored["fin_s_vis"] > 3.0 * res_plain["init_s_vis"], f"Esperava ganho em S_vis, obteve {res_anchored}"
 
     return {
-        "plain_delta_w": res_plain["delta_logp_w"],
-        "plain_delta_l": res_plain["delta_logp_l"],
-        "plain_margin": res_plain["fin_margin"],
+        "plain_delta_w": res_plain["delta_w"],
+        "plain_delta_l": res_plain["delta_l"],
+        "plain_margin": res_plain["margin"],
         "plain_init_svis": res_plain["init_s_vis"],
         "plain_fin_svis": res_plain["fin_s_vis"],
-        "anc_delta_w": res_anchored["delta_logp_w"],
-        "anc_delta_l": res_anchored["delta_logp_l"],
-        "anc_margin": res_anchored["fin_margin"],
+        "anc_delta_w": res_anchored["delta_w"],
+        "anc_delta_l": res_anchored["delta_l"],
+        "anc_margin": res_anchored["margin"],
         "anc_fin_svis": res_anchored["fin_s_vis"],
     }
 
@@ -529,11 +448,11 @@ if __name__ == "__main__":
     print("\n=== Exercise 18.2 ===")
     print(" ", {k: round(v, 6) for k, v in ex_18_exercise_2().items()})
 
+    print("\n=== Exercise 18.3 ===")
+    print(" ", {k: round(v, 6) for k, v in ex_18_exercise_3().items()})
+
     print("\n=== Exercise 18.4 ===")
     print(" ", {k: round(v, 6) for k, v in ex_18_exercise_4().items()})
-
-    print("\n=== Exercise 18.5 ===")
-    print(" ", {k: round(v, 6) for k, v in ex_18_exercise_5().items()})
 
     print("\n=== Codewalk cap18 ===")
     cw = verify_codewalk_cap18()

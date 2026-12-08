@@ -3,26 +3,49 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import type { BlockRenderContext } from '../components/BlockRenderer';
 import { AppearanceDialog } from '../components/reader/AppearanceDialog';
 import { MarginMiniToc } from '../components/reader/MarginMiniToc';
+import { PrintAppendixSheet } from '../components/reader/PrintAppendixSheet';
+import { ProblemSetToolbar } from '../components/reader/ProblemSetToolbar';
+import {
+  ProblemSheetProvider,
+  useProblemSheet,
+} from '../components/reader/ProblemSheetContext';
 import { SearchDialog } from '../components/reader/SearchDialog';
 import { TocDialog } from '../components/reader/TocDialog';
 import { Toolbar } from '../components/reader/Toolbar';
 import {
   computeCalloutAndFormulaLabels,
-  getBookDoc,
+  getBookDocWithPractice,
   getBookSummaryBySlug,
   getDocOrder,
   getPartForDoc,
+  getPracticeOrder,
   getProfileLabel,
+  prefetchBookPractice,
   renderInlineSimple,
   resolveAssetUrl,
   resolveInternalLink,
   useBook,
+  useBookPractice,
+  type LoadedBook,
+  type LoadedDocument,
 } from '../lib/books';
+import { getProblemsSectionTitle } from '../lib/epistemicLabels';
 import {
   getLastRead,
   saveLastRead,
+  useProofsDefaultOpen,
   useReadingProgress,
 } from '../lib/theme';
+import type { EpistemicMode } from '../schema';
+
+const EPISTEMIC_MODE_LABELS: Record<EpistemicMode, string> = {
+  formal: 'Formal',
+  construtivo: 'Construtivo',
+  interpretativo: 'Interpretativo',
+  empirico: 'Empírico',
+  argumentativo: 'Argumentativo',
+  projetual: 'Projetual',
+};
 
 type BlockRendererComponentType =
   typeof import('../components/BlockRenderer').BlockRenderer;
@@ -46,6 +69,38 @@ function loadBlockRenderer(): Promise<BlockRendererComponentType> {
       });
   }
   return blockRendererPromise;
+}
+
+function PracticeDocBody({
+  book,
+  doc,
+  epistemicMode,
+  renderContext,
+  BlockRendererComponent,
+}: {
+  book: LoadedBook;
+  doc: LoadedDocument;
+  epistemicMode?: EpistemicMode;
+  renderContext: BlockRenderContext;
+  BlockRendererComponent: BlockRendererComponentType;
+}) {
+  const { printMode } = useProblemSheet();
+
+  return (
+    <>
+      <ProblemSetToolbar
+        book={book}
+        doc={doc}
+        epistemicMode={epistemicMode}
+      />
+      <BlockRendererComponent blocks={doc.blocks} context={renderContext} />
+      <PrintAppendixSheet
+        doc={doc}
+        context={renderContext}
+        mode={printMode}
+      />
+    </>
+  );
 }
 
 export function ReaderPage() {
@@ -83,21 +138,39 @@ export function ReaderPage() {
     };
   }, []);
 
-  const doc = useMemo(
-    () => (book ? getBookDoc(book, docId) : undefined),
-    [book, docId],
-  );
-  const docOrder = useMemo(() => (book ? getDocOrder(book) : []), [book]);
-  const part = useMemo(
-    () => (book && doc ? getPartForDoc(book, doc.id) : undefined),
-    [book, doc],
-  );
   const summaryDoc = useMemo(
     () => summary?.docOrder.find((item) => item.id === docId),
     [summary, docId],
   );
+  const isPracticeDocId = Boolean(
+    docId &&
+      (book?.practiceMeta[docId] || summary?.practiceIds.includes(docId)),
+  );
+  const {
+    practice: practiceBundle,
+    loading: practiceLoading,
+    error: practiceError,
+  } = useBookPractice(isPracticeDocId ? slug : '');
+
+  const doc = useMemo(
+    () =>
+      book ? getBookDocWithPractice(book, practiceBundle, docId) : undefined,
+    [book, practiceBundle, docId],
+  );
+  const practiceMetaDoc =
+    book && docId ? book.practiceMeta[docId] : undefined;
+  const docOrder = useMemo(() => (book ? getDocOrder(book) : []), [book]);
+  const practiceOrder = useMemo(
+    () => (book ? getPracticeOrder(book) : []),
+    [book],
+  );
+  const part = useMemo(
+    () => (book && doc ? getPartForDoc(book, doc.id) : undefined),
+    [book, doc],
+  );
 
   const { readIds, isRead, markRead, toggleRead } = useReadingProgress(slug);
+  const { proofsDefaultOpen } = useProofsDefaultOpen();
 
   const [tocOpen, setTocOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -177,6 +250,10 @@ export function ReaderPage() {
   useEffect(() => {
     if (book && doc) {
       document.title = `${doc.plainTitle} · ${book.meta.title} — Estante`;
+    } else if (book && isPracticeDocId && practiceLoading) {
+      document.title = practiceMetaDoc
+        ? `${practiceMetaDoc.plainTitle} · ${book.meta.title} — Estante`
+        : `${book.meta.title} — Estante`;
     } else if (bookLoading && summary) {
       document.title = summaryDoc
         ? `${summaryDoc.plainTitle} · ${summary.meta.title} — Estante`
@@ -188,7 +265,16 @@ export function ReaderPage() {
     } else {
       document.title = 'Leitura não encontrada — Estante';
     }
-  }, [book, doc, bookLoading, summary, summaryDoc]);
+  }, [
+    book,
+    doc,
+    bookLoading,
+    isPracticeDocId,
+    practiceLoading,
+    practiceMetaDoc,
+    summary,
+    summaryDoc,
+  ]);
 
   // Atalho Cmd/Ctrl + K para abrir/alternar busca
   useEffect(() => {
@@ -290,7 +376,11 @@ export function ReaderPage() {
         saveLastRead(book.slug, doc.id, pct);
       }
 
-      if (!markedThisDoc && (pct >= 85 || scrollable <= 120)) {
+      if (
+        doc.kind !== 'practice' &&
+        !markedThisDoc &&
+        (pct >= 85 || scrollable <= 120)
+      ) {
         markedThisDoc = true;
         markRead(doc.id);
       }
@@ -326,10 +416,15 @@ export function ReaderPage() {
   const renderContext = useMemo<BlockRenderContext | null>(() => {
     if (!book || !doc) return null;
     const effectiveProfile = doc.profileOverride ?? book.meta.profile;
+    const effectiveEpistemicMode =
+      doc.epistemicModeOverride ?? book.meta.epistemic_mode;
     return {
       bookSlug: book.slug,
       docId: doc.id,
       profile: effectiveProfile,
+      epistemicMode: effectiveEpistemicMode,
+      proofsDefaultOpen,
+      isPracticeDoc: doc.kind === 'practice',
       references: book.references,
       resolveAssetUrl: (relPath: string) => resolveAssetUrl(book.slug, relPath),
       resolveInternalLink: (href: string) =>
@@ -337,11 +432,14 @@ export function ReaderPage() {
       calloutLabels: labels.calloutLabels,
       formulaLabels: labels.formulaLabels,
     };
-  }, [book, doc, labels]);
+  }, [book, doc, labels, proofsDefaultOpen]);
 
-  const activeError = bookError ?? rendererError;
+  const activeError =
+    bookError ?? (isPracticeDocId ? practiceError : null) ?? rendererError;
   const isWaitingForContent =
-    bookLoading || (Boolean(book && doc) && !BlockRendererComponent && !rendererError);
+    bookLoading ||
+    (isPracticeDocId && practiceLoading) ||
+    (Boolean(book && doc) && !BlockRendererComponent && !rendererError);
 
   if (isWaitingForContent) {
     const activeMeta = book?.meta ?? summary?.meta;
@@ -371,6 +469,11 @@ export function ReaderPage() {
                 <>
                   <strong>{doc.number}</strong> · {renderInlineSimple(doc.title)}
                 </>
+              ) : practiceMetaDoc ? (
+                <>
+                  <strong>{practiceMetaDoc.number}</strong> ·{' '}
+                  {renderInlineSimple(practiceMetaDoc.title)}
+                </>
               ) : summaryDoc ? (
                 <>
                   <strong>{summaryDoc.number}</strong> ·{' '}
@@ -387,7 +490,11 @@ export function ReaderPage() {
         </header>
         <main id="conteudo-principal" className="reader-canvas">
           <section className="shelf-empty" role="status" aria-live="polite">
-            <p>Carregando volume…</p>
+            <p>
+              {isPracticeDocId && !bookLoading
+                ? 'Carregando lista de problemas…'
+                : 'Carregando volume…'}
+            </p>
           </section>
         </main>
       </div>
@@ -442,8 +549,8 @@ export function ReaderPage() {
             <h1>Leitura não encontrada</h1>
             <p>
               {book
-                ? `O capítulo ou apêndice "${docId}" não existe em "${book.meta.title}".`
-                : `Não encontramos o volume "${slug}" na Estante.`}
+                ? `O capítulo, lista de problemas ou apêndice “${docId}” não existe em “${book.meta.title}”.`
+                : `Não encontramos o volume “${slug}” na Estante.`}
             </p>
             <div
               className="book-actions"
@@ -465,15 +572,47 @@ export function ReaderPage() {
     );
   }
 
+  const isPractice = doc.kind === 'practice';
   const currentIdx = docOrder.findIndex((item) => item.id === doc.id);
-  const prevDoc = currentIdx > 0 ? docOrder[currentIdx - 1] : undefined;
+  const prevDoc =
+    !isPractice && currentIdx > 0 ? docOrder[currentIdx - 1] : undefined;
   const nextDoc =
-    currentIdx >= 0 && currentIdx < docOrder.length - 1
+    !isPractice && currentIdx >= 0 && currentIdx < docOrder.length - 1
       ? docOrder[currentIdx + 1]
       : undefined;
 
+  const currentPracticeIdx = isPractice
+    ? practiceOrder.findIndex((item) => item.id === doc.id)
+    : -1;
+  const prevPractice =
+    isPractice && currentPracticeIdx > 0
+      ? practiceOrder[currentPracticeIdx - 1]
+      : undefined;
+  const nextPractice =
+    isPractice &&
+    currentPracticeIdx >= 0 &&
+    currentPracticeIdx < practiceOrder.length - 1
+      ? practiceOrder[currentPracticeIdx + 1]
+      : undefined;
+
   const effectiveProfile = doc.profileOverride ?? book.meta.profile;
+  const effectiveEpistemicMode =
+    doc.epistemicModeOverride ?? book.meta.epistemic_mode;
+  const problemsSectionTitle = getProblemsSectionTitle(effectiveEpistemicMode);
   const currentRead = isRead(doc.id);
+
+  const practiceEyebrow =
+    practiceMetaDoc?.scope === 'book'
+      ? 'Lista Integradora'
+      : problemsSectionTitle;
+
+  const endOfPartPracticeMeta =
+    doc.kind === 'chapter' &&
+    part &&
+    part.chapters[part.chapters.length - 1] === doc.id &&
+    part.practice
+      ? book.practiceMeta[part.practice]
+      : undefined;
 
   const bookScopeStyle = {
     '--book-accent-light': book.meta.theme.accent_light,
@@ -524,25 +663,37 @@ export function ReaderPage() {
             <span>
               {part
                 ? `${part.number} · ${part.title}`
-                : doc.kind === 'appendix'
-                  ? 'Apêndice de referência'
-                  : book.meta.domain}
+                : isPractice && practiceMetaDoc?.scope === 'book'
+                  ? 'Lista integradora'
+                  : doc.kind === 'appendix'
+                    ? 'Apêndice de referência'
+                    : book.meta.domain}
             </span>
           </div>
 
           <header className="chapter-opener">
             <span className="eyebrow">
-              {doc.kind === 'appendix' ? 'Apêndice' : 'Capítulo'}
+              {isPractice
+                ? practiceEyebrow
+                : doc.kind === 'appendix'
+                  ? 'Apêndice'
+                  : 'Capítulo'}
             </span>
             <span className="numeral" aria-hidden="true">
               {doc.number}
             </span>
             <h1>{renderInlineSimple(doc.title)}</h1>
-            <p className="chapter-summary">{renderInlineSimple(doc.summary)}</p>
+            {(doc.kind === 'appendix' || isPractice) && doc.summary && (
+              <p className="chapter-summary">
+                {renderInlineSimple(doc.summary)}
+              </p>
+            )}
 
             <div className="chapter-meta">
               <span className="chapter-meta-item">
-                {doc.readingTimeMin} min de leitura
+                {isPractice
+                  ? `${doc.practiceTimeMin ?? doc.readingTimeMin} min no papel`
+                  : `${doc.readingTimeMin} min de leitura`}
               </span>
               <span className="chapter-meta-dot" aria-hidden="true" />
               <span
@@ -551,6 +702,17 @@ export function ReaderPage() {
               >
                 {getProfileLabel(effectiveProfile)}
               </span>
+              {effectiveEpistemicMode && (
+                <>
+                  <span className="chapter-meta-dot" aria-hidden="true" />
+                  <span
+                    className={`epistemic-badge epistemic-badge--${effectiveEpistemicMode}`}
+                    data-epistemic-mode={effectiveEpistemicMode}
+                  >
+                    {EPISTEMIC_MODE_LABELS[effectiveEpistemicMode]}
+                  </span>
+                </>
+              )}
               <span className="chapter-meta-dot" aria-hidden="true" />
               <span className="chapter-status-pill" data-status={doc.status}>
                 {doc.status === 'revisado' ? 'Revisado' : 'Rascunho'}
@@ -559,38 +721,133 @@ export function ReaderPage() {
           </header>
 
           <div className="chapter-body">
-            <BlockRendererComponent
-              blocks={doc.blocks}
-              context={renderContext}
-            />
+            {isPractice ? (
+              <ProblemSheetProvider
+                docId={doc.id}
+                coversChaptersCount={doc.coversChapters?.length ?? 0}
+              >
+                <PracticeDocBody
+                  book={book}
+                  doc={doc}
+                  epistemicMode={effectiveEpistemicMode}
+                  renderContext={renderContext}
+                  BlockRendererComponent={BlockRendererComponent}
+                />
+              </ProblemSheetProvider>
+            ) : (
+              <BlockRendererComponent
+                blocks={doc.blocks}
+                context={renderContext}
+              />
+            )}
           </div>
 
-          {(prevDoc || nextDoc) && (
-            <nav className="page-nav" aria-label="Navegação entre leituras">
-              {prevDoc && (
+          {endOfPartPracticeMeta && part && (
+            <aside
+              className="chapter-part-practice-cta"
+              aria-label={`Caderno de prática da ${part.number}`}
+            >
+              <div className="chapter-part-practice-cta-copy">
+                <span className="chapter-part-practice-cta-eyebrow">
+                  Fim da {part.number}
+                </span>
+                <h2 className="chapter-part-practice-cta-title">
+                  {renderInlineSimple(endOfPartPracticeMeta.title)}
+                </h2>
+                <p className="chapter-part-practice-cta-meta tabular-nums">
+                  {endOfPartPracticeMeta.exerciseCount}{' '}
+                  {endOfPartPracticeMeta.exerciseCount === 1
+                    ? 'problema para papel e borracha'
+                    : 'problemas para papel e borracha'}
+                  {endOfPartPracticeMeta.practiceTimeMin !== undefined && (
+                    <> · ~{endOfPartPracticeMeta.practiceTimeMin} min</>
+                  )}
+                </p>
+              </div>
+              <div className="chapter-part-practice-cta-actions">
                 <Link
-                  to={`/livros/${book.slug}/${prevDoc.id}`}
+                  to={`/livros/${book.slug}/${endOfPartPracticeMeta.id}`}
+                  className="chapter-part-practice-cta-primary"
+                  onMouseEnter={() => prefetchBookPractice(book.slug)}
+                  onFocus={() => prefetchBookPractice(book.slug)}
+                >
+                  Abrir {endOfPartPracticeMeta.number} →
+                </Link>
+                <Link
+                  to={`/livros/${book.slug}/problemas`}
+                  className="chapter-part-practice-cta-secondary"
+                >
+                  Ver todo o {problemsSectionTitle}
+                </Link>
+              </div>
+            </aside>
+          )}
+
+          {isPractice ? (
+            <nav
+              className="page-nav page-nav--practice"
+              aria-label="Navegação entre listas de problemas"
+            >
+              {prevPractice && (
+                <Link
+                  to={`/livros/${book.slug}/${prevPractice.id}`}
                   className="page-nav-link page-nav-link--prev"
                 >
-                  <span className="page-nav-label">← Leitura anterior</span>
+                  <span className="page-nav-label">← Lista anterior</span>
                   <span className="page-nav-title">
-                    {prevDoc.number} · {renderInlineSimple(prevDoc.title)}
+                    {prevPractice.number} · {renderInlineSimple(prevPractice.title)}
                   </span>
                 </Link>
               )}
 
-              {nextDoc && (
+              <Link
+                to={`/livros/${book.slug}/problemas`}
+                className="page-nav-link page-nav-link--index"
+              >
+                <span className="page-nav-label">Índice de problemas</span>
+                <span className="page-nav-title">{problemsSectionTitle}</span>
+              </Link>
+
+              {nextPractice && (
                 <Link
-                  to={`/livros/${book.slug}/${nextDoc.id}`}
+                  to={`/livros/${book.slug}/${nextPractice.id}`}
                   className="page-nav-link page-nav-link--next"
                 >
-                  <span className="page-nav-label">Próxima leitura →</span>
+                  <span className="page-nav-label">Próxima lista →</span>
                   <span className="page-nav-title">
-                    {nextDoc.number} · {renderInlineSimple(nextDoc.title)}
+                    {nextPractice.number} · {renderInlineSimple(nextPractice.title)}
                   </span>
                 </Link>
               )}
             </nav>
+          ) : (
+            (prevDoc || nextDoc) && (
+              <nav className="page-nav" aria-label="Navegação entre leituras">
+                {prevDoc && (
+                  <Link
+                    to={`/livros/${book.slug}/${prevDoc.id}`}
+                    className="page-nav-link page-nav-link--prev"
+                  >
+                    <span className="page-nav-label">← Leitura anterior</span>
+                    <span className="page-nav-title">
+                      {prevDoc.number} · {renderInlineSimple(prevDoc.title)}
+                    </span>
+                  </Link>
+                )}
+
+                {nextDoc && (
+                  <Link
+                    to={`/livros/${book.slug}/${nextDoc.id}`}
+                    className="page-nav-link page-nav-link--next"
+                  >
+                    <span className="page-nav-label">Próxima leitura →</span>
+                    <span className="page-nav-title">
+                      {nextDoc.number} · {renderInlineSimple(nextDoc.title)}
+                    </span>
+                  </Link>
+                )}
+              </nav>
+            )
           )}
 
           <footer className="page-footer">
@@ -603,7 +860,13 @@ export function ReaderPage() {
               onClick={() => toggleRead(doc.id)}
               aria-pressed={currentRead}
             >
-              {currentRead ? '✓ Leitura concluída' : 'Marcar como lido'}
+              {currentRead
+                ? isPractice
+                  ? '✓ Lista concluída'
+                  : '✓ Leitura concluída'
+                : isPractice
+                  ? 'Marcar lista como concluída'
+                  : 'Marcar como lido'}
             </button>
           </footer>
         </article>

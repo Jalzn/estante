@@ -92,6 +92,22 @@ export function ReferencesBlock({
             <li key={key} id={`ref-${key}`} className="reference-item">
               <div>
                 <span className="ref-key-badge">{key}</span>
+                {ref?.type === 'primary_source' && (
+                  <span
+                    className="ref-type-badge ref-type-badge--primary-source"
+                    data-ref-type="primary_source"
+                  >
+                    Fonte primária
+                  </span>
+                )}
+                {ref?.type === 'dataset' && (
+                  <span
+                    className="ref-type-badge ref-type-badge--dataset"
+                    data-ref-type="dataset"
+                  >
+                    Base de dados
+                  </span>
+                )}
                 {ref ? (
                   <>
                     <span className="ref-authors">{ref.authors}</span>{' '}

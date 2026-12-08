@@ -35,9 +35,11 @@ export function ChapterContractBlock({
 
   return (
     <section className="block-contract" aria-label="Mapa do capítulo">
-      <p className="contract-context">
-        <InlineRenderer text={block.context} context={context} />
-      </p>
+      {block.context && (
+        <p className="contract-context">
+          <InlineRenderer text={block.context} context={context} />
+        </p>
+      )}
 
       <details className="contract-details">
         <summary className="contract-details-summary tabular-nums">

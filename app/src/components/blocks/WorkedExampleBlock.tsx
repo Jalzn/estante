@@ -2,15 +2,25 @@ import { useState, type JSX } from 'react';
 import {
   stripInlineMarkup,
   type WorkedExampleBlock as WorkedExampleBlockData,
+  type WorkedExampleKind,
 } from '../../schema';
 import { InlineRenderer } from '../InlineRenderer';
 import { renderKatex } from './katex';
+import { SubBlockRenderer } from './SubBlockRenderer';
 import type { BlockRenderContext } from './types';
 
 export interface WorkedExampleBlockProps {
   block: WorkedExampleBlockData;
   context: BlockRenderContext;
 }
+
+const WORKED_KIND_LABELS: Record<WorkedExampleKind, string> = {
+  worked_example: 'Exemplo resolvido',
+  source_analysis: 'Análise de fonte',
+  case_study: 'Estudo de caso',
+  argument_analysis: 'Desmontagem de argumento',
+  design_critique: 'Crítica e redesign',
+};
 
 function cleanStepLabel(label: string): string {
   const withoutNumericPrefix = label
@@ -28,6 +38,9 @@ export function WorkedExampleBlock({
     {},
   );
 
+  const kind: WorkedExampleKind = block.kind ?? 'worked_example';
+  const eyebrow = WORKED_KIND_LABELS[kind];
+
   const toggleStep = (idx: number): void => {
     setRevealedSteps((prev) => ({
       ...prev,
@@ -39,11 +52,12 @@ export function WorkedExampleBlock({
     <section
       id={block.id}
       className="block-worked-example"
-      aria-label={`Exemplo trabalhado: ${stripInlineMarkup(block.title)}`}
+      data-kind={kind}
+      aria-label={`${eyebrow}: ${stripInlineMarkup(block.title)}`}
     >
       <header className="worked-header">
         <div className="worked-header-meta">
-          <div className="worked-eyebrow">Exemplo trabalhado</div>
+          <div className="worked-eyebrow">{eyebrow}</div>
           {block.verified_by && (
             <span
               className="worked-verified"
@@ -70,9 +84,26 @@ export function WorkedExampleBlock({
             const isRevealed = Boolean(revealedSteps[idx]);
             const cleanedLabel = cleanStepLabel(step.label);
             const stepNumber = String(idx + 1).padStart(2, '0');
+            const prevSubgoal = idx > 0 ? block.steps[idx - 1]?.subgoal : undefined;
+            const showSubgoal = Boolean(
+              step.subgoal && step.subgoal !== prevSubgoal,
+            );
 
             return (
-              <li key={idx} className="worked-step">
+              <li
+                key={idx}
+                className={
+                  showSubgoal
+                    ? 'worked-step worked-step--has-subgoal'
+                    : 'worked-step'
+                }
+              >
+                {showSubgoal && step.subgoal && (
+                  <div className="worked-subgoal">
+                    <InlineRenderer text={step.subgoal} context={context} />
+                  </div>
+                )}
+
                 <span
                   className="worked-step-num"
                   aria-label={`Passo ${idx + 1}`}
@@ -83,6 +114,9 @@ export function WorkedExampleBlock({
                 <div className="worked-step-content">
                   <div className="worked-step-label">
                     <InlineRenderer text={cleanedLabel} context={context} />
+                    {isFaded && (
+                      <span className="worked-faded-badge">Sua vez</span>
+                    )}
                   </div>
 
                   {isFaded ? (
@@ -114,6 +148,14 @@ export function WorkedExampleBlock({
                               }}
                             />
                           )}
+                          {step.blocks && step.blocks.length > 0 && (
+                            <div className="worked-step-blocks subblocks">
+                              <SubBlockRenderer
+                                blocks={step.blocks}
+                                context={context}
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -129,6 +171,14 @@ export function WorkedExampleBlock({
                             __html: renderKatex(step.formula, true),
                           }}
                         />
+                      )}
+                      {step.blocks && step.blocks.length > 0 && (
+                        <div className="worked-step-blocks subblocks">
+                          <SubBlockRenderer
+                            blocks={step.blocks}
+                            context={context}
+                          />
+                        </div>
                       )}
                     </>
                   )}

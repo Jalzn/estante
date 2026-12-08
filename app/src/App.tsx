@@ -1,5 +1,6 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, Link, Route, Routes } from 'react-router-dom';
+import { BookProblemsPage } from './pages/BookProblemsPage';
 import { BookTocPage } from './pages/BookTocPage';
 import { CollectionPage } from './pages/CollectionPage';
 import { ReaderPage } from './pages/ReaderPage';
@@ -46,6 +47,7 @@ export function App() {
         <Route path="/" element={<ShelfPage />} />
         <Route path="/coletaneas/:slug" element={<CollectionPage />} />
         <Route path="/livros/:slug" element={<BookTocPage />} />
+        <Route path="/livros/:slug/problemas" element={<BookProblemsPage />} />
         <Route path="/livros/:slug/:docId" element={<ReaderPage />} />
         {import.meta.env.DEV && LazySandboxPage && (
           <>

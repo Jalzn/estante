@@ -83,6 +83,14 @@ interface ExtractedCodewalk {
   code: string;
 }
 
+export interface ExtractedNumericCheck {
+  docId: string;
+  expected: number;
+  tol_abs: number | null;
+  tol_rel: number | null;
+  verified_by: string | null;
+}
+
 function collectExecutableCodewalksFromBlocks(
   blocks: unknown,
   sourceFile: string,
@@ -120,11 +128,38 @@ function collectExecutableCodewalksFromBlocks(
         const proof = block.proof as Record<string, unknown>;
         collectExecutableCodewalksFromBlocks(proof.blocks, sourceFile, out, counter);
       }
+    } else if (block.type === 'worked_example') {
+      if (Array.isArray(block.steps)) {
+        for (const rawStep of block.steps) {
+          if (rawStep && typeof rawStep === 'object') {
+            collectExecutableCodewalksFromBlocks(
+              (rawStep as Record<string, unknown>).blocks,
+              sourceFile,
+              out,
+              counter,
+            );
+          }
+        }
+      }
     } else if (block.type === 'checkpoint') {
       collectExecutableCodewalksFromBlocks(block.answer, sourceFile, out, counter);
     } else if (block.type === 'exercise') {
       collectExecutableCodewalksFromBlocks(block.prompt, sourceFile, out, counter);
       collectExecutableCodewalksFromBlocks(block.hint, sourceFile, out, counter);
+      if (Array.isArray(block.hints)) {
+        for (const layer of block.hints) {
+          if (Array.isArray(layer)) {
+            collectExecutableCodewalksFromBlocks(layer, sourceFile, out, counter);
+          } else if (layer && typeof layer === 'object') {
+            collectExecutableCodewalksFromBlocks(
+              (layer as Record<string, unknown>).blocks,
+              sourceFile,
+              out,
+              counter,
+            );
+          }
+        }
+      }
       if (block.solution && typeof block.solution === 'object') {
         const solution = block.solution as Record<string, unknown>;
         collectExecutableCodewalksFromBlocks(
@@ -133,8 +168,70 @@ function collectExecutableCodewalksFromBlocks(
           out,
           counter,
         );
+        if (
+          solution.alternative_approach &&
+          typeof solution.alternative_approach === 'object'
+        ) {
+          const alt = solution.alternative_approach as Record<string, unknown>;
+          collectExecutableCodewalksFromBlocks(
+            alt.steps,
+            sourceFile,
+            out,
+            counter,
+          );
+        }
       }
     }
+  }
+}
+
+function collectNumericChecksFromBlocks(
+  blocks: unknown,
+  docId: string,
+  out: Record<string, ExtractedNumericCheck>,
+): void {
+  if (!Array.isArray(blocks)) return;
+
+  for (const rawBlock of blocks) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as Record<string, unknown>;
+    if (block.type !== 'checkpoint' && block.type !== 'exercise') continue;
+
+    const nc = block.numeric_check;
+    if (!nc || typeof nc !== 'object') continue;
+    const numericCheck = nc as Record<string, unknown>;
+
+    const blockId =
+      typeof block.id === 'string' && block.id.trim().length > 0
+        ? block.id.trim()
+        : null;
+    if (!blockId) continue;
+
+    if (
+      typeof numericCheck.expected !== 'number' ||
+      !Number.isFinite(numericCheck.expected)
+    ) {
+      continue;
+    }
+
+    let verifiedBy: string | null = null;
+    if (block.type === 'checkpoint') {
+      verifiedBy =
+        typeof block.verified_by === 'string' ? block.verified_by : null;
+    } else if (block.solution && typeof block.solution === 'object') {
+      const sol = block.solution as Record<string, unknown>;
+      verifiedBy = typeof sol.verified_by === 'string' ? sol.verified_by : null;
+    }
+
+    out[blockId] = {
+      docId,
+      expected: numericCheck.expected,
+      tol_abs:
+        typeof numericCheck.tol_abs === 'number' ? numericCheck.tol_abs : null,
+      tol_rel:
+        typeof numericCheck.tol_rel === 'number' ? numericCheck.tol_rel : null,
+      verified_by: verifiedBy,
+    };
   }
 }
 
@@ -166,11 +263,13 @@ function executeFile(
   cwd: string,
   kind: 'script' | 'codewalk',
   label: string,
+  extraEnv?: Record<string, string>,
 ): VerificationRunItem {
   const proc = spawnSync(runnerBin, [filePath], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    ...(extraEnv ? { env: { ...process.env, ...extraEnv } } : {}),
   });
 
   const command = `${path.basename(runnerBin)} ${filePath}`;
@@ -232,13 +331,15 @@ export function verifyBook(bookDir: string): VerifyBookResult {
   const verificationDir = path.join(resolvedBookDir, 'verification');
   const verificationScripts = listVerificationScripts(verificationDir);
 
-  // (b) Blocos codewalk com executable: true em chapters/*.yaml e appendices/*.yaml
+  // (b) Blocos codewalk com executable: true e numeric_check em chapters/*.yaml, appendices/*.yaml e practice/*.yaml
   const yamlFiles = [
     ...listYamlFiles(path.join(resolvedBookDir, 'chapters')),
     ...listYamlFiles(path.join(resolvedBookDir, 'appendices')),
+    ...listYamlFiles(path.join(resolvedBookDir, 'practice')),
   ];
 
   const extractedCodewalks: ExtractedCodewalk[] = [];
+  const extractedNumericChecks: Record<string, ExtractedNumericCheck> = {};
   const codewalkCounter = { value: 0 };
 
   for (const yamlPath of yamlFiles) {
@@ -265,11 +366,21 @@ export function verifyBook(bookDir: string): VerifyBookResult {
 
     const data: unknown = parsedDoc.toJS();
     if (data && typeof data === 'object' && 'blocks' in data) {
+      const record = data as Record<string, unknown>;
+      const docId =
+        typeof record.id === 'string' && record.id.trim().length > 0
+          ? record.id.trim()
+          : path.basename(yamlPath, path.extname(yamlPath));
       collectExecutableCodewalksFromBlocks(
-        (data as Record<string, unknown>).blocks,
+        record.blocks,
         relSource,
         extractedCodewalks,
         codewalkCounter,
+      );
+      collectNumericChecksFromBlocks(
+        record.blocks,
+        docId,
+        extractedNumericChecks,
       );
     }
   }
@@ -288,13 +399,24 @@ export function verifyBook(bookDir: string): VerifyBookResult {
     };
   }
 
+  const numericChecksEnv = {
+    ESTANTE_NUMERIC_CHECKS_JSON: JSON.stringify(extractedNumericChecks),
+  };
+
   // Executa (a) scripts em verification/
   for (const scriptPath of verificationScripts) {
     const relScript = path.relative(resolvedBookDir, scriptPath);
     const runner = getRunnerForScriptExt(path.extname(scriptPath));
     if (!runner) continue;
     runs.push(
-      executeFile(runner.bin, scriptPath, resolvedBookDir, 'script', relScript),
+      executeFile(
+        runner.bin,
+        scriptPath,
+        resolvedBookDir,
+        'script',
+        relScript,
+        numericChecksEnv,
+      ),
     );
   }
 

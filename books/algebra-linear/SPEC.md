@@ -151,6 +151,6 @@ Todos em SVG autônomo (`svg_asset`, `viewBox` explícito, texto nítido, alto c
 
 - **Ambiente verificado:** Python `3.9.6` + NumPy `2.0.2` (compatibilidade estrita: **proibido** usar sintaxe `X | Y` de Python 3.10+ ou `pytest`).
 - **Escopo da verificação:** todos os capítulos `cap01`–`cap23`, além de `apendice-b` e `apendice-c`, possuem scripts persistentes em `books/algebra-linear/verification/` verificando 100% dos exemplos numéricos, tabelas, *checkpoints* quantitativos, exercícios resolvidos e blocos `codewalk` com `executable: true`.
-- **Gate de Publicação (WORKFLOW.md §5 — perfil `academico`):**
+- **Gate de Publicação ([`book-reviewer/SKILL.md`](../../.agents/skills/book-reviewer/SKILL.md) — perfil `academico`):**
   - Pesos da Banca Tripla: Correção Técnica `25%`, Rigor Formal `20%`, Didática & Pedagogia `20%`, Visual & UX `15%`, Língua & Estilo PT-BR `10%`, Cobertura & Progressão `10%`.
   - Meta mínima: Nota Ponderada $\ge 9{,}00/10$, `0` erros e `0` avisos em `validate-book`, `100%` de aprovação em `verify-book`, `0` Críticos e `0` Importantes abertos após Fase 4.

@@ -189,7 +189,9 @@ export function SearchDialog({ open, onClose, book }: SearchDialogProps) {
               const prefixLabel =
                 match.entry.docKind === 'appendix'
                   ? `Apêndice ${match.entry.docNumber}`
-                  : `Cap. ${match.entry.docNumber}`;
+                  : match.entry.docKind === 'practice'
+                    ? match.entry.docNumber
+                    : `Cap. ${match.entry.docNumber}`;
 
               return (
                 <li

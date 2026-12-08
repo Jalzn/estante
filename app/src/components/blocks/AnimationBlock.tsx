@@ -1,4 +1,4 @@
-import { useRef, useState, type JSX } from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { AnimationBlock as AnimationBlockData } from '../../schema';
 import { InlineRenderer } from '../InlineRenderer';
 import type { BlockRenderContext } from './types';
@@ -24,6 +24,8 @@ export function AnimationBlock({
   const theme = useTheme();
   const prefersReducedMotion = usePrefersReducedMotion();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingSeekTimeRef = useRef<number | null>(null);
+  const seekCleanupRef = useRef<(() => void) | null>(null);
   const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
   const [allowReducedMotionVideo, setAllowReducedMotionVideo] =
     useState<boolean>(false);
@@ -31,19 +33,62 @@ export function AnimationBlock({
   const steps = block.steps;
   const activeStep = steps?.[activeStepIndex];
 
+  const seekVideoSafely = useCallback(
+    (video: HTMLVideoElement, timeS: number): void => {
+      if (seekCleanupRef.current) {
+        seekCleanupRef.current();
+        seekCleanupRef.current = null;
+      }
+
+      if (video.readyState >= 1) {
+        video.currentTime = timeS;
+        return;
+      }
+
+      const handleLoadedMetadata = () => {
+        video.currentTime = timeS;
+        seekCleanupRef.current = null;
+      };
+
+      video.addEventListener('loadedmetadata', handleLoadedMetadata, {
+        once: true,
+      });
+      seekCleanupRef.current = () => {
+        video.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      };
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const video = videoRef.current;
+    const pendingTime = pendingSeekTimeRef.current;
+    if (video && pendingTime !== null) {
+      pendingSeekTimeRef.current = null;
+      seekVideoSafely(video, pendingTime);
+    }
+  }, [allowReducedMotionVideo, prefersReducedMotion, seekVideoSafely]);
+
+  useEffect(() => {
+    return () => {
+      if (seekCleanupRef.current) {
+        seekCleanupRef.current();
+        seekCleanupRef.current = null;
+      }
+    };
+  }, []);
+
   const handleManimStepClick = (idx: number, timeS: number): void => {
     setActiveStepIndex(idx);
     if (prefersReducedMotion && !allowReducedMotionVideo) {
+      pendingSeekTimeRef.current = timeS;
       setAllowReducedMotionVideo(true);
-      window.setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.currentTime = timeS;
-        }
-      }, 0);
       return;
     }
     if (videoRef.current) {
-      videoRef.current.currentTime = timeS;
+      seekVideoSafely(videoRef.current, timeS);
+    } else {
+      pendingSeekTimeRef.current = timeS;
     }
   };
 

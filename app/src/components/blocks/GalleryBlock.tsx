@@ -130,7 +130,7 @@ export function GalleryBlock({
                 onClick={() => setLightboxIdx(idx)}
                 aria-label={`Ampliar imagem ${idx + 1}: ${item.alt}`}
               >
-                <img
+                <InlineSvgMedia
                   src={src}
                   alt={item.alt}
                   loading="lazy"
@@ -191,9 +191,10 @@ export function GalleryBlock({
             onClick={() => setLightboxIdx(safeIdx)}
             aria-label={`Ampliar imagem ${safeIdx + 1} de ${itemCount}: ${current.alt}`}
           >
-            <img
+            <InlineSvgMedia
               src={currentSrc}
               alt={current.alt}
+              loading="eager"
               className="gallery-carousel__img"
             />
           </button>
@@ -391,7 +392,7 @@ export function GalleryBlock({
                 {itemCount > 1 && (
                   <button
                     type="button"
-                    className="gallery-nav-btn gallery-nav-btn--prev figure-lightbox__nav"
+                    className="gallery-nav-btn gallery-nav-btn--prev"
                     onClick={lightboxPrev}
                     aria-label="Imagem anterior"
                   >
@@ -399,16 +400,17 @@ export function GalleryBlock({
                   </button>
                 )}
 
-                <img
+                <InlineSvgMedia
                   src={resolveItemSrc(lightboxItem)}
                   alt={lightboxItem.alt}
+                  loading="eager"
                   className="figure-lightbox__img"
                 />
 
                 {itemCount > 1 && (
                   <button
                     type="button"
-                    className="gallery-nav-btn gallery-nav-btn--next figure-lightbox__nav"
+                    className="gallery-nav-btn gallery-nav-btn--next"
                     onClick={lightboxNext}
                     aria-label="Próxima imagem"
                   >

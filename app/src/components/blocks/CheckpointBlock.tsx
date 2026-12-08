@@ -4,6 +4,7 @@ import {
   type CheckpointBlock as CheckpointBlockData,
 } from '../../schema';
 import { InlineRenderer } from '../InlineRenderer';
+import { NumericOracle } from './NumericOracle';
 import { SubBlockRenderer } from './SubBlockRenderer';
 import type { BlockRenderContext } from './types';
 
@@ -24,13 +25,26 @@ export function CheckpointBlock({
       className="block-checkpoint"
       aria-label={`Ponto de verificação: ${stripInlineMarkup(block.title)}`}
     >
-      <div className="checkpoint-eyebrow">Ponto de verificação</div>
+      <div className="checkpoint-header">
+        <div className="checkpoint-eyebrow">Ponto de verificação</div>
+      </div>
+
       <div className="checkpoint-title">
         <InlineRenderer text={block.title} context={context} />
       </div>
       <p className="checkpoint-prompt">
         <InlineRenderer text={block.prompt} context={context} />
       </p>
+
+      {block.numeric_check && (
+        <div className="checkpoint-oracle">
+          <NumericOracle
+            itemId={block.id}
+            spec={block.numeric_check}
+            context={context}
+          />
+        </div>
+      )}
 
       <details
         className="checkpoint-reveal"
@@ -39,6 +53,15 @@ export function CheckpointBlock({
         <summary>{isOpen ? 'Ocultar resposta' : 'Conferir resposta'}</summary>
         <div className="checkpoint-answer subblocks">
           <SubBlockRenderer blocks={block.answer} context={context} />
+          {block.verified_by && (
+            <span
+              className="solution-verified checkpoint-verified"
+              title={`Verificado por ${block.verified_by}`}
+              aria-label={`Verificado por ${block.verified_by}`}
+            >
+              ✓ Verificado
+            </span>
+          )}
         </div>
       </details>
     </section>

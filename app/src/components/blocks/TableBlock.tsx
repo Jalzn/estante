@@ -9,8 +9,17 @@ export interface TableBlockProps {
 }
 
 export function TableBlock({ block, context }: TableBlockProps): JSX.Element {
+  const isComparison = block.variant === 'comparison';
+  const useRowHeaders = block.row_headers ?? isComparison;
+
   return (
-    <figure id={block.id} className="block-table">
+    <figure
+      id={block.id}
+      className={
+        isComparison ? 'block-table block-table--comparison' : 'block-table'
+      }
+      data-variant={block.variant ?? 'data'}
+    >
       <figcaption className="table-caption" aria-hidden="true">
         <InlineRenderer text={block.caption} context={context} />
       </figcaption>
@@ -35,21 +44,42 @@ export function TableBlock({ block, context }: TableBlockProps): JSX.Element {
           <tbody>
             {block.rows.map((row, rowIdx) => (
               <tr key={rowIdx}>
-                {row.map((cell, colIdx) => (
-                  <td
-                    key={colIdx}
-                    data-align={block.align?.[colIdx] ?? 'left'}
-                  >
-                    {cell.length > 0 ? (
+                {row.map((cell, colIdx) => {
+                  const align = block.align?.[colIdx] ?? 'left';
+                  const content =
+                    cell.length > 0 ? (
                       <InlineRenderer text={cell} context={context} />
-                    ) : null}
-                  </td>
-                ))}
+                    ) : null;
+
+                  if (useRowHeaders && colIdx === 0) {
+                    return (
+                      <th
+                        key={colIdx}
+                        scope="row"
+                        className="table-row-header"
+                        data-align={align}
+                      >
+                        {content}
+                      </th>
+                    );
+                  }
+
+                  return (
+                    <td key={colIdx} data-align={align}>
+                      {content}
+                    </td>
+                  );
+                })}
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      {block.source && (
+        <p className="table-source">
+          <InlineRenderer text={block.source} context={context} />
+        </p>
+      )}
     </figure>
   );
 }

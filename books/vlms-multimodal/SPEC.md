@@ -9,7 +9,7 @@
 - **Coletânea (`collection`, opcional):** `inteligencia-artificial` *(cadastrada em `books/collections.yaml`)*
 - **Ordem na coletânea (`collection_order`, opcional):** `3` *(sequência direta dos Vols. 01 `fundamentos-dl-mlp` e 03 `transformers-llms`)*
 - **Tags (`tags`):** `["VLMs", "Multimodal", "Vision Transformer", "CLIP", "SigLIP", "Visão Computacional", "Deep Learning"]`
-- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver `STYLE_GUIDE.md`)*
+- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver [`chapter-author/SKILL.md`](../../.agents/skills/chapter-author/SKILL.md))*
 - **Exceções pontuais de perfil (`profile_override`, opcional):** Nenhuma (todos os 26 capítulos seguem o perfil `academico`, com progressão *Concept Image* $\to$ *Definition*, demonstrações completas sem saltos algébricos e implementação inspecionável em PyTorch puro).
 - **Idioma (`language`):** Português Brasileiro (`pt-BR`, Novo Acordo Ortográfico)
 - **Status (`status`):** `publicado`

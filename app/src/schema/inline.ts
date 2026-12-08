@@ -1,5 +1,5 @@
 /**
- * Parser e validadores da microssintaxe inline (`InlineText`) conforme `BLOCK_SCHEMA.md` Seção 4.
+ * Parser e validadores da microssintaxe inline (`InlineText`) conforme `.agents/skills/chapter-author/references/blocks-cheatsheet.md`.
  *
  * Precedência estrita (da mais alta para a mais baixa):
  * 1. `` `code` `` (interior literal)
@@ -493,7 +493,7 @@ function stripProtectedSpans(input: string, stripMath: boolean): string {
 }
 
 /**
- * Valida regras determinísticas de `InlineText` (Seção 4 e Regra 5 de `BLOCK_SCHEMA.md`).
+ * Valida regras determinísticas de `InlineText` (`.agents/skills/chapter-author/references/blocks-cheatsheet.md`).
  * Retorna uma lista de mensagens de erro (vazia se o texto for válido).
  */
 export function validateInlineText(

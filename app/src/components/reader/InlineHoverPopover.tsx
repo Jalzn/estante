@@ -454,6 +454,7 @@ export interface CrossRefPreviewData {
   title: string | null;
   katexHtml: string | null;
   excerpt: string | null;
+  excerptBeforeFormula?: boolean;
 }
 
 function normalizeWhitespace(raw: string | null | undefined): string {
@@ -468,12 +469,29 @@ function truncateAtWord(text: string, maxLen: number): string {
   return `${sliced || text.slice(0, maxLen)}…`;
 }
 
+const BLOCK_TEXT_SEPARATORS =
+  'p, div, li, dt, dd, figure, figcaption, blockquote, tr, td, th, h1, h2, h3, h4, h5, h6, .katex-display, .formula-display, .formula-intuition, .formula-caption, .formula-note, .formula-annotations, .formula-annotation-item';
+
 function extractCleanText(element: Element | null | undefined): string {
   if (!element) return '';
   const clone = element.cloneNode(true) as Element;
   clone
-    .querySelectorAll('.katex-mathml, .heading-anchor, .sr-only, button, script, style')
+    .querySelectorAll(
+      '.katex-mathml, .heading-anchor, .callout-anchor, .formula-actions, .formula-copy-btn, .formula-label, .sr-only, button, script, style',
+    )
     .forEach((node) => node.remove());
+
+  const doc = clone.ownerDocument;
+  if (doc) {
+    clone.querySelectorAll('br').forEach((br) => {
+      br.replaceWith(doc.createTextNode(' '));
+    });
+    clone.querySelectorAll(BLOCK_TEXT_SEPARATORS).forEach((el) => {
+      el.prepend(doc.createTextNode(' '));
+      el.append(doc.createTextNode(' '));
+    });
+  }
+
   return normalizeWhitespace(clone.textContent);
 }
 
@@ -501,7 +519,15 @@ function sanitizeKatexClone(source: Element): string | null {
 
 function resolveGenericKicker(target: HTMLElement): string {
   if (/^H[1-6]$/.test(target.tagName)) return 'Seção';
-  if (target.classList.contains('block-worked-example')) return 'Exemplo resolvido';
+  if (target.classList.contains('block-worked-example')) {
+    const eyebrow = extractCleanText(target.querySelector('.worked-eyebrow'));
+    return eyebrow || 'Exemplo resolvido';
+  }
+  if (target.classList.contains('block-quote')) {
+    return target.classList.contains('block-quote--primary-source')
+      ? 'Fonte primária'
+      : 'Citação';
+  }
   if (target.classList.contains('block-table')) return 'Tabela';
   if (target.classList.contains('block-figure')) return 'Figura';
   if (target.classList.contains('block-diagram')) return 'Diagrama';
@@ -529,8 +555,30 @@ export function extractCrossRefPreview(target: HTMLElement): CrossRefPreviewData
       target.querySelector('.katex-display') ?? target.querySelector('.katex');
     const katexHtml = katexEl ? sanitizeKatexClone(katexEl) : null;
 
-    const noteEl = target.querySelector('.formula-caption, .formula-note');
-    const noteText = extractCleanText(noteEl);
+    const noteEl = target.querySelector(
+      '.formula-intuition, .formula-caption, .formula-note',
+    );
+    let noteText = extractCleanText(noteEl);
+    if (!noteText) {
+      const annotationItems = Array.from(
+        target.querySelectorAll('.formula-annotations .formula-annotation-item'),
+      ).slice(0, 3);
+      if (annotationItems.length > 0) {
+        const parts = annotationItems
+          .map((item) => {
+            const sym = extractCleanText(
+              item.querySelector('.formula-annotation-symbol'),
+            );
+            const meaning = extractCleanText(
+              item.querySelector('.formula-annotation-meaning'),
+            );
+            if (sym && meaning) return `${sym}: ${meaning}`;
+            return meaning || sym;
+          })
+          .filter(Boolean);
+        noteText = parts.join(' · ');
+      }
+    }
     const excerpt = noteText ? truncateAtWord(noteText, 180) : null;
 
     return {
@@ -547,16 +595,37 @@ export function extractCrossRefPreview(target: HTMLElement): CrossRefPreviewData
     const label = extractCleanText(target.querySelector('.callout-label')) || null;
     const title = extractCleanText(target.querySelector('.callout-title')) || null;
     const bodyEl = target.querySelector('.callout-body');
-    const firstParagraph = bodyEl?.querySelector('p');
-    const rawBody = extractCleanText(firstParagraph ?? bodyEl);
+    const bodyChildren = bodyEl ? Array.from(bodyEl.children) : [];
+    const directParagraph =
+      bodyChildren.find((el) => el.tagName === 'P') ?? null;
+    const directFormula =
+      bodyChildren.find((el) => el.classList.contains('block-formula')) ?? null;
+    const katexEl = directFormula
+      ? (directFormula.querySelector('.katex-display') ??
+        directFormula.querySelector('.katex'))
+      : null;
+    const katexHtml = katexEl ? sanitizeKatexClone(katexEl) : null;
+
+    let rawBody = '';
+    if (directParagraph) {
+      rawBody = extractCleanText(directParagraph);
+    } else if (directFormula) {
+      const noteEl = directFormula.querySelector(
+        '.formula-intuition, .formula-caption, .formula-note',
+      );
+      rawBody = extractCleanText(noteEl);
+    } else {
+      rawBody = extractCleanText(bodyEl);
+    }
     const excerpt = rawBody ? truncateAtWord(rawBody, 280) : null;
 
     return {
       kind: 'callout',
       kicker: label,
       title,
-      katexHtml: null,
+      katexHtml,
       excerpt,
+      excerptBeforeFormula: Boolean(directParagraph && katexHtml),
     };
   }
 
@@ -569,7 +638,7 @@ export function extractCrossRefPreview(target: HTMLElement): CrossRefPreviewData
     title = extractCleanText(target) || null;
   } else {
     const titleEl = target.querySelector(
-      '.worked-example-title, .example-title, .table-title, caption, .figure-title, .diagram-title, .chart-title, .timeline-title, .gallery-title, .exercise-title, .checkpoint-title, .codewalk-title, .ref-title, h1, h2, h3, h4',
+      '.worked-title, .worked-example-title, .example-title, .table-title, caption, .figure-title, .diagram-title, .chart-title, .timeline-title, .gallery-title, .exercise-title, .checkpoint-title, .codewalk-title, .ref-title, h1, h2, h3, h4',
     );
     title = extractCleanText(titleEl) || null;
   }
@@ -599,7 +668,7 @@ export function extractCrossRefPreview(target: HTMLElement): CrossRefPreviewData
     }
   } else {
     const bodyEl = target.querySelector(
-      '.worked-example-setup, .figure-caption__text, .diagram-caption, .chart-caption__text, .timeline-summary, .checkpoint-prompt, .exercise-prompt, p',
+      '.worked-setup, .worked-example-setup, .figure-caption__text, .diagram-caption, .chart-caption__text, .timeline-summary, .checkpoint-prompt, .exercise-prompt, blockquote, p',
     );
     rawExcerpt = extractCleanText(bodyEl ?? target);
   }
@@ -648,6 +717,10 @@ export function CrossRefPopoverContent({
         <span className="inline-hover-popover__title">{preview.title}</span>
       )}
 
+      {preview.excerptBeforeFormula && preview.excerpt && (
+        <p className="inline-hover-popover__excerpt">{preview.excerpt}</p>
+      )}
+
       {preview.katexHtml && (
         <div
           className="inline-hover-popover__formula"
@@ -655,7 +728,7 @@ export function CrossRefPopoverContent({
         />
       )}
 
-      {preview.excerpt && (
+      {!preview.excerptBeforeFormula && preview.excerpt && (
         <p className="inline-hover-popover__excerpt">{preview.excerpt}</p>
       )}
 

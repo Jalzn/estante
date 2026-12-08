@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { ChapterKind } from '../schema';
 
 export type ReaderTheme = 'light' | 'sepia' | 'dark';
 export type ReaderFontSize = '16' | '18' | '20' | '22' | '24' | '26';
@@ -9,6 +10,7 @@ export const THEME_STORAGE_KEY = 'estante-theme';
 export const FONT_SIZE_STORAGE_KEY = 'estante-font-size';
 export const WIDTH_STORAGE_KEY = 'estante-width';
 export const FONT_FAMILY_STORAGE_KEY = 'estante-font-family';
+export const PROOFS_OPEN_STORAGE_KEY = 'estante-proofs-open';
 
 const THEME_META_COLOR: Record<ReaderTheme, string> = {
   light: '#f8f7f3',
@@ -42,6 +44,7 @@ const themeListeners = new Set<Listener>();
 const fontSizeListeners = new Set<Listener>();
 const widthListeners = new Set<Listener>();
 const fontFamilyListeners = new Set<Listener>();
+const proofsOpenListeners = new Set<Listener>();
 const progressListeners = new Map<string, Set<Listener>>();
 
 function isValidTheme(value: string | null): value is ReaderTheme {
@@ -215,10 +218,37 @@ export function applyFontFamily(family: ReaderFontFamily): void {
   }
 }
 
+export function getStoredProofsDefaultOpen(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(PROOFS_OPEN_STORAGE_KEY) === 'true';
+  } catch {
+    // localStorage indisponível
+  }
+  return false;
+}
+
+export function setProofsDefaultOpen(open: boolean): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(
+        PROOFS_OPEN_STORAGE_KEY,
+        open ? 'true' : 'false',
+      );
+    } catch {
+      // ignora erro de quota/privacidade
+    }
+  }
+  for (const listener of proofsOpenListeners) {
+    listener();
+  }
+}
+
 export function resetReadingPreferences(): void {
   applyFontSize('20');
   applyWidth('default');
   applyFontFamily('serif');
+  setProofsDefaultOpen(false);
 }
 
 export function useTheme() {
@@ -369,6 +399,38 @@ export function useReadingFont() {
   }, []);
 
   return { fontFamily, setFontFamily };
+}
+
+export function useProofsDefaultOpen() {
+  const [proofsDefaultOpen, setProofsDefaultOpenState] = useState<boolean>(() =>
+    getStoredProofsDefaultOpen(),
+  );
+
+  useEffect(() => {
+    const sync = () => setProofsDefaultOpenState(getStoredProofsDefaultOpen());
+    proofsOpenListeners.add(sync);
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === PROOFS_OPEN_STORAGE_KEY) {
+        setProofsDefaultOpenState(getStoredProofsDefaultOpen());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+
+    return () => {
+      proofsOpenListeners.delete(sync);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const updateProofsDefaultOpen = useCallback((open: boolean) => {
+    setProofsDefaultOpen(open);
+  }, []);
+
+  return {
+    proofsDefaultOpen,
+    setProofsDefaultOpen: updateProofsDefaultOpen,
+  };
 }
 
 function getReadStorageKey(slug: string): string {
@@ -593,7 +655,7 @@ export function useLastRead(slug: string): LastReadPosition | null {
 
 export interface ActiveReadingDocRef {
   id: string;
-  kind: 'chapter' | 'appendix';
+  kind: ChapterKind;
   number: string;
   title: string;
 }

@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { useEffect, useState, type JSX } from 'react';
 import {
   stripInlineMarkup,
   type CalloutBlock as CalloutBlockData,
@@ -22,6 +22,12 @@ const VARIANT_LABELS: Record<CalloutVariant, string> = {
   proposition: 'Proposição',
 };
 
+const FORMAL_VARIANTS = new Set<CalloutVariant>([
+  'definition',
+  'theorem',
+  'proposition',
+]);
+
 export function CalloutBlock({
   block,
   context,
@@ -30,16 +36,22 @@ export function CalloutBlock({
     block.id !== undefined ? context.calloutLabels?.[block.id] : undefined;
   const label = numberedLabel ?? VARIANT_LABELS[block.variant];
   const plainTitle = stripInlineMarkup(block.title);
+  const isFormal = FORMAL_VARIANTS.has(block.variant);
+  const Container = isFormal ? 'section' : 'aside';
+  const roleClass = isFormal ? 'block-callout--formal' : 'block-callout--aside';
 
-  const isProofCollapsible =
-    block.proof !== undefined
-      ? (block.proof.collapsible ?? context.profile !== 'academico')
-      : true;
+  const [isOpen, setIsOpen] = useState<boolean>(
+    () => context.proofsDefaultOpen ?? false,
+  );
+
+  useEffect(() => {
+    setIsOpen(Boolean(context.proofsDefaultOpen));
+  }, [context.proofsDefaultOpen]);
 
   return (
-    <aside
+    <Container
       id={block.id}
-      className={`block-callout block-callout--${block.variant}`}
+      className={`block-callout block-callout--${block.variant} ${roleClass}`}
       data-variant={block.variant}
       aria-label={`${label}: ${plainTitle}`}
     >
@@ -48,16 +60,39 @@ export function CalloutBlock({
         <div className="callout-title">
           <InlineRenderer text={block.title} context={context} />
         </div>
+        {isFormal && block.id && (
+          <a
+            className="callout-anchor"
+            href={`#${block.id}`}
+            aria-label="Link direto"
+          >
+            #
+          </a>
+        )}
       </div>
 
       <div className="callout-body subblocks">
         <SubBlockRenderer blocks={block.blocks} context={context} />
       </div>
 
-      {block.proof &&
-        (isProofCollapsible ? (
-          <details className="callout-proof">
-            <summary>Ver demonstração</summary>
+      {block.proof && (
+        <>
+          {block.proof.idea && (
+            <div className="callout-proof-idea">
+              <span className="callout-proof-idea-label">Ideia da prova</span>
+              <InlineRenderer text={block.proof.idea} context={context} />
+            </div>
+          )}
+          <details
+            className="callout-proof"
+            open={isOpen}
+            onToggle={(event) => setIsOpen(event.currentTarget.open)}
+          >
+            <summary>
+              {block.proof.idea
+                ? 'Ver demonstração completa'
+                : 'Ver demonstração'}
+            </summary>
             <div className="callout-proof-body subblocks">
               <SubBlockRenderer blocks={block.proof.blocks} context={context} />
               <span className="proof-qed" aria-hidden="true">
@@ -65,17 +100,8 @@ export function CalloutBlock({
               </span>
             </div>
           </details>
-        ) : (
-          <div className="callout-proof">
-            <p className="callout-proof-heading">Demonstração.</p>
-            <div className="callout-proof-body subblocks">
-              <SubBlockRenderer blocks={block.proof.blocks} context={context} />
-              <span className="proof-qed" aria-hidden="true">
-                ∎
-              </span>
-            </div>
-          </div>
-        ))}
-    </aside>
+        </>
+      )}
+    </Container>
   );
 }

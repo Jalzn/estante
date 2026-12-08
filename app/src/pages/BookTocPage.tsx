@@ -3,14 +3,18 @@ import { Link, useParams } from 'react-router-dom';
 import { AppearanceDialog } from '../components/reader/AppearanceDialog';
 import { SearchDialog } from '../components/reader/SearchDialog';
 import { BookCoverVisual } from '../components/shelf/BookCard3D';
+import { useBookBookmarks } from '../lib/bookmarks';
 import {
   getBookSummaryBySlug,
   getDocOrder,
+  getPracticeOrder,
   getProfileLabel,
   getStatusLabel,
+  prefetchBookPractice,
   renderInlineSimple,
   useBook,
 } from '../lib/books';
+import { getProblemsSectionTitle } from '../lib/epistemicLabels';
 import { useReadingProgress } from '../lib/theme';
 
 export function BookTocPage() {
@@ -18,9 +22,28 @@ export function BookTocPage() {
   const summary = useMemo(() => getBookSummaryBySlug(slug), [slug]);
   const { book, loading, error } = useBook(slug);
   const { readIds, isRead } = useReadingProgress(slug);
+  const { count: bookmarkCount } = useBookBookmarks(slug);
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+
+  const totalVolumeProblems = useMemo(() => {
+    if (!book) return 0;
+    let chapterProblems = 0;
+    for (const chapter of Object.values(book.chapters)) {
+      for (const block of chapter.blocks) {
+        if (block.type === 'exercise' && block.level !== 'guiding') {
+          chapterProblems += 1;
+        }
+      }
+    }
+    return chapterProblems + (book.practiceProblemIndex?.length ?? 0);
+  }, [book]);
+
+  const practiceOrder = useMemo(
+    () => (book ? getPracticeOrder(book) : []),
+    [book],
+  );
 
   useEffect(() => {
     if (book) {
@@ -146,10 +169,12 @@ export function BookTocPage() {
   const readCount = orderedDocs.filter((doc) => isRead(doc.id)).length;
   const progressPct =
     totalDocs > 0 ? Math.round((readCount / totalDocs) * 100) : 0;
-  const nextUnreadDoc = orderedDocs.find((doc) => !isRead(doc.id)) ?? orderedDocs[0];
+  const nextUnreadDoc =
+    orderedDocs.find((doc) => !isRead(doc.id)) ?? orderedDocs[0];
   const hasStarted = readCount > 0;
   const isPreview = book.meta.status !== 'publicado';
   const appendixIds = book.meta.appendices ?? [];
+  const problemSetIds = book.meta.problem_sets ?? [];
   const chapterCount = Object.keys(book.chapters).length;
   const appendixCount = Object.keys(book.appendices).length;
   const countsCompact = [
@@ -158,6 +183,9 @@ export function BookTocPage() {
   ]
     .filter(Boolean)
     .join(' · ');
+
+  const problemsTitle = getProblemsSectionTitle(book.meta.epistemic_mode);
+  const hasPractices = practiceOrder.length > 0;
 
   const bookScopeStyle = {
     '--book-accent-light': book.meta.theme.accent_light,
@@ -173,7 +201,11 @@ export function BookTocPage() {
       <header className="toolbar toolbar--toc">
         <div className="toolbar-inner">
           <div className="toolbar-start">
-            <Link to="/" className="toolbar-link" aria-label="Voltar para a Estante">
+            <Link
+              to="/"
+              className="toolbar-link"
+              aria-label="Voltar para a Estante"
+            >
               <span aria-hidden="true">←</span>
               <span>Estante</span>
             </Link>
@@ -315,6 +347,56 @@ export function BookTocPage() {
           </div>
         </section>
 
+        {totalVolumeProblems > 0 && (
+          <Link
+            to={`/livros/${book.slug}/problemas`}
+            className="toc-problems-card"
+            onMouseEnter={() => {
+              if (hasPractices) prefetchBookPractice(book.slug);
+            }}
+            onFocus={() => {
+              if (hasPractices) prefetchBookPractice(book.slug);
+            }}
+          >
+            <div className="toc-problems-card-info">
+              <span className="toc-problems-card-eyebrow">{problemsTitle}</span>
+              <div className="toc-problems-card-metrics tabular-nums">
+                <span>
+                  <strong>{totalVolumeProblems}</strong>{' '}
+                  {totalVolumeProblems === 1 ? 'problema' : 'problemas'} no volume
+                </span>
+                {hasPractices && (
+                  <>
+                    <span className="toc-problems-card-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>
+                      <strong>{practiceOrder.length}</strong>{' '}
+                      {practiceOrder.length === 1 ? 'lista' : 'listas'}
+                    </span>
+                  </>
+                )}
+                {bookmarkCount > 0 && (
+                  <>
+                    <span className="toc-problems-card-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="toc-problems-card-bookmarks">
+                      <span aria-hidden="true">⚑</span> {bookmarkCount}{' '}
+                      {bookmarkCount === 1
+                        ? 'marcado para refazer'
+                        : 'marcados para refazer'}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+            <span className="toc-problems-card-cta">
+              Explorar problemas <span aria-hidden="true">→</span>
+            </span>
+          </Link>
+        )}
+
         {book.meta.prerequisites.length > 0 && (
           <details
             className="book-toc-prereqs-disclosure"
@@ -335,40 +417,144 @@ export function BookTocPage() {
           </details>
         )}
 
-        {book.meta.parts.map((part) => (
-          <section key={part.id} className="part-group">
+        {book.meta.parts.map((part) => {
+          const practiceMeta = part.practice
+            ? book.practiceMeta?.[part.practice]
+            : undefined;
+          const practiceDone = practiceMeta
+            ? readIds.includes(practiceMeta.id)
+            : false;
+
+          return (
+            <section key={part.id} className="part-group">
+              <div className="part-header">
+                <span className="part-number">{part.number}</span>
+                <h2 className="part-title">{part.title}</h2>
+              </div>
+
+              <ol className="chapter-list">
+                {part.chapters.map((chapterId) => {
+                  const chapter = book.chapters[chapterId];
+                  if (!chapter) return null;
+                  const done = readIds.includes(chapter.id);
+
+                  return (
+                    <li key={chapter.id} className="chapter-list-item">
+                      <Link to={`/livros/${book.slug}/${chapter.id}`}>
+                        <span className="chapter-list-num">{chapter.number}</span>
+                        <span className="chapter-list-title">
+                          {renderInlineSimple(chapter.title)}
+                        </span>
+                        <span className="chapter-list-meta">
+                          {chapter.readingTimeMin} min
+                          {done ? ' · ✓ Lido' : ''}
+                        </span>
+                        <p className="chapter-list-summary">
+                          {renderInlineSimple(chapter.summary)}
+                        </p>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              {practiceMeta && (
+                <div className="toc-practice-wrap">
+                  <Link
+                    to={`/livros/${book.slug}/${practiceMeta.id}`}
+                    className={`toc-practice-item${practiceDone ? ' toc-practice-item--done' : ''}`}
+                    onMouseEnter={() => prefetchBookPractice(book.slug)}
+                    onFocus={() => prefetchBookPractice(book.slug)}
+                  >
+                    <div className="toc-practice-top">
+                      <span className="toc-practice-badge">
+                        Lista de Problemas
+                      </span>
+                      <span className="toc-practice-num tabular-nums">
+                        {practiceMeta.number}
+                      </span>
+                      {practiceDone && (
+                        <span className="toc-practice-done">✓ Concluída</span>
+                      )}
+                    </div>
+                    <span className="toc-practice-title">
+                      {renderInlineSimple(practiceMeta.title)}
+                    </span>
+                    <span className="toc-practice-meta tabular-nums">
+                      {practiceMeta.exerciseCount}{' '}
+                      {practiceMeta.exerciseCount === 1
+                        ? 'problema'
+                        : 'problemas'}{' '}
+                      · ~{practiceMeta.practiceTimeMin ?? 30} min no papel
+                    </span>
+                    {practiceMeta.summary && (
+                      <p className="toc-practice-summary">
+                        {renderInlineSimple(practiceMeta.summary)}
+                      </p>
+                    )}
+                  </Link>
+                </div>
+              )}
+            </section>
+          );
+        })}
+
+        {problemSetIds.length > 0 && (
+          <section className="part-group part-group--problem-sets">
             <div className="part-header">
-              <span className="part-number">{part.number}</span>
-              <h2 className="part-title">{part.title}</h2>
+              <span className="part-number">Síntese</span>
+              <h2 className="part-title">
+                Exame Integrador &amp; Listas Temáticas
+              </h2>
             </div>
 
-            <ol className="chapter-list">
-              {part.chapters.map((chapterId) => {
-                const chapter = book.chapters[chapterId];
-                if (!chapter) return null;
-                const done = readIds.includes(chapter.id);
+            <div className="toc-problem-sets-list">
+              {problemSetIds.map((psId) => {
+                const practiceMeta = book.practiceMeta?.[psId];
+                if (!practiceMeta) return null;
+                const practiceDone = readIds.includes(practiceMeta.id);
 
                 return (
-                  <li key={chapter.id} className="chapter-list-item">
-                    <Link to={`/livros/${book.slug}/${chapter.id}`}>
-                      <span className="chapter-list-num">{chapter.number}</span>
-                      <span className="chapter-list-title">
-                        {renderInlineSimple(chapter.title)}
+                  <div key={practiceMeta.id} className="toc-practice-wrap">
+                    <Link
+                      to={`/livros/${book.slug}/${practiceMeta.id}`}
+                      className={`toc-practice-item toc-practice-item--book${practiceDone ? ' toc-practice-item--done' : ''}`}
+                      onMouseEnter={() => prefetchBookPractice(book.slug)}
+                      onFocus={() => prefetchBookPractice(book.slug)}
+                    >
+                      <div className="toc-practice-top">
+                        <span className="toc-practice-badge">
+                          Lista Integradora
+                        </span>
+                        <span className="toc-practice-num tabular-nums">
+                          {practiceMeta.number}
+                        </span>
+                        {practiceDone && (
+                          <span className="toc-practice-done">✓ Concluída</span>
+                        )}
+                      </div>
+                      <span className="toc-practice-title">
+                        {renderInlineSimple(practiceMeta.title)}
                       </span>
-                      <span className="chapter-list-meta">
-                        {chapter.readingTimeMin} min
-                        {done ? ' · ✓ Lido' : ''}
+                      <span className="toc-practice-meta tabular-nums">
+                        {practiceMeta.exerciseCount}{' '}
+                        {practiceMeta.exerciseCount === 1
+                          ? 'problema'
+                          : 'problemas'}{' '}
+                        · ~{practiceMeta.practiceTimeMin ?? 45} min no papel
                       </span>
-                      <p className="chapter-list-summary">
-                        {renderInlineSimple(chapter.summary)}
-                      </p>
+                      {practiceMeta.summary && (
+                        <p className="toc-practice-summary">
+                          {renderInlineSimple(practiceMeta.summary)}
+                        </p>
+                      )}
                     </Link>
-                  </li>
+                  </div>
                 );
               })}
-            </ol>
+            </div>
           </section>
-        ))}
+        )}
 
         {appendixIds.length > 0 && (
           <section className="part-group">

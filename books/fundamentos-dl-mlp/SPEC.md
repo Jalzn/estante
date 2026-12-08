@@ -7,7 +7,7 @@
 - **Descrição curta — Estante (`description`):** Uma formação matemática rigorosa, gradual e interativa para Inteligência Artificial — começando do fundamento em Álgebra Linear, Cálculo Multivariável e Probabilidade (com animações Manim e laboratórios interativos) até a teoria profunda de Perceptrons Multicamadas (MLPs), otimização não convexa e *Neural Tangent Kernel* (NTK).
 - **Domínio / Área (`domain`):** Inteligência Artificial
 - **Tags (`tags`):** `["Deep Learning", "MLP", "Matemática para IA", "Álgebra Linear", "Cálculo Matricial", "Otimização", "Teoria do Aprendizado"]`
-- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver `STYLE_GUIDE.md`)*
+- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver [`chapter-author/SKILL.md`](../../.agents/skills/chapter-author/SKILL.md))*
 - **Exceções pontuais de perfil (`profile_override`, opcional):** Nenhuma (todos os capítulos em `academico`, com progressão *Concept Image $\to$ Definition* desde os fundamentos nas Partes I–III para quem precisa relembrar ou aprender do zero).
 - **Idioma (`language`):** Português Brasileiro (`pt-BR`, Novo Acordo Ortográfico)
 - **Status (`status`):** `publicado`

@@ -1,5 +1,4 @@
 import { useEffect, useId, useState, type JSX } from 'react';
-import mermaid from 'mermaid';
 import type { DiagramBlock as DiagramBlockData } from '../../schema';
 import { InlineRenderer } from '../InlineRenderer';
 import type { BlockRenderContext } from './types';
@@ -33,8 +32,8 @@ const FALLBACK_PALETTES: Record<
     muted: '#555c57',
     line: '#dcdad2',
     borderStrong: '#707772',
-    accent: '#214c42',
-    accentSoft: '#e5efea',
+    accent: '#2b4c6f',
+    accentSoft: '#e6edf4',
   },
   sepia: {
     paper: '#f2e7d3',
@@ -44,8 +43,8 @@ const FALLBACK_PALETTES: Record<
     muted: '#5d4e3c',
     line: '#d9c9ad',
     borderStrong: '#796852',
-    accent: '#214c42',
-    accentSoft: '#e2dcc9',
+    accent: '#294666',
+    accentSoft: '#dfe0d5',
   },
   dark: {
     paper: '#161717',
@@ -55,8 +54,8 @@ const FALLBACK_PALETTES: Record<
     muted: '#a4a8a5',
     line: '#2f3231',
     borderStrong: '#717774',
-    accent: '#8ec3b0',
-    accentSoft: '#1f302b',
+    accent: '#7aa6d4',
+    accentSoft: '#1d2833',
   },
 };
 
@@ -151,8 +150,20 @@ function getMermaidThemeVariables(theme: EstanteTheme): Record<string, string> {
   };
 }
 
+type MermaidApi = (typeof import('mermaid'))['default'];
+
+let cachedMermaid: MermaidApi | null = null;
 let mermaidQueue: Promise<void> = Promise.resolve();
 let mermaidRenderCounter = 0;
+
+async function loadMermaid(): Promise<MermaidApi> {
+  if (cachedMermaid) {
+    return cachedMermaid;
+  }
+  const { default: mermaid } = await import('mermaid');
+  cachedMermaid = mermaid;
+  return mermaid;
+}
 
 function renderMermaidQueued(
   source: string,
@@ -162,6 +173,7 @@ function renderMermaidQueued(
   return new Promise<string>((resolve, reject) => {
     mermaidQueue = mermaidQueue.then(async () => {
       try {
+        const mermaid = await loadMermaid();
         mermaid.initialize({
           startOnLoad: false,
           theme: 'base',

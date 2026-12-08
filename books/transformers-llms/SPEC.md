@@ -9,7 +9,7 @@
 - **Coletânea (`collection`, opcional):** `inteligencia-artificial` *(cadastrada em `books/collections.yaml`)*
 - **Ordem na coletânea (`collection_order`, opcional):** `2` *(sequência direta do Vol. 01 `fundamentos-dl-mlp`)*
 - **Tags (`tags`):** `["Transformers", "LLMs", "Deep Learning", "Atenção", "Pós-Treinamento", "Alinhamento", "Inferência"]`
-- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver `STYLE_GUIDE.md`)*
+- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver [`chapter-author/SKILL.md`](../../.agents/skills/chapter-author/SKILL.md))*
 - **Exceções pontuais de perfil (`profile_override`, opcional):** Nenhuma (todos os 28 capítulos seguem o perfil `academico`, com progressão *Concept Image* $\to$ *Definition*, demonstrações completas sem saltos algébricos, rastreamento manual de algoritmos e implementação inspecionável em PyTorch puro).
 - **Idioma (`language`):** Português Brasileiro (`pt-BR`, Novo Acordo Ortográfico)
 - **Status (`status`):** `publicado` *(Quality Gate aprovado em `2026-12-02` com nota `9,81/10`, `0` Críticos, `0` Importantes e `0` Menores abertos)*

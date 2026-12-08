@@ -3,6 +3,7 @@ import {
   VALID_FONT_SIZES,
   resetReadingPreferences,
   useFontSize,
+  useProofsDefaultOpen,
   useReadingFont,
   useReadingWidth,
   useTheme,
@@ -62,12 +63,16 @@ export function AppearanceDialog({ open, onClose }: AppearanceDialogProps) {
   const { fontSize, setFontSize } = useFontSize();
   const { width, setWidth } = useReadingWidth();
   const { fontFamily, setFontFamily } = useReadingFont();
+  const { proofsDefaultOpen, setProofsDefaultOpen } = useProofsDefaultOpen();
 
   const currentSizeIndex = Math.max(0, VALID_FONT_SIZES.indexOf(fontSize));
   const canDecrease = currentSizeIndex > 0;
   const canIncrease = currentSizeIndex < VALID_FONT_SIZES.length - 1;
   const isCustomReading =
-    fontSize !== '20' || width !== 'default' || fontFamily !== 'serif';
+    fontSize !== '20' ||
+    width !== 'default' ||
+    fontFamily !== 'serif' ||
+    proofsDefaultOpen !== false;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -279,6 +284,34 @@ export function AppearanceDialog({ open, onClose }: AppearanceDialogProps) {
                 <span>{option.label}</span>
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="appearance-group">
+          <span className="appearance-label" id="appearance-proofs-label">
+            Demonstrações
+          </span>
+          <div
+            className="segmented-control segmented-control--two"
+            role="group"
+            aria-labelledby="appearance-proofs-label"
+          >
+            <button
+              type="button"
+              className="appearance-btn"
+              aria-pressed={!proofsDefaultOpen}
+              onClick={() => setProofsDefaultOpen(false)}
+            >
+              <span>Recolhidas</span>
+            </button>
+            <button
+              type="button"
+              className="appearance-btn"
+              aria-pressed={proofsDefaultOpen}
+              onClick={() => setProofsDefaultOpen(true)}
+            >
+              <span>Expandidas</span>
+            </button>
           </div>
         </div>
 

@@ -4,14 +4,26 @@ import {
   BlockSchema,
   BookMetaSchema,
   CalloutBlockSchema,
+  ChapterContractBlockSchema,
   ChapterDocumentSchema,
   ChartBlockSchema,
+  CheckpointBlockSchema,
   CodewalkBlockSchema,
   DiagramBlockSchema,
+  EpistemicModeSchema,
+  ExerciseAlternativeApproachSchema,
+  ExerciseArchetypeSchema,
   ExerciseBlockSchema,
+  ExerciseDifficultySchema,
+  ExerciseSolutionSchema,
   FigureBlockSchema,
+  FormulaBlockSchema,
   GalleryBlockSchema,
   HeadingBlockSchema,
+  HintLayerSchema,
+  HintRoleSchema,
+  NumericCheckSchema,
+  QuoteBlockSchema,
   ReferencesFileSchema,
   SubBlockSchema,
   TableBlockSchema,
@@ -229,6 +241,16 @@ describe('Schemas de livro (BookMetaSchema e ReferencesFileSchema)', () => {
     };
 
     expect(BookMetaSchema.safeParse(validBook).success).toBe(true);
+    for (const mode of EpistemicModeSchema.options) {
+      expect(
+        BookMetaSchema.safeParse({ ...validBook, epistemic_mode: mode })
+          .success,
+      ).toBe(true);
+    }
+    expect(
+      BookMetaSchema.safeParse({ ...validBook, epistemic_mode: 'invalido' })
+        .success,
+    ).toBe(false);
     expect(
       BookMetaSchema.safeParse({ ...validBook, campo_extra: true }).success,
     ).toBe(false);
@@ -899,7 +921,13 @@ describe('Catálogo completo dos 21 blocos atômicos e ChapterDocumentSchema', (
   });
 
   it('valida regras estruturais de ChapterDocumentSchema', () => {
-    // chapter sem chapter_contract no início falha
+    const minimalContract = {
+      type: 'chapter_contract' as const,
+      prerequisites: ['Álgebra linear básica.'],
+      objectives: ['Compreender o mecanismo central.'],
+    };
+
+    // chapter sem chapter_contract falha
     expect(
       ChapterDocumentSchema.safeParse({
         id: 'cap01',
@@ -909,6 +937,82 @@ describe('Catálogo completo dos 21 blocos atômicos e ChapterDocumentSchema', (
         summary: 'Resumo.',
         status: 'rascunho',
         blocks: [{ type: 'paragraph', text: 'Começou direto.' }],
+      }).success,
+    ).toBe(false);
+
+    // chapter com chapter_contract na posição 0 (legado) passa
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'cap01',
+        kind: 'chapter',
+        number: '01',
+        title: 'Contrato na posição 0',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          minimalContract,
+          { type: 'heading', id: 'cap01-sec', level: 2, text: 'Primeira seção' },
+          { type: 'paragraph', text: 'Desenvolvimento.' },
+        ],
+      }).success,
+    ).toBe(true);
+
+    // chapter com chapter_contract após 1–2 blocos de Fratura Produtiva antes do primeiro heading passa
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'cap01',
+        kind: 'chapter',
+        number: '01',
+        title: 'Contrato pós-gancho',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          {
+            type: 'paragraph',
+            lead: true,
+            text: 'Fratura produtiva de abertura.',
+          },
+          {
+            type: 'quote',
+            text: 'A dúvida precede o método.',
+            attribution: 'Autor clássico',
+          },
+          minimalContract,
+          { type: 'heading', id: 'cap01-sec', level: 2, text: 'Primeira seção' },
+        ],
+      }).success,
+    ).toBe(true);
+
+    // chapter com chapter_contract após o primeiro heading falha
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'cap01',
+        kind: 'chapter',
+        number: '01',
+        title: 'Contrato após heading',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          { type: 'heading', id: 'cap01-sec', level: 2, text: 'Primeira seção' },
+          minimalContract,
+        ],
+      }).success,
+    ).toBe(false);
+
+    // chapter com chapter_contract duplicado falha
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'cap01',
+        kind: 'chapter',
+        number: '01',
+        title: 'Contrato duplicado',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          minimalContract,
+          minimalContract,
+          { type: 'heading', id: 'cap01-sec', level: 2, text: 'Primeira seção' },
+        ],
       }).success,
     ).toBe(false);
 
@@ -974,7 +1078,7 @@ describe('Catálogo completo dos 21 blocos atômicos e ChapterDocumentSchema', (
     ).toBe(false);
   });
 
-  it('valida regras específicas de figure, gallery, timeline e chart (e bloqueia em SubBlock)', () => {
+  it('valida regras específicas de figure, gallery, timeline e chart (e whitelist de SubBlock)', () => {
     // figure: split sem body falha
     expect(
       FigureBlockSchema.safeParse({
@@ -1145,23 +1249,853 @@ describe('Catálogo completo dos 21 blocos atômicos e ChapterDocumentSchema', (
       }).success,
     ).toBe(true);
 
-    // Os 4 novos blocos são proibidos em SubBlockSchema (whitelist continua com 7 blocos)
+    // figure e chart são aceitos em SubBlockSchema (callout, exercise e worked_example.steps[].blocks)
+    const sampleFigureSubBlock = {
+      type: 'figure' as const,
+      src: 'assets/images/mapa.png',
+      caption: 'Legenda.',
+      alt: 'Alt.',
+    };
+    const sampleChartSubBlock = {
+      type: 'chart' as const,
+      title: 'Curva de perda',
+      kind: 'line' as const,
+      labels: ['E1', 'E2'],
+      series: [{ name: 'Treino', values: [1.2, 0.4] }],
+      caption: 'Evolução da perda.',
+      alt: 'Gráfico de linhas mostrando queda da perda.',
+    };
+
+    expect(SubBlockSchema.safeParse(sampleFigureSubBlock).success).toBe(true);
+    expect(SubBlockSchema.safeParse(sampleChartSubBlock).success).toBe(true);
+
     expect(
-      SubBlockSchema.safeParse({
-        type: 'figure',
-        src: 'assets/images/mapa.png',
+      CalloutBlockSchema.safeParse({
+        type: 'callout',
+        variant: 'note',
+        title: 'Callout com figure e chart',
+        blocks: [sampleFigureSubBlock, sampleChartSubBlock],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'cap02-ex-subblocks',
+        level: 'guiding',
+        title: 'Leitura visual',
+        prompt: [sampleFigureSubBlock, sampleChartSubBlock],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      WorkedExampleBlockSchema.safeParse({
+        type: 'worked_example',
+        title: 'Exemplo com figure e chart no passo',
+        setup: 'Analise os dados.',
+        steps: [
+          {
+            label: 'Passo 1',
+            text: 'Inspecione a figura e o gráfico.',
+            blocks: [sampleFigureSubBlock, sampleChartSubBlock],
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    // Blocos exclusivos de nível superior continuam rejeitados em SubBlockSchema
+    const forbiddenSubBlocks = [
+      {
+        type: 'interactive_lab',
+        id: 'cap02-lab-sub',
+        title: 'Lab',
+        widget: 'demo-widget',
+        predict_prompt: 'Preveja.',
+        fallback_summary: 'Resumo.',
+      },
+      {
+        type: 'animation',
+        title: 'Animação',
+        engine: 'react_animation',
+        component: 'demo-anim',
         caption: 'Legenda.',
         alt: 'Alt.',
-      }).success,
-    ).toBe(false);
-    expect(
-      SubBlockSchema.safeParse({
+      },
+      {
         type: 'timeline',
         events: [
           { date: '1900', title: 'A', summary: 'Resumo A.' },
           { date: '1950', title: 'B', summary: 'Resumo B.' },
         ],
+      },
+      {
+        type: 'gallery',
+        mode: 'grid',
+        items: [sampleGalleryItem, sampleGalleryItem],
+      },
+      {
+        type: 'chapter_contract',
+        prerequisites: [],
+        objectives: ['Objetivo.'],
+      },
+      {
+        type: 'exercise',
+        id: 'cap02-ex-sub',
+        level: 'guiding',
+        title: 'Aninhado ilegal',
+        prompt: [{ type: 'paragraph', text: 'Texto.' }],
+      },
+    ];
+
+    for (const forbidden of forbiddenSubBlocks) {
+      expect(SubBlockSchema.safeParse(forbidden).success).toBe(false);
+    }
+  });
+
+  it('valida novos campos opcionais (epistemic_mode_override, contract enxuto, proof.idea, worked_example, formula, quote, table e chart log)', () => {
+    // epistemic_mode_override em ChapterDocumentSchema
+    for (const override of [...EpistemicModeSchema.options, null]) {
+      expect(
+        ChapterDocumentSchema.safeParse({
+          id: 'apendice-e',
+          kind: 'appendix',
+          number: 'E',
+          title: 'Modo epistêmico',
+          summary: 'Resumo.',
+          status: 'rascunho',
+          epistemic_mode_override: override,
+          blocks: [{ type: 'paragraph', text: 'Conteúdo.' }],
+        }).success,
+      ).toBe(true);
+    }
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'apendice-e',
+        kind: 'appendix',
+        number: 'E',
+        title: 'Modo inválido',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        epistemic_mode_override: 'desconhecido',
+        blocks: [{ type: 'paragraph', text: 'Conteúdo.' }],
       }).success,
     ).toBe(false);
+
+    // chapter_contract sem context e sem key_terms
+    expect(
+      ChapterContractBlockSchema.safeParse({
+        type: 'chapter_contract',
+        prerequisites: [],
+        objectives: ['Resolver o problema de escala.'],
+      }).success,
+    ).toBe(true);
+
+    // callout.proof.idea
+    expect(
+      CalloutBlockSchema.safeParse({
+        type: 'callout',
+        variant: 'theorem',
+        id: 'cap02-thm-idea',
+        title: 'Teorema com mapa da prova',
+        blocks: [{ type: 'paragraph', text: 'Enunciado formal.' }],
+        proof: {
+          idea: 'Usamos linearidade da variância sobre parcelas independentes.',
+          blocks: [{ type: 'paragraph', text: 'Demonstração detalhada.' }],
+        },
+      }).success,
+    ).toBe(true);
+
+    // worked_example.kind, steps[].subgoal e steps[].blocks + detecção de ID duplicado
+    expect(
+      WorkedExampleBlockSchema.safeParse({
+        type: 'worked_example',
+        id: 'cap02-we-critica',
+        kind: 'design_critique',
+        title: 'Crítica de interface',
+        setup: 'Compare as duas hierarquias visuais.',
+        steps: [
+          {
+            label: 'Passo 1',
+            subgoal: 'Avaliar contraste tipográfico',
+            text: 'Verifique a razão de contraste no cabeçalho.',
+            blocks: [
+              {
+                type: 'formula',
+                id: 'cap02-eq-contraste',
+                latex: 'L_1 / L_2 \\ge 4{,}5',
+              },
+            ],
+          },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'apendice-f',
+        kind: 'appendix',
+        number: 'F',
+        title: 'ID duplicado em worked_example.steps[].blocks',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          {
+            type: 'formula',
+            id: 'cap02-dup-id',
+            latex: 'x = 1',
+          },
+          {
+            type: 'worked_example',
+            title: 'Exemplo com ID colidindo',
+            setup: 'Setup.',
+            steps: [
+              {
+                label: 'Passo 1',
+                text: 'Subbloco repete ID.',
+                blocks: [
+                  {
+                    type: 'formula',
+                    id: 'cap02-dup-id',
+                    latex: 'y = 2',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }).success,
+    ).toBe(false);
+
+    // formula.intuition
+    expect(
+      FormulaBlockSchema.safeParse({
+        type: 'formula',
+        id: 'cap02-eq-int',
+        latex: 'z = \\frac{q^\\top k}{\\sqrt{d_k}}',
+        intuition: 'Reescala os produtos internos para variância unitária.',
+      }).success,
+    ).toBe(true);
+
+    // quote com id, variant: 'primary_source', source_meta, original_text e sourcing_note
+    expect(
+      QuoteBlockSchema.safeParse({
+        type: 'quote',
+        id: 'cap02-q-fonte',
+        variant: 'primary_source',
+        text: 'A divisão do trabalho limita-se pela extensão do mercado.',
+        attribution: 'Adam Smith, *A Riqueza das Nações* (1776)',
+        cite: 'smith1776wealth',
+        source_meta: {
+          author: 'Adam Smith',
+          date: '1776',
+          place: 'Londres',
+          genre: 'Tratado econômico',
+          context: 'Livro I, Capítulo III.',
+        },
+        original_text:
+          'The division of labour is limited by the extent of the market.',
+        original_lang: 'en',
+        sourcing_note: 'Tradução própria a partir da 1.ª edição de 1776.',
+      }).success,
+    ).toBe(true);
+
+    // table com variant: 'comparison', row_headers e source
+    expect(
+      TableBlockSchema.safeParse({
+        type: 'table',
+        id: 'cap02-tab-comp',
+        variant: 'comparison',
+        row_headers: true,
+        caption: 'Comparação entre escalas.',
+        columns: ['Critério', 'Linear', 'Logarítmica'],
+        rows: [
+          ['Faixa', 'Estreita', 'Múltiplas décadas'],
+          ['Zero', 'Permitido', 'Proibido'],
+        ],
+        source: 'Elaboração própria.',
+      }).success,
+    ).toBe(true);
+
+    // chart com y_scale: 'log' (válido com line e valores > 0)
+    const validLogChart = {
+      type: 'chart' as const,
+      title: 'Lei de escala',
+      kind: 'line' as const,
+      y_scale: 'log' as const,
+      y_min: 0.01,
+      y_max: 100,
+      labels: ['10M', '100M', '1B'],
+      series: [{ name: 'Perda', values: [10, 1, 0.1] }],
+      annotations: [{ axis: 'y' as const, at: 1, label: 'Referência' }],
+      caption: 'Queda em escala logarítmica.',
+      alt: 'Gráfico em escala logarítmica.',
+    };
+    expect(ChartBlockSchema.safeParse(validLogChart).success).toBe(true);
+
+    // y_scale: 'log' rejeitado com kind: 'bar'
+    expect(
+      ChartBlockSchema.safeParse({ ...validLogChart, kind: 'bar' }).success,
+    ).toBe(false);
+
+    // y_scale: 'log' rejeitado com valor 0 ou negativo
+    expect(
+      ChartBlockSchema.safeParse({
+        ...validLogChart,
+        series: [{ name: 'Perda', values: [10, 0, 0.1] }],
+      }).success,
+    ).toBe(false);
+    expect(
+      ChartBlockSchema.safeParse({
+        ...validLogChart,
+        series: [{ name: 'Perda', values: [10, -1, 0.1] }],
+      }).success,
+    ).toBe(false);
+
+    // y_scale: 'log' rejeitado com y_min <= 0
+    expect(
+      ChartBlockSchema.safeParse({ ...validLogChart, y_min: 0 }).success,
+    ).toBe(false);
+    expect(
+      ChartBlockSchema.safeParse({ ...validLogChart, y_min: -5 }).success,
+    ).toBe(false);
+
+    // y_scale: 'log' rejeitado com anotação y <= 0
+    expect(
+      ChartBlockSchema.safeParse({
+        ...validLogChart,
+        annotations: [{ axis: 'y', at: 0, label: 'Zero inválido' }],
+      }).success,
+    ).toBe(false);
+    expect(
+      ChartBlockSchema.safeParse({
+        ...validLogChart,
+        annotations: [{ axis: 'y', at: -2, label: 'Negativo inválido' }],
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe('Prática Paper-First (problem_sets, archetype, difficulty, hints em camadas e solução auditável)', () => {
+  const basePrompt = [{ type: 'paragraph' as const, text: 'Resolva o problema no papel.' }];
+  const baseHint = [{ type: 'paragraph' as const, text: 'Pense na variância.' }];
+  const baseHints = [
+    {
+      role: 'orientation' as const,
+      blocks: [{ type: 'paragraph' as const, text: 'Observe o crescimento com $d_k$.' }],
+    },
+    {
+      role: 'tool' as const,
+      blocks: [{ type: 'paragraph' as const, text: 'Use a aditividade da variância.' }],
+    },
+    {
+      role: 'key_idea' as const,
+      blocks: [{ type: 'paragraph' as const, text: 'Divida por $\\sqrt{d_k}$ para normalizar.' }],
+    },
+  ];
+  const baseSolution = {
+    strategy: 'Aplicamos a propriedade de aditividade diretamente.',
+    steps: [{ type: 'paragraph' as const, text: 'Resultado final verificado.' }],
+    verified_by: 'verification/cap01_verify.py::check_ex01',
+  };
+  const validNumericCheck = {
+    expected: 0.125,
+    tol_abs: 0.001,
+    tol_rel: 0.01,
+    unit: 'adimensional',
+    placeholder: 'Ex.: 0,125',
+    traps: [
+      {
+        value: 8,
+        tol_abs: 0.01,
+        feedback: 'Você calculou $\\sqrt{64}$ em vez do inverso $1/\\sqrt{64}$.',
+      },
+    ],
+  };
+
+  it('valida BookMetaSchema com parts[].practice e problem_sets e ChapterDocumentSchema com kind: practice', () => {
+    expect(
+      BookMetaSchema.safeParse({
+        slug: 'demo-pratica',
+        volume: '01',
+        domain: 'IA',
+        title: 'Livro com Prática Paper-First',
+        subtitle: 'Subtítulo',
+        description: 'Descrição.',
+        language: 'pt-BR',
+        profile: 'academico',
+        status: 'em_producao',
+        version: '0.1',
+        tags: ['IA'],
+        prerequisites: [],
+        theme: {
+          cover_bg: '#102030',
+          cover_ink: '#f0f0f0',
+          cover_accent: '#88aacc',
+          accent_light: '#102030',
+          accent_dark: '#88aacc',
+          cover_svg: 'assets/cover.svg',
+        },
+        parts: [
+          {
+            id: 'parte-1',
+            number: 'Parte I',
+            title: 'Fundamentos',
+            chapters: ['cap01', 'cap02'],
+            practice: 'pratica-parte-01',
+          },
+        ],
+        problem_sets: ['problemas-sintese-final'],
+      }).success,
+    ).toBe(true);
+
+    // problem_sets com ID inválido (não kebab-case) falha
+    expect(
+      BookMetaSchema.safeParse({
+        slug: 'demo-pratica',
+        volume: '01',
+        domain: 'IA',
+        title: 'Livro',
+        subtitle: 'Sub',
+        description: 'Desc.',
+        language: 'pt-BR',
+        profile: 'pratico',
+        status: 'em_producao',
+        version: '0.1',
+        tags: ['IA'],
+        prerequisites: [],
+        theme: {
+          cover_bg: '#102030',
+          cover_ink: '#f0f0f0',
+          cover_accent: '#88aacc',
+          accent_light: '#102030',
+          accent_dark: '#88aacc',
+          cover_svg: 'assets/cover.svg',
+        },
+        parts: [
+          {
+            id: 'parte-1',
+            number: 'Parte I',
+            title: 'Fundamentos',
+            chapters: ['cap01'],
+          },
+        ],
+        problem_sets: ['Lista_Invalida'],
+      }).success,
+    ).toBe(false);
+
+    // kind: practice com hints em camadas, solution auditável e alternative_approach
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'pratica-parte-01',
+        kind: 'practice',
+        number: 'P1',
+        title: 'Lista de Problemas — Parte I',
+        summary: 'Consolidação em papel dos capítulos 1 e 2.',
+        status: 'rascunho',
+        practice_time_min: 45,
+        covers_chapters: ['cap01', 'cap02'],
+        blocks: [
+          {
+            type: 'exercise',
+            id: 'p1-ex-01',
+            number: 1,
+            archetype: 'claim_eval',
+            difficulty: 3,
+            paper_time_min: 15,
+            source_chapters: ['cap01', 'cap02'],
+            title: 'Avaliação de afirmação sobre escala',
+            prompt: basePrompt,
+            hints: baseHints,
+            solution: {
+              verdict: '**Falso.** Dividir por $d_k$ em vez de $\\sqrt{d_k}$ comprime demais os *logits*.',
+              strategy: 'Calculamos a variância resultante sob ambos os divisores.',
+              steps: [
+                {
+                  type: 'formula',
+                  id: 'p1-eq-var',
+                  latex: '\\operatorname{Var}\\!\\left(\\frac{q^\\top k}{d_k}\\right) = \\frac{1}{d_k}',
+                },
+              ],
+              audit_points: [
+                'Aplicou a propriedade quadrática $\\operatorname{Var}(c X) = c^2 \\operatorname{Var}(X)$.',
+                'Mostrou que o limite $d_k \\to \\infty$ colapsa a variância para $0$.',
+              ],
+              common_pitfall: 'Confundir desvio-padrão com variância e cancelar o fator linearmente.',
+              alternative_approach: {
+                title: 'Via norma esperada de vetores gaussianos',
+                steps: [
+                  {
+                    type: 'paragraph',
+                    text: 'Como $\\|q\\| \\approx \\sqrt{d_k}$, o produto escalar escala como $\\sqrt{d_k}$.',
+                  },
+                ],
+              },
+              sanity_check: 'Para $d_k = 1$, ambos os divisores coincidem em $1$.',
+              insight: 'A escala $1/\\sqrt{d_k}$ é a única potência invariante à dimensão.',
+            },
+          },
+        ],
+      }).success,
+    ).toBe(true);
+  });
+
+  it('detecta IDs duplicados em exercise.hints[].blocks e em solution.alternative_approach.steps', () => {
+    // ID duplicado em hints[].blocks
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'pratica-dup-hints',
+        kind: 'practice',
+        number: 'P1',
+        title: 'Duplicata em hints',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          {
+            type: 'formula',
+            id: 'eq-dup',
+            latex: 'x = 1',
+          },
+          {
+            type: 'exercise',
+            id: 'p1-ex-dup',
+            number: 1,
+            level: 'application',
+            title: 'Exercício com ID repetido em hints',
+            prompt: basePrompt,
+            hints: [
+              {
+                role: 'orientation',
+                blocks: [{ type: 'formula', id: 'eq-dup', latex: 'y = 2' }],
+              },
+            ],
+            solution: baseSolution,
+          },
+        ],
+      }).success,
+    ).toBe(false);
+
+    // ID duplicado em solution.alternative_approach.steps
+    expect(
+      ChapterDocumentSchema.safeParse({
+        id: 'pratica-dup-alt',
+        kind: 'practice',
+        number: 'P1',
+        title: 'Duplicata em alternative_approach',
+        summary: 'Resumo.',
+        status: 'rascunho',
+        blocks: [
+          {
+            type: 'formula',
+            id: 'eq-alt-dup',
+            latex: 'a = 1',
+          },
+          {
+            type: 'exercise',
+            id: 'p1-ex-alt-dup',
+            number: 1,
+            archetype: 'construct',
+            title: 'Exercício com ID repetido em alternative_approach',
+            prompt: basePrompt,
+            hint: baseHint,
+            solution: {
+              ...baseSolution,
+              alternative_approach: {
+                title: 'Abordagem alternativa',
+                steps: [{ type: 'formula', id: 'eq-alt-dup', latex: 'b = 2' }],
+              },
+            },
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('valida ortogonalidade level/archetype, claim_eval exigindo verdict, hint XOR hints e warmup vs difficulty', () => {
+    // Todos os 6 valores de archetype e 5 valores de difficulty são válidos
+    expect(ExerciseArchetypeSchema.options).toHaveLength(6);
+    expect(HintRoleSchema.options).toEqual(['orientation', 'tool', 'key_idea']);
+    for (const d of [1, 2, 3, 4, 5] as const) {
+      expect(ExerciseDifficultySchema.safeParse(d).success).toBe(true);
+    }
+    expect(ExerciseDifficultySchema.safeParse(0).success).toBe(false);
+    expect(ExerciseDifficultySchema.safeParse(6).success).toBe(false);
+
+    // Somente archetype (sem level) passa
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'ex-only-archetype',
+        number: 1,
+        archetype: 'synthesis',
+        difficulty: 4,
+        paper_time_min: 25,
+        title: 'Síntese sem level',
+        prompt: basePrompt,
+        hints: baseHints,
+        solution: baseSolution,
+      }).success,
+    ).toBe(true);
+
+    // Nem level nem archetype falha
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'ex-neither',
+        number: 1,
+        title: 'Sem classificação',
+        prompt: basePrompt,
+        hint: baseHint,
+        solution: baseSolution,
+      }).success,
+    ).toBe(false);
+
+    // archetype: claim_eval sem solution.verdict falha
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'ex-claim-no-verdict',
+        number: 1,
+        archetype: 'claim_eval',
+        title: 'Sem veredito',
+        prompt: basePrompt,
+        hint: baseHint,
+        solution: baseSolution,
+      }).success,
+    ).toBe(false);
+
+    // archetype: claim_eval com solution.verdict passa
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'ex-claim-ok',
+        number: 1,
+        archetype: 'claim_eval',
+        title: 'Com veredito',
+        prompt: basePrompt,
+        hint: baseHint,
+        solution: {
+          ...baseSolution,
+          verdict: '**Verdadeiro.** Segue da linearidade.',
+        },
+      }).success,
+    ).toBe(true);
+
+    // hint e hints simultaneamente falham (XOR estrito)
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'ex-both-hints',
+        number: 1,
+        level: 'application',
+        title: 'Ambos hint e hints',
+        prompt: basePrompt,
+        hint: baseHint,
+        hints: baseHints,
+        solution: baseSolution,
+      }).success,
+    ).toBe(false);
+
+    // level: warmup com difficulty 1 ou 2 passa; com difficulty 3, 4 ou 5 falha
+    for (const d of [1, 2] as const) {
+      expect(
+        ExerciseBlockSchema.safeParse({
+          type: 'exercise',
+          id: `ex-warmup-d${d}`,
+          number: 1,
+          level: 'warmup',
+          difficulty: d,
+          title: `Warmup d=${d}`,
+          prompt: basePrompt,
+          hint: baseHint,
+          solution: baseSolution,
+        }).success,
+      ).toBe(true);
+    }
+    for (const d of [3, 4, 5] as const) {
+      expect(
+        ExerciseBlockSchema.safeParse({
+          type: 'exercise',
+          id: `ex-warmup-bad-d${d}`,
+          number: 1,
+          level: 'warmup',
+          difficulty: d,
+          title: `Warmup contraditório d=${d}`,
+          prompt: basePrompt,
+          hint: baseHint,
+          solution: baseSolution,
+        }).success,
+      ).toBe(false);
+    }
+
+    // HintLayerSchema e ExerciseAlternativeApproachSchema rejeitam blocos vazios ou campos extras
+    expect(HintLayerSchema.safeParse({ blocks: [] }).success).toBe(false);
+    expect(
+      HintLayerSchema.safeParse({
+        role: 'orientation',
+        blocks: baseHint,
+        extra: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      ExerciseAlternativeApproachSchema.safeParse({
+        title: 'Alternativa',
+        steps: [],
+      }).success,
+    ).toBe(false);
+
+    // audit_points exige 2..5 itens
+    expect(
+      ExerciseSolutionSchema.safeParse({
+        ...baseSolution,
+        audit_points: ['Apenas um critério.'],
+      }).success,
+    ).toBe(false);
+    expect(
+      ExerciseSolutionSchema.safeParse({
+        ...baseSolution,
+        audit_points: ['1', '2', '3', '4', '5', '6'],
+      }).success,
+    ).toBe(false);
+
+    // paper_time_min fora de 1..180 falha
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'ex-time-bad',
+        number: 1,
+        level: 'proof',
+        paper_time_min: 181,
+        title: 'Tempo excessivo',
+        prompt: basePrompt,
+        hint: baseHint,
+        solution: baseSolution,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('valida proibições em level: guiding e rejeita campos escolares removidos', () => {
+    const forbiddenFieldsInGuiding = [
+      { number: 1 },
+      { hint: baseHint },
+      { hints: baseHints },
+      { solution: baseSolution },
+      { difficulty: 2 },
+      { archetype: 'apply' },
+      { paper_time_min: 10 },
+      { source_chapters: ['cap01'] },
+      { numeric_check: validNumericCheck },
+    ];
+
+    for (const [idx, extra] of forbiddenFieldsInGuiding.entries()) {
+      expect(
+        ExerciseBlockSchema.safeParse({
+          type: 'exercise',
+          id: `cap01-ex-guiding-bad-${idx}`,
+          level: 'guiding',
+          title: 'Guiding ilegal',
+          prompt: basePrompt,
+          ...extra,
+        }).success,
+      ).toBe(false);
+    }
+
+    // Campos escolares removidos são rejeitados por .strict() em exercise
+    const removedSchoolFields = [
+      { exam_block: 'A' },
+      { choices: { options: [] } },
+      { ordering: { items: [] } },
+      { error_diagnosis: { steps: [] } },
+      { self_check: { criteria: [] } },
+    ];
+
+    for (const [idx, legacy] of removedSchoolFields.entries()) {
+      expect(
+        ExerciseBlockSchema.safeParse({
+          type: 'exercise',
+          id: `cap01-ex-legacy-${idx}`,
+          number: 1,
+          level: 'application',
+          title: 'Legado escolar',
+          prompt: basePrompt,
+          hint: baseHint,
+          solution: baseSolution,
+          ...legacy,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  it('valida CheckpointBlockSchema (sem choices, com numeric_check exigindo verified_by) e numeric_check em exercise', () => {
+    expect(NumericCheckSchema.safeParse(validNumericCheck).success).toBe(true);
+
+    // checkpoint com numeric_check e verified_by passa
+    expect(
+      CheckpointBlockSchema.safeParse({
+        type: 'checkpoint',
+        id: 'cap01-chk-num',
+        title: 'Cálculo rápido',
+        prompt: 'Qual é $1/\\sqrt{64}$?',
+        answer: [{ type: 'paragraph', text: '$0{,}125$.' }],
+        numeric_check: validNumericCheck,
+        verified_by: 'verification/cap01_verify.py::chk_num',
+      }).success,
+    ).toBe(true);
+
+    // checkpoint com numeric_check sem verified_by falha
+    expect(
+      CheckpointBlockSchema.safeParse({
+        type: 'checkpoint',
+        id: 'cap01-chk-num-nover',
+        title: 'Sem verified_by',
+        prompt: 'Qual é $1/\\sqrt{64}$?',
+        answer: [{ type: 'paragraph', text: '$0{,}125$.' }],
+        numeric_check: validNumericCheck,
+      }).success,
+    ).toBe(false);
+
+    // checkpoint rejeita choices (removido)
+    expect(
+      CheckpointBlockSchema.safeParse({
+        type: 'checkpoint',
+        id: 'cap01-chk-choices',
+        title: 'Com choices legado',
+        prompt: 'Escolha.',
+        answer: [{ type: 'paragraph', text: 'Resposta.' }],
+        choices: { options: [] },
+      }).success,
+    ).toBe(false);
+
+    // exercise com numeric_check sem solution.verified_by falha
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'cap01-ex-num-nover',
+        number: 1,
+        archetype: 'apply',
+        title: 'Numérico sem verified_by',
+        prompt: basePrompt,
+        hint: baseHint,
+        numeric_check: validNumericCheck,
+        solution: {
+          strategy: 'Estratégia.',
+          steps: [{ type: 'paragraph', text: 'Passo.' }],
+        },
+      }).success,
+    ).toBe(false);
+
+    // exercise com numeric_check e solution.verified_by passa
+    expect(
+      ExerciseBlockSchema.safeParse({
+        type: 'exercise',
+        id: 'cap01-ex-num-ok',
+        number: 1,
+        archetype: 'apply',
+        title: 'Numérico verificado',
+        prompt: basePrompt,
+        hint: baseHint,
+        numeric_check: validNumericCheck,
+        solution: baseSolution,
+      }).success,
+    ).toBe(true);
   });
 });

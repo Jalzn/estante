@@ -9,7 +9,7 @@
 - **Coletânea (`collection`, opcional):** `historia-sociedade`
 - **Ordem na coletânea (`collection_order`, opcional):** `2`
 - **Tags (`tags`):** `["Brasil", "História Econômica", "Economia Política", "Ciência Política", "Macroeconomia", "Desenvolvimento"]`
-- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver `STYLE_GUIDE.md`)*
+- **Perfil de Tom e Densidade (`profile`):** `academico` *(ver [`chapter-author/SKILL.md`](../../.agents/skills/chapter-author/SKILL.md))*
 - **Exceções pontuais de perfil (`profile_override`, opcional):** Nenhuma (todos os capítulos seguem o perfil `academico`, combinando rigor historiográfico, analítico e quantitativo com clareza didática ativa e intuição prévia).
 - **Idioma (`language`):** Português Brasileiro (`pt-BR`, Novo Acordo Ortográfico)
 - **Status (`status`):** `publicado`
@@ -56,7 +56,7 @@ Estudantes universitários de Economia, Ciência Política, História, Direito e
   2. **Inserção externa e produtividade:** como transitar de vantagens comparativas primárias (café, minério, soja, petróleo) para ganhos sustentados de produtividade industrial, tecnológica e de serviços sem sofrer estrangulamento cambial ou desindustrialização precoce;
   3. **Cidadania e desigualdade:** como ampliar direitos civis, políticos e sociais em uma sociedade marcada pela herança escravista, pela concentração fundiária/tributária e pela heterogeneidade regional.
 - **Pessoa do discurso e registro:** 1.ª pessoa do plural inclusiva (“analisamos”, “verificamos”, “confrontamos”) na exposição; imperativo direto em *checkpoints* e exercícios (“calcule”, “diagnostique”, “compare”, “avalie”); prosa acadêmica límpida, rigorosa e acessível ao autodidata.
-- **Pluralismo interpretativo obrigatório (`STYLE_GUIDE.md` §5.3):** em debates abertos — raízes da industrialização pós-1930, causas da desigualdade no “Milagre” (Langoni vs. Fishlow), mérito do II PND (Castro & Souza vs. críticas ortodoxas), balanço da NME e da recessão 2014–2016 (Laura Carvalho vs. Marcos Mendes e diagnósticos fiscais), causas da desindustrialização e nível estrutural dos juros — o livro separa claramente fatos empíricos verificados de interpretações concorrentes, explicita pressupostos e evita qualquer panfletarismo.
+- **Pluralismo interpretativo obrigatório ([`chapter-author/SKILL.md`](../../.agents/skills/chapter-author/SKILL.md)):** em debates abertos — raízes da industrialização pós-1930, causas da desigualdade no “Milagre” (Langoni vs. Fishlow), mérito do II PND (Castro & Souza vs. críticas ortodoxas), balanço da NME e da recessão 2014–2016 (Laura Carvalho vs. Marcos Mendes e diagnósticos fiscais), causas da desindustrialização e nível estrutural dos juros — o livro separa claramente fatos empíricos verificados de interpretações concorrentes, explicita pressupostos e evita qualquer panfletarismo.
 - **Analogias centrais aprovadas (com limites explícitos segundo Tall & Vinner):**
   - Inflação inercial por reajustes dessincronizados como **“escada rolante em que cada categoria sobe um degrau em meses diferentes”** (limite: explica o componente inercial, mas não substitui choques fiscais, cambiais ou de oferta que elevam o patamar da escada).
   - Orçamento público rígido sob coalizões fragmentadas como **“condomínio com despesas vinculadas que crescem acima da receita”** (limite: diferente de um condomínio ou família, o Estado emite moeda soberana, tributa e afeta o próprio PIB que determina sua receita — jamais confundir finanças públicas com orçamento doméstico).
