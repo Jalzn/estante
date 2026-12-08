@@ -32,6 +32,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.linearTransform2dWidget,
       ),
   },
+  'eigen-explorer-2d': {
+    id: 'eigen-explorer-2d',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/eigen-explorer-2d').then(
+        (m) => m.eigenExplorer2dWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
