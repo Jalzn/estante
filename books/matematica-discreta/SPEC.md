@@ -1,6 +1,6 @@
 # SPEC — Matemática Discreta e Lógica (`matematica-discreta`)
 
-- **Slug / Volume:** `matematica-discreta` / `"04"`
+- **Slug / Volume:** `matematica-discreta` / `"05"`
 - **Título / Subtítulo:** `Matemática Discreta e Lógica` — `Demonstrações, Estruturas Finitas, Combinatória e Teoria dos Grafos`
 - **Descrição (Estante):** `Da lógica proposicional e técnicas de demonstração à criptografia RSA, funções geradoras e fluxo máximo em redes: a fundação rigorosa do raciocínio discreto com laboratórios interativos e verificação computacional.`
 - **Domínio / Coletânea:** `Matemática` / `matematica` *(ordem `2`)*
@@ -11,7 +11,7 @@
 - **Modo Epistêmico (`epistemic_mode`):** `formal`
   - **Justificativa do modo:** O critério principal de verdade neste volume é a prova matemática dedutiva verificável passo a passo — apoiada por contraexemplos mínimos que demarcam fronteiras de hipóteses e por verificação computacional exata em Python (`int` de precisão arbitrária, `math`, `fractions`, `itertools`) para testar instâncias, algoritmos discretos e identidades combinatórias.
 - **Overrides por capítulo *(livros híbridos)*:** `Nenhum` (todo o livro mantém consistência `academico`/`formal`).
-- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `em_producao` / `"0.1"` / `2026-12-08` *(aprovado pelo usuário)*
+- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `publicado` / `"1.0"` / `2026-12-08` *(aprovado pelo usuário; Banca Tripla Fase 3 e Fase 4 concluídas com 0 bloqueantes)*
 
 ---
 
@@ -213,7 +213,7 @@
 |---|---|---|---|---|---|
 | `cap01-lab-logica` | `cap01` | `interactive_lab` | `truth-table-sat` | `{ preset?: 'implicacao-contrapositiva' \| 'de-morgan' \| 'sat-3cnf' \| 'falacia-reciproca', p?: boolean, q?: boolean, r?: boolean }` | `predict_prompt` falsificável sobre equivalência entre $P \to Q$ e sua contrapositiva vs. recíproca e busca de atribuição satisfatível; `fallback_summary`. |
 | `cap05-lab-relacoes` | `cap05` | `interactive_lab` | `relation-closure-lab` | `{ preset?: 'equivalencia' \| 'ordem-parcial' \| 'quase-transitiva' \| 'ciclo-dirigido', showClosure?: 'none' \| 'reflexive' \| 'symmetric' \| 'transitive' }` | `predict_prompt` sobre quais arestas o fecho transitivo (Warshall) adiciona e quando a antissimetria é quebrada; `fallback_summary`. |
-| `cap07-anim-cantor-diagonal` | `cap07` | `animation` | `manim_video` (`assets/animations/cantor-diagonal.{mp4,webm}` + `-poster.png`) | `steps` com `time_s` crescentes (`0.0`, `5.0`, `11.0`, `16.0` — confirmados no *Wave Rollup* 2) | Enumeração diagonal de $\mathbb{Q}^+$ seguida pela construção do número anti-diagonal que não está em nenhuma linha da lista de reais em $(0,1)$. |
+| `cap07-anim-cantor-diagonal` | `cap07` | `animation` | `manim_video` (`assets/animations/cantor-diagonal.{mp4,webm}` + `-poster.png`) | `steps` com `time_s` crescentes (`0.8`, `5.8`, `11.8`, `16.8` — calibrados após Fase 3) | Enumeração diagonal de $\mathbb{Q}^+$ seguida pela construção do número antidiagonal que não está em nenhuma linha da lista de reais em $(0,1)$. |
 | `cap08-anim-inducao-invariante` | `cap08` | `animation` | `manim_video` (`assets/animations/inducao-invariante.{mp4,webm}` + `-poster.png`) | `steps` com `time_s` crescentes (`0.0`, `5.0`, `11.0`, `16.0` — confirmados no *Wave Rollup* 3) | Pavimentação recursiva de tabuleiro $2^n \times 2^n$ (com 1 casa removida) por triminós em L ilustrando base $n=1$ e passo indutivo $2^k \to 2^{k+1}$. |
 | `cap10-lab-euclides-rsa` | `cap10` | `interactive_lab` | `euclid-rsa-lab` | `{ a?: number, b?: number, message?: number, preset?: 'coprimos-classico' \| 'fibonacci-pior-caso' \| 'fator-comum' \| 'mini-rsa' }` | `predict_prompt` sobre número de passos de Euclides em números consecutivos de Fibonacci e existência de inverso modular quando $\operatorname{mdc}(a,b) = 1$; `fallback_summary`. |
 | `cap13-chart-desarranjos` | `cap13` | `chart` | `line` (`y_scale: linear`) | Convergência de $D_n/n! \to 1/e \approx 0{,}3679$ para $n = 1 \dots 10$ e oscilação de sinal da série alternada | Dados verificados por `verification/cap13_verify.py`. |

@@ -1,4 +1,4 @@
-import { type JSX, useId, useMemo } from 'react';
+import { type JSX, type ReactNode, useId, useMemo } from 'react';
 import { z } from 'zod';
 import {
   CHART_COLORS,
@@ -179,7 +179,7 @@ export const MAXFLOW_MINCUT_PRESETS: readonly MaxflowMincutPresetDefinition[] = 
     label: 'Gargalo Reverso (Aresta de Volta)',
     title: 'Rede onde o 1.º caminho satura a ponte central u → v e o 2.º caminho cancela esse fluxo via aresta reversa v → u',
     description:
-      'O 1.º caminho usa a ponte central u → v (|f| = 10); sem a aresta reversa v → u em G_f, o algoritmo travaria antes de atingir |f*| = 20.',
+      'O 1.º caminho usa a ponte central u → v (|f| = 10); sem a aresta reversa v → u no grafo residual, o algoritmo travaria antes de atingir |f*| = 20.',
     pedagogicalNote:
       'Avance para a etapa 1 (ponte u → v saturada) e depois para a etapa 2 para ver a aresta reversa v → u cancelar o fluxo em u → v e dobrar a vazão.',
     network: {
@@ -930,7 +930,7 @@ function FlowNetworkSvg({
             fontWeight={700}
             fontFamily={SVG_TOKENS.fontMono}
           >
-            G_f residual ativo
+            G<tspan baselineShift="sub" fontSize="75%">f</tspan> residual ativo
           </text>
         )}
       </g>
@@ -1246,21 +1246,19 @@ function buildRegimeInfo(
 ): {
   tone: RegimeTone;
   tag: string;
-  text: string;
+  text: ReactNode;
   meta: string;
 } {
   const sText = formatNodeSet(snapshot.cutS, labelMap);
   const tText = formatNodeSet(snapshot.cutT, labelMap);
 
   if (snapshot.isOptimal) {
-    const revNote = snapshot.usesReverseEdge
-      ? ` Este último aumento usou aresta reversa em G_f (${snapshot.reverseEdgesUsed
-          .map(
-            (r) =>
-              `${labelMap.get(r.from) ?? r.from} → ${labelMap.get(r.to) ?? r.to}`,
-          )
-          .join(', ')}) para cancelar fluxo bloqueador e desbloquear o ótimo.`
-      : '';
+    const revEdgesDesc = snapshot.reverseEdgesUsed
+      .map(
+        (r) =>
+          `${labelMap.get(r.from) ?? r.from} → ${labelMap.get(r.to) ?? r.to}`,
+      )
+      .join(', ');
     const multiCutNote =
       trace.allMinCuts.length > 1
         ? ` Esta rede possui ${trace.allMinCuts.length} cortes mínimos distintos com capacidade ${trace.minCutCapacity}.`
@@ -1269,7 +1267,22 @@ function buildRegimeInfo(
     return {
       tone: 'ok',
       tag: 'Ótimo · |f*| = c(S, T)',
-      text: `Certificado dual atingido pelo Teorema Fluxo Máximo–Corte Mínimo: nenhum caminho alcança t em G_f, logo o corte S = ${sText}, T = ${tText} tem todas as arestas diretas saturadas com c(S, T) = ${snapshot.cutCapacity} = |f*|.✓${revNote}${multiCutNote}`,
+      text: (
+        <>
+          Certificado dual atingido pelo Teorema Fluxo Máximo–Corte Mínimo: nenhum
+          caminho alcança t em G<sub>f</sub>, logo o corte S = {sText}, T = {tText}{' '}
+          tem todas as arestas diretas saturadas com c(S, T) = {snapshot.cutCapacity} ={' '}
+          |f*| ✓.
+          {snapshot.usesReverseEdge && (
+            <>
+              {' '}
+              Este último aumento usou aresta reversa em G<sub>f</sub> ({revEdgesDesc})
+              para cancelar fluxo bloqueador e desbloquear o ótimo.
+            </>
+          )}
+          {multiCutNote}
+        </>
+      ),
       meta: `|f*| = ${trace.maxFlow} · c(S, T) = ${trace.minCutCapacity}`,
     };
   }
@@ -1284,7 +1297,13 @@ function buildRegimeInfo(
     return {
       tone: 'warn',
       tag: 'Aresta reversa usada ↩',
-      text: `O caminho #${snapshot.step} utilizou a aresta reversa ${revDesc} no grafo residual G_f (gargalo Δ = +${snapshot.bottleneck}), cancelando fluxo anteriormente alocado para redirecionar a vazão até |f| = ${snapshot.flowValue}.`,
+      text: (
+        <>
+          O caminho #{snapshot.step} utilizou a aresta reversa {revDesc} no grafo
+          residual G<sub>f</sub> (gargalo Δ = +{snapshot.bottleneck}), cancelando fluxo
+          anteriormente alocado para redirecionar a vazão até |f| = {snapshot.flowValue}.
+        </>
+      ),
       meta: `Etapa ${snapshot.step}/${trace.maxStep} · Δ = +${snapshot.bottleneck}`,
     };
   }
@@ -1301,18 +1320,28 @@ function buildRegimeInfo(
   const pathStr = snapshot.pathNodes
     ? formatPath(snapshot.pathNodes, labelMap)
     : '';
-  const extraHint =
-    presetDef.id === 'gargalo-reverso' && snapshot.step === 1
-      ? ' Atenção: a ponte u → v está saturada (10/10) e não existe mais caminho direto de s até t — ative “Mostrar grafo residual” e avance para ver a aresta reversa v → u!'
-      : ' Ainda há caminho aumentante em G_f.';
+  const isReverseBridgeStep =
+    presetDef.id === 'gargalo-reverso' && snapshot.step === 1;
 
   return {
-    tone: presetDef.id === 'gargalo-reverso' && snapshot.step === 1 ? 'warn' : 'accent',
-    tag:
-      presetDef.id === 'gargalo-reverso' && snapshot.step === 1
-        ? 'Ponte u → v saturada'
-        : `Aumento #${snapshot.step} · Δ = +${snapshot.bottleneck}`,
-    text: `Caminho aumentante ${pathStr} adicionou Δ = +${snapshot.bottleneck} unidades, elevando |f| para ${snapshot.flowValue}.${extraHint}`,
+    tone: isReverseBridgeStep ? 'warn' : 'accent',
+    tag: isReverseBridgeStep
+      ? 'Ponte u → v saturada'
+      : `Aumento #${snapshot.step} · Δ = +${snapshot.bottleneck}`,
+    text: (
+      <>
+        Caminho aumentante {pathStr} adicionou Δ = +{snapshot.bottleneck} unidades,
+        elevando |f| para {snapshot.flowValue}.
+        {isReverseBridgeStep ? (
+          ' Atenção: a ponte u → v está saturada (10/10) e não existe mais caminho direto de s até t — ative “Mostrar grafo residual” e avance para ver a aresta reversa v → u!'
+        ) : (
+          <>
+            {' '}
+            Ainda há caminho aumentante em G<sub>f</sub>.
+          </>
+        )}
+      </>
+    ),
     meta: `Etapa ${snapshot.step}/${trace.maxStep} · |f| = ${snapshot.flowValue}`,
   };
 }
@@ -1371,12 +1400,16 @@ function MaxflowMincutLab(props: MaxflowMincutLabProps): JSX.Element {
 
   const bottleneckDisplay =
     snapshot.step === 0 ? '—' : `+${snapshot.bottleneck}`;
-  const bottleneckSublabel =
-    snapshot.step === 0
-      ? 'nenhum aumento aplicado'
-      : snapshot.usesReverseEdge
-        ? '↩ com aresta reversa'
-        : 'caminho direto em G_f';
+  const bottleneckSublabel: ReactNode =
+    snapshot.step === 0 ? (
+      'nenhum aumento aplicado'
+    ) : snapshot.usesReverseEdge ? (
+      '↩ com aresta reversa'
+    ) : (
+      <>
+        caminho direto em G<sub>f</sub>
+      </>
+    );
 
   const cutSublabel = snapshot.isOptimal
     ? `S = ${formatNodeSet(snapshot.cutS, labelMap)} · ótimo ✓`
@@ -1565,8 +1598,14 @@ function MaxflowMincutLab(props: MaxflowMincutLabProps): JSX.Element {
         </div>
       </div>
 
-      {/* Banner semântico de regime (aresta reversa / certificado dual) */}
-      <RegimeBanner tone={regime.tone} tag={regime.tag} meta={regime.meta}>
+      {/* Banner semântico de regime (aresta reversa / certificado dual; preserva caixa matemática na pill) */}
+      <style>{'.md-maxflow-regime .wlab-regime-tag { text-transform: none; }'}</style>
+      <RegimeBanner
+        className="md-maxflow-regime"
+        tone={regime.tone}
+        tag={regime.tag}
+        meta={regime.meta}
+      >
         {regime.text}
       </RegimeBanner>
 
@@ -1600,11 +1639,15 @@ function MaxflowMincutLab(props: MaxflowMincutLabProps): JSX.Element {
           label="Status"
           value={snapshot.isOptimal ? 'Ótimo: |f| = c(S,T)' : 'Aumentável'}
           sublabel={
-            snapshot.isOptimal
-              ? 't inalcançável em G_f ✓'
-              : `${trace.maxStep - safeStep} ${
-                  trace.maxStep - safeStep === 1 ? 'etapa restante' : 'etapas restantes'
-                }`
+            snapshot.isOptimal ? (
+              <>
+                t inalcançável em G<sub>f</sub> ✓
+              </>
+            ) : (
+              `${trace.maxStep - safeStep} ${
+                trace.maxStep - safeStep === 1 ? 'etapa restante' : 'etapas restantes'
+              }`
+            )
           }
           tone={statusTone}
         />
@@ -1612,7 +1655,7 @@ function MaxflowMincutLab(props: MaxflowMincutLabProps): JSX.Element {
 
       {/* Palco SVG da Rede de Fluxo */}
       <VizPanel
-        title="Rede Capacitada, Fluxo (f / c) e Grafo Residual (G_f)"
+        title="Rede Capacitada, Fluxo (f / c) e Grafo Residual"
         subtitle={
           snapshot.isOptimal
             ? `Corte mínimo saturado: ${cutEdgesSummary} = ${snapshot.cutCapacity}`
@@ -1672,7 +1715,9 @@ function MaxflowMincutLab(props: MaxflowMincutLabProps): JSX.Element {
                   strokeDasharray="4 3"
                 />
               </svg>
-              <span>Arco residual (G_f)</span>
+              <span>
+                Arco residual (G<sub>f</sub>)
+              </span>
             </span>
           </>
         }

@@ -52,8 +52,8 @@ export const MINI_RSA_PARAMS = {
 
 export const DEFAULT_EUCLID_RSA_LAB_PROPS: EuclidRsaLabProps = {
   preset: 'coprimos-classico',
-  a: 252,
-  b: 105,
+  a: 107,
+  b: 42,
   message: 19,
 };
 
@@ -1462,19 +1462,25 @@ function EuclidRsaLab(props: EuclidRsaLabProps): JSX.Element {
               {activeStep.q === null ? (
                 <span>
                   <strong>Passo i = {activeStep.index} (inicialização):</strong>{' '}
-                  r<sub>{activeStep.index}</sub> = {formatIntPt(activeStep.r)} ={' '}
-                  {formatLinearCombination(activeStep.s, state.a, activeStep.t, state.b)} ✓
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    r<sub>{activeStep.index}</sub> = {formatIntPt(activeStep.r)} ={' '}
+                    {formatLinearCombination(activeStep.s, state.a, activeStep.t, state.b)} ✓
+                  </span>
                 </span>
               ) : (
                 <span>
                   <strong>Passo i = {activeStep.index}:</strong>{' '}
-                  {formatIntPt(activeStep.dividend ?? 0)} ={' '}
-                  <strong>{formatIntPt(activeStep.q)}</strong>·
-                  {formatIntPt(activeStep.divisor ?? 0)} +{' '}
-                  <strong>{formatIntPt(activeStep.r)}</strong>
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    {formatIntPt(activeStep.dividend ?? 0)} ={' '}
+                    <strong>{formatIntPt(activeStep.q)}</strong>·
+                    {formatIntPt(activeStep.divisor ?? 0)} +{' '}
+                    <strong>{formatIntPt(activeStep.r)}</strong>
+                  </span>
                   {' · '}
-                  {formatLinearCombination(activeStep.s, state.a, activeStep.t, state.b)} ={' '}
-                  {formatIntPt(activeStep.r)} ✓
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    {formatLinearCombination(activeStep.s, state.a, activeStep.t, state.b)} ={' '}
+                    {formatIntPt(activeStep.r)} ✓
+                  </span>
                 </span>
               )}
             </div>
@@ -1573,6 +1579,7 @@ function EuclidRsaLab(props: EuclidRsaLabProps): JSX.Element {
                             padding: '9px 6px',
                             textAlign: 'right',
                             color: rowAccent,
+                            whiteSpace: 'nowrap',
                           }}
                         >
                           {formatIntPt(step.r)}

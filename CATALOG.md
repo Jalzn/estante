@@ -13,7 +13,7 @@
 | 02 | `transformers-llms` — Transformers e Modelos de Linguagem | Inteligência Artificial | `academico` | `construtivo` | 20 cap. · 3 ap. | `1.0` | `publicado` | `algebra-linear` | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
 | 03 | `china-moderna` — A China Moderna | História & Economia Política | `introdutorio` | `interpretativo` | 16 cap. · 3 ap. | `1.0` | `publicado` | — | [SPEC](books/china-moderna/SPEC.md) · [book.yaml](books/china-moderna/book.yaml) |
 | 04 | `macroeconomia-moeda` — Macroeconomia, Moeda e Crises | Economia & Finanças | `introdutorio` | `empirico` | 16 cap. · 3 ap. | `1.0` | `publicado` | `china-moderna` | [SPEC](books/macroeconomia-moeda/SPEC.md) · [book.yaml](books/macroeconomia-moeda/book.yaml) |
-| 04 | `matematica-discreta` — Matemática Discreta e Lógica | Matemática | `academico` | `formal` | 20 cap. · 3 ap. | `0.1` | `em_producao` | `algebra-linear` | [SPEC](books/matematica-discreta/SPEC.md) · [book.yaml](books/matematica-discreta/book.yaml) |
+| 05 | `matematica-discreta` — Matemática Discreta e Lógica | Matemática | `academico` | `formal` | 20 cap. · 3 ap. | `1.0` | `publicado` | `algebra-linear` | [SPEC](books/matematica-discreta/SPEC.md) · [book.yaml](books/matematica-discreta/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Perfil:** `introdutorio`, `pratico` ou `academico` (eixo de profundidade e *scaffolding*).

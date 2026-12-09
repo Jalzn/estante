@@ -24,8 +24,8 @@ describe('euclid-rsa-lab widget — contrato, propsSchema e resolveInitialState'
     expect(euclidRsaLabWidget.kind).toBe('interactive_lab');
     expect(euclidRsaLabWidget.defaultProps).toEqual({
       preset: 'coprimos-classico',
-      a: 252,
-      b: 105,
+      a: 107,
+      b: 42,
       message: 19,
     });
 
@@ -86,6 +86,20 @@ describe('euclid-rsa-lab widget — contrato, propsSchema e resolveInitialState'
 
     const fromDefaultProps = resolveInitialState(DEFAULT_EUCLID_RSA_LAB_PROPS);
     expect(fromDefaultProps).toEqual({
+      preset: 'coprimos-classico',
+      a: 107,
+      b: 42,
+      message: 19,
+      rsaMode: false,
+    });
+
+    const withExplicitOverride = resolveInitialState({
+      preset: 'coprimos-classico',
+      a: 252,
+      b: 105,
+      message: 19,
+    });
+    expect(withExplicitOverride).toEqual({
       preset: 'coprimos-classico',
       a: 252,
       b: 105,

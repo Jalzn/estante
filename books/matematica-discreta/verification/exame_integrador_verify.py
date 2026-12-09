@@ -775,8 +775,19 @@ def verify_p14() -> float:
     lin33 = check_de_bruijn(3, 3)
     assert len(lin33) == 29
 
-    # (c) Audita explicitamente a sequência B(2, 3) = "00010111" e linear "0001011100" do gabarito
-    b23 = "00010111"
+    # (c) Audita explicitamente o circuito euleriano a partir de 11 e a leitura literal dos últimos bits
+    circuit_verts = ["11", "10", "00", "00", "01", "10", "01", "11", "11"]
+    circuit_labels: list[str] = []
+    last_bits: list[str] = []
+    for u, v in zip(circuit_verts, circuit_verts[1:]):
+        assert u[1:] == v[:-1], f"Transição inválida em D(2, 3): {u} -> {v}"
+        label = u + v[-1]
+        circuit_labels.append(label)
+        last_bits.append(label[-1])
+    assert circuit_labels == ["110", "100", "000", "001", "010", "101", "011", "111"]
+    assert len(set(circuit_labels)) == 8
+    b23 = "".join(last_bits)
+    assert b23 == "00010111"
     lin_b23 = b23 + b23[:2]
     assert lin_b23 == "0001011100" and len(lin_b23) == 10
     win_b23 = [lin_b23[i : i + 3] for i in range(8)]

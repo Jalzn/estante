@@ -1217,6 +1217,14 @@ function ComplexPlaneSvg({ solution }: ComplexPlaneSvgProps): JSX.Element {
 
   const [r1, r2] = solution.roots;
   const unitLabelOnLeft = r1.re >= 0;
+  const unitLabelOnTop = solution.regime === 'real-distinct';
+
+  const realRootValues =
+    solution.regime === 'real-distinct'
+      ? [r1.re, r2.re]
+      : solution.regime === 'repeated-root'
+        ? [r1.re]
+        : [];
 
   // Ticks discretos nos eixos Re e Im
   const tickStep = domainRadius <= 2 ? 0.5 : domainRadius <= 3.5 ? 1 : 2;
@@ -1280,10 +1288,10 @@ function ComplexPlaneSvg({ solution }: ComplexPlaneSvgProps): JSX.Element {
         strokeDasharray="5 4"
       />
 
-      {/* Rótulo direto do círculo unitário (no lado oposto à raiz dominante) */}
+      {/* Rótulo direto do círculo unitário (no quadrante livre oposto às raízes) */}
       <text
-        x={unitLabelOnLeft ? cx - unitR * 0.72 - 6 : cx + unitR * 0.72 + 6}
-        y={cy + unitR * 0.72 + 12}
+        x={unitLabelOnLeft ? cx - unitR * 0.72 - 8 : cx + unitR * 0.72 + 8}
+        y={unitLabelOnTop ? cy - unitR * 0.72 - 6 : cy + unitR * 0.72 + 12}
         textAnchor={unitLabelOnLeft ? 'end' : 'start'}
         fill={CHART_COLORS[2]}
         fontSize={10.5}
@@ -1340,6 +1348,8 @@ function ComplexPlaneSvg({ solution }: ComplexPlaneSvgProps): JSX.Element {
         const px = toX(t);
         const py = toY(t);
         const isUnit = Math.abs(Math.abs(t) - 1) < 1e-6;
+        const hideRealUnitTickLabel =
+          isUnit && realRootValues.some((rv) => Math.abs(rv - t) < 0.45);
         return (
           <g key={`axis-${t}`} aria-hidden="true">
             <line
@@ -1350,7 +1360,7 @@ function ComplexPlaneSvg({ solution }: ComplexPlaneSvgProps): JSX.Element {
               stroke={SVG_TOKENS.borderStrong}
               strokeWidth={1}
             />
-            {isUnit && (
+            {isUnit && !hideRealUnitTickLabel && (
               <text
                 x={px}
                 y={cy + 15}
@@ -1399,55 +1409,102 @@ function ComplexPlaneSvg({ solution }: ComplexPlaneSvgProps): JSX.Element {
       </text>
 
       {/* REGIME 1: DUAS RAÍZES REAIS DISTINTAS */}
-      {solution.regime === 'real-distinct' && solution.realParams && (
-        <g>
-          {/* Raiz r₂ (secundária) */}
-          <g>
-            <circle
-              cx={toX(r2.re)}
-              cy={cy}
-              r={6}
-              fill={SVG_TOKENS.paper}
-              stroke={CHART_COLORS[3]}
-              strokeWidth={2.4}
-            />
-            <text
-              x={toX(r2.re)}
-              y={cy + 28}
-              textAnchor="middle"
-              fill={CHART_COLORS[3]}
-              fontSize={11}
-              fontWeight={700}
-              fontFamily={SVG_TOKENS.fontMono}
-            >
-              r₂ = {formatCleanPt(r2.re, 3)}
-            </text>
-          </g>
+      {solution.regime === 'real-distinct' && solution.realParams && (() => {
+        const x1 = toX(r1.re);
+        const x2 = toX(r2.re);
+        const r1OnRight = r1.re >= 0;
+        const r2OnLeft = r2.re <= 0.15;
 
-          {/* Raiz r₁ (dominante) */}
+        const r1LabelY = cy - 32;
+        const r2LabelY = cy + 38;
+
+        // Folga horizontal garantida fora da circunferência unitária |z| = 1
+        const r1CircleDx = Math.sqrt(Math.max(0, unitR * unitR - 22 * 22));
+        const r2CircleDx = Math.sqrt(Math.max(0, unitR * unitR - 24 * 24));
+        const safeRightMinX = cx + Math.max(unitR, r1CircleDx) + 10;
+        const safeLeftMaxX = cx - Math.max(unitR, r2CircleDx) - 8;
+
+        const r1LabelX = r1OnRight
+          ? Math.min(width - 80, Math.max(x1 - 2, safeRightMinX))
+          : Math.max(80, Math.min(x1 + 2, safeLeftMaxX));
+
+        const r2LabelX = r2OnLeft
+          ? Math.max(80, Math.min(x2 + 2, safeLeftMaxX))
+          : Math.min(width - 80, Math.max(x2 - 2, safeRightMinX));
+
+        const r1LeaderEndX = r1OnRight ? r1LabelX + 4 : r1LabelX - 4;
+        const r2LeaderEndX = r2OnLeft ? r2LabelX - 4 : r2LabelX + 4;
+
+        return (
           <g>
-            <circle
-              cx={toX(r1.re)}
-              cy={cy}
-              r={6.5}
-              fill={CHART_COLORS[0]}
-              stroke={SVG_TOKENS.paper}
-              strokeWidth={2}
-            />
-            <text
-              x={toX(r1.re)}
-              y={cy - 14}
-              textAnchor="middle"
-              fill={CHART_COLORS[0]}
-              fontSize={11}
-              fontWeight={700}
-              fontFamily={SVG_TOKENS.fontMono}
-            >
-              r₁ = {formatCleanPt(r1.re, 3)}
-            </text>
+            {/* Raiz r₂ (secundária — recuo limpo abaixo/à esquerda fora de |z| = 1) */}
+            <g>
+              <line
+                x1={x2}
+                y1={cy + 7}
+                x2={r2LeaderEndX}
+                y2={r2LabelY - 12}
+                stroke={CHART_COLORS[3]}
+                strokeWidth={1.1}
+                strokeDasharray="2.5 2"
+                opacity={0.7}
+              />
+              <circle
+                cx={x2}
+                cy={cy}
+                r={6}
+                fill={SVG_TOKENS.paper}
+                stroke={CHART_COLORS[3]}
+                strokeWidth={2.4}
+              />
+              <text
+                x={r2LabelX}
+                y={r2LabelY}
+                textAnchor={r2OnLeft ? 'end' : 'start'}
+                fill={CHART_COLORS[3]}
+                fontSize={11}
+                fontWeight={700}
+                fontFamily={SVG_TOKENS.fontMono}
+              >
+                r₂ = {formatCleanPt(r2.re, 3)}
+              </text>
+            </g>
+
+            {/* Raiz r₁ (dominante — recuo limpo acima/à direita fora de |z| = 1) */}
+            <g>
+              <line
+                x1={x1}
+                y1={cy - 7.5}
+                x2={r1LeaderEndX}
+                y2={r1LabelY + 4}
+                stroke={CHART_COLORS[0]}
+                strokeWidth={1.1}
+                strokeDasharray="2.5 2"
+                opacity={0.7}
+              />
+              <circle
+                cx={x1}
+                cy={cy}
+                r={6.5}
+                fill={CHART_COLORS[0]}
+                stroke={SVG_TOKENS.paper}
+                strokeWidth={2}
+              />
+              <text
+                x={r1LabelX}
+                y={r1LabelY}
+                textAnchor={r1OnRight ? 'start' : 'end'}
+                fill={CHART_COLORS[0]}
+                fontSize={11}
+                fontWeight={700}
+                fontFamily={SVG_TOKENS.fontMono}
+              >
+                r₁ = {formatCleanPt(r1.re, 3)}
+              </text>
+            </g>
           </g>
-        </g>
-      )}
+        );
+      })()}
 
       {/* REGIME 2: RAIZ DUPLA (HALO CONCÊNTRICO + BLOCO DE JORDAN) */}
       {solution.regime === 'repeated-root' && solution.repeatedParams && (
