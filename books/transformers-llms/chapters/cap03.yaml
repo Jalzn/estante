@@ -1,0 +1,713 @@
+id: cap03
+kind: chapter
+number: "03"
+title: '*Embeddings*, Fluxo Residual e o Salto das Arquiteturas Sequenciais'
+summary: 'Como índices discretos de tokens viram geometria contínua em $W_E$ e $W_U$, por que redes recorrentes sofrem gargalo sequencial e de gradientes, e como o fluxo residual aditivo abre o caminho para o Transformer.'
+status: rascunho
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Um tokenizador devolve inteiros como $417$ e $418$, mas subtrair ou interpolar esses códigos não faz sentido: dois índices vizinhos podem representar uma vírgula e um verbo raro. Mesmo após mapear cada inteiro para um vetor contínuo, empurrar um texto longo por uma cadeia neural que lê um token por vez esmaga o gradiente por fatores abaixo de $10^{-4}$ em cinquenta passos e mantém o hardware paralelo em fila. Como transformar símbolos discretos em geometria treinável e conduzir informação e gradientes sem colapso?'
+
+  - type: chapter_contract
+    context: 'Encerra a Parte I ligando os identificadores subpalavra do [Capítulo 02](cap02) às representações contínuas e à espinha dorsal residual que receberá a autoatenção no [Capítulo 04](cap04).'
+    prerequisites:
+      - 'Modelagem autorregressiva, *softmax* e entropia cruzada ([Capítulo 01](cap01)).'
+      - 'Vocabulário subpalavra $|V|$ e codificação BPE ([Capítulo 02](cap02)).'
+      - 'Multiplicação matricial, produto interno, regra da cadeia e retropropagação.'
+    objectives:
+      - 'Formular $W_E \in \mathbb{R}^{|V|\times d}$, $W_U \in \mathbb{R}^{d\times |V|}$ e amarração de pesos ($W_U = W_E^\top$), contabilizando parâmetros em *Lumen-Nano* e *Lumen-7B*.'
+      - 'Demonstrar os três tetos estruturais de arquiteturas recorrentes: estado fixo, profundidade $\Omega(T)$ e instabilidade de Jacobianos.'
+      - 'Derivar o gradiente no fluxo residual $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$ e verificar a preservação de norma em PyTorch.'
+    key_terms:
+      - term: '*Embedding* ($W_E$)'
+        role: 'Tabela $|V|\times d$ que mapeia cada índice discreto a um vetor linha em $\mathbb{R}^d$.'
+      - term: '*Unembedding* ($W_U$) e *weight tying*'
+        role: 'Projeção oculta para *logits* sobre $|V|$, frequentemente amarrada como $W_U = W_E^\top$.'
+      - term: 'Fluxo residual (*residual stream*)'
+        role: 'Via aditiva $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$ com caminho de gradiente $O(1)$.'
+
+  - type: heading
+    id: cap03-embeddings-geometria
+    level: 2
+    text: 'Dos índices discretos à geometria'
+
+  - type: paragraph
+    text: 'O tokenizador BPE ([Capítulo 02](cap02)) entrega inteiros $x_1, \dots, x_T \in \{0, \dots, |V|-1\}$. Esses códigos são rótulos nominais definidos pela ordem das fusões, sem distância útil entre si. Para diferenciar a perda em relação aos pesos, mergulhamos cada símbolo em $\mathbb{R}^d$.'
+
+  - type: paragraph
+    text: 'Representamos o índice $x_t$ pelo vetor *one-hot* $\mathbf{o}_{x_t} \in \{0, 1\}^{|V|}$, igual a $1$ apenas na coordenada $x_t$. Multiplicá-lo pela tabela treinável de *embeddings* $W_E \in \mathbb{R}^{|V|\times d}$ seleciona a linha correspondente ao token.'
+
+  - type: formula
+    id: cap03-eq-embedding-lookup
+    label: "(3.1)"
+    latex: |
+      \mathbf{e}_t = \mathbf{o}_{x_t}^\top W_E = W_E[x_t, :] \in \mathbb{R}^{1 \times d}
+    intuition: 'Multiplicar um vetor *one-hot* por $W_E$ lê diretamente a linha $x_t$ da tabela sem multiplicar por zeros.'
+    annotations:
+      - symbol: '\mathbf{o}_{x_t}'
+        meaning: 'Vetor *one-hot* de tamanho $|V|$ com $1$ na coordenada $x_t$.'
+      - symbol: 'W_E \in \mathbb{R}^{|V|\times d}'
+        meaning: 'Tabela treinável de *embeddings* (uma linha em $\mathbb{R}^d$ por token).'
+      - symbol: '\mathbf{e}_t'
+        meaning: 'Vetor do token em $t$; empilhando $T$ posições obtemos $E \in \mathbb{R}^{T\times d}$.'
+
+  - type: paragraph
+    text: 'No caso extremo $d = |V|$ com $W_E = I_{|V|}$, recuperamos os vetores *one-hot* ortogonais ($\mathbf{e}_u \mathbf{e}_v^\top = 0$ para $u \ne v$). Comprimir para $d \ll |V|$ obriga tokens que compartilham contextos estatísticos a ocupar direções próximas em $\mathbb{R}^d$.'
+
+  - type: paragraph
+    text: 'Duas medidas leem essa geometria: o produto interno $\langle \mathbf{u}, \mathbf{v} \rangle = \mathbf{u}\mathbf{v}^\top = \|\mathbf{u}\|_2 \|\mathbf{v}\|_2 \cos\theta$, sensível a ângulo e norma, e a similaridade de cosseno $\cos(\mathbf{u}, \mathbf{v}) = \frac{\mathbf{u}\mathbf{v}^\top}{\|\mathbf{u}\|_2\|\mathbf{v}\|_2} \in [-1, 1]$, que isola a direção. Por exemplo, $\mathbf{u} = [3, 4]$ e $\mathbf{v} = [6, 8]$ têm cosseno $1$, enquanto $\mathbf{w} = [-4, 3]$ tem cosseno $0$.'
+
+  - type: paragraph
+    text: 'Na implementação, nunca alocamos $\mathbf{o}_{x_t}$: a [Equação (3.1)](#cap03-eq-embedding-lookup) vira uma indexação em $O(d)$ por token, levando `(B, T)` para `(B, T, d)`. O custo de memória é $|V|\cdot d$ pesos: $65\,536$ no *Lumen-Nano* ($|V|=512, d=128$; $128\text{ KiB}$ em `BF16`, $256\text{ KiB}$ em `FP32`) e $134\,217\,728$ no *Lumen-7B* ($|V|=32\,768, d=4\,096$; $256\text{ MiB}$ em `BF16`, $512\text{ MiB}$ em `FP32`).'
+
+  - type: heading
+    id: cap03-unembedding-weight-tying
+    level: 3
+    text: 'Projeção de saída e amarração de pesos'
+
+  - type: paragraph
+    text: 'Ao final da rede, o estado oculto $\mathbf{h}_t \in \mathbb{R}^{1\times d}$ precisa gerar uma distribuição sobre $|V|$ candidatos ([Capítulo 01](cap01)). A matriz de saída (*unembedding*) $W_U \in \mathbb{R}^{d\times |V|}$ produz os *logits* $\mathbf{z}_t$, convertidos em probabilidades pela *softmax*.'
+
+  - type: formula
+    id: cap03-eq-unembedding-softmax
+    label: "(3.2)"
+    latex: |
+      \mathbf{z}_t = \mathbf{h}_t W_U \in \mathbb{R}^{1\times |V|},
+      \qquad
+      P(x_{t+1} = v \mid x_{\le t}) = \frac{\exp(z_{t, v})}{\sum_{j=0}^{|V|-1} \exp(z_{t, j})}
+    intuition: 'Cada coluna $v$ de $W_U$ age como um gabarito em $\mathbb{R}^d$ cujo produto interno com $\mathbf{h}_t$ define o *logit* do token $v$.'
+    annotations:
+      - symbol: 'W_U \in \mathbb{R}^{d\times |V|}'
+        meaning: 'Matriz de projeção de saída (*unembedding*) para o vocabulário.'
+      - symbol: '\mathbf{z}_t'
+        meaning: 'Vetor de *logits* na posição $t$; em lote, tensor `(B, T, |V|)`.'
+
+  - type: paragraph
+    text: 'Se $\mathbf{h}_t = \mathbf{0}$, a [Equação (3.2)](#cap03-eq-unembedding-softmax) zera todos os *logits* e devolve a distribuição uniforme $1/|V|$, de entropia máxima $\ln|V|$ ([Capítulo 01](cap01)). Alinhar $\mathbf{h}_t$ com uma coluna específica concentra a massa probabilística no token correspondente.'
+
+  - type: paragraph
+    text: 'Manter $W_E$ e $W_U$ separadas dobra a camada de vocabulário para $2|V|d$ pesos. A **amarração de pesos (*weight tying*)**, adotada por Vaswani et al. [@vaswani2017attention], impõe $W_U = W_E^\top$. Além de cortar esses parâmetros pela metade, ela acopla entrada e saída: tokens com *embeddings* próximos recebem *logits* parecidos diante do mesmo $\mathbf{h}_t$, e tokens raros recebem gradiente em todo passo via *softmax*.'
+
+  - type: table
+    id: cap03-tab-emb-custos
+    variant: comparison
+    caption: 'Parâmetros e memória em `BF16` ($2\text{ bytes/peso}$, base binária $1\text{ KiB} = 1024\text{ B}$, $1\text{ MiB} = 1024^2\text{ B}$) para as camadas de vocabulário.'
+    columns:
+      - 'Modelo'
+      - '$|V|$'
+      - '$d$'
+      - 'Sem *tying* ($2|V|d$)'
+      - 'Com *tying* ($|V|d$)'
+      - 'Economia (`BF16`)'
+    align: [left, right, right, right, right, right]
+    rows:
+      - ['*Lumen-Nano*', '$512$', '$128$', '$131\,072$', '$65\,536$', '$128\text{ KiB}$']
+      - ['*Lumen-7B*', '$32\,768$', '$4\,096$', '$268\,435\,456$', '$134\,217\,728$', '$256\text{ MiB}$']
+
+  - type: paragraph
+    text: 'Pela [Tabela 3.1](#cap03-tab-emb-custos), a amarração economiza $134\,217\,728$ parâmetros ($256\text{ MiB}$ em `BF16`, cerca de $1{,}9\%$ de $7\text{ bilhões}$) no *Lumen-7B*, e uma fração ainda mais pesada em modelos compactos como o *Lumen-Nano*. Em modelos muito grandes, alguns projetos desamarram $W_U$ para ganhar expressividade extra na cabeça de saída.'
+
+  - type: checkpoint
+    id: cap03-chk-weight-tying-grad
+    title: 'Custo marginal sem *weight tying*'
+    prompt: 'No *Lumen-Nano* ($d = 128$), expandindo $|V|$ de $512$ para $2\,048$ **sem** amarração de pesos, quantos parâmetros **adicionais** as matrizes $W_E$ e $W_U$ passam a exigir?'
+    numeric_check:
+      expected: 393216
+      tol_abs: 0.5
+      unit: 'parâmetros'
+      placeholder: 'Ex.: 200000'
+      traps:
+        - value: 196608
+          tol_abs: 0.5
+          feedback: 'Esse valor conta apenas $W_E$; sem *weight tying*, $W_U$ cresce igualmente.'
+        - value: 524288
+          tol_abs: 0.5
+          feedback: 'Esse é o total final $2 \times 2\,048 \times 128$, não o acréscimo sobre $|V| = 512$.'
+        - value: 262144
+          tol_abs: 0.5
+          feedback: 'Esse é o total de uma única matriz $2\,048 \times 128$.'
+    verified_by: 'verification/cap03_verify.py::verify_checkpoint_tying'
+    answer:
+      - type: paragraph
+        text: 'Cada token novo acrescenta $2d = 256$ parâmetros ($W_E$ e $W_U$). Para $\Delta|V| = 1\,536$, o acréscimo é $2 \times 1\,536 \times 128 = 393\,216$. Critério: acertou se incluiu o fator $2$ e subtraiu os $512$ tokens originais.'
+
+  - type: heading
+    id: cap03-teto-recorrentes
+    level: 2
+    text: 'O teto das arquiteturas recorrentes'
+
+  - type: paragraph
+    text: 'Converter $x_t$ em $\mathbf{e}_t$ trata tokens isolados; prever $x_{t+1}$ exige combinar o prefixo $\mathbf{e}_1, \dots, \mathbf{e}_t$. Antes do Transformer [@vaswani2017attention], redes neurais recorrentes (*Recurrent Neural Networks*, RNNs) faziam isso atualizando um único estado oculto passo a passo.'
+
+  - type: formula
+    id: cap03-eq-rnn-recorrencia
+    label: "(3.3)"
+    latex: |
+      \mathbf{h}_t = \phi\!\left(\mathbf{h}_{t-1} W_h + \mathbf{e}_t W_x + \mathbf{b}\right),
+      \qquad
+      \mathbf{a}_t = \mathbf{h}_{t-1} W_h + \mathbf{e}_t W_x + \mathbf{b}
+    intuition: 'A cada token, a rede projeta o estado anterior por $W_h$, soma a entrada $\mathbf{e}_t W_x$ e aplica a não linearidade $\phi$.'
+    annotations:
+      - symbol: '\mathbf{h}_t \in \mathbb{R}^{1\times d}'
+        meaning: 'Estado oculto de dimensão fixa que resume $x_1, \dots, x_t$.'
+      - symbol: 'W_h, W_x \in \mathbb{R}^{d\times d}'
+        meaning: 'Pesos recorrente e de entrada compartilhados em todos os passos.'
+      - symbol: '\phi'
+        meaning: 'Ativação elemento a elemento (como $\tanh$, com $0 < \phi''(a) \le 1$).'
+
+  - type: paragraph
+    text: 'Para $T = 1$ com $\mathbf{h}_0 = \mathbf{0}$, a [Equação (3.3)](#cap03-eq-rnn-recorrencia) reduz-se a uma camada *feed-forward* simples. Quando $T$ cresce para centenas ou milhares de tokens, porém, emergem três tetos estruturais:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Gargalo de estado fixo'
+        text: 'Toda a história $x_{1:t}$ precisa caber em $\mathbf{h}_t \in \mathbb{R}^d$, independentemente de $t$. Detalhes antigos precisam sobreviver a centenas de sobreescritas não lineares.'
+      - title: 'Profundidade sequencial $\Omega(T)$'
+        text: 'Calcular $\mathbf{h}_t$ exige $\mathbf{h}_{t-1}$ pronto. Mesmo com o documento inteiro em memória no pré-treinamento, o caminho crítico de comprimento $\Omega(T)$ impede paralelizar os passos temporais na unidade de processamento gráfico (*Graphics Processing Unit*, GPU).'
+      - title: 'Instabilidade multiplicativa de gradientes'
+        text: 'Retropropagar a perda $\mathcal{L}_t$ até $\mathbf{h}_s$ ($s < t$) encadeia $t - s$ matrizes Jacobianas locais.'
+
+  - type: paragraph
+    text: 'Aplicando a regra da cadeia à [Equação (3.3)](#cap03-eq-rnn-recorrencia) com $(J_k)_{ji} = \partial(\mathbf{h}_k)_j / \partial(\mathbf{h}_{k-1})_i$, obtemos o produto de Jacobianos entre $s$ e $t$.'
+
+  - type: formula
+    id: cap03-eq-rnn-jacobianos
+    label: "(3.4)"
+    latex: |
+      \frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_s}
+      = \prod_{k=t}^{s+1} \frac{\partial \mathbf{h}_k}{\partial \mathbf{h}_{k-1}}
+      = \prod_{k=t}^{s+1} \operatorname{diag}\!\bigl(\phi'(\mathbf{a}_k)\bigr)\, W_h^\top
+    intuition: 'Um gradiente cruzando $\Delta = t - s$ passos sofre $\Delta$ contrações ou amplificações sucessivas pela mesma matriz $W_h$.'
+    annotations:
+      - symbol: '\operatorname{diag}(\phi''(\mathbf{a}_k))'
+        meaning: 'Matriz diagonal com as derivadas da ativação em $\mathbf{a}_k$.'
+      - symbol: '\Delta = t - s'
+        meaning: 'Distância temporal entre a perda em $t$ e o estado passado $\mathbf{h}_s$.'
+
+  - type: paragraph
+    text: 'Pela submultiplicatividade espectral ($\|AB\|_2 \le \|A\|_2\|B\|_2$), se $\|\operatorname{diag}(\phi''(\mathbf{a}_k))\|_2 \le \gamma$ ($\gamma = 1$ em $\tanh$) e $\sigma_{\max}(W_h) = \|W_h\|_2$, vale $\left\|\frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_s}\right\|_2 \le (\gamma\sigma_{\max}(W_h))^\Delta$. Em $\Delta = 50$ passos, $\gamma\sigma_{\max} = 0{,}85$ derruba o fator para $0{,}85^{50} \approx 2{,}96 \times 10^{-4}$ (desaparecimento), enquanto $1{,}15$ amplifica para $1{,}15^{50} \approx 1\,083{,}66$ (explosão).'
+
+  - type: paragraph
+    text: 'Redes com portões, como *Long Short-Term Memory* (LSTM), criam uma célula aditiva que alivia o desaparecimento de gradientes em distâncias médias. Ainda assim, LSTMs mantêm o estado de capacidade fixa e a barreira sequencial $\Omega(T)$ durante o pré-treinamento.'
+
+  - type: callout
+    variant: pitfall
+    id: cap03-pitfall-paralelismo
+    title: 'Armadilha: eliminar a recorrência não elimina toda etapa sequencial'
+    blocks:
+      - type: paragraph
+        text: 'Transformers paralelizam todos os $T$ tokens no **pré-treinamento** e no processamento inicial do *prompt* (*prefill*), quando a sequência já está completa. Na **geração autorregressiva** de texto novo, a inferência permanece sequencial token a token porque $x_{t+1}$ condiciona a etapa seguinte.'
+
+  - type: heading
+    id: cap03-fluxo-residual
+    level: 2
+    text: 'O fluxo residual como barramento'
+
+  - type: paragraph
+    text: 'Empilhar $L$ camadas comuns $\mathbf{x}^{(l+1)} = F_l(\mathbf{x}^{(l)})$ reproduz o mesmo colapso multiplicativo ao longo da *profundidade*. A resposta arquitetural é trocar substituição por soma incremental, definindo o **fluxo residual (*residual stream*)**.'
+
+  - type: paragraph
+    text: 'Encare o fluxo residual como um barramento compartilhado em $\mathbb{R}^d$: o *embedding* $\mathbf{x}^{(0)} = \mathbf{e}_t$ entra no barramento e cada camada lê o estado, calcula $F_l(\mathbf{x}^{(l)})$ e escreve o resultado por adição. A imagem esclarece a preservação de sinais em profundidade, embora não existam endereços físicos isolados: subespaços sobrepõem-se continuamente via projeções lineares e não linearidades.'
+
+  - type: formula
+    id: cap03-eq-fluxo-residual
+    label: "(3.5)"
+    latex: |
+      \mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l\!\left(\mathbf{x}^{(l)}\right),
+      \qquad
+      \mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{l=0}^{L-1} F_l\!\left(\mathbf{x}^{(l)}\right)
+    intuition: 'A saída final é o *embedding* inicial somado às atualizações acumuladas de todas as $L$ camadas.'
+    annotations:
+      - symbol: '\mathbf{x}^{(l)} \in \mathbb{R}^{1\times d}'
+        meaning: 'Estado do fluxo residual na camada $l$ (em lote, tensor `(B, T, d)`).'
+      - symbol: 'F_l'
+        meaning: 'Subcamada residual (atenção ou rede *feed-forward* no Transformer).'
+
+  - type: paragraph
+    text: 'No teste limite $F_l \equiv \mathbf{0}$, a [Equação (3.5)](#cap03-eq-fluxo-residual) preserva exatamente $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)}$, ao passo que uma pilha sem atalho zeraria as ativações. A proposição abaixo deriva a consequência direta dessa soma para a retropropagação.'
+
+  - type: callout
+    variant: proposition
+    id: cap03-prop-gradiente-residual
+    title: 'Via direta de gradiente no fluxo residual'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$ para $l = 0, \dots, L-1$, com Jacobiano $J_l = \frac{\partial F_l}{\partial \mathbf{x}^{(l)}} \in \mathbb{R}^{d\times d}$ ($(J_l)_{ij} = \partial(F_l)_i / \partial x^{(l)}_j$). Para qualquer perda diferenciável $\mathcal{L}(\mathbf{x}^{(L)})$, o gradiente linha na entrada satisfaz:'
+      - type: formula
+        id: cap03-eq-gradiente-residual
+        label: "(3.6)"
+        latex: |
+          \frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(0)}}
+          = \frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(L)}} \prod_{l=L-1}^{0} \left(I_d + J_l\right)
+          = \frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(L)}}
+          + \frac{\partial \mathcal{L}}{\partial \mathbf{x}^{(L)}} \sum_{l=0}^{L-1} J_l + \cdots
+        intuition: 'O termo $I_d$ cria uma via aditiva de comprimento $O(1)$ que entrega $\partial\mathcal{L}/\partial\mathbf{x}^{(L)}$ diretamente a $\mathbf{x}^{(0)}$ sem atravessar os pesos de $F_l$.'
+        annotations:
+          - symbol: 'I_d'
+            meaning: 'Matriz identidade $d \times d$, derivada do atalho $\mathbf{x}^{(l)}$.'
+          - symbol: 'J_l'
+            meaning: 'Jacobiano da subcamada residual $F_l$ em $\mathbf{x}^{(l)}$.'
+    proof:
+      idea: 'Aplicamos a regra da cadeia de $L$ até $0$ para obter o produto de $(I_d + J_l)$ e expandimos sobre os $2^L$ subconjuntos de camadas, destacando o subconjunto vazio que produz $I_d$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1:** diferenciando $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$ obtemos $\frac{\partial \mathbf{x}^{(l+1)}}{\partial \mathbf{x}^{(l)}} = I_d + J_l$.'
+        - type: paragraph
+          text: '**Passo 2:** para $\mathbf{g}^{(l)} = \frac{\partial\mathcal{L}}{\partial\mathbf{x}^{(l)}} \in \mathbb{R}^{1\times d}$, a regra da cadeia dá $\mathbf{g}^{(l)} = \mathbf{g}^{(l+1)}(I_d + J_l)$. Iterando de $L-1$ até $0$, resulta $\mathbf{g}^{(0)} = \mathbf{g}^{(L)}(I_d + J_{L-1})\cdots(I_d + J_0)$.'
+        - type: paragraph
+          text: '**Passo 3:** distribuindo o produto surgem $2^L$ parcelas indexadas por $S \subseteq \{0, \dots, L-1\}$. A parcela $S = \emptyset$ é $\mathbf{g}^{(L)} I_d = \mathbf{g}^{(L)}$, um caminho direto $O(1)$ independente de $L$.'
+
+  - type: paragraph
+    text: 'Compare no diagrama abaixo a cadeia sequencial das RNNs com a via aditiva do fluxo residual. Observe à esquerda o caminho de $T$ etapas entre $\mathbf{h}_1$ e $\mathbf{h}_T$ e, à direita, a trilha vertical contínua onde subcamadas de atenção e redes *feed-forward* (*Feed-Forward Networks*, FFNs) escrevem sem quebrar a identidade.'
+
+  - type: diagram
+    id: cap03-diag-fluxo-residual
+    title: 'Gargalo sequencial em RNNs versus fluxo residual aditivo'
+    engine: svg_asset
+    src: assets/diagrams/fluxo-residual-stream.svg
+    caption: 'À esquerda, o estado $\mathbf{h}_t$ de uma RNN comprime a história em $T$ passos encadeados de profundidade $\Omega(T)$. À direita, o fluxo residual soma subcamadas ($\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + \text{Attn} + \text{FFN}$), mantendo via de gradiente $O(1)$.'
+    alt: 'Diagrama comparativo em dois painéis: à esquerda, uma rede recorrente encadeando estados ocultos h_1 até h_T em série com gargalo sequencial O(T); à direita, o fluxo residual vertical em que subcamadas de atenção e FFN se conectam paralelamente via somas aditivas, preservando uma trilha contínua de identidade.'
+
+  - type: paragraph
+    text: 'O diagrama mostra também a peça que falta. O fluxo residual encurta o gradiente ao longo das $L$ *camadas*, mas uma subcamada aplicada isoladamente à posição $t$ não troca informação com posições $s < t$. Para substituir a recorrência em $T$, falta um operador paralelo de mistura entre tokens em $O(1)$ saltos: a autoatenção de Vaswani et al. [@vaswani2017attention], construída no [Capítulo 04](cap04).'
+
+  - type: checkpoint
+    id: cap03-chk-norma-residual
+    title: 'Gradiente sob Jacobianos residuais pequenos'
+    prompt: 'Em $L = 32$ camadas com $\|J_l\|_2 \le 0{,}01$ e $\|\partial\mathcal{L}/\partial\mathbf{x}^{(32)}\|_2 = 1$, compare as cotas de $\|\partial\mathcal{L}/\partial\mathbf{x}^{(0)}\|_2$ numa cadeia multiplicativa $\mathbf{x}^{(l+1)} = F_l(\mathbf{x}^{(l)})$ versus o fluxo residual $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$.'
+    answer:
+      - type: paragraph
+        text: 'Na cadeia multiplicativa, a norma cai para no máximo $0{,}01^{32} = 10^{-64}$ (*underflow*). No fluxo residual, os valores singulares de $I_d + J_l$ ficam em $[0{,}99,\, 1{,}01]$, mantendo a norma entre $0{,}99^{32} \approx 0{,}725$ e $1{,}01^{32} \approx 1{,}375$. Critério: acertou se contrastou o colapso $(0{,}01)^{32}$ com a preservação próxima de $1$ via $I_d$.'
+
+  - type: heading
+    id: cap03-verificacao-pytorch
+    level: 2
+    text: 'Contabilidade, gradientes e verificação em PyTorch'
+
+  - type: paragraph
+    text: 'Reunimos os cálculos do capítulo em três submetas: contabilizar o orçamento de vocabulário, medir a contração multiplicativa em $L = 20$ passos e compará-la ao fluxo residual na mesma profundidade.'
+
+  - type: worked_example
+    id: cap03-we-parametros-gradientes
+    kind: worked_example
+    title: 'Exemplo 3.1: Orçamento de vocabulário e gradiente em $L = 20$'
+    setup: 'Compare (i) $W_E$ e $W_U$ em `BF16` no *Lumen-7B* ($|V|=32\,768, d=4\,096$) com e sem *weight tying*, e (ii) $\|\mathbf{g}^{(0)}\|_2 / \|\mathbf{g}^{(20)}\|_2$ em $L = 20$ entre uma cadeia com $\sigma_{\max} = 0{,}8$ e um fluxo residual com $\|J_l\|_2 \le 0{,}05$.'
+    verified_by: 'verification/cap03_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1'
+        subgoal: '1. Contabilizar parâmetros de vocabulário'
+        text: '$W_E \in \mathbb{R}^{32\,768 \times 4\,096}$ tem $134\,217\,728$ pesos ($256\text{ MiB}$ em `BF16`). Sem amarração, $W_E$ e $W_U$ somam $268\,435\,456$ pesos ($512\text{ MiB}$); impor $W_U = W_E^\top$ economiza $256\text{ MiB}$.'
+      - label: 'Passo 2'
+        subgoal: '2. Avaliar a cadeia multiplicativa sem atalho'
+        text: 'Com $\|J_l\|_2 \le 0{,}8$ por $L = 20$ etapas sem atalho, a submultiplicatividade impõe:'
+        formula: '\frac{\|\mathbf{g}^{(0)}\|_2}{\|\mathbf{g}^{(20)}\|_2} \le (0{,}8)^{20} \approx 0{,}01153.'
+      - label: 'Passo 3'
+        subgoal: '3. Avaliar o fluxo residual com atalho identidade'
+        faded: true
+        prompt: 'Com $\|J_l\|_2 \le 0{,}05$ em $L = 20$ camadas residuais, calcule as cotas inferior e superior de $\|\mathbf{g}^{(0)}\|_2 / \|\mathbf{g}^{(20)}\|_2$ usando $1 - \|J_l\|_2 \le \sigma(I_d + J_l) \le 1 + \|J_l\|_2$.'
+        text: 'Os valores singulares de $I_d + J_l$ ficam em $[0{,}95,\, 1{,}05]$, dando cotas $0{,}95^{20} \approx 0{,}3585$ e $1{,}05^{20} \approx 2{,}6533$. Enquanto a cadeia sem atalho perde $98{,}85\%$ do sinal ($86{,}7\times$), o fluxo residual permanece em ordem unitária.'
+    takeaway: 'O termo $I_d$ troca um produto de contrações exponenciais por pequenas perturbações em torno de $1$.'
+
+  - type: paragraph
+    text: 'O código abaixo executa as três submetas do [Exemplo 3.1](#cap03-we-parametros-gradientes) em PyTorch, testando `TiedEmbeddingHead` no *Lumen-Nano* e medindo via `autograd` a norma do gradiente em $L = 20$ camadas (verificada também em NumPy [@numpy2020harris]).'
+
+  - type: codewalk
+    id: cap03-code-emb-residual
+    title: 'Cabeça de *embedding* amarrada e norma do gradiente em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import math
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      class TiedEmbeddingHead(nn.Module):
+          def __init__(self, vocab_size: int, d_model: int) -> None:
+              super().__init__()
+              self.w_e = nn.Embedding(vocab_size, d_model)
+
+          def forward(self, token_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+              x = self.w_e(token_ids)
+              logits = F.linear(x, self.w_e.weight)
+              return x, logits
+
+
+      def grad_norm_through_depth(depth: int, d_model: int, residual: bool) -> float:
+          g = torch.Generator().manual_seed(7)
+          x0 = torch.randn(1, d_model, generator=g, requires_grad=True)
+          h = x0
+          for _ in range(depth):
+              q, _ = torch.linalg.qr(torch.randn(d_model, d_model, generator=g))
+              if residual:
+                  h = h + 0.05 * torch.tanh(h @ q)
+              else:
+                  h = torch.tanh(h @ (0.8 * q))
+          target_dir = torch.ones_like(h) / math.sqrt(d_model)
+          loss = (h * target_dir).sum()
+          loss.backward()
+          assert x0.grad is not None
+          return float(x0.grad.norm().item())
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(0)
+          head = TiedEmbeddingHead(vocab_size=512, d_model=128)
+          ids = torch.tensor([[4, 17, 99, 511]])
+          emb, logits = head(ids)
+          assert emb.shape == (1, 4, 128) and logits.shape == (1, 4, 512)
+          assert sum(p.numel() for p in head.parameters()) == 65_536
+
+          g_plain = grad_norm_through_depth(depth=20, d_model=128, residual=False)
+          g_resid = grad_norm_through_depth(depth=20, d_model=128, residual=True)
+          print(f"Lumen-Nano tied params: {sum(p.numel() for p in head.parameters())}")
+          print(f"||grad|| sem atalho: {g_plain:.6f} | residual: {g_resid:.6f}")
+          assert g_resid / g_plain > 150.0
+    annotations:
+      - lines: "14"
+        note: '**1. Projeção de entrada ($W_E$):** consulta a linha da tabela sem materializar vetor *one-hot*.'
+        shape: '(B, T) -> (B, T, d)'
+        eq_ref: '#cap03-eq-embedding-lookup'
+      - lines: "15"
+        note: '**1. Amarração ($W_U = W_E^\top$):** reutiliza `self.w_e.weight` em `F.linear` para gerar *logits*.'
+        shape: '(B, T, d) -> (B, T, |V|)'
+        eq_ref: '#cap03-eq-unembedding-softmax'
+      - lines: "26-28"
+        note: '**2 e 3. Cadeia versus fluxo residual:** compara contração pura ($0{,}8Q$) com soma aditiva em torno da identidade.'
+        shape: '(1, d) -> (1, d)'
+        eq_ref: '#cap03-eq-fluxo-residual'
+      - lines: "29-33"
+        note: '**2 e 3. Gradiente em $\mathbf{x}^{(0)}$:** fixa $\|\nabla_{\mathbf{h}^{(L)}}\mathcal{L}\|_2 = 1$ e lê a norma sobrevivente.'
+        shape: '(1, d) -> scalar'
+        eq_ref: '#cap03-eq-gradiente-residual'
+
+  - type: paragraph
+    text: 'Na execução, a cadeia sem atalho derruba $\|\nabla_{\mathbf{x}^{(0)}}\mathcal{L}\|_2$ de $1{,}0$ para $0{,}005900$ (abaixo da cota linear $0{,}01153$ pela derivada da $\tanh$), enquanto o fluxo residual preserva $0{,}959571$ (mais de $162\times$ maior). Já `TiedEmbeddingHead` produz `(1, 4, 128)` e `(1, 4, 512)` com apenas $65\,536$ pesos.'
+
+  - type: paragraph
+    text: 'Um limite importante permanece aberto: o fluxo residual não impede divergência se a norma de $F_l(\mathbf{x}^{(l)})$ crescer sem freio. Por isso, blocos Transformer combinam o atalho residual com camadas de normalização e inicialização escalonada, temas das Partes II e III.'
+
+  - type: heading
+    id: cap03-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap03-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    title: 'Memória economizada com amarração de pesos'
+    prompt:
+      - type: paragraph
+        text: 'Um modelo usa $|V| = 65\,536$ e $d = 2\,048$ em `BF16` ($2\text{ bytes/peso}$). Calcule em $\text{MiB}$ ($2^{20}\text{ bytes}$) quanta memória é **economizada** ativando *weight tying* ($W_U = W_E^\top$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Conte quantas matrizes $|V|\times d$ desaparecem.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use potências de $2$ e a [Tabela 3.1](#cap03-tab-emb-custos).'
+    numeric_check:
+      expected: 256
+      tol_abs: 0.01
+      unit: 'MiB'
+      placeholder: 'Ex.: 128'
+      traps:
+        - value: 512
+          tol_abs: 0.01
+          feedback: 'Total sem amarração em `BF16` (ou uma matriz em `FP32`); a economia remove só $W_U$.'
+        - value: 128
+          tol_abs: 0.01
+          feedback: 'Faltou multiplicar os $2^{27}$ pesos por $2\text{ bytes}$ (`BF16`).'
+        - value: 268.44
+          tol_abs: 0.1
+          feedback: 'Divisor decimal $10^6$ (MB) em vez de binário $2^{20}$ ($\text{MiB}$).'
+    solution:
+      strategy: 'Escrever os parâmetros economizados ($|V|\cdot d$) em potências de $2$ e converter para $\text{MiB}$.'
+      steps:
+        - type: paragraph
+          text: '**1. Parâmetros eliminados:** ativar a amarração remove exatamente uma matriz $W_U$ de tamanho $|V|\cdot d = 65\,536 \times 2\,048 = 2^{16}\cdot 2^{11} = 2^{27} = 134\,217\,728$ parâmetros.'
+        - type: paragraph
+          text: '**2. Conversão em `BF16`:** multiplicando esses parâmetros por $2\text{ bytes}$ obtemos $2^{28}\text{ bytes}$; dividindo por $2^{20}\text{ bytes/MiB}$ chegamos a $2^8 = 256\text{ MiB}$ economizados.'
+      audit_points:
+        - 'Economia de uma matriz ($|V|\cdot d$), não duas.'
+        - 'Conversão correta: $\times 2\text{ bytes} / 2^{20} = 256\text{ MiB}$.'
+      common_pitfall: 'Reportar $512\text{ MiB}$ (total) ou dividir por $10^6$.'
+      sanity_check: 'Dobrar $|V|$ e dividir $d$ por $2$ frente ao *Lumen-7B* mantém $|V|\cdot d$ e os $256\text{ MiB}$.'
+      insight: 'O custo de vocabulário depende apenas do produto $|V|\cdot d$.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap03-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    title: 'Produto interno versus cosseno no *unembedding*'
+    prompt:
+      - type: paragraph
+        text: 'Com $|V| = 3$, $d = 2$ e matriz amarrada ($W_U = W_E^\top$):'
+      - type: formula
+        latex: |
+          W_E = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 1 \end{bmatrix}
+      - type: paragraph
+        text: 'Para $\mathbf{h}_t = [2, 0]$, calcule: **(a)** $\mathbf{z}_t = \mathbf{h}_t W_E^\top$; **(b)** a similaridade de cosseno de $\mathbf{h}_t$ com cada linha de $W_E$; **(c)** $P(x_{t+1} = 2 \mid x_{\le t})$ (índice $2$) após *softmax*, com $4$ casas decimais.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: '*Logits* usam produto interno bruto, não cosseno.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (3.2)](#cap03-eq-unembedding-softmax) lembrando $\exp(0) = 1$.'
+    numeric_check:
+      expected: 0.4683
+      tol_abs: 0.0005
+      placeholder: 'Ex.: 0.3333'
+      traps:
+        - value: 0.5
+          tol_abs: 0.001
+          feedback: 'O token de *logit* $0$ contribui com $\exp(0) = 1$ no denominador da *softmax*.'
+        - value: 0.3529
+          tol_abs: 0.001
+          feedback: 'Você aplicou a *softmax* sobre os cossenos em vez dos *logits* brutos.'
+        - value: 0.3333
+          tol_abs: 0.001
+          feedback: 'Os *logits* são $[2, 0, 2]$, logo a distribuição não é uniforme.'
+    solution:
+      strategy: 'Separar produto interno (que inclui norma) de cosseno (só ângulo) antes da *softmax*.'
+      steps:
+        - type: paragraph
+          text: '**(a) *Logits*:** multiplicando o vetor linha $\mathbf{h}_t = [2, 0]$ pela transposta $W_E^\top$, obtemos exatamente $\mathbf{z}_t = [2, 0, 2]$, com empate entre os tokens $0$ e $2$.'
+        - type: paragraph
+          text: '**(b) Cossenos:** como $\|\mathbf{h}_t\|_2 = 2$ e as linhas de $W_E$ têm normas $1$, $1$ e $\sqrt{2}$, resultam cossenos $1$, $0$ e $\frac{\sqrt{2}}{2} \approx 0{,}7071$.'
+        - type: paragraph
+          text: '**(c) *Softmax*:** usando $e^2 \approx 7{,}3891$ e $e^0 = 1$, a probabilidade pedida é $P(x_{t+1} = 2 \mid x_{\le t}) = \frac{e^2}{2e^2 + 1} \approx 0{,}4683$.'
+      audit_points:
+        - 'Obteve $\mathbf{z}_t = [2, 0, 2]$ (empate entre índices $0$ e $2$).'
+        - 'Mostrou $\cos(\mathbf{h}_t, \mathbf{e}_0) = 1 > \cos(\mathbf{h}_t, \mathbf{e}_2) = \sqrt{2}/2$.'
+        - 'Incluiu $e^0 = 1$ na *softmax*, chegando a $0{,}4683$.'
+      common_pitfall: 'Achar que maior cosseno implica maior *logit* ou omitir $\exp(0) = 1$.'
+      sanity_check: 'As probabilidades $[0{,}4683,\, 0{,}0634,\, 0{,}4683]$ somam $1{,}0000$.'
+      insight: 'A norma das linhas de $W_E$ beneficia tokens nos *logits*, motivando regularização.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap03-ex-03
+    number: 3
+    level: application
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 14
+    title: 'Variação: desaparecimento e explosão em RNNs'
+    prompt:
+      - type: paragraph
+        text: 'Em uma RNN linear ($\phi(u) = u$) com $W_h = \lambda I_d$, propagando gradientes por $\Delta = t - s$ passos ([Equação (3.4)](#cap03-eq-rnn-jacobianos)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $\lambda = 0{,}9$, ache o menor inteiro $\Delta$ com $0{,}9^\Delta < 0{,}01$.'
+          - title: '(b)'
+            text: 'Repita para $\lambda = 0{,}5$.'
+          - title: '(c)'
+            text: 'Para $\lambda = 1{,}1$, qual o fator de amplificação após o $\Delta$ obtido em **(a)**?'
+          - title: '(d)'
+            text: 'Escolher $\lambda = 1$ com $\phi = \tanh$ elimina universalmente o desaparecimento? Justifique via $\phi''(a)$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Aplique $\ln$ dos dois lados de $\lambda^\Delta < 0{,}01$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Dividir por $\ln\lambda < 0$ inverte o sinal da desigualdade.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), avalie $1 - \tanh^2(a)$ para $|a|$ grande.'
+    numeric_check:
+      expected: 44
+      tol_abs: 0.001
+      unit: 'passos'
+      placeholder: 'Ex.: 20'
+      traps:
+        - value: 43
+          tol_abs: 0.001
+          feedback: 'Em $\Delta = 43$, $0{,}9^{43} \approx 0{,}01078 > 0{,}01$; arredonde para cima.'
+        - value: 22
+          tol_abs: 0.001
+          feedback: 'Esse valor corresponde a $10\%$ ($0{,}1$), não a $1\%$ ($0{,}01$).'
+    solution:
+      strategy: 'Isolar $\Delta$ por logaritmo nos casos contrativos, avaliar o crescimento exponencial e testar a saturação de $\tanh$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Regime contrativo suave:** tomando o logaritmo em $0{,}9^\Delta < 0{,}01$ e invertendo a desigualdade por $\ln(0{,}9) < 0$, obtemos $\Delta > \frac{\ln(0{,}01)}{\ln(0{,}9)} \approx 43{,}71$, portanto $\Delta = 44$ passos.'
+        - type: paragraph
+          text: '**(b) Regime contrativo forte:** da mesma forma, $\Delta > \frac{\ln(0{,}01)}{\ln(0{,}5)} \approx 6{,}64$, logo bastam $\Delta = 7$ passos ($0{,}5^7 \approx 0{,}00781$).'
+        - type: paragraph
+          text: '**(c) Regime expansivo:** com $\lambda = 1{,}1$ nos mesmos $44$ passos, a norma do gradiente cresce pelo fator $1{,}1^{44} \approx 66{,}26$.'
+        - type: paragraph
+          text: '**(d) Ativação saturante:** não resolve, porque cada etapa multiplica ainda por $\tanh''(a_k) = 1 - \tanh^2(a_k) \in (0, 1]$, que cai abaixo de $0{,}01$ já em $|a_k| = 3$, restaurando o decaimento exponencial.'
+      audit_points:
+        - 'Inverteu a desigualdade ($\ln 0{,}9 < 0$) e tomou o teto $\Delta = 44$.'
+        - 'Obteve $\Delta = 7$ em (b) e fator $\approx 66{,}26\times$ em (c).'
+        - 'Ligou $\tanh''(a) \to 0$ ao desaparecimento em (d).'
+      common_pitfall: 'Truncar $43{,}71$ para $43$ ou achar que $\|W_h\|_2 = 1$ basta com $\tanh$.'
+      sanity_check: '$0{,}9^{43} \approx 0{,}0108 > 0{,}01$, $0{,}9^{44} \approx 0{,}0097 < 0{,}01$ e $\tanh''(3) \approx 0{,}0099$.'
+      insight: 'Desvios de $\pm 10\%$ em torno de $1$ já colapsam ou explodem cadeias multiplicativas.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap03-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 15
+    title: 'O fluxo residual impede absolutamente o colapso de gradientes?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a tese: *“Em toda rede residual $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$, se $\frac{\partial\mathcal{L}}{\partial\mathbf{x}^{(L)}} \ne \mathbf{0}$, então $\frac{\partial\mathcal{L}}{\partial\mathbf{x}^{(0)}}$ nunca pode se anular, pois $I_d$ preserva sempre o gradiente.”*'
+      - type: paragraph
+        text: 'Classifique a tese (verdadeira, falsa ou condicional), prove ou exiba contraexemplo mínimo e formule uma condição suficiente sobre $\|J_l\|_2$ garantindo não anulamento na [Equação (3.6)](#cap03-eq-gradiente-residual).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Inspecione o produto $\prod (I_d + J_l)$ na [Equação (3.6)](#cap03-eq-gradiente-residual).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Verifique se $I_d + J_l$ pode se tornar singular.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual cota em $\|J_l\|_2$ impede $-1$ de ser autovalor de $J_l$?'
+    solution:
+      verdict: 'Falsa em geral; verdadeira se nenhum fator $I_d + J_l$ anular o gradiente recebido (garantido quando $\|J_l\|_2 < 1$ para todo $l$).'
+      strategy: 'Exibir uma subcamada que cancela $I_d$ e provar invertibilidade via desigualdade triangular quando $\|J_l\|_2 < 1$.'
+      steps:
+        - type: paragraph
+          text: '**1. Contraexemplo mínimo ($L = 1$):** tome a subcamada linear $F_0(\mathbf{x}) = -\mathbf{x}$, cujo Jacobiano é $J_0 = -I_d$. Nesse caso, $\mathbf{x}^{(1)} = \mathbf{x}^{(0)} - \mathbf{x}^{(0)} = \mathbf{0}$ e $I_d + J_0 = 0_d$, logo $\mathbf{g}^{(0)} = \mathbf{g}^{(1)}(I_d - I_d) = \mathbf{0}$ para todo $\mathbf{g}^{(1)} \ne \mathbf{0}$.'
+        - type: paragraph
+          text: '**2. Falha da soma expandida:** o termo identidade $\mathbf{g}^{(1)}$ aparece na expansão, mas sofre cancelamento destrutivo exato contra $-\mathbf{g}^{(1)}$.'
+        - type: paragraph
+          text: '**3. Condição suficiente:** se $\|J_l\|_2 \le \rho < 1$ para toda camada $l$, então $\|\mathbf{v}(I_d + J_l)\|_2 \ge \|\mathbf{v}\|_2 - \|\mathbf{v}J_l\|_2 \ge (1 - \rho)\|\mathbf{v}\|_2 > 0$ para todo $\mathbf{v} \ne \mathbf{0}$. Cada fator é invertível e $\|\mathbf{g}^{(0)}\|_2 \ge (1 - \rho)^L\|\mathbf{g}^{(L)}\|_2 > 0$.'
+      audit_points:
+        - 'Classificou como falsa em geral (ou condicional).'
+        - 'Exibiu contraexemplo explícito anulando $I_d + J_l$.'
+        - 'Provou $\|\mathbf{v}(I_d + J_l)\|_2 \ge (1 - \rho)\|\mathbf{v}\|_2 > 0$ sob $\|J_l\|_2 \le \rho < 1$.'
+      common_pitfall: 'Supor que somar $+\mathbf{g}^{(L)}$ impede cancelamento destrutivo.'
+      alternative_approach:
+        title: 'Via valores singulares de $I_d + J_l$'
+        steps:
+          - type: paragraph
+            text: 'Os valores singulares de $I_d + J_l$ satisfazem $\sigma_{\min}(I_d + J_l) \ge 1 - \|J_l\|_2 > 0$ sempre que $\|J_l\|_2 < 1$, garantindo invertibilidade.'
+      sanity_check: 'Com $F_0(\mathbf{x}) = -\mathbf{x}$, $\mathbf{g}^{(0)} = \mathbf{0}$; para $\|J_l\|_2 < 0{,}3$, $\sigma_{\min}(I_d + J_l) \ge 0{,}7$.'
+      insight: 'Inicializar $J_l$ pequeno evita cancelamento e explosão em Transformers profundos.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap03-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap02
+      - cap03
+    title: 'Vocabulário BPE, memória de $W_E$ e perda por palavra'
+    prompt:
+      - type: paragraph
+        text: 'Compare duas variantes do *Lumen-Nano* ($d = 128$, *weight tying*, `BF16`) em português ([Capítulo 02](cap02)): **A** usa $|V_A| = 512$ com fertilidade $2{,}0$ tokens/palavra; **B** usa $|V_B| = 4\,096$ com fertilidade $1{,}25$ tokens/palavra. Sob distribuição inicial uniforme $P_0(v) = 1/|V|$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a memória em $\text{KiB}$ de $W_E$ em A e B.'
+          - title: '(b)'
+            text: 'Calcule a perda inicial por token $\ln|V|$ (em nats) e a perplexidade inicial ([Capítulo 01](cap01)).'
+          - title: '(c)'
+            text: 'Converta ambas para **nats por palavra** (multiplicando pela fertilidade). Qual variante inicia com menor perda por palavra, e qual é esse valor ($3$ casas decimais)?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), *weight tying* armazena apenas $W_E$ a $2\text{ bytes/peso}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\ln(2^k) = k\ln 2$ com $\ln 2 \approx 0{,}69315$ ([Capítulo 01](cap01)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Escreva ambos em múltiplos de $\ln 2$ antes de multiplicar pela fertilidade.'
+    numeric_check:
+      expected: 10.397
+      tol_abs: 0.005
+      unit: 'nats/palavra'
+      placeholder: 'Ex.: 8.318'
+      traps:
+        - value: 12.477
+          tol_abs: 0.01
+          feedback: 'Perda da Variante A ($18\ln 2$); a Variante B inicia menor.'
+        - value: 8.318
+          tol_abs: 0.01
+          feedback: 'Perda por token em B; faltou multiplicar pela fertilidade $1{,}25$.'
+        - value: 6.238
+          tol_abs: 0.01
+          feedback: 'Perda por token em A, sem converter por palavra.'
+        - value: 15.0
+          tol_abs: 0.02
+          feedback: 'Valor em **bits** ($\log_2$); multiplique por $\ln 2$ para **nats**.'
+    solution:
+      strategy: 'Medir $W_E$ em `BF16`, avaliar $\ln|V|$ em nats e normalizar para nats por palavra.'
+      steps:
+        - type: paragraph
+          text: '**(a) Memória em `BF16`:** com *weight tying*, armazenamos só $W_E$: a Variante A ocupa $512 \times 128 \times 2 / 1024 = 128\text{ KiB}$, enquanto a Variante B ocupa $4\,096 \times 128 \times 2 / 1024 = 1\,024\text{ KiB}$ ($1\text{ MiB}$, $8\times$ maior).'
+        - type: paragraph
+          text: '**(b) Perda por token e perplexidade:** escrevendo $512 = 2^9$ e $4\,096 = 2^{12}$, temos $\mathcal{L}_{\text{tok}, A} = 9\ln 2 \approx 6{,}238\text{ nats}$ ($\text{PPL}_A = 512$) e $\mathcal{L}_{\text{tok}, B} = 12\ln 2 \approx 8{,}318\text{ nats}$ ($\text{PPL}_B = 4\,096$).'
+        - type: paragraph
+          text: '**(c) Nats por palavra:** multiplicando pela fertilidade média, obtemos $\mathcal{L}_{\text{pal}, A} = 2{,}0 \times 9\ln 2 = 18\ln 2 \approx 12{,}477$ e $\mathcal{L}_{\text{pal}, B} = 1{,}25 \times 12\ln 2 = 15\ln 2 \approx 10{,}397\text{ nats/palavra}$. Logo a **Variante B** inicia melhor, com $10{,}397\text{ nats/palavra}$.'
+      audit_points:
+        - 'Calculou $128\text{ KiB}$ (A) e $1\,024\text{ KiB}$ (B) sem duplicar $W_U$.'
+        - 'Obteve $\ln(512) \approx 6{,}238$ e $\ln(4\,096) \approx 8{,}318$ em nats.'
+        - 'Normalizou pela fertilidade e escolheu B ($10{,}397\text{ nats/palavra}$).'
+      common_pitfall: 'Comparar $\text{PPL}_A = 512$ com $\text{PPL}_B = 4\,096$ sem fertilidade, ou confundir bits e nats.'
+      sanity_check: 'Em bits/palavra: A usa $18$ e B usa $15$; $15\ln 2 \approx 10{,}397\text{ nats/palavra}$.'
+      insight: 'Ampliar $|V|$ reduz $T$ e perda por palavra, mas cobra memória linear em $W_E$.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a Parte I com três peças encaixadas: objetivo probabilístico calibrado, vocabulário subpalavra e representações contínuas em um fluxo residual de gradiente $O(1)$. Falta o operador paralelo capaz de misturar posições $s$ e $t$ sem comprimir o passado em um estado fixo. Na Parte II, o [Capítulo 04](cap04) constrói essa peça: a atenção por produto escalar escalado com máscara causal.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Substitui recorrência por autoatenção paralela e adota *weight tying* entre *embeddings* e projeção de saída.'
+      - cite: sennrich2016neural
+        context: 'Base do vocabulário BPE cuja cardinalidade $|V|$ determina as dimensões de $W_E$ e $W_U$.'
+      - cite: shannon1948mathematical
+        context: 'Fundamenta a entropia máxima $\ln|V|$ e a normalização entre codificações distintas.'
+      - cite: numpy2020harris
+        context: 'Biblioteca usada na verificação numérica dos cálculos de normas, produtos internos e *softmax*.'

@@ -1,0 +1,732 @@
+id: cap01
+kind: chapter
+number: "01"
+title: 'Modelagem de Linguagem Autorregressiva, Entropia e Perplexidade'
+summary: 'Da regra da cadeia probabilística à entropia de Shannon, divergência de Kullback–Leibler, perplexidade, bits-per-byte e explosão combinatória dos modelos de n-gramas.'
+status: rascunho
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Duas equipes avaliam seus modelos de linguagem no mesmo trecho técnico em português de $1\,000$ *bytes*. A equipe A comemora perplexidade $14{,}0$, metade dos $28{,}0$ obtidos pela equipe B. Contudo, ao inspecionar as probabilidades atribuídas ao texto inteiro, o modelo da equipe B atribui probabilidade cerca de $10^{53}$ vezes maior ao mesmo documento. Como a métrica aparentemente melhor pode esconder o modelo probabilístico pior?'
+
+  - type: chapter_contract
+    context: 'Partindo das duas escalas do *Lumen-LM* ([Capítulo 00](cap00)), formulamos o objetivo probabilístico exato otimizado por modelos autorregressivos.'
+    prerequisites:
+      - 'Probabilidade condicional, esperança matemática e logaritmos.'
+      - 'Python intermediário com NumPy ([Capítulo 00](cap00)).'
+    objectives:
+      - 'Fatorar $P(x_{1:T})$ pela regra da cadeia e estabilizar o cálculo com *log-sum-exp*.'
+      - 'Demonstrar $H(P, Q) = H(P) + D_{\text{KL}}(P \| Q) \ge H(P)$ e conectá-lo à perda NLL.'
+      - 'Calcular $\operatorname{PPL}$ e $\operatorname{BPB}$ em Python, diagnosticando comparações entre vocabulários.'
+      - 'Quantificar a explosão $|V|^n$ de $n$-gramas no *Lumen-Nano* e no *Lumen-7B*.'
+    key_terms:
+      - term: 'Fatoração autorregressiva'
+        role: 'Reescreve $P(x_{1:T})$ como produto condicional passo a passo.'
+      - term: 'Entropia cruzada'
+        role: 'Custo médio em nats ou bits de prever a fonte $P$ sob $Q_\theta$.'
+      - term: 'Perplexidade ($\operatorname{PPL}$)'
+        role: 'Fator de ramificação efetivo por *token*: $\exp(\mathcal{L}) = 2^{H_2}$.'
+      - term: '*Bits-per-byte* ($\operatorname{BPB}$)'
+        role: 'Custo em bits por *byte* do texto bruto, invariante ao tokenizador.'
+
+  - type: heading
+    id: cap01-fatoracao-autorregressiva
+    level: 2
+    text: 'Da sequência à soma de log-probabilidades'
+
+  - type: paragraph
+    text: 'Modelar linguagem significa atribuir uma probabilidade conjunta $P(x_1, \dots, x_T)$ a toda sequência $x_{1:T}$ de *tokens* extraídos de um vocabulário finito $V$. Enumerar frases inteiras é inviável: mesmo no *Lumen-Nano* ($|V| = 512$), uma frase de $T = 20$ *tokens* admite $512^{20} \approx 1{,}53 \times 10^{54}$ combinações.'
+
+  - type: paragraph
+    text: 'A regra da cadeia da probabilidade condicional reescreve a distribuição conjunta como produto sequencial da esquerda para a direita, de forma exata e sem supor independência.'
+
+  - type: formula
+    id: cap01-eq-regra-cadeia
+    label: "(1.1)"
+    latex: |
+      P(x_{1:T}) = \prod_{t=1}^{T} P(x_t \mid x_{<t})
+    intuition: 'A probabilidade de um texto inteiro equivale ao produto das probabilidades de prever cada *token* conhecendo todo o prefixo anterior.'
+    annotations:
+      - symbol: 'x_{<t}'
+        meaning: 'Prefixo $(x_1, \dots, x_{t-1})$ observado antes da posição $t$ (vazio em $t = 1$).'
+      - symbol: '|V|'
+        meaning: 'Cardinalidade do vocabulário finito $V$ de onde cada *token* $x_t$ é extraído.'
+
+  - type: paragraph
+    text: 'Verifiquemos os extremos da [Equação (1.1)](#cap01-eq-regra-cadeia): para $T = 1$, resta apenas a marginal $P(x_1)$; se qualquer passo atribuir $P(x_t \mid x_{<t}) = 0$, a probabilidade da frase inteira zera.'
+
+  - type: paragraph
+    text: 'Há também um obstáculo numérico. Com probabilidade média $0{,}1$ por *token* ao longo de $T = 400$ passos, o produto vale $0{,}1^{400} = 10^{-400}$, abaixo do menor normalizado positivo de `float64` ($\approx 2{,}23 \times 10^{-308}$), arredondando silenciosamente para `0.0` (*underflow*). Como $\ln$ é estritamente crescente, maximizar $Q_\theta(x_{1:T})$ equivale a minimizar a **log-verossimilhança negativa** (*Negative Log-Likelihood*, NLL) média por *token*.'
+
+  - type: formula
+    id: cap01-eq-nll
+    label: "(1.2)"
+    latex: |
+      \mathcal{L}(\theta) = -\frac{1}{T}\sum_{t=1}^{T} \ln Q_\theta(x_t \mid x_{<t})
+    intuition: 'Cada *token* soma sua própria surpresa $-\ln Q_\theta(x_t \mid x_{<t})$ em nats, trocando produtos frágeis por somas estáveis.'
+    annotations:
+      - symbol: 'Q_\theta'
+        meaning: 'Distribuição condicional produzida pelo modelo com parâmetros $\theta$.'
+      - symbol: '\mathcal{L}(\theta)'
+        meaning: 'Perda NLL média por *token* da sequência, expressa em nats.'
+
+  - type: paragraph
+    text: 'Dois limites fixam a escala da [Equação (1.2)](#cap01-eq-nll). Um modelo onisciente que acerta todo símbolo com probabilidade $1$ atinge $\mathcal{L} = 0$. Já um modelo uniforme ($Q_\theta = 1/|V|$) sofre perda $\ln |V|$: no *Lumen-Nano* ($|V| = 512$), isso dá $\ln 512 \approx 6{,}238$ nats ($9$ bits exatos); no *Lumen-7B* ($|V| = 32\,768$), sobe para $\ln 32\,768 \approx 10{,}397$ nats ($15$ bits).'
+
+  - type: paragraph
+    text: 'Em modelos neurais, cada passo produz pontuações brutas $\mathbf{z} \in \mathbb{R}^{|V|}$ (*logits*), convertidas em probabilidades pela função *softmax* $Q(k) = e^{z_k}/\sum_j e^{z_j}$. Calcular $e^{z_k}$ diretamente gera *overflow* quando $z_k \gtrsim 709$ em `float64` (ou $\gtrsim 88{,}7$ em `float32`). Subtrair o máximo $m = \max_j z_j$ antes de exponenciar preserva o resultado matemático exato e mantém todo expoente em $(-\infty, 0]$.'
+
+  - type: formula
+    id: cap01-eq-logsumexp
+    label: "(1.3)"
+    latex: |
+      \ln Q(y) = (z_y - m) - \ln\!\left(\sum_{j=1}^{|V|} e^{z_j - m}\right), \qquad m = \max_{1 \le j \le |V|} z_j
+    intuition: 'Ancorar os *logits* no máximo $m$ garante que a maior exponencial valha exatamente $1$, eliminando *overflow* e *underflow* simultâneos.'
+    annotations:
+      - symbol: 'z_j'
+        meaning: '*Logit* bruto atribuído ao $j$-ésimo símbolo do vocabulário no passo atual.'
+      - symbol: 'm'
+        meaning: 'Maior componente de $\mathbf{z}$, invariante sob translação aditiva $\mathbf{z} + c\mathbf{1}$.'
+
+  - type: paragraph
+    text: 'Se somarmos a mesma constante $c = 1\,000$ a todas as entradas de um vetor nulo $\mathbf{z} = [0, 0, 0, 0]$, a expressão ingênua produz `inf / inf = NaN`, enquanto a [Equação (1.3)](#cap01-eq-logsumexp) desloca $z_j - m = 0$ e devolve exatamente $-\ln 4 \approx -1{,}386$ nats.'
+
+  - type: heading
+    id: cap01-entropia-kl
+    level: 2
+    text: 'Entropia de Shannon, entropia cruzada e KL'
+
+  - type: paragraph
+    text: 'A [Equação (1.2)](#cap01-eq-nll) oferece uma perda estável, mas por que minimizá-la alinha $Q_\theta$ à distribuição real da língua $P$? A teoria da informação de Claude Shannon [@shannon1948mathematical] responde medindo a surpresa média de uma fonte discreta.'
+
+  - type: paragraph
+    text: 'Eventos raros carregam alta surpresa $-\ln P(x)$; eventos quase certos, surpresa próxima de zero. A esperança sobre a fonte verdadeira $P$ define três grandezas que regem o treinamento de Grandes Modelos de Linguagem (*Large Language Models*, LLMs).'
+
+  - type: callout
+    variant: definition
+    id: cap01-def-entropia-kl
+    title: 'Entropia, entropia cruzada e divergência de Kullback–Leibler'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $P$ e $Q$ distribuições de probabilidade sobre um vocabulário finito $V$, com $\operatorname{supp}(P) \subseteq \operatorname{supp}(Q)$ (ou seja, $Q(x) > 0$ sempre que $P(x) > 0$) e convenção $0\ln 0 = 0$. Definem-se em nats:'
+      - type: formula
+        id: cap01-eq-entropia-kl
+        label: "(1.4)"
+        latex: |
+          \begin{aligned}
+          H(P) &= -\sum_{x \in V} P(x)\ln P(x), \\
+          H(P, Q) &= -\sum_{x \in V} P(x)\ln Q(x), \\
+          D_{\text{KL}}(P \| Q) &= \sum_{x \in V} P(x)\ln\frac{P(x)}{Q(x)}.
+          \end{aligned}
+        intuition: '$H(P)$ mede a incerteza irredutível da fonte, $H(P, Q)$ mede o custo real do modelo $Q$ sobre amostras de $P$, e $D_{\text{KL}}(P \| Q)$ isola o excesso devido ao erro de modelagem.'
+        annotations:
+          - symbol: 'H(P)'
+            meaning: 'Entropia de Shannon da distribuição verdadeira $P$ (em bits quando se usa $\log_2$, satisfazendo $H_2 = H/\ln 2$).'
+          - symbol: 'H(P, Q)'
+            meaning: 'Entropia cruzada de $P$ sob a distribuição do modelo $Q$.'
+          - symbol: 'D_{\text{KL}}(P \| Q)'
+            meaning: 'Divergência de Kullback–Leibler (KL) de $P$ em relação a $Q$.'
+
+  - type: paragraph
+    text: 'A diferença entre o custo pago pelo modelo $Q$ e o piso teórico da fonte $P$ não é acidental. Ao somar e subtrair $\ln P(x)$ dentro de $H(P, Q)$, obtemos uma decomposição exata cuja segunda parcela jamais fica negativa.'
+
+  - type: callout
+    variant: theorem
+    id: cap01-thm-gibbs
+    title: 'Decomposição da entropia cruzada e desigualdade de Gibbs'
+    blocks:
+      - type: paragraph
+        text: 'Para quaisquer distribuições discretas $P$ e $Q$ sobre $V$ com $\operatorname{supp}(P) \subseteq \operatorname{supp}(Q)$, vale:'
+      - type: formula
+        id: cap01-eq-decomp-gibbs
+        label: "(1.5)"
+        latex: |
+          H(P, Q) = H(P) + D_{\text{KL}}(P \| Q) \ge H(P),
+        intuition: 'Nenhum modelo $Q$ alcança entropia cruzada menor que a entropia intrínseca $H(P)$; a penalidade $D_{\text{KL}}$ só zera quando $Q = P$.'
+      - type: paragraph
+        text: 'A igualdade $H(P, Q) = H(P)$ (equivalente a $D_{\text{KL}}(P \| Q) = 0$) ocorre se, e somente se, $Q(x) = P(x)$ para todo $x \in V$.'
+    proof:
+      idea: 'Somamos e subtraímos $\ln P(x)$ para separar $H(P)$ de $D_{\text{KL}}(P \| Q)$. Para provar $D_{\text{KL}} \ge 0$, aplicamos a desigualdade estritamente côncava $\ln u \le u - 1$ à razão $u = Q(x)/P(x)$ sobre o suporte de $P$, verificando que a igualdade força $Q(x) = P(x)$ em todo o vocabulário.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Decomposição algébrica.** Para todo $x \in \operatorname{supp}(P)$, temos $P(x) > 0$ e $Q(x) > 0$, logo $-\ln Q(x) = -\ln P(x) + \ln\!\bigl(P(x)/Q(x)\bigr)$. Multiplicando por $P(x)$ e somando sobre $\operatorname{supp}(P)$:'
+        - type: formula
+          latex: |
+            H(P, Q) = -\sum_{x \in \operatorname{supp}(P)} P(x)\ln P(x) + \sum_{x \in \operatorname{supp}(P)} P(x)\ln\frac{P(x)}{Q(x)} = H(P) + D_{\text{KL}}(P \| Q).
+        - type: paragraph
+          text: '**Passo 2 — Cota elementar $\ln u \le u - 1$.** Para $u > 0$, defina $f(u) = \ln u - (u - 1)$. Então $f''(u) = \frac{1}{u} - 1$ zera somente em $u = 1$, e $f''''(u) = -\frac{1}{u^2} < 0$ em todo $(0, +\infty)$. Portanto $u = 1$ é o único máximo global, com $f(1) = 0$, garantindo $\ln u \le u - 1$ com igualdade se, e somente se, $u = 1$.'
+        - type: paragraph
+          text: '**Passo 3 — Não negatividade e condição de igualdade.** Aplicando a cota a $u = Q(x)/P(x)$ para cada $x \in \operatorname{supp}(P)$:'
+        - type: formula
+          latex: |
+            -D_{\text{KL}}(P \| Q)
+            = \sum_{x \in \operatorname{supp}(P)} P(x)\ln\frac{Q(x)}{P(x)}
+            \le \sum_{x \in \operatorname{supp}(P)} P(x)\!\left(\frac{Q(x)}{P(x)} - 1\right)
+            = \sum_{x \in \operatorname{supp}(P)} Q(x) - 1
+            \le 1 - 1 = 0.
+        - type: paragraph
+          text: 'Logo $D_{\text{KL}}(P \| Q) \ge 0$. A igualdade exige simultaneamente $Q(x)/P(x) = 1$ para todo $x \in \operatorname{supp}(P)$ (da primeira desigualdade) e $\sum_{x \in \operatorname{supp}(P)} Q(x) = 1$ (da segunda). Como $Q$ soma $1$ em $V$ e tem entradas não negativas, isso obriga $Q(x) = 0 = P(x)$ fora de $\operatorname{supp}(P)$, isto é, $Q = P$ em todo $V$.'
+
+  - type: paragraph
+    text: 'A consequência para o pré-treinamento é imediata: $H(P_{\text{dados}})$ não depende de $\theta$, logo seu gradiente é nulo e minimizar $H(P_{\text{dados}}, Q_\theta)$ equivale a minimizar $D_{\text{KL}}(P_{\text{dados}} \| Q_\theta)$. Substituir a esperança populacional pela média empírica num *corpus* recupera exatamente a perda $\mathcal{L}(\theta)$ da [Equação (1.2)](#cap01-eq-nll).'
+
+  - type: paragraph
+    text: 'Atente à ordem dos argumentos em $D_{\text{KL}}(P_{\text{dados}} \| Q_\theta)$: atribuir $Q_\theta(x) \to 0$ onde $P_{\text{dados}}(x) > 0$ faz $-P(x)\ln Q_\theta(x) \to +\infty$, forçando o modelo a cobrir todos os modos dos dados.'
+
+  - type: checkpoint
+    id: cap01-chk-kl-assimetria
+    title: 'Divergência KL exata e assimetria em 3 símbolos'
+    prompt: 'Considere $P = (0{,}5,\; 0{,}5,\; 0)$ e $Q = (0{,}25,\; 0{,}5,\; 0{,}25)$ sobre um vocabulário de $3$ símbolos. Calcule $D_{\text{KL}}(P \| Q)$ em **bits** (usando $\log_2$) e determine o valor de $D_{\text{KL}}(Q \| P)$.'
+    numeric_check:
+      expected: 0.5
+      tol_abs: 0.001
+      unit: 'bits'
+      placeholder: 'Ex.: 0,25'
+      traps:
+        - value: 1.5
+          tol_abs: 0.001
+          feedback: 'Esse valor é a entropia cruzada $H_2(P, Q) = 1{,}5$ bits; falta subtrair $H_2(P)$.'
+        - value: 1.0
+          tol_abs: 0.001
+          feedback: 'Você calculou apenas a entropia $H_2(P) = 1{,}0$ bit da fonte, sem medir o excesso de $Q$.'
+        - value: 0.346574
+          tol_abs: 0.002
+          feedback: 'O valor $\frac{1}{2}\ln 2 \approx 0{,}347$ está em nats; o enunciado pede a resposta em bits ($\log_2$).'
+    verified_by: 'verification/cap01_verify.py::verify_chk_kl'
+    answer:
+      - type: paragraph
+        text: 'Temos $H_2(P) = 0{,}5\log_2 2 + 0{,}5\log_2 2 = 1{,}0$ bit e $H_2(P, Q) = 0{,}5\log_2 4 + 0{,}5\log_2 2 = 1{,}5$ bits, logo $D_{\text{KL},2}(P \| Q) = 1{,}5 - 1{,}0 = \mathbf{0{,}5}$ **bit**. Já no sentido inverso, $Q(3) = 0{,}25 > 0$ enquanto $P(3) = 0$, fazendo $D_{\text{KL}}(Q \| P) = +\infty$. Critério de autoavaliação: acertou se separou $H_2(P, Q)$ de $H_2(P)$ para achar $0{,}5$ bit e justificou a divergência de $D_{\text{KL}}(Q \| P)$ pela violação de suporte no terceiro símbolo.'
+
+  - type: heading
+    id: cap01-perplexidade-bpb
+    level: 2
+    text: 'Perplexidade, *bits-per-byte* e vocabulários'
+
+  - type: paragraph
+    text: 'Uma perda de $\mathcal{L} = 2{,}64$ nats por *token* tem leitura pouco intuitiva. Exponenciá-la traz o erro de volta à escala de contagem de escolhas no vocabulário, definindo a **perplexidade** (*Perplexity*, PPL).'
+
+  - type: formula
+    id: cap01-eq-ppl
+    label: "(1.6)"
+    latex: |
+      \operatorname{PPL}(x_{1:T}) = \exp(\mathcal{L}) = \exp\!\left(-\frac{1}{T}\sum_{t=1}^{T}\ln Q_\theta(x_t \mid x_{<t})\right) = 2^{H_2}
+    intuition: 'Uma perplexidade igual a $k$ indica incerteza média equivalente a sortear uniformemente entre $k$ *tokens* equiprováveis a cada posição.'
+    annotations:
+      - symbol: '\operatorname{PPL}'
+        meaning: 'Perplexidade média por *token*, invariante à base do logaritmo escolhida.'
+      - symbol: 'H_2'
+        meaning: 'Entropia cruzada empírica em bits por *token*, dada por $\mathcal{L}/\ln 2$.'
+
+  - type: paragraph
+    text: 'Os dois casos-limite da [Equação (1.6)](#cap01-eq-ppl) confirmam a interpretação de fator de ramificação efetivo: com previsão perfeita ($\mathcal{L} = 0$), temos $\operatorname{PPL} = 1$; com chute uniforme sobre $|V|$ símbolos ($\mathcal{L} = \ln |V|$), obtemos exatamente $\operatorname{PPL} = |V|$. Além disso, como $2^{\mathcal{L}/\ln 2} = e^{\mathcal{L}}$, calcular em nats com $\exp$ ou em bits com potência de $2$ produz o mesmo número.'
+
+  - type: paragraph
+    text: 'Agora desmontamos o paradoxo da abertura. Nos mesmos $N_{\text{bytes}} = 1\,000$ *bytes*, a equipe A usa $T_A = 400$ *tokens* ($\operatorname{PPL}_A = 14{,}0$) e acumula $S_A = 400 \ln 14 \approx 1\,055{,}62$ nats; a equipe B usa $T_B = 280$ *tokens* ($\operatorname{PPL}_B = 28{,}0$) e acumula apenas $S_B = 280 \ln 28 \approx 933{,}02$ nats. A razão de probabilidades conjuntas vale $e^{S_A - S_B} = e^{122{,}61} \approx 1{,}8 \times 10^{53}$ a favor da equipe B.'
+
+  - type: paragraph
+    text: 'A raiz da distorção é o denominador $T$ na [Equação (1.2)](#cap01-eq-nll): fatiar palavras em mais *tokens* dilui a mesma surpresa total por um $T$ maior e reduz artificialmente a perplexidade por *token*. Para comparar modelos com vocabulários diferentes de maneira justa, trocamos o denominador variável $T$ pelo comprimento fixo do texto bruto em *bytes* UTF-8 ($N_{\text{bytes}}$), definindo ***bits-per-byte* (BPB)**.'
+
+  - type: formula
+    id: cap01-eq-bpb
+    label: "(1.7)"
+    latex: |
+      \operatorname{BPB}(s) = \frac{1}{N_{\text{bytes}}\,\ln 2}\sum_{t=1}^{T}\bigl(-\ln Q_\theta(x_t \mid x_{<t})\bigr) = \frac{T}{N_{\text{bytes}}}\cdot\frac{\mathcal{L}}{\ln 2}
+    intuition: 'Dividir o total de bits gastos pelo número fixo de *bytes* do arquivo bruto mede compressão real, imune a trocas de tokenizador.'
+    annotations:
+      - symbol: 'N_{\text{bytes}}'
+        meaning: 'Tamanho exato da string original $s$ em *bytes* UTF-8, idêntico para todos os modelos avaliados.'
+      - symbol: 'T / N_{\text{bytes}}'
+        meaning: 'Taxa de segmentação (número médio de *tokens* gerados por *byte* do texto).'
+
+  - type: paragraph
+    text: 'Em termos de [Equação (1.7)](#cap01-eq-bpb), um modelo uniforme no nível de *bytes* ($|V| = 256$, $T = N_{\text{bytes}}$) gasta exatamente $\operatorname{BPB} = 8{,}0$ bits por *byte* (nenhuma compressão). No episódio da abertura, a equipe A obtém $\operatorname{BPB}_A \approx 1{,}523$ bits/*byte*, enquanto a equipe B vence com $\operatorname{BPB}_B \approx 1{,}346$ bits/*byte*.'
+
+  - type: worked_example
+    id: cap01-we-logsumexp-bpb
+    kind: worked_example
+    title: 'Exemplo 1.1: Dos *logits* brutos à comparação justa em BPB'
+    setup: 'Avaliamos o modelo A sobre um texto de $N_{\text{bytes}} = 12$ *bytes* segmentado em $T_A = 4$ *tokens* de um vocabulário reduzido ($|V| = 4$). Os *logits* e índices-alvo $y_t \in \{0,1,2,3\}$ são: $\mathbf{z}_1 = [1002{,}0,\; 1000{,}0,\; 1000{,}0,\; 1000{,}0]$ ($y_1 = 0$); $\mathbf{z}_2 = [1{,}0,\; 2{,}5,\; 0{,}5,\; 0{,}0]$ ($y_2 = 1$); $\mathbf{z}_3 = [0,\; 0,\; 0,\; 0]$ ($y_3 = 2$); e $\mathbf{z}_4 = [0{,}2,\; 1{,}0,\; 3{,}0,\; 0{,}2]$ ($y_4 = 2$). Em seguida, comparamos A com o modelo B, que codifica os mesmos $12$ *bytes* em $T_B = 3$ *tokens* com perda média $\mathcal{L}_B = 0{,}72$ nats/*token*.'
+    verified_by: 'verification/cap01_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Estabilizar *logits* e obter a NLL por passo'
+        subgoal: '1. Estabilizar logits com log-sum-exp'
+        text: 'No passo $t = 1$, $e^{1002}$ estoura `float64`. Aplicando a [Equação (1.3)](#cap01-eq-logsumexp) com $m_1 = 1002{,}0$, o vetor deslocado é $[0,\; -2,\; -2,\; -2]$, donde $-\ln Q_1(0) = \ln(1 + 3e^{-2}) \approx 0{,}3408$ nats. Repetindo o deslocamento nos demais passos obtemos $-\ln Q_2(1) \approx 0{,}3650$, $-\ln Q_3(2) = \ln 4 \approx 1{,}3863$ e $-\ln Q_4(2) \approx 0{,}2287$ nats.'
+        formula: |
+          -\ln Q_1(0) = -(1002 - 1002) + \ln\!\left(e^0 + 3e^{-2}\right) = \ln(1{,}4060) \approx 0{,}3408\text{ nats}
+      - label: 'Passo 2 — Acumular NLL média e perplexidade do modelo A'
+        subgoal: '2. Acumular NLL e perplexidade por token'
+        text: 'Somando as quatro perdas passo a passo, o custo total de A é $S_A \approx 2{,}3208$ nats. Dividindo por $T_A = 4$ *tokens*, temos $\mathcal{L}_A \approx 0{,}5802$ nats/*token* e perplexidade $\operatorname{PPL}_A = e^{0{,}5802} \approx 1{,}7864$.'
+      - label: 'Passo 3 — Converter para BPB e decidir entre A e B'
+        subgoal: '3. Converter para bits-per-byte'
+        faded: true
+        prompt: 'Calcule $\operatorname{BPB}_A$, $\operatorname{PPL}_B$ e $\operatorname{BPB}_B$ para os mesmos $N_{\text{bytes}} = 12$ *bytes*. Qual modelo atribui maior probabilidade conjunta ao texto?'
+        text: 'Para A, $\operatorname{BPB}_A = 2{,}3208 / (12 \ln 2) \approx 0{,}2790$ bits/*byte*. Para B, a perplexidade por *token* é maior ($\operatorname{PPL}_B = e^{0{,}72} \approx 2{,}0544 > 1{,}7864$), mas o custo total é $S_B = 3 \times 0{,}72 = 2{,}1600$ nats, resultando em $\operatorname{BPB}_B = 2{,}1600 / (12 \ln 2) \approx 0{,}2597$ bits/*byte*. O modelo B comprime melhor o texto e atribui probabilidade $e^{2{,}3208 - 2{,}1600} \approx 1{,}174\times$ maior à sequência.'
+    takeaway: 'Perplexidade só compara modelos sob o mesmo tokenizador; ao trocar de vocabulário, apenas métricas normalizadas pelo texto bruto (como BPB) preservam a ordenação das probabilidades conjuntas.'
+
+  - type: paragraph
+    text: 'Além da troca de vocabulário, existe um segundo erro silencioso ao relatar métricas em código de avaliação: misturar bases logarítmicas.'
+
+  - type: callout
+    variant: pitfall
+    id: cap01-pitfall-ppl-vocab
+    title: 'Armadilha: misturar $\log_2$ com $\exp$ ou comparar PPL entre vocabulários'
+    blocks:
+      - type: paragraph
+        text: 'Dois erros distorcem avaliações. Primeiro, comparar $\operatorname{PPL}$ entre tokenizadores distintos ($|V| = 32\,768$ vs. $|V| = 128\,000$): vocabulários maiores reduzem $T$ e podem exibir $\operatorname{PPL}$ maior mesmo com menor BPB.'
+      - type: paragraph
+        text: 'Segundo, calcular $H_2$ com $\log_2$ e aplicar `math.exp(H_2)` em vez de `2 ** H_2`: para $H_2 = 3$ bits, a perplexidade correta é $2^3 = 8$, mas $e^3 \approx 20{,}09$ infla o número em $2{,}5\times$.'
+
+  - type: paragraph
+    text: 'Implementemos agora as três submetas do [Exemplo 1.1](#cap01-we-logsumexp-bpb) em Python com NumPy [@numpy2020harris] e validemos a equivalência numérica exata contra `torch.nn.functional.cross_entropy`. Repare nos *shapes* dos tensores em cada etapa: entramos com *logits* `(T, V)` e índices `(T,)` e saímos com os três escalares $(\mathcal{L}, \operatorname{PPL}, \operatorname{BPB})$.'
+
+  - type: codewalk
+    id: cap01-code-nll-ppl-bpb
+    title: 'Entropia cruzada estável, perplexidade e BPB em NumPy e PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+
+      import math
+      import numpy as np
+      import torch
+      import torch.nn.functional as F
+
+
+      def log_softmax_stable(logits: np.ndarray) -> np.ndarray:
+          """Aplica log-sum-exp deslocado ao longo da ultima dimensao."""
+          m = np.max(logits, axis=-1, keepdims=True)
+          shifted = logits - m
+          lse = np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
+          return shifted - lse
+
+
+      def evaluate_autoregressive(
+          logits: np.ndarray,
+          targets: np.ndarray,
+          n_bytes: int,
+      ) -> tuple[float, float, float]:
+          """Retorna (nll_nats, ppl, bpb) para uma sequencia de T tokens."""
+          log_probs = log_softmax_stable(logits)
+          steps = np.arange(targets.shape[0])
+          token_nll = -log_probs[steps, targets]
+          total_nll = float(np.sum(token_nll))
+          mean_nll = total_nll / float(targets.shape[0])
+          ppl = math.exp(mean_nll)
+          bpb = total_nll / (float(n_bytes) * math.log(2.0))
+          return mean_nll, ppl, bpb
+
+
+      logits_a = np.array(
+          [
+              [1002.0, 1000.0, 1000.0, 1000.0],
+              [1.0, 2.5, 0.5, 0.0],
+              [0.0, 0.0, 0.0, 0.0],
+              [0.2, 1.0, 3.0, 0.2],
+          ],
+          dtype=np.float64,
+      )
+      targets_a = np.array([0, 1, 2, 2], dtype=np.int64)
+
+      mean_nll, ppl, bpb = evaluate_autoregressive(logits_a, targets_a, n_bytes=12)
+      ref_nll = float(F.cross_entropy(torch.tensor(logits_a), torch.tensor(targets_a)))
+
+      assert math.isclose(mean_nll, ref_nll, rel_tol=1e-12, abs_tol=1e-12)
+      print(f"NLL={mean_nll:.6f} nats | PPL={ppl:.4f} | BPB={bpb:.4f} bits/byte")
+    annotations:
+      - lines: "9-14"
+        note: '**1. Estabilizar logits com log-sum-exp:** subtrai o máximo `m` por linha antes de exponenciar, impedindo *overflow* na linha `[1002, 1000, 1000, 1000]`.'
+        shape: '(T, V) -> (T, V)'
+        eq_ref: '#cap01-eq-logsumexp'
+      - lines: "23-28"
+        note: '**2. Acumular NLL e perplexidade por token:** indexa `log_probs[steps, targets]` para extrair $-\ln Q_\theta(x_t \mid x_{<t})$, calcula a média $\mathcal{L}$ e toma $\exp(\mathcal{L})$.'
+        shape: '(T, V), (T,) -> (T,) -> escalares'
+        eq_ref: '#cap01-eq-nll'
+      - lines: "29"
+        note: '**3. Converter para bits-per-byte:** normaliza a NLL acumulada pelo número fixo de *bytes* multiplicado por $\ln 2$.'
+        eq_ref: '#cap01-eq-bpb'
+      - lines: "45-47"
+        note: 'Valida paridade exata (erro $\le 10^{-12}$) com `torch.nn.functional.cross_entropy` sobre os mesmos *logits*.'
+
+  - type: heading
+    id: cap01-ngramas-dimensionalidade
+    level: 2
+    text: 'Modelos de $n$-gramas e explosão combinatória'
+
+  - type: paragraph
+    text: 'Sabemos o que otimizar ($\mathcal{L}$) e como avaliar sem vieses ($\operatorname{BPB}$). Resta a pergunta central da modelagem: como estimar $P(x_t \mid x_{<t})$ na prática? A abordagem clássica anterior às redes neurais trunca o histórico aos últimos $n - 1$ *tokens* (suposição de Markov de ordem $n - 1$) e estima probabilidades por contagem relativa em um *corpus*.'
+
+  - type: formula
+    id: cap01-eq-ngram
+    label: "(1.8)"
+    latex: |
+      P(x_t \mid x_{<t}) \approx P(x_t \mid x_{t-n+1:t-1}) = \frac{c(x_{t-n+1:t}) + \alpha}{c(x_{t-n+1:t-1}) + \alpha |V|}
+    intuition: 'Um modelo de $n$-gramas memoriza frequências literais de janelas curtas, usando pseudocontagens $\alpha > 0$ para impedir probabilidade zero.'
+    annotations:
+      - symbol: 'c(\cdot)'
+        meaning: 'Número de ocorrências exatas da subsequência no *corpus* de treinamento.'
+      - symbol: '\alpha'
+        meaning: 'Constante de suavização aditiva (Laplace para $\alpha = 1$; máxima verossimilhança pura quando $\alpha = 0$).'
+
+  - type: paragraph
+    text: 'Sem suavização ($\alpha = 0$), basta um único $n$-grama inédito no texto de teste para zerar a probabilidade condicional e enviar $\mathcal{L}$ e $\operatorname{PPL}$ para $+\infty$. Com $\alpha > 0$, eliminamos o zero absoluto, mas o preço continua proibitivo: cada contexto de comprimento $n - 1$ possui $|V|^{n-1}$ combinações possíveis, e cada contexto demanda $|V| - 1$ parâmetros livres, totalizando $|V|^{n-1}(|V| - 1) \approx |V|^n$ entradas na tabela.'
+
+  - type: paragraph
+    text: 'Observe no gráfico logarítmico a seguir como $|V|^n$ escala para as duas configurações do *Lumen-LM*: *Lumen-Nano* ($|V| = 512$) e *Lumen-7B* ($|V| = 32\,768$). Repare no ponto exato em que cada reta cruza o patamar de um *corpus* moderno de $10^{13}$ *tokens*.'
+
+  - type: chart
+    id: cap01-chart-explosao-ngram
+    title: 'Explosão combinatória de tabelas de $n$-gramas ($|V|^n$)'
+    kind: line
+    x_label: 'Ordem do n-grama (n)'
+    y_label: 'Entradas possíveis na tabela (escala log)'
+    y_scale: log
+    y_min: 100
+    y_max: 100000000000000000000000
+    labels:
+      - 'n=1'
+      - 'n=2'
+      - 'n=3'
+      - 'n=4'
+      - 'n=5'
+    series:
+      - name: 'Lumen-Nano (|V| = 512)'
+        values:
+          - 512
+          - 262144
+          - 134217728
+          - 68719476736
+          - 35184372088832
+        style: dashed
+      - name: 'Lumen-7B (|V| = 32 768)'
+        values:
+          - 32768
+          - 1073741824
+          - 35184372088832
+          - 1152921504606846976
+          - 37778931862957161709568
+        style: solid
+    annotations:
+      - axis: y
+        at: 10000000000000
+        label: 'Corpus massivo (10^13 tokens)'
+    caption: 'Número de $n$-gramas distintos $|V|^n$ em função de $n$ para os vocabulários do *Lumen-Nano* e do *Lumen-7B*. Já em $n = 3$, o *Lumen-7B* ultrapassa $3{,}5 \times 10^{13}$ combinações.'
+    alt: 'Gráfico em escala logarítmica comparando o crescimento exponencial de |V|^n para Lumen-Nano (|V|=512) e Lumen-7B (|V|=32768) de n=1 até n=5, com linha de referência em 10^13 tokens.'
+    source: 'Cálculo exato de $|V|^n$ verificado em `verification/cap01_verify.py`.'
+
+  - type: paragraph
+    text: 'O gráfico revela a maldição da dimensionalidade em sua forma mais crua. Já em trigramas ($n = 3$), o *Lumen-7B* exige $3{,}52 \times 10^{13}$ entradas; em $4$-gramas, salta para $1{,}15 \times 10^{18}$, o que significa que mesmo um *corpus* de $10^{13}$ *tokens* deixa mais de $99{,}999\%$ das células zeradas. Pior ainda: em uma tabela discreta, os contextos “o gato dormiu” e “o felino adormeceu” ocupam linhas completamente independentes e não compartilham nenhuma evidência estatística.'
+
+  - type: checkpoint
+    id: cap01-chk-ngram-esparsidade
+    title: 'Colapso de um trigrama inédito sob suavização aditiva'
+    prompt: 'Em um modelo de trigramas ($n = 3$) com suavização aditiva $\alpha = 1$ sobre o vocabulário do *Lumen-Nano* ($|V| = 512$), um bigrama de contexto nunca apareceu no treino ($c = 0$). Qual é a perplexidade local prevista pelo modelo nesse passo?'
+    numeric_check:
+      expected: 512
+      tol_abs: 0.001
+      placeholder: 'Ex.: 64'
+      traps:
+        - value: 1
+          tol_abs: 0.001
+          feedback: 'Perplexidade $1$ corresponderia a certeza absoluta ($Q = 1$); contexto inédito gera incerteza máxima.'
+        - value: 256
+          tol_abs: 0.001
+          feedback: 'A probabilidade uniforme depende do tamanho total do vocabulário $|V| = 512$, não da metade.'
+        - value: 513
+          tol_abs: 0.001
+          feedback: 'Com $c(\text{contexto}) = 0$, o fator $\alpha$ cancela entre numerador e denominador: $\alpha / (\alpha |V|) = 1/|V|$.'
+    verified_by: 'verification/cap01_verify.py::verify_chk_ngram'
+    answer:
+      - type: paragraph
+        text: 'Substituindo $c(x_{t-2:t}) = c(x_{t-2:t-1}) = 0$ na [Equação (1.8)](#cap01-eq-ngram), obtemos $Q(x_t \mid x_{t-2:t-1}) = \alpha / (\alpha |V|) = 1/512$ para qualquer $\alpha > 0$. A surpresa vale $\ln 512$ nats e a perplexidade local colapsa para $\mathbf{512}$. Critério de autoavaliação: acertou se cancelou $\alpha$ e identificou o colapso para a distribuição uniforme sobre todo $V$.'
+
+  - type: paragraph
+    text: 'Chegamos à fronteira conceitual da modelagem tabular. Contagens de $n$-gramas falham por dois motivos acoplados: explodem exponencialmente com o tamanho do contexto e tratam símbolos como rótulos ortogonais incapazes de generalizar por similaridade. Para superar essa barreira, precisamos de duas peças: primeiro, projetar o vocabulário $V$ de modo econômico ([Capítulo 02](cap02)); depois, substituir tabelas discretas por representações vetoriais densas compartilhadas ([Capítulo 03](cap03)).'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap01-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap01-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    title: 'Surpresa, entropia cruzada e perplexidade em sequência curta'
+    prompt:
+      - type: paragraph
+        text: 'Numa sequência de $T = 3$ *tokens*, um modelo atribui condicionais $Q(x_1) = 0{,}5$, $Q(x_2 \mid x_1) = 0{,}25$ e $Q(x_3 \mid x_1, x_2) = 0{,}125$. Calcule à mão: (a) $Q(x_{1:3})$; (b) $H_2$ em bits e $\mathcal{L}$ em nats; (c) $\operatorname{PPL}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escreva cada probabilidade como potência negativa de $2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (1.1)](#cap01-eq-regra-cadeia) com $\operatorname{PPL} = 2^{H_2}$ ([Equação (1.6)](#cap01-eq-ppl)).'
+    numeric_check:
+      expected: 4
+      tol_abs: 0.001
+      placeholder: 'Ex.: 8'
+      traps:
+        - value: 6
+          tol_abs: 0.001
+          feedback: 'Soma total ($6$ bits); falta dividir por $T = 3$ e elevar $2$.'
+        - value: 64
+          tol_abs: 0.001
+          feedback: 'Inverso conjunto ($64$); falta a raiz cúbica.'
+        - value: 7.389
+          tol_abs: 0.01
+          feedback: 'Base trocada: usou $e^{H_2}$ em vez de $2^{H_2}$.'
+    solution:
+      strategy: 'Escrever as probabilidades como potências de $2$, tirar a média e exponenciar na base correspondente.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pela regra da cadeia, a probabilidade conjunta vale $Q(x_{1:3}) = 2^{-1} \cdot 2^{-2} \cdot 2^{-3} = 2^{-6} = \frac{1}{64} = 0{,}015625$.'
+        - type: paragraph
+          text: '**(b)** As surpresas somam $1 + 2 + 3 = 6$ bits em $T = 3$ passos, resultando em $H_2 = 2{,}0$ bits/*token* e $\mathcal{L} = 2\ln 2 \approx 1{,}3863$ nats/*token*.'
+        - type: paragraph
+          text: '**(c)** Pela [Equação (1.6)](#cap01-eq-ppl), a perplexidade exata vale $\operatorname{PPL} = 2^{H_2} = 2^2 = 4$ (ou $e^{2\ln 2} = 4$).'
+      audit_points:
+        - 'Achou $Q(x_{1:3}) = 1/64$, $H_2 = 2$ bits e $\mathcal{L} = 2\ln 2$ nats.'
+        - 'Obteve $\operatorname{PPL} = 4$ com base coerente.'
+      common_pitfall: 'Aplicar `exp(2)` sobre bits ($e^2 \approx 7{,}39$) ou esquecer a raiz $T$-ésima.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap01-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    title: 'Auditoria justa entre tokenizadores via *bits-per-byte*'
+    prompt:
+      - type: paragraph
+        text: 'Num documento de $N_{\text{bytes}} = 1\,200$ *bytes*, o modelo X usa $T_X = 480$ *tokens* ($\operatorname{PPL}_X = 16$) e o modelo Y usa $T_Y = 300$ *tokens* ($\operatorname{PPL}_Y = 32$). Calcule $\operatorname{BPB}_X$ e $\operatorname{BPB}_Y$, indique o vencedor e informe $\operatorname{BPB}_Y$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Converta cada perplexidade em $H_2 = \log_2 \operatorname{PPL}$ e ache os bits totais.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Divida ambos os totais por $N_{\text{bytes}}$ ([Equação (1.7)](#cap01-eq-bpb)).'
+    numeric_check:
+      expected: 1.25
+      tol_abs: 0.001
+      unit: 'bits/byte'
+      placeholder: 'Ex.: 2,00'
+      traps:
+        - value: 1.6
+          tol_abs: 0.001
+          feedback: 'Esse valor é $\operatorname{BPB}_X$; informe $\operatorname{BPB}_Y$.'
+        - value: 0.866434
+          tol_abs: 0.005
+          feedback: 'Valor em nats/*byte*; divida por $\ln 2$.'
+        - value: 5.0
+          tol_abs: 0.001
+          feedback: 'Bits/*token* de Y; multiplique por $T_Y / N_{\text{bytes}}$.'
+    solution:
+      strategy: 'Converter cada perplexidade em bits totais e normalizar por $N_{\text{bytes}} = 1\,200$.'
+      steps:
+        - type: paragraph
+          text: '**Modelo X:** $H_{2,X} = \log_2 16 = 4$ bits/*token*, totalizando $480 \times 4 = 1\,920$ bits e $\operatorname{BPB}_X = 1\,920 / 1\,200 = 1{,}60$ bits/*byte*.'
+        - type: paragraph
+          text: '**Modelo Y:** $H_{2,Y} = \log_2 32 = 5$ bits/*token*, totalizando $300 \times 5 = 1\,500$ bits e $\operatorname{BPB}_Y = 1\,500 / 1\,200 = 1{,}25$ bits/*byte*.'
+        - type: paragraph
+          text: '**Veredito:** apesar de $\operatorname{PPL}_Y$ ser o dobro de $\operatorname{PPL}_X$, Y economiza $420$ bits ($\Delta\operatorname{BPB} = 0{,}35$) e atribui probabilidade $2^{420}$ vezes maior ao texto.'
+      audit_points:
+        - 'Converteu $\operatorname{PPL}_X \to 4$ e $\operatorname{PPL}_Y \to 5$ bits/*token*.'
+        - 'Achou $1{,}60$ vs. $1{,}25$ bits/*byte* e apontou Y como vencedor.'
+      common_pitfall: 'Escolher X por $\operatorname{PPL}$ menor sem descontar seus $60\%$ mais *tokens*.'
+      sanity_check: '$(T_Y/N_{\text{bytes}}) H_{2,Y} = 0{,}25 \times 5 = 1{,}25$ bits/*byte*, bem abaixo de $8$ bits/*byte*.'
+      insight: 'Entre tokenizadores distintos, apenas métricas por *byte* preservam a ordem probabilística real.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap01-ex-03
+    number: 3
+    level: application
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 12
+    title: 'Gradiente da entropia cruzada em relação aos *logits*'
+    prompt:
+      - type: paragraph
+        text: 'Para *logits* $\mathbf{z} \in \mathbb{R}^{|V|}$, $q_k = e^{z_k}/\sum_j e^{z_j}$ e perda $\ell(\mathbf{z}, y) = -\ln q_y$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive $\frac{\partial \ell}{\partial z_k}$ e mostre que $\nabla_{\mathbf{z}}\ell = \mathbf{q} - \mathbf{e}_y$.'
+          - title: '(b)'
+            text: 'Avalie $\nabla_{\mathbf{z}}\ell$ em $\mathbf{z} = [100,\; 100,\; 100,\; 100]$, $y = 2$ (base $1$), e justifique $\sum_k \frac{\partial \ell}{\partial z_k} = 0$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe $\ell = \ln(\sum_j e^{z_j}) - z_y$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Diferencie o logaritmo da soma pela regra da cadeia.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), considere $\ell(\mathbf{z} + c\mathbf{1}, y)$ em função de $c$.'
+    solution:
+      strategy: 'Expandir $-\ln q_y$, derivar em $z_k$ e ligar a soma zero à invariância por translação.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Expandindo o logaritmo da *softmax*, obtemos $\ell(\mathbf{z}, y) = \ln\!\left(\sum_{j=1}^{|V|} e^{z_j}\right) - z_y$. Derivando em $z_k$ pela regra da cadeia:'
+        - type: formula
+          latex: |
+            \frac{\partial \ell}{\partial z_k}
+            = \frac{e^{z_k}}{\sum_{j=1}^{|V|} e^{z_j}} - \delta_{ky}
+            = q_k - \delta_{ky},
+        - type: paragraph
+          text: 'onde $\delta_{ky} = 1$ para $k = y$ e $0$ nos demais índices, dando $\nabla_{\mathbf{z}}\ell = \mathbf{q} - \mathbf{e}_y$.'
+        - type: paragraph
+          text: '**(b)** Pela [Equação (1.3)](#cap01-eq-logsumexp) com $m = 100$, os *logits* iguais geram $\mathbf{q} = [0{,}25,\; 0{,}25,\; 0{,}25,\; 0{,}25]$, donde $\nabla_{\mathbf{z}}\ell = [0{,}25,\; -0{,}75,\; 0{,}25,\; 0{,}25]$. Como $\sum_k q_k = 1$, a soma do gradiente zera sempre, refletindo que a derivada direcional ao longo de $\mathbf{1}$ anula-se por invariância a $\mathbf{z} + c\mathbf{1}$.'
+      audit_points:
+        - 'Derivou $q_k - \delta_{ky}$ com sinal correto em $k = y$.'
+        - 'Calculou $[0{,}25,\; -0{,}75,\; 0{,}25,\; 0{,}25]$ sem *overflow* e explicou a soma nula.'
+      common_pitfall: 'Inverter o sinal para $\mathbf{e}_y - \mathbf{q}$ ou omitir $-\delta_{ky}$.'
+      sanity_check: 'Para $q_y \to 1$, $\mathbf{q} - \mathbf{e}_y \to \mathbf{0}$; o passo $-\eta(\mathbf{q}-\mathbf{e}_y)$ eleva $z_y$ e reduz os demais.'
+      insight: 'O fator $1/q_y$ de $-\ln q_y$ cancela o fator $q_y$ da *softmax*, estabilizando a retropropagação.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap01-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    title: 'Avaliação de afirmação: simetria e desigualdade triangular na KL'
+    prompt:
+      - type: paragraph
+        text: 'Avalie: “$D_{\text{KL}}(P \| Q)$ é uma métrica sobre distribuições com suporte comum em $V$; logo é simétrica e satisfaz $D_{\text{KL}}(P \| R) \le D_{\text{KL}}(P \| Q) + D_{\text{KL}}(Q \| R)$.” Prove o que vale e dê contraexemplo em $|V| = 2$ para o que falhar.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste os quatro axiomas de métrica começando pelo [Teorema 1.1](#cap01-thm-gibbs).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em $|V| = 2$, escolha extremos opostos passando pela uniforme.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $\ln(p/r)$ nas bordas com dois saltos via $q = 0{,}5$.'
+    solution:
+      verdict: 'Falsa: vale não negatividade e nulidade em $P = Q$, mas falham simetria e desigualdade triangular.'
+      strategy: 'Usar Gibbs nos dois primeiros axiomas e testar $P = (0{,}9,\, 0{,}1)$, $Q = (0{,}5,\, 0{,}5)$ e $R = (0{,}1,\, 0{,}9)$.'
+      steps:
+        - type: paragraph
+          text: '**Axiomas preservados:** pelo [Teorema 1.1](#cap01-thm-gibbs), a divergência KL é sempre não negativa e anula-se exatamente quando as distribuições coincidem.'
+        - type: paragraph
+          text: '**Simetria:** com $P = (0{,}9,\; 0{,}1)$ e $Q = (0{,}5,\; 0{,}5)$, obtemos $D_{\text{KL}}(P \| Q) \approx 0{,}3681$ nats contra $D_{\text{KL}}(Q \| P) \approx 0{,}5108$ nats, refutando a simetria.'
+        - type: paragraph
+          text: '**Desigualdade triangular:** tomando $R = (0{,}1,\; 0{,}9)$, temos $D_{\text{KL}}(Q \| R) \approx 0{,}5108$ e soma $D_{\text{KL}}(P \| Q) + D_{\text{KL}}(Q \| R) \approx 0{,}8789$ nats. Porém $D_{\text{KL}}(P \| R) = 0{,}8\ln 9 \approx 1{,}7578$ nats, o dobro da soma intermediária.'
+      audit_points:
+        - 'Justificou não negatividade e nulidade via Gibbs.'
+        - 'Exibiu suporte comum violando simetria e trio $(P, Q, R)$ violando a desigualdade triangular.'
+      common_pitfall: 'Usar zeros de suporte ou refutar apenas a simetria.'
+      sanity_check: 'Em bits, a violação mantém-se idêntica: $2{,}536 > 0{,}531 + 0{,}737 = 1{,}268$.'
+      insight: 'A assimetria de $D_{\text{KL}}$ será central na Parte IV ao regularizar políticas de alinhamento.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap01-ex-05
+    number: 5
+    level: proof
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 15
+    title: 'Cadeia de variação: teto de entropia e memória de $n$-gramas'
+    prompt:
+      - type: paragraph
+        text: 'Investigue como $|V|$ governa o teto de entropia e a memória de $n$-gramas:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Pelo [Teorema 1.1](#cap01-thm-gibbs), prove $0 \le H(P) \le \ln |V|$ com igualdade superior só na uniforme.'
+          - title: '(b)'
+            text: 'Calcule em $\text{GiB}$ ($2^{30}\text{ B}$) uma tabela de $4$-gramas em `float32` ($4\text{ B}$) para o *Lumen-Nano* ($|V| = 512$). Informe esse valor.'
+          - title: '(c)'
+            text: 'Calcule em $\text{TiB}$ ($2^{40}\text{ B}$) trigramas em `float32` para o *Lumen-7B* ($|V| = 32\,768$).'
+          - title: '(d)'
+            text: 'Explique por que encolher $|V|$ não resolve dependências longas em $n$-gramas.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), fixe $Q$ como a uniforme $U(x) = 1/|V|$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (b)–(c), use potências de $2$ ($2^9$ e $2^{15}$).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), observe como $T$ e $n$ crescem quando cada símbolo encurta.'
+    numeric_check:
+      expected: 256
+      tol_abs: 0.001
+      unit: 'GiB'
+      placeholder: 'Ex.: 64'
+      traps:
+        - value: 64
+          tol_abs: 0.001
+          feedback: 'Faltou multiplicar pelos $4\text{ B}$ de `float32`.'
+        - value: 512
+          tol_abs: 0.001
+          feedback: 'Valor de `float64` ($8\text{ B}$); use `float32` ($4\text{ B}$).'
+        - value: 274.88
+          tol_abs: 0.5
+          feedback: 'Usou GB decimal ($10^9$) em vez de GiB binário ($2^{30}$).'
+    solution:
+      strategy: 'Aplicar Gibbs com a uniforme para (a), potências de $2$ em (b)–(c) e o compromisso $|V|$ vs. $n$ em (d).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Como $0 \le P(x) \le 1$, temos $H(P) \ge 0$. Com $U(x) = 1/|V|$, vale $H(P, U) = \ln |V|$. Pelo [Teorema 1.1](#cap01-thm-gibbs), $H(P) = \ln |V| - D_{\text{KL}}(P \| U) \le \ln |V|$, com igualdade se, e somente se, $P = U$.'
+        - type: paragraph
+          text: '**(b)** No *Lumen-Nano*, $(2^9)^4 = 2^{36}$ entradas em `float32` ($2^2\text{ B}$) ocupam $2^{38}\text{ B} = \mathbf{256\text{ GiB}}$.'
+        - type: paragraph
+          text: '**(c)** No *Lumen-7B*, $(2^{15})^3 = 2^{45}$ entradas em `float32` ocupam $2^{47}\text{ B} = \mathbf{128\text{ TiB}}$.'
+        - type: paragraph
+          text: '**(d)** Reduzir $|V|$ (até $256$ *bytes*) alonga $T$. Cobrir um sujeito $20$ palavras atrás exige $n > 100$ e $|V|^n = 256^{100} = 2^{800}$, mantendo a explosão exponencial sem generalização.'
+      audit_points:
+        - 'Provou $H(P) \le \ln |V|$ com unicidade via $Q = U$.'
+        - 'Obteve $256\text{ GiB}$ e $128\text{ TiB}$ em base binária e explicou o aumento de $n$ ao encolher $|V|$.'
+      common_pitfall: 'Trocar GiB por GB, omitir $4\text{ B}$ de `float32`, ou não provar unicidade em (a).'
+      sanity_check: 'Guardar só $|V|-1$ parâmetros livres reduz (b) em menos de $0{,}2\%$ ($255{,}5\text{ GiB}$).'
+      insight: 'Equilibrar $|V|$ e $T$ motiva a tokenização subpalavra do próximo capítulo.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Estabelecemos a regra da cadeia autorregressiva, a equivalência entre NLL e divergência KL, a necessidade do BPB para comparações entre vocabulários e a parede exponencial dos modelos de $n$-gramas. Antes de trocar tabelas discretas por redes neurais, precisamos resolver como fatiar texto bruto em um vocabulário $V$ equilibrado: o [Capítulo 02](cap02) constrói do zero os algoritmos de tokenização subpalavra.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: shannon1948mathematical
+        context: 'Introduz a entropia de informação $H(P)$, o limite teórico de compressão simbólica e a análise estatística de sequências linguísticas.'
+      - cite: numpy2020harris
+        context: 'Fornece a aritmética vetorizada empregada no cálculo numericamente estável de *log-sum-exp*, NLL, perplexidade e BPB.'

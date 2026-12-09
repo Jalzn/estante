@@ -1,0 +1,754 @@
+id: cap02
+kind: chapter
+number: "02"
+title: 'Tokenização Subpalavra: BPE, WordPiece e Unigram'
+summary: 'Como texto UTF-8 vira sequências de inteiros: BPE em nível de bytes, pré-tokenização, WordPiece, Unigram LM, fertilidade multilíngue e orçamento de vocabulário no Lumen-LM.'
+status: rascunho
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Uma frase de doze palavras em inglês e sua tradução para o português carregam a mesma informação, mas podem virar $14$ inteiros no primeiro idioma e $25$ no segundo antes que a rede execute uma única conta. Um modelo de linguagem nunca lê letras nem significados: ele só consome índices inteiros de uma tabela finita. Se essa tabela fragmenta palavras flexionadas em cacos, a sequência $T$ quase dobra, encolhe a janela de contexto e distorce a perplexidade do [Capítulo 01](cap01).'
+
+  - type: chapter_contract
+    context: 'No [Capítulo 01](cap01), medimos incerteza com entropia cruzada, perplexidade e *bits-per-byte* (BPB) sobre $x_{1:T}$. Antes de projetar cada símbolo em vetor no [Capítulo 03](cap03), definimos o alfabeto finito $V$ que converte texto bruto em inteiros.'
+    prerequisites:
+      - 'Entropia cruzada, perplexidade e BPB ([Capítulo 01](cap01)).'
+      - 'Codificação UTF-8, dicionários e programação dinâmica básica em Python.'
+    objectives:
+      - 'Avaliar o compromisso de granularidade entre palavras, subpalavras e bytes.'
+      - 'Rastrear manualmente e implementar do zero um tokenizador *byte-level* BPE determinístico.'
+      - 'Contrastar BPE, WordPiece e Unigram LM quanto à construção e à codificação.'
+      - 'Quantificar fertilidade, compressão e custo paramétrico $2|V|d$ no *Lumen-LM*.'
+    key_terms:
+      - term: 'BPE (*Byte Pair Encoding*)'
+        role: 'Algoritmo guloso *bottom-up* que funde o par adjacente mais frequente.'
+      - term: 'Pré-tokenização'
+        role: 'Particionamento por regex que impede fusões através de pontuação, espaços ou dígitos.'
+      - term: 'Unigram LM'
+        role: 'Modelo *top-down* que poda um vocabulário amplo via EM e segmenta via Viterbi.'
+      - term: 'Taxa de fertilidade ($F$)'
+        role: 'Média de tokens gerados por palavra do texto original.'
+
+  - type: heading
+    id: cap02-dilema-granularidade
+    level: 2
+    text: 'O dilema da granularidade textual'
+
+  - type: paragraph
+    text: 'Transformar texto em inteiros exige escolher o tamanho das unidades em $V$. Na tokenização por **palavras inteiras**, cada forma flexionada ocupa uma entrada distinta: em português, *falar*, *falamos*, *falávamos* e *falássemos* viram índices desconexos sem compartilhar radical. Mesmo com tabelas gigantes, nomes próprios e termos técnicos inéditos caem no símbolo `<unk>` (*Out-of-Vocabulary*, OOV), destruindo informação de modo irreversível.'
+
+  - type: paragraph
+    text: 'No extremo oposto, operar sobre os $256$ bytes da codificação *8-bit Unicode Transformation Format* (UTF-8) garante cobertura universal sem `<unk>` para qualquer idioma, código-fonte ou *emoji*, com $|V| = 256$. O custo surge no comprimento da sequência $T$: cem palavras em português geram cerca de $600$ bytes contra $150$ a $190$ subpalavras, encarecendo camadas subsequentes e reduzindo o texto útil em uma janela fixa.'
+
+  - type: paragraph
+    text: 'A tokenização por **subpalavras** equilibra os dois extremos: vocábulos frequentes permanecem inteiros enquanto formas raras decompõem-se em morfemas reutilizáveis (`“token”` + `“ização”`). A [Tabela 2.1](#cap02-tab-granularidade) contrasta os três regimes.'
+
+  - type: table
+    id: cap02-tab-granularidade
+    caption: 'Tabela 2.1: Comparação entre regimes de granularidade de tokenização.'
+    variant: comparison
+    row_headers: true
+    columns:
+      - 'Regime'
+      - 'Tamanho de $|V|$'
+      - 'Risco OOV'
+      - 'Comprimento $T$'
+      - 'Reuso morfológico'
+    align:
+      - left
+      - center
+      - center
+      - center
+      - left
+    rows:
+      - - 'Palavras inteiras'
+        - '$10^5$ a $10^6+$'
+        - 'Alto'
+        - 'Mínimo ($1\times$)'
+        - 'Nenhum: flexões viram IDs isolados.'
+      - - 'Subpalavras'
+        - '$512$ a $256\,000$'
+        - 'Zero (em bytes)'
+        - 'Moderado ($1{,}2\times$–$2{,}0\times$)'
+        - 'Alto: compartilha radicais e sufixos.'
+      - - 'Bytes UTF-8'
+        - '$256$'
+        - 'Zero'
+        - 'Alto ($4\times$–$6\times$)'
+        - 'Implícito, exigindo mais profundidade.'
+
+  - type: paragraph
+    text: 'Essa escolha também altera a escala estatística do [Capítulo 01](cap01): comprimir mais caracteres em cada token reduz $T$, mas eleva a perplexidade por token mesmo quando o *bits-per-byte* melhora. Retomaremos essa relação na última seção.'
+
+  - type: heading
+    id: cap02-algoritmo-bpe
+    level: 2
+    text: 'BPE e codificação em nível de bytes'
+
+  - type: paragraph
+    text: 'Adaptado da compressão de dados por Sennrich, Haddow e Birch [@sennrich2016neural], o ***Byte Pair Encoding* (BPE)** constrói $V$ de baixo para cima em quatro submetas: **(1) codificar em bytes UTF-8**, **(2) contar pares adjacentes**, **(3) fundir o par mais frequente** e **(4) aplicar fusões por prioridade** na inferência. A cada iteração $k \in \{1, \dots, K\}$, o par $(a, b)$ de maior contagem $c_k(a, b)$ vira um novo token.'
+
+  - type: formula
+    id: cap02-eq-bpe-merge
+    label: "(2.1)"
+    latex: |
+      (a^*, b^*)_k = \arg\max_{(a, b) \in V_{k-1}^2} c_k(a, b),
+      \qquad
+      V_k = V_{k-1} \cup \{\, a^* \!\cdot b^* \,\},
+      \qquad
+      |V_K| = |V_0| + K
+    intuition: 'Cada passo troca o par adjacente mais frequente por um novo símbolo, encurtando o corpus e adicionando exatamente uma entrada a $V$.'
+    annotations:
+      - symbol: 'c_k(a, b)'
+        meaning: 'Contagem do par adjacente $(a, b)$ no corpus na iteração $k$.'
+      - symbol: 'a^* \!\cdot b^*'
+        meaning: 'Token composto registrado com ordem de fusão (*merge rank*) $k - 1$.'
+      - symbol: 'K'
+        meaning: 'Total de fusões aprendidas no treinamento.'
+
+  - type: paragraph
+    text: 'Testemos os extremos da [Equação (2.1)](#cap02-eq-bpe-merge). Com $K = 0$ sobre $V_0 = \{0, \dots, 255\}$, o tokenizador reduz-se à codificação pura em bytes UTF-8. No *Lumen-Nano*, $|V| = 512$ com $3$ tokens especiais (`<bos>`, `<eos>`, `<pad>`) deixa exatamente $K = 512 - 256 - 3 = 253$ fusões.'
+
+  - type: paragraph
+    text: 'Na variante ***byte-level* BPE**, partir dos $256$ bytes UTF-8 elimina `<unk>` por construção. Caracteres acentuados do português, como `ç` (`0xC3 0xA7`) e `ã` (`0xC3 0xA3`), começam como $2$ bytes e fundem-se rapidamente quando frequentes no corpus, enquanto qualquer caractere raro permanece representável pelos bytes base.'
+
+  - type: paragraph
+    text: 'Antes de contar pares, uma etapa de **pré-tokenização** por expressões regulares divide o texto em fragmentos disjuntos (palavras, dígitos e pontuação), impedindo fusões redundantes como `“dados.”` e `“dados,”`. Tokens especiais de controle (`<bos>`, `<eos>`, `<pad>`) recebem IDs reservados fora das fusões para jamais serem fatiados.'
+
+  - type: paragraph
+    text: 'Essa pré-tokenização controla duas patologias clássicas. Primeiro, anexar espaços ao início da palavra seguinte (`“ dado”` vs. `“dado”`) garante reversibilidade exata, mas gera sensibilidade a ***trailing spaces***: um espaço solto no fim do *prompt* impede a formação do token prefixado seguinte. Segundo, isolar dígitos individualmente (ou em grupos de até $3$) impede cortes irregulares como `123456 -> 12|3456` vs. `123|456`, preservando o alinhamento decimal em aritmética.'
+
+  - type: paragraph
+    text: 'Vamos rastrear o processo à mão no [Exemplo 2.1](#cap02-we-bpe-manual) usando as quatro submetas sobre um microcorpus em português.'
+
+  - type: worked_example
+    id: cap02-we-bpe-manual
+    kind: worked_example
+    title: 'Exemplo 2.1: Rastreamento manual de 4 fusões BPE'
+    setup: 'Microcorpus pré-tokenizado em ASCII: `dado` ($\times 4$), `dados` ($\times 2$), `lado` ($\times 3$) e `fada` ($\times 2$). Executaremos $K = 4$ fusões pela [Equação (2.1)](#cap02-eq-bpe-merge) e codificaremos a palavra inédita `lados`.'
+    verified_by: 'verification/cap02_verify.py::verify_we_bpe_manual'
+    steps:
+      - label: 'Passo 1 — Contagem inicial e rank 0'
+        subgoal: '1. Codificar e 2. Contar pares adjacentes'
+        text: 'Em símbolos individuais (`d a d o`, `d a d o s`, `l a d o`, `f a d a`), os pares mais frequentes são `(a, d)` ($11$), `(d, o)` ($9$) e `(d, a)` ($8$). Fundimos `a + d -> ad` (rank $0$), obtendo `d ad o` ($\times 4$), `d ad o s` ($\times 2$), `l ad o` ($\times 3$) e `f ad a` ($\times 2$).'
+      - label: 'Passo 2 — Fusões de ranks 1 e 2'
+        subgoal: '3. Fundir o par mais frequente'
+        text: 'Agora `(ad, o)` vence com $9$ ocorrências (contra $6$ de `(d, ad)`), gerando `ado` (rank $1$): `d ado` ($\times 4$), `d ado s` ($\times 2$), `l ado` ($\times 3$) e `f ad a` ($\times 2$). Em seguida, `(d, ado)` vence com $6$ e gera `dado` (rank $2$).'
+      - label: 'Passo 3 — Rank 3 e codificação de `lados`'
+        subgoal: '4. Aplicar fusões por prioridade'
+        faded: true
+        prompt: 'Com `dado` ($\times 4$), `dado s` ($\times 2$), `l ado` ($\times 3$) e `f ad a` ($\times 2$), qual par vence o rank $3$? Aplique as 4 regras por rank para codificar `lados`.'
+        text: '`(l, ado)` soma $3$ (acima de `(dado, s)`, `(f, ad)` e `(ad, a)` com $2$), formando `lado` (rank $3$). Para `lados` (`l a d o s`), aplicamos o menor rank disponível: rank $0$ gera `l ad o s`; rank $1$ gera `l ado s`; rank $3$ gera `lado s` ($2$ tokens, sem `<unk>`).'
+    takeaway: 'Quatro fusões descobriram o sufixo `-ado`, os radicais `dado` e `lado` e generalizaram para o plural inédito `lados`.'
+
+  - type: paragraph
+    text: 'Para visualizar essas fusões sobre bytes UTF-8 reais com acentuação, explore o laboratório interativo abaixo. Faça a previsão antes de avançar e compare `pt-br` com `en-tech`.'
+
+  - type: interactive_lab
+    id: cap02-lab-bpe
+    title: 'Laboratório Interativo: Fusões BPE em Tempo Real'
+    widget: 'bpe-tokenizer-lab'
+    props:
+      preset: 'pt-br'
+      maxMerges: 12
+    predict_prompt: 'No preset `pt-br`, antes da primeira fusão, preveja: `ç` e `ã` iniciam como $1$ ou $2$ símbolos em UTF-8, e quais pares de bytes tendem a fundir primeiro?'
+    instructions: 'Avance passo a passo até `maxMerges = 12` em `pt-br` observando a queda no número de tokens e na fertilidade; depois alterne para `en-tech` e compare.'
+    fallback_summary: 'Em `pt-br`, acentos (`ç`, `ã`, `é`) iniciam como pares de $2$ bytes UTF-8 (`0xC3` + segundo byte). As 12 primeiras fusões unem esses pares multibyte e bigramas comuns (`de`, `os`, `ção`), cortando $35\%$–$45\%$ dos tokens e reduzindo a fertilidade, ainda acima de `en-tech` para vocabulário pequeno.'
+
+  - type: paragraph
+    text: 'O laboratório mostra que a sequência exata de *merge ranks* governa toda segmentação futura. Um bug frequente ao implementar o codificador ignora essa ordem, como destacamos abaixo.'
+
+  - type: callout
+    variant: pitfall
+    id: cap02-pitfall-greedy-longest
+    title: 'BPE na inferência segue *merge rank*, não *longest-match*'
+    blocks:
+      - type: paragraph
+        text: 'Substituir a prioridade de *merge rank* por uma busca gulosa do maior token à esquerda (*longest-match*) quebra a equivalência. Com rank $0$ `("b", "c") -> "bc"`, rank $1$ `("a", "b") -> "ab"` e rank $2$ `("c", "d") -> "cd"`, a entrada `“abcd”` vira `["a", "bc", "d"]` no BPE (rank $0$ bloqueia as demais regras), mas vira `["ab", "cd"]` no *longest-match*.'
+
+  - type: paragraph
+    text: 'Implementamos agora um tokenizador *byte-level* BPE completo e executável em Python, alinhado às quatro submetas do [Exemplo 2.1](#cap02-we-bpe-manual) e à [Equação (2.1)](#cap02-eq-bpe-merge). Em `decode_byte_bpe`, concatenamos todos os bytes antes de chamar `.decode("utf-8")` porque fusões intermediárias podem conter metades de caracteres multibyte.'
+
+  - type: codewalk
+    id: cap02-code-byte-bpe
+    title: 'Treinador e codificador byte-level BPE do zero (Python 3.9+)'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import re
+      from collections import Counter
+
+      PRETOKEN_RE = re.compile(r"\s?[^\W\d_]+|\s?\d|\s?[^\s\w]+|\s+", re.UNICODE)
+
+      def get_pair_counts(chunks: list[list[int]]) -> Counter[tuple[int, int]]:
+          counts: Counter[tuple[int, int]] = Counter()
+          for seq in chunks:
+              for a, b in zip(seq, seq[1:]):
+                  counts[(a, b)] += 1
+          return counts
+
+      def merge_pair(seq: list[int], pair: tuple[int, int], new_id: int) -> list[int]:
+          out: list[int] = []
+          i, n = 0, len(seq)
+          while i < n:
+              if i + 1 < n and seq[i] == pair[0] and seq[i + 1] == pair[1]:
+                  out.append(new_id)
+                  i += 2
+              else:
+                  out.append(seq[i])
+                  i += 1
+          return out
+
+      def train_byte_bpe(
+          text: str, num_merges: int
+      ) -> tuple[dict[tuple[int, int], int], dict[int, bytes]]:
+          chunks = [list(m.group(0).encode("utf-8")) for m in PRETOKEN_RE.finditer(text)]
+          merges: dict[tuple[int, int], int] = {}
+          vocab: dict[int, bytes] = {i: bytes([i]) for i in range(256)}
+          for step in range(num_merges):
+              counts = get_pair_counts(chunks)
+              if not counts:
+                  break
+              best_pair = max(counts, key=lambda p: (counts[p], -p[0], -p[1]))
+              new_id = 256 + step
+              merges[best_pair] = new_id
+              vocab[new_id] = vocab[best_pair[0]] + vocab[best_pair[1]]
+              chunks = [merge_pair(seq, best_pair, new_id) for seq in chunks]
+          return merges, vocab
+
+      def encode_byte_bpe(text: str, merges: dict[tuple[int, int], int]) -> list[int]:
+          ids: list[int] = []
+          for match in PRETOKEN_RE.finditer(text):
+              seq = list(match.group(0).encode("utf-8"))
+              while len(seq) >= 2:
+                  pairs = list(zip(seq, seq[1:]))
+                  best = min(pairs, key=lambda p: merges.get(p, float("inf")))
+                  if best not in merges:
+                      break
+                  seq = merge_pair(seq, best, merges[best])
+              ids.extend(seq)
+          return ids
+
+      def decode_byte_bpe(ids: list[int], vocab: dict[int, bytes]) -> str:
+          return b"".join(vocab[i] for i in ids).decode("utf-8", errors="replace")
+
+      if __name__ == "__main__":
+          corpus = ("tokenização de dados e modelos de linguagem em português. "
+                    "dados em português têm acentuação: ação, coração, exceção.") * 4
+          merges, vocab = train_byte_bpe(corpus, num_merges=40)
+          sample = "Ação rápida: 2026 + modelos de linguagem 🚀!"
+          ids = encode_byte_bpe(sample, merges)
+          assert decode_byte_bpe(ids, vocab) == sample
+          assert len(ids) < len(sample.encode("utf-8"))
+    annotations:
+      - lines: "5"
+        note: 'Pré-tokenização por regex: isola palavras com espaço prefixado opcional, dígitos individuais e pontuação.'
+      - lines: "29-31"
+        note: '**1. Codificar em bytes UTF-8:** inicializa $V_0 = \{0, \dots, 255\}$ e converte cada fragmento em bytes.'
+      - lines: "32-40"
+        note: '**2. Contar pares e 3. Fundir o par mais frequente:** escolhe `best_pair` com desempate determinístico e grava `new_id = 256 + step`.'
+        eq_ref: '#cap02-eq-bpe-merge'
+      - lines: "47-52"
+        note: '**4. Aplicar fusões por prioridade:** `min` seleciona o par adjacente de menor `new_id` (*merge rank*) presente em `merges`.'
+      - lines: "56-57"
+        note: 'Concatena todos os bytes antes da decodificação UTF-8 para lidar com tokens que contêm frações multibyte.'
+
+  - type: paragraph
+    text: 'Antes de comparar o BPE com outras famílias, verifique a regra de prioridade no teste rápido a seguir.'
+
+  - type: checkpoint
+    id: cap02-chk-bpe-rank
+    title: 'Prioridade de fusão na codificação BPE'
+    prompt: 'Com apenas duas regras aprendidas, rank $0$ `("a", "r") -> "ar"` e rank $1$ `("m", "a") -> "ma"`, qual lista de tokens o BPE gera para `“mar”`? Justifique em uma frase.'
+    answer:
+      - type: paragraph
+        text: 'Gera `["m", "ar"]`. Em `["m", "a", "r"]`, o par `("a", "r")` tem rank $0 < 1$, sendo fundido antes de `("m", "a")`. Critério: acertou se respondeu `["m", "ar"]` invocando a precedência de rank $0$ sobre a ordem da esquerda para a direita.'
+
+  - type: heading
+    id: cap02-wordpiece-unigram
+    level: 2
+    text: 'WordPiece e o modelo probabilístico Unigram'
+
+  - type: paragraph
+    text: 'Como o BPE usa apenas a contagem bruta $c(a, b)$, dois símbolos comuns como `“a”` e `“e”` podem fundir por encontro casual antes de pares raros fortemente acoplados, como `“q”` e `“u”`. O **WordPiece** (usado no BERT) mantém a construção *bottom-up*, mas normaliza pelo produto das frequências individuais.'
+
+  - type: formula
+    id: cap02-eq-wordpiece-score
+    label: "(2.2)"
+    latex: |
+      \operatorname{score}_{\text{WP}}(a, b) = \frac{c(a, b)}{c(a)\, c(b)}
+    intuition: 'Penaliza símbolos ubíquos no denominador, premiando pares que quase sempre coocorrem juntos.'
+    annotations:
+      - symbol: 'c(a, b)'
+        meaning: 'Contagem de coocorrências adjacentes de $(a, b)$.'
+      - symbol: 'c(a),\, c(b)'
+        meaning: 'Frequências individuais totais de $a$ e $b$ no corpus.'
+
+  - type: paragraph
+    text: 'Pela [Equação (2.2)](#cap02-eq-wordpiece-score), um par que ocorre $20$ vezes com componentes exclusivos ($c(a)=c(b)=20$) obtém $20 / 400 = 0{,}05$; outro que ocorre $40$ vezes com $c(a)=c(b)=400$ obtém $40 / 160\,000 = 0{,}00025$, duzentas vezes menos. Na inferência, o WordPiece clássico aplica *longest-match* guloso com prefixo de continuação `##`, exigindo `<unk>` quando não usa *fallback* em bytes.'
+
+  - type: paragraph
+    text: 'Já o **modelo de linguagem Unigram (Unigram LM)** de Kudo [@kudo2018subword] inverte o sentido (*top-down*): inicia com um vocabulário semente grande $V_{\text{init}}$ e o poda iterativamente até $|V|$. Cada subpalavra $x_i$ recebe probabilidade $p(x_i)$, e a segmentação $\mathbf{x}^* \in \mathcal{S}(s)$ maximiza o produto das probabilidades sob independência.'
+
+  - type: formula
+    id: cap02-eq-unigram-viterbi
+    label: "(2.3)"
+    latex: |
+      P(\mathbf{x}) = \prod_{i=1}^{M} p(x_i),
+      \qquad
+      \mathbf{x}^* = \arg\max_{\mathbf{x} \in \mathcal{S}(s)} \sum_{i=1}^{M} \log p(x_i)
+    intuition: 'Seleciona, entre todas as partições válidas de $s$, a sequência de tokens de maior verossimilhança global via programação dinâmica.'
+    annotations:
+      - symbol: '\mathcal{S}(s)'
+        meaning: 'Todas as sequências de tokens em $V$ cuja concatenação iguala $s$.'
+      - symbol: '\mathbf{x}^*'
+        meaning: 'Segmentação ótima obtida pelo algoritmo de Viterbi em $O(n \cdot L_{\max})$.'
+
+  - type: paragraph
+    text: 'Na [Equação (2.3)](#cap02-eq-unigram-viterbi), se `(A, B)` tem $0{,}20 \cdot 0{,}25 = 0{,}05$ e `(C, D)` tem $0{,}10 \cdot 0{,}30 = 0{,}03$, **Viterbi** seleciona `(A, B)` mesmo que `C` seja mais longo. O treino alterna **Maximização da Esperança (*Expectation-Maximization*, EM)** (passo E via *forward-backward*; passo M atualizando $p(x_i)$) com poda dos $10\%$–$20\%$ de tokens cuja remoção causa o menor aumento de perda $\Delta \mathcal{L}$, preservando símbolos base. Além disso, sortear segmentações segundo $P(\mathbf{x})$ viabiliza *subword regularization* [@kudo2018subword]. A [Tabela 2.2](#cap02-tab-algoritmos) resume os três métodos.'
+
+  - type: table
+    id: cap02-tab-algoritmos
+    caption: 'Tabela 2.2: Comparação estrutural entre byte-level BPE, WordPiece e Unigram LM.'
+    variant: comparison
+    row_headers: true
+    columns:
+      - 'Algoritmo'
+      - 'Direção'
+      - 'Critério'
+      - 'Inferência'
+      - 'Famílias típicas'
+    align:
+      - left
+      - center
+      - left
+      - left
+      - left
+    rows:
+      - - '*Byte-level* BPE'
+        - '*Bottom-up*'
+        - 'Maior $c(a, b)$'
+        - 'Menor *merge rank*'
+        - 'GPT, LLaMA, Mistral, *Lumen-LM*'
+      - - 'WordPiece'
+        - '*Bottom-up*'
+        - 'Maior $\frac{c(a,b)}{c(a)\,c(b)}$'
+        - '*Longest-match* (`##`)'
+        - 'BERT, DistilBERT'
+      - - 'Unigram LM'
+        - '*Top-down*'
+        - 'Menor $\Delta \mathcal{L}$ após EM'
+        - 'Viterbi ótimo'
+        - 'T5, SentencePiece'
+
+  - type: heading
+    id: cap02-fertilidade-orcamento
+    level: 2
+    text: 'Fertilidade, compressão e orçamento de $|V|$'
+
+  - type: paragraph
+    text: 'Sobre um texto com $W$ palavras, $B_{\text{bytes}}$ bytes UTF-8 e $T$ tokens, avaliamos um tokenizador pela **taxa de fertilidade** $F$ e pela **razão de compressão** $R$. Elas ligam diretamente a perda por token $\mathcal{L}_{\text{token}}$ (nats) ao *bits-per-byte* (BPB) baseado em Shannon [@shannon1948mathematical] e visto no [Capítulo 01](cap01).'
+
+  - type: formula
+    id: cap02-eq-fertilidade-compressao
+    label: "(2.4)"
+    latex: |
+      F = \frac{T}{W},
+      \qquad
+      R = \frac{B_{\text{bytes}}}{T},
+      \qquad
+      \mathrm{BPB} = \frac{\mathcal{L}_{\text{token}}}{\ln 2} \cdot \frac{T}{B_{\text{bytes}}} = \frac{\mathcal{L}_{\text{token}}}{R \ln 2}
+    intuition: 'Menor fertilidade $F$ e maior compressão $R$ colocam mais texto na mesma janela, e dividir por $R \ln 2$ coloca qualquer vocabulário na mesma régua em bits por byte.'
+    annotations:
+      - symbol: 'F'
+        meaning: 'Tokens médios por palavra.'
+      - symbol: 'R'
+        meaning: 'Bytes UTF-8 médios por token.'
+      - symbol: '\mathrm{BPB}'
+        meaning: 'Bits por byte, invariante à escolha de $V$.'
+
+  - type: paragraph
+    text: 'Teste imediato da [Equação (2.4)](#cap02-eq-fertilidade-compressao): se dois modelos têm o mesmo $\mathrm{BPB}$, mas o segundo dobra a compressão ($R_2 = 2R_1$), então $\mathcal{L}_{\text{token},2} = 2\mathcal{L}_{\text{token},1}$ e sua perplexidade eleva-se ao quadrado ($\mathrm{PPL}_2 = \mathrm{PPL}_1^2$). Logo, perplexidades só são comparáveis quando ambos os modelos compartilham exatamente o mesmo tokenizador.'
+
+  - type: paragraph
+    text: 'Em vocabulários de $|V| = 32\,768$ centrados em inglês, a fertilidade gira em torno de $F \approx 1{,}25$–$1{,}35$ em inglês ($R \approx 4{,}0$ bytes/token), mas sobe para $F \approx 1{,}85$–$2{,}20$ em português brasileiro ($R \approx 2{,}8$–$3{,}2$ bytes/token). Isso encarece a inferência em português em cerca de $50\%$ e reduz o conteúdo que cabe na mesma janela $T_{\max}$.'
+
+  - type: paragraph
+    text: 'Expandir $|V|$ para $128\,000$ corrige essa desigualdade, mas cobra peso nas matrizes de *embedding* $W_E \in \mathbb{R}^{|V|\times d}$ e *unembedding* $W_U \in \mathbb{R}^{d\times |V|}$ ([Capítulo 03](cap03)). Sem amarração de pesos (*weight tying*), o vocabulário sozinho custa $2|V|d$ parâmetros: no ***Lumen-Nano*** ($d=128, |V|=512$), são $131\,072$ pesos ($65\,536$ amarrados); no ***Lumen-7B*** ($d=4096$), subir $|V|$ de $32\,768$ para $128\,000$ salta de $268{,}44\text{ M}$ ($\approx 3{,}8\%$ do modelo) para $1\,048{,}58\text{ M}$ ($\approx 15\%$), acréscimo de $780\,140\,544$ parâmetros, como exibe o [Gráfico 2.1](#cap02-chart-vocab-budget).'
+
+  - type: chart
+    id: cap02-chart-vocab-budget
+    title: 'Gráfico 2.1: Parâmetros de entrada e saída ($2|V|d$) em função de $|V|$'
+    kind: line
+    x_label: 'Tamanho do vocabulário |V|'
+    y_label: 'Parâmetros em W_E e W_U (milhões)'
+    y_unit: 'M'
+    y_min: 0
+    y_max: 2200
+    y_scale: linear
+    labels:
+      - '8k'
+      - '16k'
+      - '32k'
+      - '64k'
+      - '128k'
+      - '256k'
+    series:
+      - name: 'd = 2048 (modelo ~1,5B)'
+        values:
+          - 33.55
+          - 67.11
+          - 134.22
+          - 268.44
+          - 524.29
+          - 1048.58
+        style: dashed
+      - name: 'd = 4096 (Lumen-7B)'
+        values:
+          - 67.11
+          - 134.22
+          - 268.44
+          - 536.87
+          - 1048.58
+          - 2097.15
+        style: solid
+    annotations:
+      - axis: x
+        at: '32k'
+        label: '32.768 (clássico)'
+      - axis: x
+        at: '128k'
+        label: '128.000 (multilíngue)'
+    caption: 'Crescimento linear de $2|V|d$ (sem amarração) para $|V| \in \{8\,192, 16\,384, 32\,768, 65\,536, 128\,000, 256\,000\}$.'
+    alt: 'Gráfico de linhas mostrando o crescimento linear de 2|V|d em milhões para d igual a 2048 e 4096 conforme |V| vai de 8 mil a 256 mil tokens.'
+    source: 'Cálculo exato $2|V|d / 10^6$ verificado por `verification/cap02_verify.py`.'
+
+  - type: paragraph
+    text: 'O [Gráfico 2.1](#cap02-chart-vocab-budget) evidencia o limite prático: vocabulários inflados consomem memória, encarecem o cálculo da *softmax* sobre $|V|$ classes a cada passo e deixam tokens raros subtreinados. Calcule esse impacto no *checkpoint* abaixo.'
+
+  - type: checkpoint
+    id: cap02-chk-vocab-params
+    title: 'Memória extra ao expandir $|V|$ com amarração de pesos'
+    prompt: 'No *Lumen-7B* ($d = 4096$) com amarração de pesos (*weight tying*, custo $|V|d$) em `BF16` ($2\text{ bytes}$/parâmetro), quantos `MiB` ($2^{20}\text{ bytes}$) extras ocupa expandir $|V|$ de $32\,768$ para $128\,000$?'
+    verified_by: 'verification/cap02_verify.py::verify_chk_vocab_params'
+    numeric_check:
+      expected: 744
+      tol_abs: 0.01
+      unit: 'MiB'
+      placeholder: 'Ex.: 512'
+      traps:
+        - value: 1488
+          tol_abs: 0.01
+          feedback: 'Você usou $2|V|d$ em vez de $|V|d$ (o enunciado especifica amarração de pesos).'
+        - value: 372
+          tol_abs: 0.01
+          feedback: 'Faltou multiplicar por $2\text{ bytes}$ do formato `BF16`.'
+        - value: 780.14
+          tol_abs: 0.5
+          feedback: 'Você dividiu por $10^6$ (MB) em vez de $2^{20}$ (`MiB`).'
+    answer:
+      - type: paragraph
+        text: '$\Delta|V| = 95\,232$, somando $95\,232 \times 4096 = 390\,070\,272$ parâmetros ($780\,140\,544\text{ bytes}$ em `BF16`). Dividindo por $2^{20}$, resultam exatamente $744\text{ MiB}$. Critério: acertou se aplicou $\Delta|V|\cdot d \cdot 2 / 2^{20}$ sem duplicar matrizes.'
+
+  - type: paragraph
+    text: 'Como fronteira conceitual, lembre que a tokenização subpalavra não é neutra: fundir letras em um único ID dificulta tarefas de nível de caractere (contagem de letras, soletração reversa) e impõe vieses entre idiomas. Modelos puramente em bytes ou por agrupamento dinâmico pesquisam superar essa camada fixa, mas o equilíbrio de eficiência ainda mantém o *byte-level* BPE e o Unigram LM como padrão.'
+
+  - type: heading
+    id: cap02-exercicios
+    level: 2
+    text: 'Exercícios de consolidação'
+
+  - type: exercise
+    id: cap02-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 5
+    source_chapters:
+      - cap02
+    title: 'Fusões e bytes UTF-8 no Lumen-Nano'
+    prompt:
+      - type: paragraph
+        text: 'O BPE do *Lumen-Nano* parte dos $256$ bytes UTF-8, reserva $3$ tokens especiais (`<bos>`, `<eos>`, `<pad>`) e tem $|V| = 512$. **(a)** Quantas fusões $K$ ele aprende? **(b)** Quantos bytes UTF-8 produz `“ação”` com $K = 0$? Confira **(a)** abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Particione $|V|$ em base, especiais e fusões.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(2.1)](#cap02-eq-bpe-merge); acentos latinos ocupam $2$ bytes em UTF-8.'
+    numeric_check:
+      expected: 253
+      tol_abs: 0.0001
+      unit: 'fusões'
+      placeholder: 'Ex.: 200'
+      traps:
+        - value: 256
+          tol_abs: 0.0001
+          feedback: 'Esqueceu de descontar os $3$ tokens especiais.'
+        - value: 259
+          tol_abs: 0.0001
+          feedback: 'Subtraia os tokens especiais de $|V|$, não some.'
+        - value: 512
+          tol_abs: 0.0001
+          feedback: '$512$ é $|V|$ total, não $K$.'
+    solution:
+      strategy: 'Subtrair base UTF-8 e especiais de $|V|$, e somar bytes de `“ação”`.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Somando $256$ bytes base, $3$ tokens especiais e $K$ fusões temos $512 = 256 + 3 + K$, logo $K = 253$ fusões.'
+        - type: paragraph
+          text: '**(b)** Em UTF-8, `a` (`0x61`) e `o` (`0x6F`) ocupam $1$ byte, enquanto `ç` (`0xC3 0xA7`) e `ã` (`0xC3 0xA3`) ocupam $2$ bytes, totalizando $6$ bytes.'
+      audit_points:
+        - 'Obteve $K = 253$ descontando base e especiais.'
+        - 'Contou $2$ bytes em `ç` e `ã`, somando $6$ bytes.'
+      common_pitfall: 'Supor $1$ byte por letra acentuada ou omitir tokens especiais.'
+      sanity_check: '$256 + 3 + 253 = 512$.'
+      insight: 'Vocabulários pequenos deixam poucas fusões para múltiplos idiomas.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap02-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap02
+    title: 'Confronto entre BPE e WordPiece no passo 1'
+    prompt:
+      - type: paragraph
+        text: 'Em `asa` ($\times 5$), `sala` ($\times 4$), `quase` ($\times 2$) e `seu` ($\times 2$): **(a)** qual par o BPE funde primeiro? **(b)** Qual par vence no WordPiece pela [Equação (2.2)](#cap02-eq-wordpiece-score)? **(c)** Por que divergem? Confira o escore de **(b)** abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Tabule $c(\text{a}), c(\text{s}), c(\text{l}), c(\text{e}), c(\text{u}), c(\text{q})$ ponderados pelas frequências.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $c(a,b)$ de [(2.1)](#cap02-eq-bpe-merge) com $\frac{c(a,b)}{c(a)c(b)}$ de [(2.2)](#cap02-eq-wordpiece-score).'
+    numeric_check:
+      expected: 0.25
+      tol_abs: 0.0001
+      placeholder: 'Ex.: 0.10'
+      traps:
+        - value: 0.0346
+          tol_abs: 0.001
+          feedback: 'Escore de `("s", "a")`, vencedor do BPE, não do WordPiece.'
+        - value: 0.125
+          tol_abs: 0.001
+          feedback: 'Escore de `("e", "u")`, segundo lugar; teste par mais raro.'
+        - value: 1
+          tol_abs: 0.0001
+          feedback: 'Faltou dividir também por $c(u)$.'
+        - value: 0.5
+          tol_abs: 0.0001
+          feedback: 'Faltou dividir também por $c(q)$.'
+    solution:
+      strategy: 'Tabular contagens individuais e de pares para confrontar frequência bruta e normalizada.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $c(\text{a})=20, c(\text{s})=13, c(\text{l})=c(\text{e})=c(\text{u})=4, c(\text{q})=2$. Pares: `("s","a")=9`, `("a","s")=7`, `("a","l")=("l","a")=("s","e")=4`, `("q","u")=("u","a")=("e","u")=2`. O **BPE escolhe `("s", "a")`** ($9$).'
+        - type: paragraph
+          text: '**(b)** Pelo WordPiece: `("q","u")` $= \frac{2}{2\cdot 4}=0{,}25$; `("e","u")` $= 0{,}125$; `("s","e")` $\approx 0{,}0769$; `("s","a")` $\approx 0{,}0346$. O **WordPiece escolhe `("q", "u")`** ($0{,}25$).'
+        - type: paragraph
+          text: '**(c)** BPE premia frequência absoluta; WordPiece penaliza símbolos ubíquos no denominador e destaca o acoplamento rígido `q-u`.'
+      audit_points:
+        - 'Obteve $c(\text{a})=20, c(\text{s})=13, c(\text{q})=2$ e `("s", "a")` no BPE.'
+        - 'Calculou $0{,}25$ para `("q", "u")` como máximo no WordPiece.'
+        - 'Distinguiu frequência bruta de associação normalizada.'
+      common_pitfall: 'Omitir os pesos de frequência das palavras ($\times 5$, $\times 4$, $\times 2$).'
+      sanity_check: '$0{,}25 / (9/260) \approx 7{,}22$: `("q","u")` vence por mais de $7\times$.'
+      insight: 'Em português, esse critério promove cedo dígrafos acoplados como `qu`, `nh` e `lh`.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap02-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap02
+    title: 'Viterbi e custo de poda no Unigram LM'
+    prompt:
+      - type: paragraph
+        text: 'Sob um Unigram LM [@kudo2018subword] com $p(\text{“re”})=0{,}20$, $p(\text{“ler”})=0{,}25$, $p(\text{“rel”})=0{,}10$, $p(\text{“er”})=0{,}30$ e $p(\text{“r”})=p(\text{“e”})=p(\text{“l”})=0{,}05$, avalie `“reler”`: **(a)** ache $\mathbf{x}^*$ e $P(\mathbf{x}^*)$ por Viterbi; **(b)** ache a nova segmentação após podar `“ler”` (sem renormalizar); **(c)** calcule $\Delta \mathcal{L} = (-\ln P_{\text{depois}}) - (-\ln P_{\text{antes}})$ em nats. Confira **(c)** abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Preencha $V[0]=1$ até $V[5]$ com a melhor probabilidade de cada prefixo.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (2.3)](#cap02-eq-unigram-viterbi) testando os tokens que terminam em cada posição $j$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em $j=5$, compare os sufixos `“ler”` e `“er”`; simplifique $\Delta \mathcal{L} = \ln(P_{\text{antes}}/P_{\text{depois}})$.'
+    numeric_check:
+      expected: 0.5108
+      tol_abs: 0.001
+      unit: 'nats'
+      placeholder: 'Ex.: 0.3000'
+      traps:
+        - value: 0.02
+          tol_abs: 0.001
+          feedback: 'Subtraiu probabilidades brutas ($0{,}05 - 0{,}03$) em vez de log-perdas em nats.'
+        - value: 0.737
+          tol_abs: 0.002
+          feedback: 'Usou $\log_2$ (bits) em vez do logaritmo natural $\ln$ (nats).'
+        - value: -0.5108
+          tol_abs: 0.001
+          feedback: 'Sinal invertido: podar um token útil aumenta a perda ($\Delta \mathcal{L} > 0$).'
+        - value: 0.05
+          tol_abs: 0.001
+          feedback: '$0{,}05$ é $P_{\text{antes}}$, não a variação $\Delta \mathcal{L}$.'
+    solution:
+      strategy: 'Executar Viterbi antes e depois da poda e tomar o logaritmo natural da razão.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Avançando nos prefixos pela programação dinâmica de Viterbi: partimos do caso base $V[0]=1$; na primeira letra obtemos $V[1]=0{,}05$ com `r`; no segundo prefixo o token `re` ($0{,}20$) supera `r+e` ($0{,}0025$); no terceiro, `rel` ($0{,}10$) supera `re+l` ($0{,}01$); no quarto, o melhor caminho alcança $V[4]=0{,}005$ via `rel+e`. Na última posição, `re+ler` ($0{,}20\cdot 0{,}25=0{,}05$) vence `rel+er` ($0{,}10\cdot 0{,}30=0{,}03$) e partições maiores, definindo $\mathbf{x}^*=[\text{“re”},\text{“ler”}]$.'
+        - type: paragraph
+          text: '**(b)** Removendo o candidato `“ler”` do vocabulário, a transição direta do segundo prefixo ao final desaparece e o segundo melhor caminho assume a liderança, produzindo a segmentação `["rel", "er"]` com probabilidade $P_{\text{depois}} = 0{,}03$.'
+        - type: paragraph
+          text: '**(c)** A variação da log-verossimilhança negativa em nats é $\Delta \mathcal{L} = \ln(0{,}05/0{,}03) = \ln(5/3) \approx 0{,}5108\text{ nats}$.'
+      audit_points:
+        - 'Calculou $V[0\dots 5]$ obtendo `["re","ler"]` ($0{,}05$).'
+        - 'Atualizou para `["rel","er"]` ($0{,}03$) após poda.'
+        - 'Obteve $\Delta \mathcal{L} \approx 0{,}5108\text{ nats}$ positivo.'
+      common_pitfall: 'Escolher gulosamente `“rel”` à esquerda e perder a partição global ótima.'
+      sanity_check: 'Soma das probabilidades $= 1{,}00$ e $0{,}05\,e^{-0{,}510826} \approx 0{,}03$.'
+      insight: 'A poda do Unigram LM retém os tokens cuja remoção mais eleva $\Delta \mathcal{L}$.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap02-ex-04
+    number: 4
+    level: diagnosis
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap02
+    title: 'Auditoria de codificador BPE bugado e dígitos'
+    prompt:
+      - type: paragraph
+        text: 'Um BPE treinado possui quatro regras: rank $0$ `("p","o")->"po"`, rank $1$ `("e","p")->"ep"`, rank $2$ `("r","ep")->"rep"` e rank $3$ `("o","r")->"or"`. Um engenheiro trocou a busca por menor rank por *longest-match* à esquerda. **(a)** Compare as saídas para `“repor”`. **(b)** Ele alega que sua versão é melhor por gerar menos tokens; avalie. **(c)** Por que pré-tokenizar dígitos com `\s?\w+` degrada aritmética?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Liste os pares válidos em `["r","e","p","o","r"]` antes da primeira fusão.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Revise a seleção por `min` em `encode_byte_bpe` e a armadilha de *merge rank*.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O que muda para o modelo se os IDs da inferência diferem do pré-treino? E como ficam unidades e dezenas em `12345` vs. `123456`?'
+    solution:
+      strategy: 'Rastrear ambos os codificadores em `“repor”` e analisar incompatibilidade treino-inferência e alinhamento decimal.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Em `["r","e","p","o","r"]`, os pares na tabela são `("e","p")` (rank $1$), `("p","o")` (rank $0$) e `("o","r")` (rank $3$). O **BPE correto** aplica rank $0$ primeiro e trava em `["r","e","po","r"]` ($4$ tokens). O ***longest-match*** pega `“rep”` no índice $0$ e depois `“or”`, dando `["rep","or"]` ($2$ tokens).'
+        - type: paragraph
+          text: '**(b)** A alegação é falsa: o LLM foi treinado sobre os IDs do BPE original; alterar a segmentação na inferência provoca deslocamento de distribuição (*tokenization mismatch*) mesmo usando menos tokens.'
+        - type: paragraph
+          text: '**(c)** Permitir fusões livres de dígitos gera blocos de comprimentos inconsistentes (`123|456` vs. `12|345`), quebrando o alinhamento regular de unidades, dezenas e centenas em somas.'
+      audit_points:
+        - 'Obteve `["r","e","po","r"]` vs. `["rep","or"]` e apontou o bloqueio causado pelo rank $0$.'
+        - 'Refutou o ganho aparente de compressão pela quebra de contrato treino-inferência.'
+        - 'Ligou a regex permissiva de dígitos à perda de alinhamento de casas decimais.'
+      common_pitfall: 'Confiar apenas no teste de *round-trip* (`decode(encode(s)) == s`), que passa nos dois casos sem detectar a troca de IDs.'
+      sanity_check: 'Ambas as segmentações concatenam em `“repor”`, mas diferem completamente nos índices entregues à rede.'
+      insight: 'A ordem de *merge rank* integra o contrato binário do modelo tanto quanto seus pesos.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap02-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Inversão entre perplexidade e BPB no Lumen-7B'
+    prompt:
+      - type: paragraph
+        text: 'Sobre o mesmo corpus em português ($W = 10\,000$ palavras, $B_{\text{bytes}} = 60\,000\text{ bytes}$): o **Modelo A** ($|V_A|=32\,768$) gera $T_A = 20\,000$ tokens com $\mathrm{PPL}_A = 12{,}0$; o **Modelo B** ($|V_B|=128\,000$) gera $T_B = 15\,000$ tokens com $\mathrm{PPL}_B = 18{,}0$. **(a)** Calcule $F$ e $R$ de ambos. **(b)** Calcule $\mathrm{BPB}_A$ e $\mathrm{BPB}_B$ ($4$ casas) e avalie quem vence. **(c)** No *Lumen-7B* ($d=4096$, sem amarração), qual o custo extra em $2|V|d$ e o ganho percentual de palavras em $T_{\max} = 4096$? Confira $\mathrm{BPB}_B$ abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $F = T/W$ e $R = B_{\text{bytes}}/T$ antes de converter as perplexidades.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine $\mathcal{L}_{\text{token}} = \ln(\mathrm{PPL})$ ([Capítulo 01](cap01)) com a [Equação (2.4)](#cap02-eq-fertilidade-compressao): $\mathrm{BPB} = \log_2(\mathrm{PPL}) / R$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em uma janela de $4096$ tokens cabem $4096/F$ palavras; compare esse ganho com $2(|V_B|-|V_A|)d$.'
+    numeric_check:
+      expected: 1.0425
+      tol_abs: 0.002
+      unit: 'bits/byte'
+      placeholder: 'Ex.: 1.2500'
+      traps:
+        - value: 1.195
+          tol_abs: 0.002
+          feedback: 'Esse é $\mathrm{BPB}_A$; informe $\mathrm{BPB}_B$.'
+        - value: 0.7226
+          tol_abs: 0.002
+          feedback: 'Calculou nats/byte ($\ln(18)/4$); faltou dividir por $\ln 2$.'
+        - value: 4.1699
+          tol_abs: 0.002
+          feedback: 'Isso é $\log_2(18)$ bits/token; faltou dividir por $R_B = 4{,}0$.'
+        - value: 2.78
+          tol_abs: 0.005
+          feedback: 'Dividiu pela fertilidade $F_B = 1{,}5$ em vez de $R_B = 4{,}0$.'
+    solution:
+      strategy: 'Colocar ambos os modelos em bits por byte pela [Equação (2.4)](#cap02-eq-fertilidade-compressao) e cruzar o ganho de janela útil com $2|V|d$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Modelo A: $F_A = 2{,}00$ tokens/palavra e $R_A = 3{,}00$ bytes/token. Modelo B: $F_B = 1{,}50$ tokens/palavra e $R_B = 4{,}00$ bytes/token.'
+        - type: paragraph
+          text: '**(b)** Usando $\mathrm{BPB} = \log_2(\mathrm{PPL})/R$: $\mathrm{BPB}_A = \log_2(12)/3 \approx 1{,}1950\text{ bits/byte}$ e $\mathrm{BPB}_B = \log_2(18)/4 \approx 1{,}0425\text{ bits/byte}$. Apesar de $\mathrm{PPL}_B > \mathrm{PPL}_A$, o **Modelo B vence** por exigir menos bits para codificar o mesmo texto.'
+        - type: paragraph
+          text: '**(c)** Sem amarração, o acréscimo é $2(128\,000 - 32\,768)\cdot 4096 = 780\,140\,544$ parâmetros ($\approx 780{,}14\text{ M}$). Em $T_{\max} = 4096$ tokens, cabem $2048$ palavras em A e $2730{,}7$ palavras em B, um ganho de $+33{,}33\%$ de contexto efetivo.'
+      audit_points:
+        - 'Obteve $F_A=2{,}00, R_A=3{,}00, F_B=1{,}50, R_B=4{,}00$.'
+        - 'Concluiu que B vence via $\mathrm{BPB}_B \approx 1{,}0425 < 1{,}1950 = \mathrm{BPB}_A$.'
+        - 'Calculou $780\,140\,544$ parâmetros extras e $+33{,}33\%$ de texto na janela.'
+      common_pitfall: 'Comparar $\mathrm{PPL}_A$ e $\mathrm{PPL}_B$ diretamente ou dividir $\log_2(\mathrm{PPL})$ por $F$ em vez de $R$.'
+      sanity_check: 'No arquivo todo, B gasta $15\,000 \cdot \log_2(18) \approx 62\,549\text{ bits}$ contra $71\,699\text{ bits}$ de A ($9\,150\text{ bits}$ a menos).'
+      insight: 'A expansão para vocabulários multilíngues de $128\text{k}$ paga seu custo paramétrico com maior compressão real e janelas mais produtivas em português.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Dispomos agora de um mapeamento determinístico e reversível que converte texto UTF-8 em sequências $x_{1:T} \in \{0, \dots, |V|-1\}^T$. Contudo, índices discretos não possuem geometria: o ID `412` não está mais próximo de `413` do que de `17`. No [Capítulo 03](cap03), projetamos esses inteiros em vetores contínuos pela matriz de *embedding* $W_E$ e mostramos como o fluxo residual do Transformer supera o gargalo sequencial das redes recorrentes.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: sennrich2016neural
+        context: 'Introduz o *Byte Pair Encoding* (BPE) para segmentação subpalavra em modelos neurais.'
+      - cite: kudo2018subword
+        context: 'Formula o modelo Unigram LM, a poda iterativa via EM, a decodificação por Viterbi e a regularização por subpalavras.'
+      - cite: shannon1948mathematical
+        context: 'Estabelece a medida de entropia em bits que torna o *bits-per-byte* (BPB) invariante ao vocabulário.'
