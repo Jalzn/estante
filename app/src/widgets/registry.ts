@@ -140,6 +140,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.samplingKvLabWidget,
       ),
   },
+  'truth-table-sat': {
+    id: 'truth-table-sat',
+    bookSlug: 'matematica-discreta',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./matematica-discreta/truth-table-sat').then(
+        (m) => m.truthTableSatWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
