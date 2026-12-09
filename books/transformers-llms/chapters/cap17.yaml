@@ -1,0 +1,776 @@
+id: cap17
+kind: chapter
+number: "17"
+title: 'Sistemas de *Serving*: *Continuous Batching*, PagedAttention e Decodificação Especulativa'
+summary: 'Escalonamento por iteração e *chunked prefill*, eliminação da fragmentação do *KV cache* via PagedAttention com *copy-on-write* e decodificação especulativa com prova de equivalência distribucional exata.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Hospede o *Lumen-7B* em uma GPU de $80\text{ GiB}$: descontados pesos e espaço operacional, restam $64\text{ GiB}$ para manter sessões ativas. Mesmo assim, um servidor convencional recusa a sexagésima quinta conexão por falta de memória enquanto $85\%$ daquele espaço está vazio à espera de respostas longas que nunca chegam, e os núcleos matriciais permanecem ociosos esperando leituras repetidas dos mesmos pesos.'
+
+  - type: paragraph
+    text: 'No [Capítulo 16](cap16), vimos o dilema da inferência: elevar $B$ amortiza a banda no *decode*, mas o *KV cache* cresce com $B \cdot T$ ($128\text{ KiB/token}$ no *Lumen-7B* em `BF16`, ou $1{,}0\text{ GiB}$ em $T = 8\,192$). Removemos agora os três gargalos de sistema em produção sem alterar pesos nem distribuição de saída.'
+
+  - type: chapter_contract
+    context: 'Liga a física *memory-bandwidth-bound* do *decode* e o crescimento linear do *KV cache* ([Capítulo 16](cap16)) à engenharia de *serving*, preparando a compressão do [Capítulo 18](cap18).'
+    prerequisites:
+      - '*Prefill* vs. *decode*, TTFT/TPOT e *KV cache* ([Capítulo 16](cap16)).'
+      - 'GQA ([Capítulo 05](cap05)), *roofline* ([Capítulo 10](cap10#cap10-eq-roofline)) e *best-of-$N$* ([Capítulo 15](cap15)).'
+    objectives:
+      - 'Contrastar *static batching*, *continuous batching* e *chunked prefill* em utilização e TPOT.'
+      - 'Decompor a fragmentação do *KV cache* e dimensionar PagedAttention com *copy-on-write*.'
+      - 'Provar o Teorema da Equivalência Distribucional Exata e derivar $S(\alpha, \gamma, c)$.'
+      - 'Implementar em NumPy um alocador paginado com CoW e o amostrador especulativo exato.'
+    key_terms:
+      - term: '*Continuous batching*'
+        role: 'Escalonamento por iteração que substitui sessões concluídas sem esperar o lote inteiro.'
+      - term: '*Chunked prefill*'
+        role: 'Fatiamento de *prompts* longos em blocos fixos misturados ao *decode*.'
+      - term: 'PagedAttention'
+        role: 'Paginação do *KV cache* em blocos físicos não contíguos via tabela de blocos.'
+      - term: 'Decodificação especulativa'
+        role: 'Rascunho leve de $\gamma$ *tokens* verificado em um único passe paralelo do alvo.'
+
+  - type: heading
+    id: cap17-escalonamento-lotes
+    level: 2
+    text: 'Continuous batching e chunked prefill'
+
+  - type: paragraph
+    text: 'Em classificadores de imagem, agrupar $B$ entradas satura a GPU porque todas executam o mesmo passe único. Em LLMs autorregressivos, cada requisição gera um número imprevisível de *tokens* até emitir o marcador de fim de sequência (`<eos>`, *end-of-sequence*).'
+
+  - type: paragraph
+    text: 'No agrupamento estático (*static batching*), o motor espera todas as $B$ sessões concluírem antes de admitir novas da fila. Uma única resposta longa (*straggler*) mantém os demais *slots* em *padding*. A fração útil cai pela razão entre comprimento médio e máximo:'
+
+  - type: formula
+    id: cap17-eq-desperdicio-static
+    label: "(17.1)"
+    latex: |
+      \eta_{\text{estático}} = \frac{\sum_{i=1}^{B} T_i}{B \cdot \max_{1 \le i \le B} T_i}
+    intuition: 'Um único *straggler* desperdiça quase toda a capacidade de um lote estático.'
+    annotations:
+      - symbol: 'T_i'
+        meaning: 'Número de *tokens* gerados pela requisição $i$ até `<eos>`.'
+      - symbol: '\eta_{\text{estático}}'
+        meaning: 'Fração dos *slots* computados que geram *tokens* reais.'
+
+  - type: paragraph
+    text: 'Se sete de $B = 8$ sessões terminam em $64$ *tokens* e um *straggler* escreve $1\,024$, a [Equação (17.1)](#cap17-eq-desperdicio-static) dá $\eta_{\text{estático}} = 1\,472 / 8\,192 \approx 17{,}97\%$: mais de $82\%$ dos *slots* viram *padding*.'
+
+  - type: paragraph
+    text: 'Yu et al. [@yu2022orca] eliminaram esse efeito no sistema Orca com **escalonamento em nível de iteração** (*continuous batching*): ao fim de cada passo *forward*, qualquer sessão que emitiu `<eos>` sai do lote e cede a vaga imediatamente à fila.'
+
+  - type: paragraph
+    text: 'Para misturar sequências de comprimentos distintos sem *padding*, o Orca usa *batching* seletivo [@yu2022orca]. As projeções lineares ($W_Q, W_K, W_V, W_O$ e FFN) concatenam todos os *tokens* ativos da iteração em uma multiplicação matricial densa (GEMM, *General Matrix Multiply*), enquanto apenas a atenção separa cada sequência sobre o próprio *KV cache*.'
+
+  - type: heading
+    id: cap17-chunked-prefill
+    level: 3
+    text: 'Interferência prefill–decode e chunked prefill'
+
+  - type: paragraph
+    text: 'Resta uma colisão entre as fases do [Capítulo 16](cap16): admitir um *prompt* longo (como $4\,096$ *tokens*) em uma só iteração monopoliza a GPU por dezenas de milissegundos e dispara o TPOT de todas as sessões em *decode* no lote.'
+
+  - type: paragraph
+    text: 'O ***chunked prefill*** resolve essa interferência fixando um orçamento de *tokens* por iteração $C_{\text{iter}}$ (ex.: $512$). Com $B_{\text{dec}} = 32$ sessões em *decode* ($1$ *token* cada), sobram $480$ *tokens* para fatiar o *prompt* de $4\,096$ *tokens* em $\lceil 4\,096 / 480 \rceil = 9$ passos. Pelo *roofline* ([Capítulo 10](cap10#cap10-eq-roofline)), essas fatias elevam a intensidade aritmética acima do joelho, saturando os *Tensor Cores* enquanto amortizam a leitura dos pesos para o *decode* sem estourar o TPOT.'
+
+  - type: table
+    id: cap17-tab-escalonamento
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação entre políticas de escalonamento de lotes em motores de inferência.'
+    columns:
+      - 'Política'
+      - 'Admissão'
+      - '*Straggler*'
+      - 'Picos de TPOT'
+      - '*Compute*'
+    align:
+      - left
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '*Static batching*'
+        - 'Fim do lote'
+        - 'Severo ($\eta \ll 1$)'
+        - 'Baixo após *prefill*'
+        - 'Ocioso no *decode*'
+      - - '*Continuous batching*'
+        - 'Cada iteração'
+        - 'Eliminado ($\eta \approx 1$)'
+        - 'Alto em *prefill* longo'
+        - 'Alterna banda/*compute*'
+      - - '*Continuous* + *chunked*'
+        - 'Cada iteração ($C_{\text{iter}}$)'
+        - 'Eliminado ($\eta \approx 1$)'
+        - 'Limitado por $C_{\text{iter}}$'
+        - 'Satura *Tensor Cores*'
+
+  - type: heading
+    id: cap17-paged-attention
+    level: 2
+    text: 'Fragmentação de KV cache e PagedAttention'
+
+  - type: paragraph
+    text: 'Mesmo com lotes dinâmicos, o limite de $B$ continua preso à memória do *KV cache*. No *Lumen-7B* com GQA ($L = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, `BF16`) [@ainslie2023gqa], cada *token* custa $128\text{ KiB}$ ($1{,}0\text{ GiB}$ em $T_{\max} = 8\,192$). Sem saber quando `<eos>` virá, motores de tensores contíguos pré-alocam $T_{\max}$ posições desde o início.'
+
+  - type: paragraph
+    text: 'Kwon et al. [@kwon2023efficient] mostraram que essa alocação contígua desperdiça de $60\%$ a $80\%$ da memória de *KV cache* em três frentes:'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Fragmentação interna'
+        text: 'Espaço pré-alocado entre o fim real $T_{\text{final}}$ e $T_{\max}$ que jamais será escrito.'
+      - title: 'Fragmentação de reserva'
+        text: 'Posições reservadas entre $T_{\text{atual}}$ e $T_{\text{final}}$, bloqueadas para outras sessões enquanto a resposta cresce.'
+      - title: 'Fragmentação externa'
+        text: 'Lacunas livres descontínuas na HBM entre tensores de tamanhos distintos, inutilizáveis para um bloco contíguo maior.'
+
+  - type: paragraph
+    text: 'O **PagedAttention** [@kwon2023efficient] adapta a memória virtual paginada dos sistemas operacionais para a GPU: cada sequência vê páginas lógicas contíguas de $B_{\text{bloco}}$ *tokens* (ex.: $16$ *tokens*, ou $2{,}0\text{ MiB}$ no *Lumen-7B*), mapeadas por uma **tabela de blocos** para blocos físicos quaisquer na HBM. Diferentemente de sistemas operacionais clássicos, não há disco na rota crítica: a paginação opera dentro da própria HBM para zerar a fragmentação externa e habilitar compartilhamento, recorrendo a *swapping* para a RAM da CPU ou recomputação apenas sob preempção extrema.'
+
+  - type: formula
+    id: cap17-eq-paged-desperdicio
+    label: "(17.2)"
+    latex: |
+      N_{\text{blocos}}(T) = \left\lceil \frac{T}{B_{\text{bloco}}} \right\rceil,
+      \qquad
+      W_{\text{paged}}(T) = N_{\text{blocos}}(T)\, B_{\text{bloco}} - T \le B_{\text{bloco}} - 1
+    intuition: 'Blocos físicos são alocados sob demanda, restringindo o desperdício a no máximo $B_{\text{bloco}} - 1$ *tokens* na última página.'
+    annotations:
+      - symbol: 'B_{\text{bloco}}'
+        meaning: 'Capacidade fixa em *tokens* de cada bloco físico (ex.: $16$).'
+      - symbol: 'W_{\text{paged}}(T)'
+        meaning: 'Posições vazias remanescentes apenas no último bloco.'
+
+  - type: paragraph
+    text: 'Para $T = 1\,025$ e $B_{\text{bloco}} = 16$, a [Equação (17.2)](#cap17-eq-paged-desperdicio) aloca $\lceil 1\,025 / 16 \rceil = 65$ blocos ($1\,040$ *slots*), perdendo só $15$ *tokens* ($1{,}44\%$) com fragmentação externa nula. Na prática, o desperdício cai abaixo de $4\%$ [@kwon2023efficient].'
+
+  - type: paragraph
+    text: 'Observe no diagrama como duas requisições mantêm tabelas de blocos próprias apontando para páginas físicas espalhadas na HBM e compartilham o mesmo prefixo até uma escrita divergente.'
+
+  - type: diagram
+    id: cap17-diag-paged-attention
+    title: 'Mapeamento lógico-físico do PagedAttention e *copy-on-write* na HBM'
+    engine: svg_asset
+    src: 'assets/diagrams/paged-attention-blocos.svg'
+    caption: 'Tabelas de blocos traduzem páginas lógicas em blocos físicos não contíguos na HBM; prefixos comuns compartilham blocos com contador de referências até divergir.'
+    alt: 'Diagrama mostrando duas tabelas de blocos de requisições apontando para um pool de blocos físicos não contíguos na HBM, com bloco de prefixo compartilhado e bifurcação por copy-on-write.'
+
+  - type: paragraph
+    text: 'O diagrama mostra duas propriedades diretas: o núcleo de atenção percorre blocos físicos via ponteiros da tabela sem exigir contiguidade, e várias sessões compartilham blocos sem duplicar *bytes*.'
+
+  - type: heading
+    id: cap17-prefix-cow
+    level: 3
+    text: 'Compartilhamento de prefixo e copy-on-write'
+
+  - type: paragraph
+    text: 'Sessões com o mesmo *prompt* de sistema ou ramos de *beam search* ([Capítulo 16](cap16)) e *best-of-$N$* ([Capítulo 15](cap15)) apontam suas tabelas para os mesmos blocos físicos de prefixo, mantidos por um contador de referências (`ref_count`).'
+
+  - type: paragraph
+    text: 'Ao gravar um novo *token* em bloco parcialmente cheio com `ref_count > 1`, dispara-se **cópia sob escrita** (*copy-on-write*, CoW): o motor aloca um novo bloco físico, copia apenas aquela página, decrementa `ref_count` e atualiza só a tabela do ramo escritor. Entre requisições distintas, o ***prefix caching*** reaproveita chaves e valores prontos, suprimindo *prefill* redundante e reduzindo o TTFT.'
+
+  - type: checkpoint
+    id: cap17-chk-paged-cow
+    title: 'Orçamento de HBM em *best-of-$8$* com CoW'
+    prompt: 'No *Lumen-7B* ($128\text{ KiB/token}$, $B_{\text{bloco}} = 16$, $2\text{ MiB/bloco}$), uma consulta *best-of-$8$* compartilha $T_{\text{sys}} = 1\,024$ *tokens* e cada ramo gera $T_{\text{gen}} = 256$ *tokens*. Quantos $\text{MiB}$ de *KV cache* o PagedAttention com CoW aloca ao todo?'
+    numeric_check:
+      expected: 384
+      tol_abs: 0.01
+      unit: 'MiB'
+      placeholder: 'Ex.: 512'
+      traps:
+        - value: 1280
+          tol_abs: 0.01
+          feedback: 'Multiplicou o prefixo por $8$, ignorando compartilhamento.'
+        - value: 256
+          tol_abs: 0.01
+          feedback: 'Contou só os $8$ sufixos e omitiu o prefixo compartilhado.'
+        - value: 192
+          tol_abs: 0.01
+          feedback: 'Informou o número de blocos ($192$) em vez de $\text{MiB}$.'
+        - value: 393216
+          tol_abs: 1
+          feedback: 'Respondeu em $\text{KiB}$ em vez de $\text{MiB}$.'
+    verified_by: 'verification/cap17_verify.py::verify_section_2_paged_and_checkpoint'
+    answer:
+      - type: paragraph
+        text: 'Prefixo: $1\,024 / 16 = 64$ blocos ($128\text{ MiB}$), alocados uma vez. Sufixos: $8 \times (256 / 16) = 128$ blocos ($256\text{ MiB}$). Total: $192$ blocos $= \mathbf{384\text{ MiB}}$ (economia de $70\%$ frente a $1\,280\text{ MiB}$). Critério: somou o prefixo uma única vez aos $8$ sufixos e converteu para $\text{MiB}$.'
+
+  - type: heading
+    id: cap17-decodificacao-especulativa
+    level: 2
+    text: 'Decodificação especulativa e equivalência exata'
+
+  - type: paragraph
+    text: 'As técnicas acima elevam a vazão em lotes grandes, mas não reduzem a latência de uma sessão isolada: com $B = 1$, cada *token* lê todos os $11{,}06\text{ GiB}$ de pesos do *Lumen-7B* abaixo do joelho *roofline* ([Capítulo 16](cap16)). Como os *Tensor Cores* estão ociosos, verificar $\gamma$ candidatos em paralelo em **um único passe *forward*** causal do modelo-alvo $p$ lê os pesos uma única vez e custa quase o mesmo tempo que gerar um único *token*.'
+
+  - type: paragraph
+    text: 'Leviathan et al. [@leviathan2022fast] formalizaram essa estratégia na **decodificação especulativa** (*draft-then-verify*), pareando o alvo $p$ a um modelo rascunho leve $q$ sobre o mesmo vocabulário $V$:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Rascunho'
+        text: 'O modelo leve $q$ gera $\gamma$ candidatos $x_1, \dots, x_\gamma$ autorregressivamente, guardando $q_1, \dots, q_\gamma$.'
+      - title: 'Verificação paralela'
+        text: 'O alvo $p$ executa um único passe causal sobre o contexto e $x_{1:\gamma}$, produzindo $p_1, \dots, p_{\gamma+1}$ em paralelo.'
+      - title: 'Aceitação ou reamostragem residual'
+        text: 'Para $k = 1, \dots, \gamma$, sorteia-se $u_k \sim \mathcal{U}(0, 1)$ e aceita-se $x_k$ se $u_k \le \min\!\left(1,\; p_k(x_k)/q_k(x_k)\right)$. Na primeira rejeição, descartam-se $x_{k:\gamma}$ e amostra-se $x''_k \sim p''_k$; se todos os $\gamma$ passarem, emite-se um $(\gamma + 1)$-ésimo *token* bônus de $p_{\gamma+1}$.'
+
+  - type: paragraph
+    text: 'A distribuição residual $p''(x)$ concentra massa exatamente onde $q$ subestimou $p$:'
+
+  - type: formula
+    id: cap17-eq-dist-residual
+    label: "(17.3)"
+    latex: |
+      p'(x) = \frac{\max\!\left(0,\; p(x) - q(x)\right)}{\sum_{y \in V} \max\!\left(0,\; p(y) - q(y)\right)} = \frac{(p(x) - q(x))_+}{1 - \beta},
+      \qquad
+      \beta = \sum_{y \in V} \min\!\left(p(y),\, q(y)\right) = 1 - \operatorname{TV}(p, q)
+    intuition: 'Na rejeição, reamostramos apenas do déficit positivo $(p - q)_+$, repondo exatamente a massa que faltou na aceitação direta.'
+    annotations:
+      - symbol: '\beta'
+        meaning: 'Taxa média de aceitação em uma posição.'
+      - symbol: '\operatorname{TV}(p, q)'
+        meaning: 'Distância de variação total (*Total Variation*), $\frac{1}{2}\sum_{y \in V} |p(y) - q(y)|$.'
+
+  - type: paragraph
+    text: 'Nos extremos: se $q = p$, então $\beta = 1$ e a rodada emite $\gamma + 1$ *tokens*; se os suportes são disjuntos, $\beta = 0$, $x_1$ é rejeitado e $p'' = p$, emitindo $1$ *token* exato. A exatidão vale para qualquer par $(p, q)$.'
+
+  - type: callout
+    variant: theorem
+    id: cap17-thm-equivalencia-especulativa
+    title: 'Teorema da Equivalência Distribucional Exata'
+    blocks:
+      - type: paragraph
+        text: 'Para quaisquer distribuições discretas $p, q$ sobre $V$, propor $x \sim q$, aceitar com probabilidade $\min\!\left(1,\; p(x)/q(x)\right)$ (zero se $q(x) = 0$) e, sob rejeição, reamostrar $x'' \sim p''$ pela [Equação (17.3)](#cap17-eq-dist-residual) gera $X$ com $P(X = x) = p(x)$ para todo $x \in V$ [@leviathan2022fast].'
+    proof:
+      idea: 'Somamos os dois caminhos disjuntos que emitem $x$ (aceitação direta e rejeição seguida de $p''$) e provamos que o normalizador de $(p - q)_+$ iguala a probabilidade total de rejeição $1 - \beta$, cancelando o denominador.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Aceitação direta:** $q$ propõe $x$ com probabilidade $q(x)$ e aceitamos com $\min(1, p(x)/q(x))$, logo $P(\text{aceitar } x) = q(x)\min(1, p(x)/q(x)) = \min(p(x), q(x))$.'
+        - type: paragraph
+          text: '**2. Normalizador e $\beta$:** somando sobre $V$, $\beta = P(\text{aceitar}) = \sum_y \min(p(y), q(y))$ e $P(\text{rejeitar}) = 1 - \beta$. Como $p(y) - \min(p(y), q(y)) = (p(y) - q(y))_+$, somar em $V$ dá:'
+        - type: formula
+          latex: |
+            \sum_{y \in V} (p(y) - q(y))_+ = \sum_{y \in V} p(y) - \sum_{y \in V} \min(p(y), q(y)) = 1 - \beta
+        - type: paragraph
+          text: 'Como $\sum_y (p - q)_+ = \sum_y (q - p)_+$ e $|p - q| = (p - q)_+ + (q - p)_+$, resulta $\operatorname{TV}(p, q) = 1 - \beta$, isto é, $\beta = 1 - \operatorname{TV}(p, q)$.'
+        - type: paragraph
+          text: '**3. Soma dos caminhos:** se $\beta = 1$, $p = q$ e $P(X = x) = p(x)$. Se $\beta < 1$, o denominador $1 - \beta > 0$ cancela exatamente:'
+        - type: formula
+          latex: |
+            P(X = x)
+            = \min(p(x), q(x)) + (1 - \beta)\,\frac{(p(x) - q(x))_+}{1 - \beta}
+            = \min(p(x), q(x)) + (p(x) - q(x))_+
+            = p(x)
+        - type: paragraph
+          text: 'Pois para $p(x) \le q(x)$ vale $p(x) + 0 = p(x)$ e para $p(x) > q(x)$ vale $q(x) + (p(x) - q(x)) = p(x)$.'
+        - type: paragraph
+          text: '**4. Sequência completa:** cada passo preserva $p(x_k \mid x_{<k})$ e descarta o sufixo após a primeira rejeição; pela regra da cadeia ([Capítulo 01](cap01)), a distribuição conjunta coincide com $p$.'
+
+  - type: paragraph
+    text: 'O teorema garante **zero degradação de qualidade**: a imperfeição de $q$ afeta apenas $\beta$ e o ganho de velocidade. Acompanhe na animação o ciclo com $\gamma = 4$ *tokens*.'
+
+  - type: animation
+    id: cap17-anim-especulativa
+    title: 'Ciclo *draft-then-verify* da decodificação especulativa ($\gamma = 4$)'
+    engine: manim_video
+    src: 'assets/animations/decodificacao-especulativa.mp4'
+    poster: 'assets/animations/decodificacao-especulativa-poster.png'
+    caption: 'Rascunho de $\gamma = 4$ *tokens* em $q$, verificação paralela em $p$ e correção exata por $p''$ na primeira rejeição.'
+    alt: 'Animação em quatro estágios ilustrando o rascunho de quatro tokens por q, a verificação paralela em p, o teste de aceitação e a reamostragem residual no primeiro token rejeitado.'
+    steps:
+      - time_s: 0
+        label: '1. Rascunho leve de $\gamma=4$ tokens'
+        note: 'O modelo $q$ propõe $x_1, x_2, x_3, x_4$ rapidamente em sequência.'
+      - time_s: 4.2
+        label: '2. Verificação paralela em $p$'
+        note: 'Um passe causal de $p$ produz $p_1, \dots, p_5$ lendo os pesos uma só vez.'
+      - time_s: 8.4
+        label: '3. Teste de aceitação $\min(1, p/q)$'
+        note: 'Os dois primeiros passam no teste estocástico; o terceiro falha.'
+      - time_s: 12.8
+        label: '4. Reamostragem em $p''$ e truncamento'
+        note: 'Descarta $x_3, x_4$ e emite $x''_3 \sim p''_3$, preservando $p$.'
+
+  - type: paragraph
+    text: 'Na animação, $p$ lê seus pesos da HBM uma única vez para validar múltiplos *tokens*. Sob aceitação média $\alpha = \mathbb{E}[\beta] \in [0, 1)$ aproximadamente independente e razão de latência $c = t_{\text{draft}} / t_{\text{target}}$, somar as probabilidades de cauda $P(\#\text{tokens} > k) = \alpha^k$ para $k = 0, \dots, \gamma$ fornece [@leviathan2022fast]:'
+
+  - type: formula
+    id: cap17-eq-speedup-especulativa
+    label: "(17.4)"
+    latex: |
+      \mathbb{E}[\#\text{tokens}] = \sum_{k=0}^{\gamma} \alpha^k = \frac{1 - \alpha^{\gamma+1}}{1 - \alpha},
+      \qquad
+      S(\alpha, \gamma, c) = \frac{1 - \alpha^{\gamma+1}}{(1 - \alpha)(\gamma c + 1)}
+    intuition: 'Divide os *tokens* validados por rodada pelo custo equivalente em passes do alvo.'
+    annotations:
+      - symbol: '\alpha, \gamma'
+        meaning: 'Taxa média de aceitação ($\alpha < 1$) e horizonte de rascunho.'
+      - symbol: 'c = t_{\text{draft}}/t_{\text{target}}'
+        meaning: 'Custo relativo de um passo de $q$ frente a uma verificação em $p$.'
+
+  - type: paragraph
+    text: 'Para $\alpha = 0{,}80$, $\gamma = 4$ e $c = 0{,}05$, a [Equação (17.4)](#cap17-eq-speedup-especulativa) gera $(1 - 0{,}80^5) / 0{,}20 = 3{,}3616$ *tokens* em $1{,}20$ passos-alvo, alcançando $S \approx 2{,}80\times$. Já com $\alpha = 0$, $S = 1 / (\gamma c + 1) < 1$ (sobrecarga pura).'
+
+  - type: callout
+    variant: pitfall
+    id: cap17-pitfall-especulativa-lote
+    title: 'Armadilha: especulação desacelera lotes saturados'
+    blocks:
+      - type: paragraph
+        text: 'A fórmula supõe que verificar $B(\gamma + 1)$ *tokens* em $p$ leva o mesmo tempo $t_{\text{target}}$ que $B$ *tokens*. Quando $B$ já empurra o *decode* para o regime *compute-bound* ([Capítulo 16](cap16)), multiplicar os FLOPs por $\gamma + 1$ eleva $t_{\text{verify}}$ linearmente e anula o ganho.'
+
+  - type: checkpoint
+    id: cap17-chk-especulativa-residual
+    title: 'Taxa $\beta$ e residual em $3$ *tokens*'
+    prompt: 'Com $p = (0{,}45,\; 0{,}35,\; 0{,}20)$ e $q = (0{,}15,\; 0{,}65,\; 0{,}20)$, calcule $\beta$ e $p''$. Informe $\beta$.'
+    numeric_check:
+      expected: 0.7
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.50'
+      traps:
+        - value: 0.3
+          tol_abs: 0.001
+          feedback: 'Calculou $1 - \beta = \operatorname{TV}(p, q)$ em vez de $\beta$.'
+        - value: 0.45
+          tol_abs: 0.001
+          feedback: 'Pegou só $p(x_1)$ em vez de somar $\min(p, q)$.'
+        - value: 0.65
+          tol_abs: 0.001
+          feedback: 'Usou o pico de $q$ em vez da soma dos mínimos.'
+    verified_by: 'verification/cap17_verify.py::verify_section_3_speculative_and_checkpoint'
+    answer:
+      - type: paragraph
+        text: '$\min(p, q) = (0{,}15,\; 0{,}35,\; 0{,}20) \implies \beta = \mathbf{0{,}70}$ e $(p - q)_+ = (0{,}30,\; 0,\; 0) \implies p'' = (1,\; 0,\; 0)$. Critério: obteve $\beta = 0{,}70$ e $p'' = (1, 0, 0)$.'
+
+  - type: heading
+    id: cap17-exemplo-codigo
+    level: 2
+    text: 'Orçamento numérico e implementação verificada'
+
+  - type: paragraph
+    text: 'Consolidemos PagedAttention e decodificação especulativa no *Lumen-7B* ($128\text{ KiB/token}$, $64\text{ GiB}$ de *pool*) em três submetas transferíveis.'
+
+  - type: worked_example
+    id: cap17-we-serving-completo
+    kind: worked_example
+    title: 'Exemplo 17.1: PagedAttention no *Lumen-7B* e equivalência especulativa'
+    setup: 'Em $64\text{ GiB}$ livres ($T_{\max} = 8\,192$, real $T = 1\,000$, $B_{\text{bloco}} = 16$), compare alocação contígua e paginada. Verifique o teorema para $p = (0{,}50,\; 0{,}30,\; 0{,}20)$ e $q = (0{,}20,\; 0{,}20,\; 0{,}60)$ e calcule $S$ em $\alpha = 0{,}75$, $\gamma = 5$, $c = 0{,}04$.'
+    verified_by: 'verification/cap17_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Contíguo vs. PagedAttention'
+        subgoal: '1. Dimensionar páginas e fragmentação'
+        text: 'Contíguo pré-aloca $1{,}0\text{ GiB}$ por sessão: cabem $64$ sessões com $87{,}79\%$ de desperdício ($125\text{ MiB}$ úteis). Paginado ($2\text{ MiB/bloco}$) usa $\lceil 1\,000 / 16 \rceil = 63$ blocos ($126\text{ MiB}$, $0{,}79\%$ de perda), cabendo $\lfloor 32\,768 / 63 \rfloor = 520$ sessões ($8{,}125\times$ mais).'
+      - label: 'Passo 2 — Distribuição residual em $\{A, B, C\}$'
+        subgoal: '2. Verificar distribuição residual exata'
+        text: '$\min(p, q) = (0{,}20,\; 0{,}20,\; 0{,}20) \implies \beta = 0{,}60$, $1 - \beta = 0{,}40$. De $(p - q)_+ = (0{,}30,\; 0{,}10,\; 0)$ vem $p'' = (0{,}75,\; 0{,}25,\; 0)$. Somando: $P(A) = 0{,}20 + 0{,}40(0{,}75) = 0{,}50$, $P(B) = 0{,}30$, $P(C) = 0{,}20$, recuperando $p$.'
+      - label: 'Passo 3 — Speedup líquido'
+        subgoal: '3. Calcular speedup líquido S'
+        faded: true
+        prompt: 'Com $\alpha = 0{,}75$, $\gamma = 5$ e $c = 0{,}04$, calcule $\mathbb{E}[\#\text{tokens}]$ e $S$ pela [Equação (17.4)](#cap17-eq-speedup-especulativa).'
+        text: 'Com $0{,}75^6 \approx 0{,}1780$, temos $\mathbb{E}[\#\text{tokens}] = (1 - 0{,}75^6) / 0{,}25 \approx 3{,}2881$. Dividindo por $5(0{,}04) + 1 = 1{,}20$, resulta $S \approx 2{,}74\times$.'
+    takeaway: 'Paginação multiplica a concorrência por $8{,}1\times$ e a especulação quase triplica o *decode* preservando $p$.'
+
+  - type: paragraph
+    text: 'Implementemos em NumPy [@numpy2020harris] `PagedKVPool` com CoW e o amostrador especulativo vetorizado sobre $N = 200\,000$ amostras, checando $\operatorname{TV}(\hat{p}, p) < 0{,}005$.'
+
+  - type: codewalk
+    id: cap17-code-serving-sim
+    title: 'Alocador PagedAttention com CoW e amostragem especulativa em NumPy'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+      class PagedKVPool:
+          def __init__(self, num_blocks, block_size=16):
+              self.block_size = block_size
+              self.free = list(range(num_blocks - 1, -1, -1))
+              self.ref, self.tables, self.lengths = {}, {}, {}
+
+          def _alloc(self):
+              blk = self.free.pop()
+              self.ref[blk] = 1
+              return blk
+
+          def create(self, sid, n_tokens):
+              n_blk = (n_tokens + self.block_size - 1) // self.block_size
+              self.tables[sid] = [self._alloc() for _ in range(n_blk)]
+              self.lengths[sid] = n_tokens
+
+          def fork(self, src, dst):
+              self.tables[dst] = list(self.tables[src])
+              self.lengths[dst] = self.lengths[src]
+              for blk in self.tables[dst]:
+                  self.ref[blk] += 1
+
+          def append_token(self, sid):
+              pos, cow = self.lengths[sid], False
+              if pos % self.block_size == 0:
+                  self.tables[sid].append(self._alloc())
+              elif self.ref[self.tables[sid][-1]] > 1:
+                  self.ref[self.tables[sid][-1]] -= 1
+                  self.tables[sid][-1] = self._alloc()
+                  cow = True
+              self.lengths[sid] = pos + 1
+              return cow
+
+      def speculative_sample_batch(p, q, n=200_000, seed=42):
+          rng = np.random.default_rng(seed)
+          draft = rng.choice(len(p), size=n, p=q)
+          accept_prob = np.minimum(1.0, p[draft] / q[draft])
+          accepted = rng.random(n) <= accept_prob
+          residual = np.maximum(0.0, p - q)
+          residual /= residual.sum()
+          resampled = rng.choice(len(p), size=n, p=residual)
+          out = np.where(accepted, draft, resampled)
+          emp_p = np.bincount(out, minlength=len(p)) / n
+          return emp_p, float(accepted.mean())
+
+      pool = PagedKVPool(num_blocks=64, block_size=16)
+      pool.create("req_a", n_tokens=20)
+      pool.fork("req_a", "req_b")
+      cow_fired = pool.append_token("req_b")
+      assert cow_fired and pool.tables["req_a"][0] == pool.tables["req_b"][0]
+      assert pool.tables["req_a"][1] != pool.tables["req_b"][1]
+
+      p = np.array([0.50, 0.30, 0.20])
+      q = np.array([0.20, 0.20, 0.60])
+      emp_p, emp_beta = speculative_sample_batch(p, q, n=200_000, seed=42)
+      tv_err = 0.5 * float(np.abs(emp_p - p).sum())
+      exact_beta = float(np.minimum(p, q).sum())
+      assert tv_err < 0.005 and abs(emp_beta - exact_beta) < 0.005
+      print(f"CoW ok | blocks={len(pool.ref)} | emp_p={np.round(emp_p, 4)} | TV={tv_err:.4f}")
+    annotations:
+      - lines: "14-23"
+        note: '**1. Dimensionar páginas e fragmentação:** `create` aloca $\lceil T / B_{\text{bloco}} \rceil$ blocos e `fork` compartilha a tabela via `ref`.'
+        shape: 'tables[sid]: list[int] de tamanho ceil(T / B_bloco)'
+        eq_ref: '#cap17-eq-paged-desperdicio'
+      - lines: "25-34"
+        note: '**CoW:** gravação em página compartilhada (`ref > 1`) aloca só um bloco novo e preserva o prefixo.'
+        shape: '1 bloco novo por bifurcação'
+      - lines: "36-46"
+        note: '**2. Verificar distribuição residual exata:** proposta $q$, teste $\min(1, p/q)$ e reamostragem em $(p - q)_+ / (1 - \beta)$.'
+        shape: 'draft, out: (200000,) -> emp_p: (3,)'
+        eq_ref: '#cap17-eq-dist-residual'
+      - lines: "55-60"
+        note: 'Valida $\operatorname{TV}(\hat{p}, p) < 0{,}005$ e convergência empírica para $\beta = 0{,}60$.'
+        eq_ref: '#cap17-thm-equivalencia-especulativa'
+
+  - type: paragraph
+    text: 'Todas as otimizações deste capítulo preservam a precisão `BF16` dos pesos e do *KV cache*. Quando o volume bruto dos parâmetros ($11{,}06\text{ GiB}$ no *Lumen-7B* ou $> 130\text{ GiB}$ em $70\text{ B}$) ainda ultrapassa o orçamento de memória e banda, precisamos reduzir os bits por elemento.'
+
+  - type: heading
+    id: cap17-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap17-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap17
+    title: 'Fração útil em *static batching* com um *straggler*'
+    prompt:
+      - type: paragraph
+        text: 'Em *static batching* com $B = 8$, sete sessões geram $128$ *tokens* e um *straggler* gera $1\,024$. Calcule $\eta_{\text{estático}}$ (em $\%$) e os *slots* desperdiçados. Informe $\eta_{\text{estático}}$ em $\%$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Divida a soma dos $8$ comprimentos por $B \cdot T_{\max}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (17.1)](#cap17-eq-desperdicio-static) e multiplique por $100$.'
+    numeric_check:
+      expected: 23.4375
+      tol_abs: 0.01
+      unit: '%'
+      placeholder: 'Ex.: 40.0'
+      traps:
+        - value: 76.5625
+          tol_abs: 0.01
+          feedback: 'Calculou o desperdício ($1 - \eta$) em vez de $\eta_{\text{estático}}$.'
+        - value: 0.234375
+          tol_abs: 0.001
+          feedback: 'Respondeu em fração $[0, 1]$ em vez de porcentagem.'
+        - value: 6272
+          tol_abs: 1
+          feedback: 'Informou os *slots* perdidos em vez da porcentagem útil.'
+    solution:
+      strategy: 'Somar os *tokens* úteis, dividir pelo retângulo $B \cdot T_{\max}$ e subtrair para obter o *padding*.'
+      steps:
+        - type: paragraph
+          text: 'Somando as sete sessões curtas ao *straggler*, os *tokens* úteis atingem $7 \times 128 + 1\,024 = 1\,920$, enquanto o lote estático reserva $8 \times 1\,024 = 8\,192$ *slots*.'
+        - type: paragraph
+          text: 'Dividindo os totais, $\eta_{\text{estático}} = 1\,920 / 8\,192 = 15 / 64 = \mathbf{23{,}4375\%}$; a diferença de $8\,192 - 1\,920 = 6\,272$ *slots* ($76{,}5625\%$) é perdida em *padding*.'
+      audit_points:
+        - 'Obteve $1\,920$ úteis e $8\,192$ *slots* totais.'
+        - 'Chegou a $23{,}4375\%$ e $6\,272$ *slots* perdidos.'
+      common_pitfall: 'Omitir o *straggler* no numerador ou trocar $\eta$ por $1 - \eta$.'
+      sanity_check: '$\eta = (7/8 + 1)/8 = 15/64 = 23{,}4375\%$.'
+      insight: 'Sem *continuous batching*, mais de $76\%$ da GPU segue ociosa.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap17-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap17
+    title: 'Cadeia de variação: tamanho de bloco $B_{\text{bloco}}$'
+    prompt:
+      - type: paragraph
+        text: 'Para $100$ sessões independentes no *Lumen-7B* ($128\text{ KiB/token}$) com $T = 520$ *tokens* cada: **(a)** calcule blocos/sessão, desperdício percentual e total em $\text{MiB}$ para $B_{\text{bloco}} = 16$ ($2\text{ MiB/bloco}$); **(b)** repita para $B_{\text{bloco}} = 64$ ($8\text{ MiB/bloco}$); **(c)** explique por que $B_{\text{bloco}} = 1$ degrada o *kernel* de GPU. Informe o total em $\text{MiB}$ de (a).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Aplique o teto da [Equação (17.2)](#cap17-eq-paged-desperdicio) antes de converter blocos em $\text{MiB}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (c), considere tamanho da tabela de blocos e coalescência na HBM.'
+    numeric_check:
+      expected: 6600
+      tol_abs: 0.01
+      unit: 'MiB'
+      placeholder: 'Ex.: 5000'
+      traps:
+        - value: 6500
+          tol_abs: 0.01
+          feedback: 'Usou $520$ *tokens* úteis sem arredondar o último bloco.'
+        - value: 66
+          tol_abs: 0.01
+          feedback: 'Calculou para $1$ sessão em vez de $100$.'
+        - value: 7200
+          tol_abs: 0.01
+          feedback: 'Respondeu o total de $B_{\text{bloco}} = 64$ em vez de $16$.'
+        - value: 3300
+          tol_abs: 0.01
+          feedback: 'Informou o número de blocos ($3\,300$) em vez de $\text{MiB}$.'
+    solution:
+      strategy: 'Aplicar a submeta 1 para $B_{\text{bloco}} \in \{16, 64\}$ e analisar o *trade-off* de coalescência.'
+      steps:
+        - type: paragraph
+          text: '**(a) $B_{\text{bloco}} = 16$:** $\lceil 520 / 16 \rceil = 33$ blocos ($528$ *slots*, $8$ vazios $= 1{,}52\%$). São $66\text{ MiB/sessão}$ e **$6\,600\text{ MiB}$** totais (contra $6\,500\text{ MiB}$ úteis).'
+        - type: paragraph
+          text: '**(b) $B_{\text{bloco}} = 64$:** $\lceil 520 / 64 \rceil = 9$ blocos ($576$ *slots*, $56$ vazios $= 9{,}72\%$), somando $72\text{ MiB/sessão}$ e $7\,200\text{ MiB}$ totais.'
+        - type: paragraph
+          text: '**(c) $B_{\text{bloco}} = 1$:** zera desperdício interno, mas amplia a tabela $16\times$, quebra leituras coalescidas na HBM e reduz o paralelismo eficiente dos *warps* [@kwon2023efficient].'
+      audit_points:
+        - 'Obteve $33$ blocos ($6\,600\text{ MiB}$, $1{,}52\%$) e $9$ blocos ($7\,200\text{ MiB}$, $9{,}72\%$).'
+        - 'Ligou $B_{\text{bloco}} = 1$ à tabela maior e à perda de coalescência.'
+      common_pitfall: 'Calcular $520 \times 128\text{ KiB} \times 100 = 6\,500\text{ MiB}$ ignorando o arredondamento de página.'
+      sanity_check: 'Os desperdícios ($8$ e $56$) respeitam $W_{\text{paged}} \le B_{\text{bloco}} - 1$ ($15$ e $63$).'
+      insight: 'Blocos de $16$–$32$ *tokens* equilibram perda $< 4\%$ com leituras vetorizadas na HBM.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap17-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap17
+    title: 'Horizonte ótimo $\gamma$ na decodificação especulativa'
+    prompt:
+      - type: paragraph
+        text: 'Para $\alpha = 0{,}70$ e $c = 0{,}10$: **(a)** calcule $S(0{,}70, \gamma, 0{,}10)$ para $\gamma \in \{1, \dots, 6\}$ pela [Equação (17.4)](#cap17-eq-speedup-especulativa) e ache $\gamma^*$; **(b)** explique por que $S$ cai acima de $\gamma^*$; **(c)** verifique se $\gamma = 4$ ainda acelera quando $c = 0{,}50$. Informe o valor máximo $S$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Tabule $\mathbb{E}[\#\text{tokens}]$ e $\gamma c + 1$ separadamente para $\gamma = 1 \dots 6$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare o ganho marginal $\alpha^{\gamma+1}$ com o custo linear $+c$ na [Equação (17.4)](#cap17-eq-speedup-especulativa).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Onde o ganho geométrico decrescente deixa de compensar $+c$ no denominador?'
+    numeric_check:
+      expected: 1.980785714286
+      tol_abs: 0.005
+      unit: 'x'
+      placeholder: 'Ex.: 1.65'
+      traps:
+        - value: 2.7731
+          tol_abs: 0.01
+          feedback: 'Esqueceu de dividir $\mathbb{E}[\#\text{tokens}]$ por $\gamma c + 1 = 1{,}40$.'
+        - value: 4
+          tol_abs: 0.001
+          feedback: 'Informou $\gamma^* = 4$ em vez do *speedup* $S$.'
+        - value: 1.96078
+          tol_abs: 0.005
+          feedback: 'Esse valor é para $\gamma = 5$, abaixo do pico em $\gamma = 4$.'
+        - value: 1.9484615385
+          tol_abs: 0.005
+          feedback: 'Esse valor é para $\gamma = 3$; $\gamma = 4$ ainda eleva $S$.'
+    solution:
+      strategy: 'Aplicar a submeta 3 tabulando $\mathbb{E}[\#\text{tokens}]$ e $\gamma c + 1$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Para $\gamma = 1 \dots 6$, $\mathbb{E}[\#\text{tokens}]$ vale $1{,}7000;\; 2{,}1900;\; 2{,}5330;\; 2{,}7731;\; 2{,}9412;\; 3{,}0588$ e $S$ vale $1{,}5455;\; 1{,}8250;\; 1{,}9485;\; \mathbf{1{,}9808};\; 1{,}9608;\; 1{,}9118$. O pico ocorre em **$\gamma^* = 4$** com **$S \approx 1{,}9808\times$**.'
+        - type: paragraph
+          text: '**(b)** Cada *token* extra de rascunho adiciona ganho geométrico decrescente $\alpha^{\gamma+1}$, mas custa $+c$ fixo no denominador; acima de $\gamma^*$, pagamos latência por candidatos quase sempre descartados.'
+        - type: paragraph
+          text: '**(c)** Com $c = 0{,}50$ e $\gamma = 4$, $S = 2{,}7731 / (4 \cdot 0{,}50 + 1) = 2{,}7731 / 3 \approx 0{,}9244\times < 1$: desacelera a inferência.'
+      audit_points:
+        - 'Obteve $\gamma^* = 4$ e $S \approx 1{,}9808$ (verificando $\gamma = 3$ e $\gamma = 5$).'
+        - 'Contrastou ganho marginal $\alpha^{\gamma+1}$ com custo $+c$.'
+        - 'Mostrou $S \approx 0{,}9244 < 1$ para $c = 0{,}50$.'
+      common_pitfall: 'Achar que $\gamma$ maior sempre eleva $S$, ignorando $(\gamma c + 1)$ no denominador.'
+      sanity_check: 'Para $\gamma \to \infty$, $\mathbb{E}[\#\text{tokens}] \to 3{,}333$ enquanto $\gamma c + 1 \to \infty$, logo $S \to 0$.'
+      insight: 'Servidores ajustam $\gamma$ dinamicamente segundo a taxa empírica $\alpha$ para ficar perto do pico.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap17-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap17
+    title: 'Auditoria: reamostragem ingênua e propriedades de $\beta$'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute com contraexemplo mínimo: **(a)** “Na decodificação especulativa, trocar $p''$ da [Equação (17.3)](#cap17-eq-dist-residual) por amostragem direta de $p$ sob rejeição ainda preserva exatamente $p$.” **(b)** “$\beta = \sum_{y \in V} \min(p(y), q(y))$ é invariante a permutações de $V$ e satisfaz $\beta = 1 \iff p = q$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), escreva $P_{\text{ingênuo}}(x)$ e teste em $2$ *tokens*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (b), use $\beta = 1 - \operatorname{TV}(p, q)$ da [Equação (17.3)](#cap17-eq-dist-residual).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), o que ocorre com *tokens* em que $q(x) > p(x)$ após uma rejeição?'
+    solution:
+      verdict: 'Mista: **(a) é falsa** e **(b) é verdadeira**.'
+      strategy: 'Derivar $P_{\text{ingênuo}}$ para exibir contraexemplo $2$-*token* em (a) e usar $\beta = 1 - \operatorname{TV}(p, q)$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa:** amostrar de $p$ na rejeição gera $P_{\text{ingênuo}}(x) = \min(p(x), q(x)) + (1 - \beta)\, p(x)$. Com $p = (0{,}8,\; 0{,}2)$ e $q = (0{,}2,\; 0{,}8)$, temos $\beta = 0{,}4$, $P_{\text{ingênuo}}(x_1) = 0{,}2 + 0{,}6(0{,}8) = 0{,}68 \ne 0{,}80$ e $P_{\text{ingênuo}}(x_2) = 0{,}32 \ne 0{,}20$. O *token* $x_2$ já havia recebido sua massa integral $p(x_2)$ na aceitação e recebe massa extra na reamostragem.'
+        - type: paragraph
+          text: '**(b) Verdadeira:** permutar rótulos de $V$ apenas reordena os termos da soma finita, preservando $\beta$. Além disso, $\beta = 1 - \frac{1}{2}\sum_{y \in V} |p(y) - q(y)|$; como $|p(y) - q(y)| \ge 0$, vale $\beta = 1 \iff |p(y) - q(y)| = 0 \iff p(y) = q(y)$ para todo $y \in V$.'
+      audit_points:
+        - 'Derivou $P_{\text{ingênuo}}(x)$ e exibiu contraexemplo com $P_{\text{ingênuo}} \ne p$.'
+        - 'Provou invariância a permutações e a equivalência $\beta = 1 \iff p = q$.'
+      common_pitfall: 'Supor que “voltar para $p$” na rejeição preserva $p$, ignorando o viés condicional da rejeição.'
+      alternative_approach:
+        title: 'Via desigualdade termo a termo'
+        steps:
+          - type: paragraph
+            text: 'Como $\min(p(y), q(y)) \le p(y)$ e $\sum_y p(y) = 1$, temos $\beta = 1 \iff p(y) \le q(y)$ para todo $y$. Como $\sum_y q(y) = 1$, nenhuma desigualdade pode ser estrita, logo $p = q$.'
+      sanity_check: 'Embora $\sum_x P_{\text{ingênuo}}(x) = \beta + (1 - \beta) = 1$, a saída só iguala $p$ quando $p = q$.'
+      insight: 'A parte positiva $(p - q)_+$ zera a reamostragem nos *tokens* já saturados por $q$.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap17-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap05
+      - cap10
+      - cap15
+      - cap16
+      - cap17
+    title: 'Síntese: *best-of-$16$* no *Lumen-7B* sob CoW e especulação'
+    prompt:
+      - type: paragraph
+        text: 'Um servidor roda *best-of-$16$* ([Capítulo 15](cap15)) no *Lumen-7B* (GQA $n_{\text{kv}} = 8$, [Capítulo 05](cap05)) com $64\text{ GiB}$ livres ($B_{\text{bloco}} = 16$, $2\text{ MiB/bloco}$). Cada requisição tem $T_{\text{sys}} = 2\,048$, $N = 16$ ramos de $T_{\text{gen}} = 512$ e $T_{\max} = 4\,096$: **(a)** compare memória/requisição e máximo de requisições simultâneas entre (i) contíguo $N \cdot T_{\max}$ e (ii) PagedAttention com CoW; **(b)** via *roofline* ([Capítulo 10](cap10#cap10-eq-roofline) e [Capítulo 16](cap16)), explique o papel do *chunked prefill* e por que a especulação rende mais com $1$ requisição do que no lote cheio de (a). Informe o máximo de requisições em (ii).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (ii), some os blocos do prefixo uma única vez aos $16$ sufixos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Converta $64\text{ GiB}$ em $32\,768$ blocos de $2\text{ MiB}$ e tome o piso.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $51 \times 16 = 816$ *tokens*/*decode* com o joelho *roofline*.'
+    numeric_check:
+      expected: 51
+      tol_abs: 0.000001
+      unit: 'requisições'
+      placeholder: 'Ex.: 24'
+      traps:
+        - value: 51.2
+          tol_abs: 0.01
+          feedback: 'Faltou o piso inteiro: não se admite fração de requisição.'
+        - value: 8
+          tol_abs: 0.001
+          feedback: 'Calculou o regime contíguo (i) em vez de PagedAttention + CoW (ii).'
+        - value: 1280
+          tol_abs: 0.1
+          feedback: 'Informou $\text{MiB}$/requisição em vez do número de requisições.'
+        - value: 12
+          tol_abs: 0.001
+          feedback: 'Esqueceu o compartilhamento do prefixo entre os $16$ ramos.'
+    solution:
+      strategy: 'Cruzar contabilidade paginada com CoW e análise *roofline* de saturação de lote.'
+      steps:
+        - type: paragraph
+          text: '**(a) (i) Contíguo:** $16 \times 4\,096 \times 128\text{ KiB} = 8{,}0\text{ GiB}$/req. $\to$ $8$ requisições. **(ii) Paginado + CoW:** prefixo usa $128$ blocos ($256\text{ MiB}$) e $16$ sufixos usam $512$ blocos ($1\,024\text{ MiB}$), somando $640$ blocos $= 1{,}25\text{ GiB}$ (economia de $84{,}38\%$). Em $32\,768$ blocos cabem $\lfloor 32\,768 / 640 \rfloor = \mathbf{51}$ **requisições**.'
+        - type: paragraph
+          text: '**(b) *Roofline*:** o *chunked prefill* fatia *prompts* de $2\,048$ *tokens* sob $C_{\text{iter}}$, evitando picos de TPOT. Na especulação, $1$ req. ($16$ *tokens*/*decode*) fica abaixo do joelho *roofline* com folga para verificar $\gamma$ extras; $51$ req. ($816$ *tokens*) saturam *Tensor Cores*, onde multiplicar FLOPs por $\gamma + 1$ eleva $t_{\text{verify}}$ e anula o ganho.'
+      audit_points:
+        - 'Obteve $8{,}0\text{ GiB}$ ($8$ req.) vs. $1{,}25\text{ GiB}$ ($640$ blocos) e piso $51$.'
+        - 'Articulou *chunked prefill* (TPOT) e perda de ganho especulativo em $816$ *tokens*.'
+      common_pitfall: 'Não compartilhar o prefixo ($5\text{ GiB}$, $12$ req.) ou supor *speedup* constante em lote saturado.'
+      sanity_check: '$51 \times 640 = 32\,640$ blocos ($63{,}75\text{ GiB}$); restam $256\text{ MiB} < 1{,}25\text{ GiB}$.'
+      insight: 'PagedAttention com CoW e GQA elevam em $6{,}4\times$ a capacidade de *best-of-$N$* na GPU.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Escalonamento por iteração, paginação de *KV cache* e verificação especulativa extraem o máximo da HBM mantendo tensores em `BF16`. No [Capítulo 18](cap18), reduzimos a própria largura em bits de pesos e ativações via quantização pós-treinamento.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: yu2022orca
+        context: 'Introduz *continuous batching* em nível de iteração e *batching* seletivo no Orca.'
+      - cite: kwon2023efficient
+        context: 'Caracteriza a fragmentação do *KV cache* e propõe PagedAttention com CoW no vLLM.'
+      - cite: leviathan2022fast
+        context: 'Formula a decodificação especulativa, prova equivalência exata e deriva $S(\alpha, \gamma, c)$.'
+      - cite: ainslie2023gqa
+        context: 'Define *Grouped-Query Attention* (GQA), base do orçamento de $128\text{ KiB/token}$ do *Lumen-7B*.'
+      - cite: numpy2020harris
+        context: 'Biblioteca numérica usada no simulador executável e na verificação Monte Carlo.'

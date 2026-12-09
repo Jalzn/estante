@@ -1,0 +1,796 @@
+id: cap18
+kind: chapter
+number: "18"
+title: 'Quantização Pós-Treinamento e Compressão de Modelos'
+summary: 'Quantização linear simétrica e afim, granularidade e `NF4`, canais *outliers* emergentes (`LLM.int8()`), métodos modernos de PTQ (SmoothQuant, GPTQ e AWQ) e quantização assimétrica do *KV cache*.'
+status: rascunho
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Para gerar cada *token* no *Lumen-70B* em `BF16`, a GPU lê $128{,}50\text{ GiB}$ de pesos da memória. O modelo nem cabe em uma placa de $80\text{ GiB}$, e quase toda a latência evapora no barramento. Comprimir cada peso de $16$ para $4$ bits reduziria o tráfego quase quatro vezes e colocaria o modelo inteiro em uma única GPU.'
+
+  - type: paragraph
+    text: 'Arredondar pesos e ativações de forma uniforme, porém, faz a perplexidade explodir em modelos bilionários. Um único canal cem vezes maior que os demais estica a régua inteira e esmaga quase todas as ativações normais para zero.'
+
+  - type: chapter_contract
+    context: 'Liga precisão mista e *roofline* ([Capítulo 10](cap10#cap10-eq-roofline)) ao gargalo de banda no *decode* e *KV cache* ([Capítulo 16](cap16)), aprofundando a compressão em $4$ bits do QLoRA ([Capítulo 12](cap12)).'
+    prerequisites:
+      - 'Formatos de ponto flutuante e *roofline* ([Capítulo 10](cap10#cap10-eq-roofline)).'
+      - 'QLoRA e formato `NF4` ([Capítulo 12](cap12#cap12-eq-qlora-memoria)).'
+      - 'Física de banda HBM no *decode*, TPOT e *KV cache* ([Capítulo 16](cap16)).'
+    objectives:
+      - 'Formular quantização linear simétrica e afim, derivar $s^2/12$ e contabilizar bits efetivos por granularidade.'
+      - 'Explicar os canais *outliers* acima de $6{,}7\text{ B}$ parâmetros e a decomposição mista do `LLM.int8()`.'
+      - 'Derivar e implementar SmoothQuant (`W8A8`), GPTQ (Hessiana) e AWQ (proteção por ativação).'
+      - 'Projetar quantização do *KV cache* ($K$ por canal vs. $V$ por *token*) e dimensionar VRAM e TPOT.'
+    key_terms:
+      - term: 'PTQ (*Post-Training Quantization*)'
+        role: 'Compressão pós-treino de pesos e ativações usando apenas um pequeno conjunto de calibração.'
+      - term: 'Passo ($s$) e ponto zero ($z$)'
+        role: 'Escala real e deslocamento inteiro que mapeiam reais na grade de $k$ bits.'
+      - term: 'Canais *outliers*'
+        role: 'Dimensões fixas de ativação $20\times\text{–}100\times$ maiores que as demais em LLMs grandes.'
+      - term: '`W4A16` / `W8A8`'
+        role: 'Largura em bits dos pesos (`W`) e ativações (`A`) na multiplicação matricial.'
+
+  - type: heading
+    id: cap18-matematica-quantizacao
+    level: 2
+    text: 'Quantização linear, ruído e granularidade'
+
+  - type: paragraph
+    text: 'No *decode* com lote pequeno ([Capítulo 16](cap16)), cada passo arrasta $2\Psi$ bytes de pesos da HBM (*High Bandwidth Memory*). A **quantização pós-treinamento** (*Post-Training Quantization*, PTQ) mapeia um modelo pronto para grades inteiras (`INT8`, `INT4`) sem retreinar: `W4A16` guarda pesos em $4$ bits e ativações em `FP16`/`BF16`, acelerando a banda de pesos; `W8A8` quantiza ambos em $8$ bits para multiplicação inteira nativa.'
+
+  - type: paragraph
+    text: 'Projetar uma grade linear de $k$ bits exige fixar o passo $s > 0$ e decidir entre o esquema **simétrico** (zero centrado) ou **afim** (com ponto zero inteiro $z$ para intervalos assimétricos).'
+
+  - type: formula
+    id: cap18-eq-quant-simetrica-afim
+    label: "(18.1)"
+    latex: |
+      \begin{aligned}
+      \text{Simétrica:} &\quad s = \frac{\max |x|}{2^{k-1} - 1}, \quad
+      q = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{x}{s}\right),\, -q_{\max},\, q_{\max}\right), \quad
+      \hat{x} = s \cdot q, \\
+      \text{Afim:} &\quad s = \frac{x_{\max} - x_{\min}}{2^k - 1}, \quad
+      z = -\operatorname{round}\!\left(\frac{x_{\min}}{s}\right), \quad
+      q = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{x}{s}\right) + z,\, 0,\, 2^k - 1\right), \quad
+      \hat{x} = s\,(q - z)
+      \end{aligned}
+    intuition: 'A grade simétrica centra o zero sem metadado extra; a afim encaixa todos os $2^k$ códigos exatamente em $[x_{\min}, x_{\max}]$.'
+    annotations:
+      - symbol: 'q_{\max} = 2^{k-1} - 1'
+        meaning: 'Maior inteiro positivo simétrico ($127$ em `INT8`; $7$ em `INT4`).'
+      - symbol: 's,\; z'
+        meaning: 'Passo real e ponto zero inteiro (*zero-point*) que preserva $0{,}0$.'
+
+  - type: paragraph
+    text: 'Em `INT4` simétrico, restam $15$ níveis ($[-7, 7]$): se $\mathbf{x} \ge 0$, sete códigos negativos ficam vazios e o passo dobra frente ao esquema afim ($[0, 15]$). O custo do afim é guardar $z$ e lidar com termos cruzados na multiplicação inteira.'
+
+  - type: paragraph
+    text: 'Sem *outliers*, o erro $e = \hat{x} - x$ comporta-se como uniforme em $[-s/2, s/2]$. Para $x \sim \mathcal{U}[-A, A]$ com $s = 2A/2^k$ e $\mathbb{E}[x^2] = A^2/3$, obtemos a razão sinal-ruído de quantização (*Signal-to-Quantization-Noise Ratio*, SQNR):'
+
+  - type: formula
+    id: cap18-eq-erro-snr
+    label: "(18.2)"
+    latex: |
+      \mathbb{E}[e^2] = \int_{-s/2}^{s/2} \frac{u^2}{s}\,du = \frac{s^2}{12},
+      \qquad
+      \mathrm{SQNR}_{\text{dB}} = 10\log_{10}\!\left(\frac{\mathbb{E}[x^2]}{\mathbb{E}[e^2]}\right) = 20\log_{10}(2)\cdot k \approx 6{,}02\,k\text{ dB}
+    intuition: 'Cada bit extra divide $s$ por $2$, corta a variância do erro por $4\times$ e soma $6{,}02\text{ dB}$ de fidelidade.'
+    annotations:
+      - symbol: 's^2 / 12'
+        meaning: 'Variância de arredondamento uniforme em $[-s/2, s/2]$.'
+      - symbol: '6{,}02\,k\text{ dB}'
+        meaning: 'Teto de SQNR uniforme sem *outliers* ($48{,}2\text{ dB}$ em `INT8`; $24{,}1\text{ dB}$ em `INT4`).'
+
+  - type: paragraph
+    text: 'Descer de `INT8` para `INT4` multiplica a variância do ruído por $2^8 = 256\times$, mesmo sem *outliers*. Reduzir $s$ mantendo $k = 4$ exige refinar a granularidade.'
+
+  - type: heading
+    id: cap18-granularidade-nf4
+    level: 3
+    text: 'Granularidade por grupo e contraste com NF4'
+
+  - type: paragraph
+    text: 'Em vez de uma escala **por tensor** ou **por canal**, podemos quantizar **por grupo** de $g$ pesos contíguos (ex.: $g = 128$ ou $64$), amortizando os bits de escala $b_s$ e ponto zero $b_z$ sobre $g$ elementos:'
+
+  - type: formula
+    id: cap18-eq-bits-efetivos
+    label: "(18.3)"
+    latex: |
+      b_{\text{ef}} = k + \frac{b_s}{g} \quad (\text{simétrico}),
+      \qquad
+      b_{\text{ef}}^{\text{afim}} = k + \frac{b_s + b_z}{g} \quad (\text{afim})
+    intuition: 'Grupos menores isolam picos locais com pequena sobrecarga de metadados por peso.'
+    annotations:
+      - symbol: 'g'
+        meaning: 'Tamanho do grupo de quantização ($128$ ou $64$ pesos).'
+      - symbol: 'b_s,\; b_z'
+        meaning: 'Bits de escala (`FP16`: $16$) e ponto zero ($16$ ou $4$ empacotado).'
+
+  - type: paragraph
+    text: 'Em `INT4` com $g = 128$ e $b_s = 16$, o simétrico custa $4 + 16/128 = 4{,}125\text{ bits/peso}$; o afim com $b_z = 16$ custa $4{,}25\text{ bits/peso}$ ($4{,}15625$ com $z$ em $4$ bits). Em contraste com grades lineares, o **`NF4`** (*NormalFloat 4*, Dettmers et al. [@dettmers2023qlora]; [Capítulo 12](cap12#cap12-eq-qlora-memoria)) posiciona $16$ níveis nos quantis de $\mathcal{N}(0, 1)$, cortando o erro quadrático médio (*Mean Squared Error*, MSE) em $26{,}5\%$ sobre `INT4` simétrico em pesos gaussianos ($g = 64$), mas exige consulta a tabela na desquantização (`W4A16`).'
+
+  - type: checkpoint
+    id: cap18-chk-bits-grupo
+    title: 'Bits efetivos por peso em INT4 afim'
+    prompt: 'Calcule $b_{\text{ef}}^{\text{afim}}$ pela [Equação (18.3)](#cap18-eq-bits-efetivos) para `INT4` afim com $g = 64$, escala `FP16` ($b_s = 16$) e ponto zero `FP16` ($b_z = 16$). Informe o valor em bits/peso.'
+    numeric_check:
+      expected: 4.5
+      tol_abs: 0.0001
+      unit: 'bits/peso'
+      placeholder: 'Ex.: 4.25'
+      traps:
+        - value: 4.25
+          tol_abs: 0.0001
+          feedback: 'Usou $g = 128$ ou omitiu $b_z = 16$; com $g = 64$, os metadados somam $32/64$.'
+        - value: 4.125
+          tol_abs: 0.0001
+          feedback: 'Calculou o caso simétrico em $g = 128$ ($4 + 16/128$).'
+        - value: 4.3125
+          tol_abs: 0.0001
+          feedback: 'Usou $b_z = 4$ em vez de `FP16` ($b_z = 16$).'
+        - value: 5.0
+          tol_abs: 0.0001
+          feedback: 'Somou $64$ bits de metadados; escala e ponto zero `FP16` somam $32$ bits.'
+    verified_by: 'verification/cap18_verify.py::verify_checkpoint_bits_grupo'
+    answer:
+      - type: paragraph
+        text: '$b_{\text{ef}}^{\text{afim}} = 4 + (16 + 16)/64 = \mathbf{4{,}5\text{ bits/peso}}$. Critério: acertou se somou $b_s + b_z = 32$ e dividiu por $g = 64$.'
+
+  - type: heading
+    id: cap18-canais-outliers
+    level: 2
+    text: 'Canais outliers emergentes e LLM.int8()'
+
+  - type: paragraph
+    text: 'Abaixo de $1\text{ B}$ de parâmetros, `INT8` direto quase não perde qualidade. Dettmers et al. [@dettmers2022llm] descobriram uma transição abrupta acima de $\sim 6{,}7\text{ B}$ parâmetros: menos de $0{,}1\%$ das dimensões ocultas desenvolvem sistematicamente ativações $20\times\text{–}100\times$ maiores que as demais em quase todos os *tokens* e camadas.'
+
+  - type: paragraph
+    text: 'Com canais normais em $[-1, 1]$ e um canal *outlier* em $100$, `INT8` simétrico por tensor fixa $s = 100/127 \approx 0{,}7874$, zerando toda ativação $|x_j| < 0{,}3937$ ($> 70\%$ de $\mathcal{N}(0, 0{,}35^2)$). Em `INT4`, $s = 100/7 \approx 14{,}29$ esmaga $100\%$ dos canais normais para zero.'
+
+  - type: paragraph
+    text: 'O **`LLM.int8()`** [@dettmers2022llm] isola esse fenômeno por decomposição mista: separa as colunas *outliers* $\mathcal{O} = \{j : \max_t |X_{t,j}| > 6{,}0\}$ ($< 0{,}1\%$) em `FP16` e multiplica as colunas normais $\mathcal{N}$ ($> 99{,}9\%$) em `INT8`:'
+
+  - type: formula
+    id: cap18-eq-llm-int8
+    label: "(18.4)"
+    latex: |
+      X W = \underbrace{X_{\mathcal{O}} W_{\mathcal{O}}}_{\text{FP16 } (< 0{,}1\%\text{ col.})}
+      + \underbrace{\operatorname{Dequant}\!\left(Q_{\text{INT8}}(X_{\mathcal{N}})\, Q_{\text{INT8}}(W_{\mathcal{N}})\right)}_{\text{INT8 } (> 99{,}9\%\text{ col.})}
+    intuition: 'Retirar menos de $0{,}1\%$ das colunas da grade inteira impede que seus picos destruam a escala das demais.'
+    annotations:
+      - symbol: '\mathcal{O},\; \mathcal{N}'
+        meaning: 'Conjunto de colunas *outliers* ($|X_{t,j}| > \tau$) e complemento normal.'
+
+  - type: paragraph
+    text: 'A [Equação (18.4)](#cap18-eq-llm-int8) elimina a degradação de perplexidade, mas fatiar colunas dinamicamente e lançar sub-multiplicações `FP16` reduz a eficiência no silício. Por que não quantizar $X$ por canal?'
+
+  - type: callout
+    variant: pitfall
+    id: cap18-pit-outlier-eixo
+    title: 'Armadilha: quantizar X por canal quebra o kernel inteiro'
+    blocks:
+      - type: paragraph
+        text: 'Em $Y_{t,k} = \sum_{j=1}^{d} X_{t,j} W_{j,k}$, o índice $j$ é a dimensão de contração. Escalas por *token* $s_t^{(X)}$ e por coluna de saída $s_k^{(W)}$ saem do somatório ($s_t^{(X)} s_k^{(W)} \sum_j q_{t,j}^{(X)} q_{j,k}^{(W)}$), preservando a acumulação `INT32`. Uma escala por canal $s_j^{(X)}$ fica presa dentro da soma em $j$, impedindo o *kernel* inteiro.'
+
+  - type: paragraph
+    text: 'Logo, os métodos modernos não fatiaram a matriz em execução: eles reescalam os canais **antes** da quantização por meio de identidades algébricas fundíveis aos pesos.'
+
+  - type: heading
+    id: cap18-metodos-ptq
+    level: 2
+    text: 'SmoothQuant, GPTQ e AWQ'
+
+  - type: paragraph
+    text: 'Tanto o **SmoothQuant** [@xiao2022smoothquant] quanto o **AWQ** [@lin2023awq] exploram a inserção de $\mathbf{S}^{-1}\mathbf{S} = \mathbf{I}$ entre $X$ e $W$ para redesenhar as faixas dinâmicas sem alterar o produto exato.'
+
+  - type: callout
+    variant: proposition
+    id: cap18-prop-equivalencia-escala
+    title: 'Equivalência de migração de escala e compressão de pico'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{S} = \operatorname{diag}(s_1, \dots, s_d)$ com $s_j > 0$, $a_j = \max_t |X_{t,j}| > 0$ e $w_j = \max_k |W_{j,k}| > 0$. Então $(X \mathbf{S}^{-1})(\mathbf{S} W) = X W$ exatamente. Para $s_j = a_j^\alpha / w_j^{1-\alpha}$ ($\alpha \in [0, 1]$), os novos picos valem $\tilde{a}_j = (a_j w_j)^{1-\alpha}$ e $\tilde{w}_j = (a_j w_j)^\alpha$; em $\alpha = 0{,}5$, um *outlier* $\gamma\times$ em $X$ reduz-se para $\sqrt{\gamma}$ em $\tilde{X}$ e $\tilde{W}$.'
+    proof:
+      idea: 'Associatividade cancela $\mathbf{S}^{-1}\mathbf{S} = \mathbf{I}$; substituir $s_j$ em $a_j / s_j$ e $s_j w_j$ transforma ambos os picos em potências de $a_j w_j$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1) Invariância:** $(X \mathbf{S}^{-1})(\mathbf{S} W) = X(\mathbf{S}^{-1}\mathbf{S})W = X W$.'
+        - type: paragraph
+          text: '**(2) Picos:** $\tilde{a}_j = a_j / s_j = (a_j w_j)^{1-\alpha}$ e $\tilde{w}_j = s_j w_j = (a_j w_j)^\alpha$.'
+        - type: paragraph
+          text: '**(3) $\alpha = 0{,}5$:** com $a_{j^*} = \gamma a_0$ e $w_{j^*} = w_0$, temos $\tilde{a}_{j^*} / \tilde{a}_0 = \tilde{w}_{j^*} / \tilde{w}_0 = \sqrt{\gamma}$ ($100\times \to 10\times$).'
+
+  - type: heading
+    id: cap18-smoothquant
+    level: 3
+    text: 'SmoothQuant: multiplicação inteira W8A8'
+
+  - type: paragraph
+    text: 'Xiao et al. [@xiao2022smoothquant] aplicam a [Proposição 18.1](#cap18-prop-equivalencia-escala) para migrar a variância dos *outliers* das ativações para os pesos, que são originalmente suaves:'
+
+  - type: formula
+    id: cap18-eq-smoothquant
+    label: "(18.5)"
+    latex: |
+      Y = \underbrace{\left(X \operatorname{diag}(\mathbf{s})^{-1}\right)}_{\tilde{X}}
+      \underbrace{\left(\operatorname{diag}(\mathbf{s}) W\right)}_{\tilde{W}},
+      \qquad
+      s_j = \frac{\max_t |X_{t,j}|^\alpha}{\max_k |W_{j,k}|^{1-\alpha}}
+    intuition: 'Atenua colunas *outliers* de $X$ e amplifica linhas correspondentes de $W$, viabilizando `W8A8` em um único *kernel* inteiro.'
+    annotations:
+      - symbol: '\alpha \in [0, 1]'
+        meaning: 'Fator de migração ($\alpha = 0{,}5$ equilibra $X$ e $W$).'
+      - symbol: '\operatorname{diag}(\mathbf{s})^{-1}'
+        meaning: 'Fundido *offline* nos ganhos da RMSNorm anterior ([Capítulo 07](cap07)).'
+
+  - type: paragraph
+    text: 'Em $\alpha = 0$, $X$ permanece corrompido por *outliers*; em $\alpha = 1$, toda a dificuldade migra para $W$; em $\alpha = 0{,}5$, ambos acomodam-se em `INT8` sem decomposição mista.'
+
+  - type: heading
+    id: cap18-gptq
+    level: 3
+    text: 'GPTQ: compensação de segunda ordem (W4A16)'
+
+  - type: paragraph
+    text: 'No *decode* com lote pequeno, `W4A16` dobra a economia de banda frente a `W8A8`. Em vez do arredondamento independente (*Round-to-Nearest*, RTN), o **GPTQ** (*Generative Pre-trained Transformer Quantization*, Frantar et al. [@frantar2022gptq]) minimiza o erro de saída da camada sobre amostras de calibração $X \in \mathbb{R}^{N_{\text{cal}} \times d_{\text{in}}}$:'
+
+  - type: formula
+    id: cap18-eq-gptq
+    label: "(18.6)"
+    latex: |
+      \min_{\hat{W}} \|X W - X \hat{W}\|_F^2,
+      \qquad
+      H = 2 X^\top X + \lambda I,
+      \qquad
+      \boldsymbol{\delta}_F = -\frac{w_q - \operatorname{quant}(w_q)}{[H^{-1}]_{qq}}\,(H^{-1})_{q, F}
+    intuition: 'Cada erro de arredondamento na coluna $q$ é compensado ajustando as colunas ainda não quantizadas $F$ via inversa da Hessiana.'
+    annotations:
+      - symbol: 'H = 2 X^\top X + \lambda I'
+        meaning: 'Hessiana aproximada por camada, invertida via fatoração de Cholesky.'
+      - symbol: '\boldsymbol{\delta}_F'
+        meaning: 'Correção ótima aplicada aos pesos restantes $F$.'
+
+  - type: paragraph
+    text: 'Quantizando todas as linhas na mesma ordem de colunas (uma única $H^{-1}$ por camada) e aplicando atualizações em blocos (*lazy batch*, $B = 128$), o GPTQ escala a $70\text{ B}$ em poucas horas. Se $X^\top X = cI$ (canais descorrelacionados), $(H^{-1})_{q,F} = \mathbf{0}$ e o método reduz-se ao RTN.'
+
+  - type: heading
+    id: cap18-awq
+    level: 3
+    text: 'AWQ: proteção de canais salientes por ativação'
+
+  - type: paragraph
+    text: 'Lin et al. [@lin2023awq] mostraram no **AWQ** (*Activation-Aware Weight Quantization*) que apenas $\sim 1\%$ dos canais de peso são críticos — identificados pela **magnitude média da ativação** $\bar{x}_j = \frac{1}{N_{\text{cal}}}\sum_t |X_{t,j}|$, não pela norma de $W_{j,:}$, pois o erro de saída vale $x_j \Delta w_{jk}$.'
+
+  - type: paragraph
+    text: 'Para proteger esses canais sem precisão mista, o AWQ escala $W_j$ por $s_j = \bar{x}_j^\alpha > 1$ (e divide $X_j$ por $s_j$), encontrando $\alpha \in [0, 1]$ em busca em grade. Se a escala do grupo muda de $\Delta$ para $\Delta^{\prime}$:'
+
+  - type: formula
+    id: cap18-eq-awq-erro
+    label: "(18.7)"
+    latex: |
+      \operatorname{Err}(x_j, w_{jk};\, s_j)
+      = \frac{x_j}{s_j}\left(s_j w_{jk} - Q_g(s_j w_{jk})\right)
+      \;\approx\;
+      \frac{\Delta^{\prime}}{\Delta \cdot s_j}\, \operatorname{Err}_{\text{orig}}
+    intuition: 'Multiplicar o peso saliente por $s_j > 1$ antes de quantizar encolhe seu erro relativo sempre que o passo do grupo $\Delta^{\prime}$ cresce menos que $s_j$.'
+    annotations:
+      - symbol: '\Delta,\; \Delta^{\prime}'
+        meaning: 'Passo do grupo antes e depois do reescalonamento.'
+      - symbol: 's_j = \bar{x}_j^\alpha'
+        meaning: 'Proteção guiada por $|X_j|$, evitando sobreajuste à Hessiana de calibração.'
+
+  - type: paragraph
+    text: 'A tabela consolida os cinco métodos e os gargalos que cada um ataca.'
+
+  - type: table
+    id: cap18-tab-metodos-ptq
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação estrutural dos métodos modernos de PTQ e compressão em LLMs.'
+    columns:
+      - 'Método'
+      - 'Precisão'
+      - 'Mecanismo central'
+      - 'Gargalo-alvo'
+      - 'Calibração'
+    align: [left, center, left, left, left]
+    rows:
+      - ['`LLM.int8()` [@dettmers2022llm]', '`W8A8`+`FP16`', 'Separa $<0{,}1\%$ colunas *outliers* em `FP16`', 'VRAM sem perda', 'Nenhuma']
+      - ['SmoothQuant [@xiao2022smoothquant]', '`W8A8`', 'Migra escala $\mathbf{s}$ de $X$ para $W$ ($\alpha \approx 0{,}5$)', 'GEMM `INT8`', 'Picos $|X_j|$']
+      - ['GPTQ [@frantar2022gptq]', '`W4A16`', 'Compensa erro nas colunas futuras via $H^{-1}$', 'Banda *decode*', 'Hessiana $2X^\top X$']
+      - ['AWQ [@lin2023awq]', '`W4A16`', 'Protege $1\%$ canais salientes por $\bar{x}_j^\alpha$', 'Banda *decode*', 'Média $|X_j|$ + $\alpha$']
+      - ['`NF4` [@dettmers2023qlora]', '`W4A16`', 'Grade não uniforme em quantis $\mathcal{N}(0,1)$', 'VRAM treino/inf.', 'Nenhuma']
+
+  - type: paragraph
+    text: 'Acompanhe no gráfico logarítmico abaixo o MSE da multiplicação $Y = XW$ ($64 \times 128$ por $128 \times 64$) conforme um canal *outlier* em $X$ cresce de $1\times$ até $100\times$. Compare em $100\times$ o salto do `W8A8` ingênuo frente ao SmoothQuant e do `INT4` por grupo frente ao AWQ.'
+
+  - type: chart
+    id: cap18-chart-quantizacao-erro
+    title: 'MSE de saída Y = XW em função do fator outlier em X (escala logarítmica)'
+    kind: line
+    x_label: 'Fator de magnitude do canal outlier em X'
+    y_label: 'MSE da saída XW'
+    y_min: 0.00004
+    y_max: 2.0
+    y_scale: log
+    labels: ['1×', '5×', '10×', '25×', '50×', '100×']
+    series:
+      - name: 'INT4 por tensor (W4A16)'
+        values: [0.01977, 0.02244, 0.03178, 0.0999, 0.3471, 1.343]
+        style: dotted
+      - name: 'INT4 grupo g=32 (W4A16)'
+        values: [0.005969, 0.006821, 0.009348, 0.02667, 0.08802, 0.3325]
+        style: dashed
+      - name: 'W8A8 ingênuo (por tensor)'
+        values: [0.0001249, 0.0004662, 0.001756, 0.01053, 0.04051, 0.164]
+        style: solid
+      - name: 'AWQ W4A16 (g=32)'
+        values: [0.005884, 0.006385, 0.007342, 0.009059, 0.01283, 0.01981]
+        style: solid
+      - name: 'SmoothQuant W8A8 (α=0,5)'
+        values: [0.00007425, 0.0002221, 0.0004977, 0.001325, 0.002991, 0.007935]
+        style: solid
+      - name: 'INT8 por tensor (W8A16)'
+        values: [0.00006349, 0.00007219, 0.00009859, 0.0002812, 0.0009304, 0.003522]
+        style: dashed
+    annotations:
+      - axis: x
+        at: '100×'
+        label: 'Outlier 100× (LLMs >= 6,7B)'
+    caption: 'MSE da multiplicação $Y = XW$ sob canal *outlier* crescente, verificado por `verification/cap18_verify.py` (usando `kind: line` para escala logarítmica).'
+    alt: 'Gráfico logarítmico de MSE de saída versus fator outlier de 1x a 100x. Em 100x: INT4 tensor 1,343; INT4 grupo 0,3325; W8A8 ingênuo 0,164; AWQ 0,01981; SmoothQuant 0,007935; INT8 W8A16 0,003522.'
+    source: 'Simulação determinística em NumPy (`seed = 1818`), verificada em `verification/cap18_verify.py` [@xiao2022smoothquant; @lin2023awq].'
+
+  - type: paragraph
+    text: 'Em $100\times$, o `W8A8` ingênuo salta $1\,313\times$ (para $0{,}164$) e perde por $8{,}3\times$ para o **AWQ** em $4$ bits ($0{,}01981$). O **SmoothQuant** ($\alpha = 0{,}5$) derruba o erro do `W8A8` em $20{,}7\times$ ($0{,}007935$), e o **AWQ** supera `INT4` por grupo em $16{,}8\times$ e por tensor em $67{,}8\times$.'
+
+  - type: heading
+    id: cap18-kv-cache-e-orcamento
+    level: 2
+    text: 'Quantização do KV cache e assimetria K/V'
+
+  - type: paragraph
+    text: 'Em contextos longos ou lotes altos, o gargalo migra dos pesos para o *KV cache* ([Capítulo 16](cap16)). Com custo $2 L n_{\text{kv}} d_k b$ bytes por *token*, o `BF16` consome $128\text{ KiB/token}$ no *Lumen-7B* ($1{,}00\text{ GiB}$ em $T = 8\,192$) e $320\text{ KiB/token}$ no *Lumen-70B* ($2{,}50\text{ GiB}$/seq). Passar o *KV cache* para `FP8`/`INT8` corta a pegada por $2\times$; `INT4` afim ($g = 128$, $4{,}25\text{ bits/elem}$) corta por $3{,}76\times$ ($34\text{ KiB}$ no *7B* e $85\text{ KiB}$ no *70B*).'
+
+  - type: paragraph
+    text: 'Porém, chaves $K$ e valores $V$ exigem eixos ortogonais de quantização:'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Chaves $K$ — por canal'
+        text: 'Herdam os *outliers* persistentes por dimensão do fluxo residual (preservados em norma pelo RoPE). Quantizar $K$ por canal ao longo dos *tokens* confina cada pico à sua dimensão; os *tokens* mais recentes ficam num pequeno *buffer* `BF16` até fechar o grupo.'
+      - title: 'Valores $V$ — por *token*'
+        text: 'Não têm canais *outliers* fixos, mas variam fortemente entre *tokens* específicos. Quantizar $V$ ao longo de $d_k$ para cada *token* adapta-se direto à geração incremental.'
+
+  - type: checkpoint
+    id: cap18-chk-kv-assimetria
+    title: 'Eixos distintos de quantização para K e V'
+    prompt: 'Por que quantizar tanto $K$ quanto $V$ **por *token*** em `INT4` degrada a atenção, enquanto quantizar $K$ **por canal** e $V$ **por *token*** preserva a precisão? Responda em duas frases ligando *outliers* ao passo $s$.'
+    answer:
+      - type: paragraph
+        text: 'Em $K$, canais fixos possuem *outliers* grandes em quase toda posição, logo quantizar $K$ por *token* estica $s_t$ em todo *token* e esmaga os canais normais. Em $V$, os picos ocorrem por *token*, de modo que quantizar por *token* isola cada pico sem contaminar os demais. Critério: acertou se associou *outliers* por canal em $K$ e variação por posição em $V$ ao passo $s$.'
+
+  - type: heading
+    id: cap18-pratica-verificacao
+    level: 2
+    text: 'Exemplo numérico e implementação em NumPy'
+
+  - type: paragraph
+    text: 'Unificamos o capítulo em quatro submetas: **1. Escolher grade e passo $s$**, **2. Migrar ou proteger *outliers***, **3. Quantizar e reconstruir saída** e **4. Contabilizar VRAM e TPOT**.'
+
+  - type: worked_example
+    id: cap18-we-outlier-smoothquant-lumen70b
+    kind: worked_example
+    title: 'Exemplo 18.1: Do canal outlier 100× ao orçamento do Lumen-70B'
+    setup: 'Parte A: canais normais $|x_j| \le 1{,}0$, canal *outlier* $|x_1| = 100{,}0$ e pesos $|W_{j,k}| \le 0{,}5$. Parte B: *Lumen-70B* ($\Psi = 68\,989\,231\,104$, $\Psi_{\text{lin}} = 68\,451\,041\,280$, $\Psi_{\text{emb+norm}} = 538\,189\,824$) na H100 ($\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$, [Capítulo 10](cap10)).'
+    verified_by: 'verification/cap18_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Colapso da grade ingênua'
+        subgoal: '1. Escolher grade e passo s'
+        text: 'Pela [Equação (18.1)](#cap18-eq-quant-simetrica-afim), $|x_1| = 100{,}0$ impõe passos:'
+        formula: |
+          s_X^{\text{INT8}} = \frac{100{,}0}{127} \approx 0{,}7874,
+          \qquad
+          s_X^{\text{INT4}} = \frac{100{,}0}{7} \approx 14{,}29
+      - label: 'Passo 2 — Migração SmoothQuant (α = 0,5)'
+        subgoal: '2. Migrar ou proteger outliers'
+        text: 'Em `INT8`, $|x_j| < 0{,}3937$ zera; em `INT4`, $100\%$ zeram. Pela [Equação (18.5)](#cap18-eq-smoothquant) ($\alpha = 0{,}5$):'
+        formula: |
+          s_1 = \frac{100^{0{,}5}}{0{,}5^{0{,}5}} = \sqrt{200} \approx 14{,}142,
+          \qquad
+          s_j = \frac{1^{0{,}5}}{0{,}5^{0{,}5}} = \sqrt{2} \approx 1{,}414
+      - label: 'Passo 3 — Nova faixa dinâmica'
+        subgoal: '3. Quantizar e reconstruir saída'
+        text: 'Os picos tornam-se $\tilde{a}_1 = \tilde{w}_1 = \sqrt{50} \approx 7{,}071$ e $\tilde{a}_j = \tilde{w}_j = 1/\sqrt{2} \approx 0{,}707$ (razão $100\times \to 10\times$). O passo `INT8` cai para $\tilde{s}_X = 0{,}05568$, dando $\pm 12{,}7$ níveis aos canais normais ($100\times$ menos variância de arredondamento).'
+      - label: 'Passo 4 — VRAM e piso TPOT no Lumen-70B'
+        subgoal: '4. Contabilizar VRAM e TPOT'
+        faded: true
+        prompt: 'Compare a VRAM e o piso TPOT ($3{,}35\text{ TB/s}$) do *Lumen-70B* em `BF16` ($128{,}50\text{ GiB}$) vs. `W4A16` simétrico $g = 128$ ($4{,}125\text{ bits/peso}$), quantizando todos os $\Psi$ pesos ou mantendo *embeddings*/normas em `BF16`. Cabe em 1 GPU de $48\text{–}80\text{ GiB}$?'
+        text: 'Quantizando todos os $\Psi$ pesos: $\mathbf{33{,}13\text{ GiB}}$ ($35{,}57\text{ GB}$, piso $10{,}62\text{ ms/token}$). Mantendo *embeddings*/normas em `BF16` ($1{,}00\text{ GiB}$) e lineares em `W4A16` ($32{,}87\text{ GiB}$): $\mathbf{33{,}87\text{ GiB}}$ ($36{,}37\text{ GB}$, piso $10{,}86\text{ ms/token}$, $3{,}79\times$ menor que $41{,}19\text{ ms}$ em `BF16`). Ambos cabem com folga em 1 GPU de $48\text{–}80\text{ GiB}$.'
+    takeaway: 'SmoothQuant corta a razão *outlier* de $100\times$ para $10\times$; `W4A16` ($g = 128$) encolhe o *Lumen-70B* de $128{,}50\text{ GiB}$ para $\sim 33{,}1\text{–}33{,}9\text{ GiB}$.'
+
+  - type: paragraph
+    text: 'O *script* em NumPy [@numpy2020harris] abaixo reproduz o ponto $100\times$ do [Gráfico de MSE](#cap18-chart-quantizacao-erro), verificando `W8A8` ingênuo vs. SmoothQuant e `INT4` por grupo vs. AWQ.'
+
+  - type: codewalk
+    id: cap18-code-ptq-outlier
+    title: 'Quantização por grupo, SmoothQuant e AWQ sob canal outlier 100× em NumPy'
+    language: python
+    executable: true
+    code: |
+      import numpy as np
+
+      def quant_sym_tensor(arr: np.ndarray, bits: int) -> np.ndarray:
+          qmax = (1 << (bits - 1)) - 1
+          s = float(np.max(np.abs(arr))) / qmax
+          return np.clip(np.round(arr / s), -qmax, qmax) * s
+
+      def quant_sym_group(W: np.ndarray, bits: int, g: int = 32) -> np.ndarray:
+          d_in, d_out = W.shape
+          qmax = (1 << (bits - 1)) - 1
+          Wg = W.reshape(d_in // g, g, d_out)
+          s = np.max(np.abs(Wg), axis=1, keepdims=True) / qmax
+          return (np.clip(np.round(Wg / s), -qmax, qmax) * s).reshape(d_in, d_out)
+
+      rng = np.random.default_rng(1818)
+      X = rng.normal(0.0, 0.35, size=(64, 128))
+      W = rng.normal(0.0, 0.20, size=(128, 64))
+      X[:, 0] *= 100.0                           # canal outlier 100x
+      Y_ref = X @ W
+
+      # 1. Linhas de base sem proteção de outliers
+      mse_w8a8 = float(np.mean((Y_ref - quant_sym_tensor(X, 8) @ quant_sym_tensor(W, 8)) ** 2))
+      mse_i4g  = float(np.mean((Y_ref - X @ quant_sym_group(W, 4, g=32)) ** 2))
+
+      # 2. SmoothQuant W8A8 (alpha = 0.5)
+      a_max = np.max(np.abs(X), axis=0)
+      w_max = np.max(np.abs(W), axis=1)
+      s_sq = (a_max ** 0.5) / (w_max ** 0.5)
+      Y_sq = quant_sym_tensor(X / s_sq[None, :], 8) @ quant_sym_tensor(W * s_sq[:, None], 8)
+      mse_sq = float(np.mean((Y_ref - Y_sq) ** 2))
+
+      # 3. AWQ W4A16 (g = 32): escala s_j = |X_j|_medio^alpha via busca em grade
+      x_mean = np.mean(np.abs(X), axis=0)
+      x_norm = x_mean / np.mean(x_mean)
+      mse_awq, best_alpha = float("inf"), 0.0
+      for alpha in np.linspace(0.0, 1.0, 21):
+          s_awq = np.maximum(x_norm ** alpha, 1e-4)
+          Y_awq = (X / s_awq[None, :]) @ quant_sym_group(W * s_awq[:, None], 4, g=32)
+          mse = float(np.mean((Y_ref - Y_awq) ** 2))
+          if mse < mse_awq:
+              mse_awq, best_alpha = mse, float(alpha)
+
+      assert mse_sq < mse_w8a8 / 20.0
+      assert mse_awq < mse_i4g / 15.0
+      print(f"W8A8 ingenuo={mse_w8a8:.5f} | SmoothQuant={mse_sq:.5f} ({mse_w8a8/mse_sq:.1f}x menor)")
+      print(f"INT4 g=32   ={mse_i4g:.5f} | AWQ(a={best_alpha:.2f})={mse_awq:.5f} ({mse_i4g/mse_awq:.1f}x menor)")
+    annotations:
+      - lines: "3-13"
+        note: '**1. Escolher grade e passo $s$:** quantização simétrica por tensor e por grupo $g = 32$ sobre $d_{\text{in}}$.'
+        shape: '(128, 64) -> (4, 32, 64) -> (128, 64)'
+        eq_ref: '#cap18-eq-quant-simetrica-afim'
+      - lines: "25-30"
+        note: '**2. Migrar *outliers* (SmoothQuant):** calcula $s_j = a_j^{0{,}5}/w_j^{0{,}5}$ e quantiza $X\mathbf{S}^{-1}$ e $\mathbf{S}W$ em `INT8`.'
+        shape: 's_sq: (128,), Y_sq: (64, 64)'
+        eq_ref: '#cap18-eq-smoothquant'
+      - lines: "32-41"
+        note: '**2–3. Proteger canais salientes (AWQ):** busca $\alpha \in [0, 1]$ sobre $|X_j|$ antes da quantização `INT4` por grupo.'
+        shape: 's_awq: (128,), Y_awq: (64, 64)'
+        eq_ref: '#cap18-eq-awq-erro'
+
+  - type: heading
+    id: cap18-fronteira-e-exercicios
+    level: 2
+    text: 'Fronteiras da PTQ e exercícios'
+
+  - type: paragraph
+    text: 'Abaixo de $4$ bits (`INT3`, `INT2`), a queda de $6{,}02\text{ dB}$/bit da [Equação (18.2)](#cap18-eq-erro-snr) degrada raciocínio aritmético e fatos raros muito antes de a perplexidade média alarmar, exigindo **treinamento consciente de quantização** (*Quantization-Aware Training*, QAT) ou preservação das camadas sensíveis em `BF16`. Além disso, `W4A16` acelera o *decode* limitado por banda, enquanto *prefill* longo exige GEMMs inteiras/FP8 (`W8A8`).'
+
+  - type: exercise
+    id: cap18-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    source_chapters:
+      - cap18
+    title: 'Simétrica vs. afim em vetor INT4'
+    prompt:
+      - type: paragraph
+        text: 'Quantize $\mathbf{x} = [0{,}0,\; 0{,}6,\; 2{,}2,\; 10{,}5]$ em `INT4` ($k = 4$): **(a)** ache $s_{\text{sim}}, \mathbf{q}_{\text{sim}}, \hat{\mathbf{x}}_{\text{sim}}$ e $\mathrm{MSE}_{\text{sim}}$; **(b)** ache $s_{\text{afim}}, z, \mathbf{q}_{\text{afim}}, \hat{\mathbf{x}}_{\text{afim}}$ e $\mathrm{MSE}_{\text{afim}}$; **(c)** informe $\mathrm{MSE}_{\text{sim}} / \mathrm{MSE}_{\text{afim}}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: '$10{,}5$ divide exatamente por $7$ e $15$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (18.1)](#cap18-eq-quant-simetrica-afim) com $q_{\max} = 7$ e $2^4 - 1 = 15$.'
+    numeric_check:
+      expected: 42.5
+      tol_abs: 0.01
+      placeholder: 'Ex.: 4.6'
+      traps:
+        - value: 4.5918
+          tol_abs: 0.02
+          feedback: 'Usou $(15/7)^2 \approx 4{,}59$ em vez do MSE discreto exato.'
+        - value: 2.1429
+          tol_abs: 0.02
+          feedback: 'Calculou $s_{\text{sim}}/s_{\text{afim}} = 15/7$, não a razão dos MSEs.'
+        - value: 6.5192
+          tol_abs: 0.02
+          feedback: 'Calculou a razão RMSE em vez dos MSEs.'
+        - value: 0.0235
+          tol_abs: 0.002
+          feedback: 'Inverteu o quociente ($\mathrm{MSE}_{\text{afim}} / \mathrm{MSE}_{\text{sim}}$).'
+    solution:
+      strategy: 'Aplicar a [Equação (18.1)](#cap18-eq-quant-simetrica-afim) e dividir os MSEs.'
+      steps:
+        - type: paragraph
+          text: '**(a) Simétrica:** com passo $s_{\text{sim}} = 10{,}5 / 7 = 1{,}5$, obtemos códigos $\mathbf{q}_{\text{sim}} = [0, 0, 1, 7]$ e reconstrução $\hat{\mathbf{x}}_{\text{sim}} = [0{,}0;\; 0{,}0;\; 1{,}5;\; 10{,}5]$, logo $\mathrm{MSE}_{\text{sim}} = (0{,}36 + 0{,}49)/4 = 0{,}2125$.'
+        - type: paragraph
+          text: '**(b) Afim:** com $z = 0$ e $s_{\text{afim}} = 0{,}7$, os códigos são $\mathbf{q}_{\text{afim}} = [0, 1, 3, 15]$ e a reconstrução vale $[0{,}0;\; 0{,}7;\; 2{,}1;\; 10{,}5]$, dando $\mathrm{MSE}_{\text{afim}} = 0{,}005$.'
+        - type: paragraph
+          text: '**(c) Razão:** dividindo os dois erros obtemos $0{,}2125 / 0{,}005 = \mathbf{42{,}5}$.'
+      audit_points:
+        - 'Encontrou $s_{\text{sim}} = 1{,}5$ e $s_{\text{afim}} = 0{,}7$ com $z = 0$.'
+        - 'Obteve $\mathrm{MSE}_{\text{sim}} = 0{,}2125$, $\mathrm{MSE}_{\text{afim}} = 0{,}005$ e razão $42{,}5$.'
+      common_pitfall: 'Supor que a razão discreta sempre iguala $(15/7)^2 \approx 4{,}59$.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap18-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap18
+    title: 'Granularidade por grupo no Lumen-7B'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ($\Psi_{\text{lin}} = 5\,670\,699\,008$; $\Psi_{\text{emb+norm}} = 268\,701\,696$ em `BF16`, [Capítulo 12](cap12)), em `W4A16` afim ($b_s = 16$, $b_z = 4$): **(a)** calcule $b_{\text{ef}}^{\text{afim}}$ em $g = 128$ e $g = 32$; **(b)** calcule a VRAM (`GiB`) nos dois casos; **(c)** informe o custo extra (`MiB`, base $1024^2$) de $g = 32$ sobre $g = 128$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'O acréscimo depende apenas de $\Psi_{\text{lin}}$ e $\Delta b_{\text{ef}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (18.3)](#cap18-eq-bits-efetivos) ($b_s + b_z = 20$) e divida por $8 \cdot 1024^2$.'
+    numeric_check:
+      expected: 316.875
+      tol_abs: 0.05
+      unit: 'MiB'
+      placeholder: 'Ex.: 256'
+      traps:
+        - value: 253.5
+          tol_abs: 0.1
+          feedback: 'Omitiu $b_z = 4$ (caso simétrico).'
+        - value: 507.0
+          tol_abs: 0.1
+          feedback: 'Usou $b_z = 16$ em vez de $4$ bits empacotados.'
+        - value: 331.89
+          tol_abs: 0.2
+          feedback: 'Aplicou $\Delta b_{\text{ef}}$ sobre $\Psi$ total em vez de $\Psi_{\text{lin}}$.'
+        - value: 332.27
+          tol_abs: 0.2
+          feedback: 'Dividiu por $10^6$ (`MB`) em vez de $1024^2$ (`MiB`).'
+    solution:
+      strategy: 'Calcular $b_{\text{ef}}^{\text{afim}}$ via [Equação (18.3)](#cap18-eq-bits-efetivos) e converter $\Psi_{\text{lin}} \Delta b_{\text{ef}}$ para `MiB`.'
+      steps:
+        - type: paragraph
+          text: '**(a) Bits efetivos:** com $b_s + b_z = 20$ bits/grupo, temos $4{,}15625\text{ bits/peso}$ em $g = 128$ e $4{,}625\text{ bits/peso}$ em $g = 32$, diferença exata de $\Delta b_{\text{ef}} = 0{,}46875\text{ bits/peso}$.'
+        - type: paragraph
+          text: '**(b) Memória total:** *embeddings* e RMSNorm em `BF16` fixam $0{,}5005\text{ GiB}$; somando as matrizes lineares, o total sobe de $3{,}244\text{ GiB}$ ($g = 128$) para $3{,}554\text{ GiB}$ ($g = 32$).'
+        - type: paragraph
+          text: '**(c) Acréscimo:** $5\,670\,699\,008 \times (0{,}46875 / 8) / 1024^2 = \mathbf{316{,}875\text{ MiB}}$.'
+      audit_points:
+        - 'Obteve $4{,}15625$ e $4{,}625\text{ bits/peso}$ com $b_s + b_z = 20$.'
+        - 'Manteve $\Psi_{\text{emb+norm}}$ em `BF16` e chegou a $316{,}875\text{ MiB}$.'
+      common_pitfall: 'Quantizar $\Psi$ inteiro ou trocar `MiB` ($1024^2$) por `MB` ($10^6$).'
+      sanity_check: '$(3{,}5537 - 3{,}2443) \times 1024 = 316{,}875\text{ MiB}$.'
+      insight: 'Refinar grupos em $4\times$ no *Lumen-7B* custa menos de $320\text{ MiB}$ ($< 10\%$ do modelo).'
+      verified_by: 'verification/cap18_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap18-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap18
+    title: 'Compensação GPTQ em duas colunas correlacionadas'
+    prompt:
+      - type: paragraph
+        text: 'Com $X^\top X = \begin{bmatrix} 4 & 3 \\ 3 & 4 \end{bmatrix}$ ($\lambda = 0$) e $\mathbf{w} = [0{,}6,\; 0{,}7]^\top$ em $\mathbb{Z}$ ($s = 1$): **(a)** após $w_1 \mapsto 1$, ache $H^{-1}$, $\delta_2$ e informe $w_2^{\prime} = w_2 + \delta_2$; **(b)** compare $\|X(\mathbf{w}-\hat{\mathbf{w}})\|_2^2$ do GPTQ contra RTN ($[1, 1]^\top$); **(c)** avalie $X^\top X = 4I$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Inverta $H = 2X^\top X$ observando o sinal fora da diagonal.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Substitua $H^{-1}$ e $w_1 - \hat{w}_1 = -0{,}4$ na [Equação (18.6)](#cap18-eq-gptq).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Com correlação positiva e $\hat{w}_1 > w_1$, em qual sentido $w_2$ compensa?'
+    numeric_check:
+      expected: 0.4
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.55'
+      traps:
+        - value: -0.3
+          tol_abs: 0.001
+          feedback: 'Esse é $\delta_2$; some $w_2 = 0{,}7$.'
+        - value: 1.0
+          tol_abs: 0.001
+          feedback: 'Inverteu o sinal de $\delta_2$; com correlação positiva, $w_2$ deve cair.'
+        - value: 0.6143
+          tol_abs: 0.005
+          feedback: 'Faltou dividir por $[H^{-1}]_{11}$ na [Equação (18.6)](#cap18-eq-gptq).'
+    solution:
+      strategy: 'Inverter $H = 2X^\top X$, calcular $\delta_2$ pela [Equação (18.6)](#cap18-eq-gptq) e comparar RTN vs. GPTQ.'
+      steps:
+        - type: paragraph
+          text: '**(a) Atualização:** de $H = \begin{bmatrix} 8 & 6 \\ 6 & 8 \end{bmatrix}$ ($\det = 28$), segue $H^{-1} = \begin{bmatrix} 2/7 & -3/14 \\ -3/14 & 2/7 \end{bmatrix}$. Com $w_1 - \hat{w}_1 = -0{,}4$, obtemos $\delta_2 = -\frac{-0{,}4}{2/7}\cdot\left(-\frac{3}{14}\right) = -0{,}3$ e $w_2^{\prime} = 0{,}7 - 0{,}3 = \mathbf{0{,}4}$.'
+        - type: paragraph
+          text: '**(b) RTN vs. GPTQ:** arredondar $w_2^{\prime} = 0{,}4$ gera $\hat{\mathbf{w}}_{\text{GPTQ}} = [1, 0]^\top$. Na perda $\Delta\mathbf{w}^\top X^\top X \Delta\mathbf{w}$, o RTN ($[1, 1]^\top$) marca $1{,}72$, enquanto o GPTQ cai $46{,}5\%$ para $\mathbf{0{,}92}$ pelo cancelamento cruzado dos erros.'
+        - type: paragraph
+          text: '**(c) Caso isotrópico:** com $X^\top X = 4I$, $[H^{-1}]_{12} = 0$, dando $\delta_2 = 0$ (idêntico ao RTN).'
+      audit_points:
+        - 'Achou $[H^{-1}]_{12}/[H^{-1}]_{11} = -3/4$, $\delta_2 = -0{,}3$ e $w_2^{\prime} = 0{,}4$.'
+        - 'Obteve perdas $1{,}72$ vs. $0{,}92$ e confirmou $\delta_2 = 0$ no caso diagonal.'
+      common_pitfall: 'Achar que elevar o erro individual de $w_2$ piora a saída, ignorando o cancelamento cruzado.'
+      alternative_approach:
+        title: 'Derivação direta com $\hat{w}_1 = 1$ fixo'
+        steps:
+          - type: paragraph
+            text: 'Zerando a derivada de $4(-0{,}4)^2 + 6(-0{,}4)(0{,}7 - \hat{w}_2) + 4(0{,}7 - \hat{w}_2)^2$, segue $\hat{w}_2^* = 0{,}4$.'
+      sanity_check: 'Em $[1, 0{,}4]^\top$, a perda contínua mínima é $0{,}28 < 0{,}92 < 1{,}72$.'
+      insight: 'O ganho do GPTQ nasce das correlações entre ativações, absorvendo o erro nas colunas restantes.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap18-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap18
+      - cap10
+    title: 'Avaliação: W4A16 acelera prefill e decode igualmente?'
+    prompt:
+      - type: paragraph
+        text: 'Quantizando o *Lumen-7B* em `W4A16` ($g = 128$, $4{,}125\text{ bits/peso}$), afirma-se: *“Cortar pesos em $\sim 4\times$ acelera em $\sim 4\times$ tanto o prefill ($T = 4\,096$) quanto o decode ($B = 1$) na H100.”* Avalie pelo *roofline* ([Capítulo 10](cap10#cap10-eq-roofline), $I^* \approx 295{,}2\text{ FLOP/byte}$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $I$ (FLOPs/byte) no *decode* ($B = 1$) e no *prefill* ($T = 4\,096$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $2$ FLOPs/peso/*token* ([Capítulo 09](cap09)) com $I^* \approx 295{,}2$ ([Equação (10.2)](cap10#cap10-eq-roofline)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em qual precisão operam os núcleos matriciais em `W4A16`?'
+    solution:
+      verdict: 'Parcialmente falsa: verdadeira no *decode* ($B = 1$, ganho $\sim 3{,}8\times$), falsa no *prefill* ($T = 4\,096$), onde `W4A16` não eleva $\pi_{\text{pico}}$ e adiciona sobrecarga de desquantização.'
+      strategy: 'Comparar $I$ nos dois regimes ao joelho $I^* \approx 295{,}2\text{ FLOP/byte}$ e ao formato dos núcleos.'
+      steps:
+        - type: paragraph
+          text: '**(1) *Decode* ($B = 1$):** $I = 1{,}0$ em `BF16` e $I \approx 3{,}88\text{ FLOP/byte}$ em `W4A16`, muito abaixo de $I^* \approx 295{,}2$ (*memory-bandwidth-bound*). Cortar bytes de pesos acelera o TPOT em $\sim 3{,}8\times$.'
+        - type: paragraph
+          text: '**(2) *Prefill* ($T = 4\,096$):** cada peso serve $4\,096$ *tokens*, levando $I$ para $4\,096\text{ FLOP/byte} \gg 295{,}2$ (*compute-bound*). Como `W4A16` desquantiza para `BF16`, o teto $\pi_{\text{pico}} = 989\text{ TFLOP/s}$ não sobe e a descompactação pode até atrasar o TTFT.'
+        - type: paragraph
+          text: '**(3) Aceleração de *prefill*:** requer `W8A8` (`INT8`/`FP8`, como SmoothQuant) para dobrar o pico aritmético.'
+      audit_points:
+        - 'Provou *decode* limitado por banda ($I \ll I^*$) e *prefill* limitado por computação ($I = 4\,096 \gg I^*$).'
+        - 'Notou a desquantização de `W4A16` para `BF16` e indicou `W8A8` para *prefill*.'
+      common_pitfall: 'Supor que `W4A16` reduz FLOPs ou multiplica nativamente em $4$ bits.'
+      sanity_check: 'Na H100, `W4A16` cruza o joelho em $B^* = I^*(4{,}125/8)/2 \approx 76$ *tokens*.'
+      insight: 'Usa-se `W4A16` (AWQ/GPTQ) para latência de *decode* e `W8A8` (`FP8`/SmoothQuant) quando *prefill* domina.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap18-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap10
+      - cap12
+      - cap16
+      - cap18
+    title: 'Síntese: Lumen-70B W4A16 e KV cache quantizado em 1 H100'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-70B* ($L = 80, n_{\text{kv}} = 8, d_k = 128$, $\Psi_{\text{lin}} = 68\,451\,041\,280$, $\Psi_{\text{emb+norm}} = 538\,189\,824$) em $1$ H100 ($76{,}0\text{ GiB}$ úteis), com lineares em `W4A16` ($g = 128$, $4{,}125\text{ bits}$), *embeddings*/normas em `BF16` e $T = 8\,192$: **(a)** ache a VRAM livre para *KV cache*; **(b)** ache $B_{\max}$ inteiro para *KV cache* `BF16`, `FP8`/`INT8` e `INT4` afim ($g = 128$, $4{,}25\text{ bits}$), informando $B_{\max}$ em `INT4`; **(c)** estime TPOT e vazão em $B_{\max}$ (`INT4`, $3{,}35\text{ TB/s}$) e contraste com QLoRA ([Capítulo 12](cap12)).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Subtraia de $76{,}0\text{ GiB}$ os pesos do [Exemplo 18.1](#cap18-we-outlier-smoothquant-lumen70b) com *embeddings*/normas em `BF16`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $2 L n_{\text{kv}} d_k (b_{\text{ef}}/8) T / 2^{30}\text{ GiB}$ ([Capítulo 16](cap16) e [Equação (18.3)](#cap18-eq-bits-efetivos)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Use piso $\lfloor \cdot \rfloor$ em $B_{\max}$ e some pesos + *KV cache* no TPOT.'
+    numeric_check:
+      expected: 63
+      tol_abs: 0.001
+      unit: 'sequências'
+      placeholder: 'Ex.: 48'
+      traps:
+        - value: 67
+          tol_abs: 0.001
+          feedback: 'Usou $4{,}0$ bits puros em vez de $4{,}25$ bits/elem.'
+        - value: 69
+          tol_abs: 0.001
+          feedback: 'Usou $80\text{ GiB}$ em vez de $76{,}0\text{ GiB}$ úteis.'
+        - value: 64
+          tol_abs: 0.001
+          feedback: 'Aplicou teto ou quantizou *embeddings*/normas em $4{,}125$ bits.'
+        - value: 126
+          tol_abs: 0.001
+          feedback: 'Esqueceu o fator $2$ ($K$ e $V$).'
+    solution:
+      strategy: 'Deduzir o saldo livre após os pesos `W4A16`, dividir pelo *KV cache* por sequência e computar o tráfego HBM total.'
+      steps:
+        - type: paragraph
+          text: '**(a) Saldo livre:** com $33{,}8736\text{ GiB}$ de pesos ([Exemplo 18.1](#cap18-we-outlier-smoothquant-lumen70b)), restam $\mathbf{42{,}1264\text{ GiB}}$.'
+        - type: paragraph
+          text: '**(b) Lote máximo ($T = 8\,192$):** cada sequência ocupa $2{,}50\text{ GiB}$ em `BF16` ($B_{\max} = 16$), $1{,}25\text{ GiB}$ em `FP8`/`INT8` ($B_{\max} = 33$) e $680\text{ MiB} = 0{,}6640625\text{ GiB}$ em `INT4` afim ($g = 128$), resultando em $B_{\max} = \lfloor 42{,}1264 / 0{,}6640625 \rfloor = \mathbf{63}$ sequências.'
+        - type: paragraph
+          text: '**(c) TPOT, vazão e QLoRA:** em $B = 63$, o passo lê $75{,}71\text{ GiB}$ ($81{,}29\text{ GB}$), gerando piso TPOT de $24{,}27\text{ ms/token}$ e $\mathbf{2\,596\text{ tokens/s}}$ ($3{,}84\times$ sobre `BF16`). Diferente do QLoRA ([Capítulo 12](cap12)), que economiza VRAM no treino com passo mais lento, aqui a PTQ multiplica a vazão de inferência.'
+      audit_points:
+        - 'Obteve $42{,}13\text{ GiB}$ livres e custos de $2{,}50$, $1{,}25$ e $0{,}6641\text{ GiB/seq}$.'
+        - 'Achou $B_{\max} = 16, 33, 63$ e somou pesos + $63$ *KV caches* no TPOT ($24{,}27\text{ ms}$).'
+      common_pitfall: 'Calcular TPOT em $B = 63$ lendo só os pesos ($10{,}86\text{ ms}$) e ignorar os $41{,}84\text{ GiB}$ do *KV cache*.'
+      sanity_check: '$63$ sequências ocupam $75{,}71\text{ GiB} < 76{,}0\text{ GiB}$; a 64.ª exigiria $76{,}37\text{ GiB}$.'
+      insight: 'GQA ([Capítulo 05](cap05)), PagedAttention ([Capítulo 17](cap17)) e quantização conjunta de pesos e *KV cache* viabilizam servir $70\text{ B}$ em alta vazão em 1 GPU.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Comprimir o *Lumen-70B* para uma única GPU encerra o eixo de eficiência aberto no [Capítulo 16](cap16). Velocidade e economia de memória, porém, nada asseguram sobre veracidade, calibração, segurança ou mecanismos internos; o [Capítulo 19](cap19) fecha o volume investigando avaliação, alucinação e interpretabilidade mecanicista.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: dettmers2022llm
+        context: 'Caracteriza os canais *outliers* emergentes acima de $6{,}7\text{ B}$ parâmetros e propõe `LLM.int8()`.'
+      - cite: xiao2022smoothquant
+        context: 'Introduz a migração de escala do SmoothQuant para quantização inteira `W8A8`.'
+      - cite: frantar2022gptq
+        context: 'Formula o GPTQ com compensação de segunda ordem via Hessiana para `W4A16`.'
+      - cite: lin2023awq
+        context: 'Propõe o AWQ, protegendo $1\%$ de canais salientes guiados pelas ativações.'
+      - cite: dettmers2023qlora
+        context: 'Define o formato não uniforme `NF4` baseado em quantis gaussianos.'
+      - cite: numpy2020harris
+        context: 'Biblioteca usada no `codewalk` executável e na suíte de verificação.'

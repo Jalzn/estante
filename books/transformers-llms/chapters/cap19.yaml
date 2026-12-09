@@ -1,0 +1,763 @@
+id: cap19
+kind: chapter
+number: "19"
+title: 'Avaliação, Alucinação, Segurança e Interpretabilidade Mecanicista'
+summary: 'Contaminação de benchmarks, calibração (ECE) e vieses de LLM-as-a-Judge; causas estatísticas da alucinação, RAG conceitual e injeção de prompt; Logit Lens, cabeças de indução, superposição e Sparse Autoencoders.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'O *Lumen-7B* sai da esteira de engenharia com perplexidade baixa, $92\%$ de acerto em um exame público de múltipla escolha e inferência rápida. Na primeira semana em operação, porém, cita com $98\%$ de confiança um artigo inexistente, obedece a uma ordem escondida em uma página externa e prefere a própria resposta prolixa a uma solução concisa e correta.'
+
+  - type: paragraph
+    text: 'Construir, treinar, alinhar e servir um Grande Modelo de Linguagem (*Large Language Model*, LLM) resolve metade do desafio científico. Para fechar o arco do *Lumen-LM*, investigamos como medir competência sem ilusões de *benchmark*, por que o modelo alucina e falha em segurança, e quais circuitos internos vivem em suas camadas.'
+
+  - type: chapter_contract
+    context: 'Fecha a Parte V e o arco do *Lumen-LM*, articulando métricas de informação ([Capítulo 01](cap01)), fluxo residual ([Capítulo 03](cap03)), pós-treinamento ([Capítulo 12](cap12) a [Capítulo 15](cap15)) e decodificação ([Capítulo 16](cap16)).'
+    prerequisites:
+      - 'Perplexidade e *bits-per-byte* ([Capítulo 01](cap01#cap01-perplexidade-bpb)); *unembedding* e fluxo residual ([Capítulo 03](cap03#cap03-fluxo-residual)).'
+      - 'RMSNorm ([Capítulo 07](cap07#cap07-rmsnorm-pre-norm)); SFT, RLHF e RLVR ([Capítulo 12](cap12), [Capítulo 15](cap15)); amostragem ([Capítulo 16](cap16)).'
+    objectives:
+      - 'Diagnosticar contaminação, calcular o Erro de Calibração Esperado (ECE) e mitigar vieses de *LLM-as-a-Judge*.'
+      - 'Explicar estatisticamente a alucinação, o papel conceitual do RAG e a raiz arquitetural da injeção de *prompt*.'
+      - 'Aplicar *Logit Lens*, analisar cabeças de indução e derivar superposição e *Sparse Autoencoders* (SAEs).'
+      - 'Implementar em PyTorch o cálculo de ECE, o *Logit Lens* no *Lumen-Nano* e um mini-SAE recuperando atributos superpostos.'
+    key_terms:
+      - term: 'ECE (*Expected Calibration Error*)'
+        role: 'Erro absoluto médio ponderado entre confiança prevista e acurácia empírica por faixa.'
+      - term: 'RAG (*Retrieval-Augmented Generation*)'
+        role: 'Acoplamento da memória paramétrica $W$ a um índice recuperável externo $z \sim p_\eta(z \mid x)$.'
+      - term: 'Cabeça de indução'
+        role: 'Circuito de duas camadas que implementa o padrão $[A][B]\dots[A] \to [B]$.'
+      - term: 'SAE (*Sparse Autoencoder*)'
+        role: 'Autoencoder supercompleto ($F > d$) com penalidade $\ell_1$ para desembaraçar ativações polissêmicas.'
+
+  - type: heading
+    id: cap19-avaliacao-calibracao
+    level: 2
+    text: 'Avaliação, Contaminação e Calibração'
+
+  - type: paragraph
+    text: 'Perplexidade e *bits-per-byte* (BPB) ([Capítulo 01](cap01#cap01-perplexidade-bpb)) derivam da entropia cruzada de Shannon [@shannon1948mathematical] e medem aderência distribucional ao texto. Elas não capturam, porém, seguimento de instruções, abstenção sob incerteza nem raciocínio multi-etapa.'
+
+  - type: paragraph
+    text: 'Baterias estáticas (*benchmarks*) sofrem de **contaminação de dados** (*data contamination*): quando questões de teste ou paráfrases vazam no pré-treinamento ou no SFT, a acurácia dispara por memorização sem generalização real. Avaliações rigorosas usam conjuntos privados, itens pós-corte temporal e testes de perturbação numérica para separar memória de método.'
+
+  - type: paragraph
+    text: 'Mesmo sem contaminação, acurácia bruta ignora a **calibração probabilística**: entre previsões emitidas com confiança próxima de $0{,}80$, cerca de $80\%$ deveriam acertar. Particionando $[0, 1]$ em $M$ faixas disjuntas (*bins*) $B_1, \dots, B_M$ sobre $n$ exemplos, definimos o **Erro de Calibração Esperado** (*Expected Calibration Error*, ECE):'
+
+  - type: formula
+    id: cap19-eq-ece
+    label: "(19.1)"
+    latex: |
+      \operatorname{ECE} = \sum_{m=1}^{M} \frac{|B_m|}{n} \left|\operatorname{acc}(B_m) - \operatorname{conf}(B_m)\right|
+    intuition: 'Pondera o desvio absoluto entre acurácia empírica e confiança média em cada faixa pela fração de exemplos que caiu nela.'
+    annotations:
+      - symbol: 'B_m'
+        meaning: 'Conjunto de exemplos cuja confiança prevista cai na $m$-ésima faixa.'
+      - symbol: '\operatorname{acc}(B_m),\; \operatorname{conf}(B_m)'
+        meaning: 'Acurácia empírica e confiança média dentro de $B_m$.'
+
+  - type: paragraph
+    text: 'Testemos extremos da [Equação (19.1)](#cap19-eq-ece): calibração perfeita produz $\operatorname{ECE} = 0$, enquanto acertar $50\%$ declarando confiança $1{,}0$ gera $\operatorname{ECE} = 0{,}5$. O módulo por faixa impede que superconfiança ($\operatorname{conf} > \operatorname{acc}$) e subconfiança ($\operatorname{conf} < \operatorname{acc}$) se cancelem.'
+
+  - type: paragraph
+    text: 'Modelos base pré-treinados por entropia cruzada tendem a exibir boa calibração, pois a perda é estritamente própria. O pós-treinamento via SFT e RLHF ([Capítulo 12](cap12), [Capítulo 13](cap13); Ouyang et al. [@ouyang2022training]) concentra massa em respostas afirmativas e reduz a entropia dos *logits*, tornando o assistente mais útil, mas sistematicamente **superconfiante** e pior calibrado.'
+
+  - type: heading
+    id: cap19-llm-as-a-judge
+    level: 3
+    text: 'Juízes automáticos e vieses sistemáticos'
+
+  - type: paragraph
+    text: 'Onde não existe verificador determinístico como no RLVR ([Capítulo 15](cap15)), o protocolo ***LLM-as-a-Judge*** [@zheng2023judging] usa um modelo forte para comparar respostas segundo uma rubrica. Embora supere $80\%$ de concordância com humanos em *MT-Bench* e *Chatbot Arena*, exibe três vieses sistemáticos mensuráveis:'
+
+  - type: table
+    id: cap19-tab-vieses-juiz
+    variant: comparison
+    caption: 'Vieses estruturais de *LLM-as-a-Judge* e protocolos de mitigação [@zheng2023judging].'
+    columns:
+      - 'Viés'
+      - 'Manifestação'
+      - 'Mitigação'
+    align:
+      - left
+      - left
+      - left
+    rows:
+      - - '**Posição**'
+        - 'Prefere a 1.ª resposta em `(A, B)` e inverte o voto em `(B, A)`.'
+        - 'Permutação cega (*position swapping*): marcar empate em votos inconsistentes.'
+      - - '**Verbosidade**'
+        - 'Premia respostas mais longas mesmo sem ganho factual ou lógico.'
+        - 'Rubricas verificáveis penalizando redundância e controle de comprimento.'
+      - - '**Autopreferência**'
+        - 'Favorece saídas geradas pelo próprio modelo ou pela mesma família.'
+        - 'Comitê heterogêneo de juízes calibrado contra amostra humana.'
+    source: 'Zheng et al. [@zheng2023judging].'
+
+  - type: paragraph
+    text: 'A permutação cega transforma o viés de posição em ruído observável: a fração de pares inconsistentes mede a confiabilidade do juiz. Teste agora o cálculo ponderado do ECE em duas faixas.'
+
+  - type: checkpoint
+    id: cap19-chk-ece-calibracao
+    title: 'ECE em duas faixas de sinais opostos'
+    prompt: 'Em $n = 100$ itens, $B_1$ tem $60$ exemplos com confiança $0{,}90$ e $42$ acertos; $B_2$ tem $40$ exemplos com confiança $0{,}60$ e $28$ acertos. Calcule o ECE pela [Equação (19.1)](#cap19-eq-ece) e classifique cada faixa.'
+    numeric_check:
+      expected: 0.16
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 0.12'
+      traps:
+        - value: 0.08
+          tol_abs: 0.000001
+          feedback: 'Cancelou sinais opostos entre $B_1$ e $B_2$ antes do módulo.'
+        - value: 0.15
+          tol_abs: 0.000001
+          feedback: 'Usou média simples sem ponderar por $0{,}60$ e $0{,}40$.'
+        - value: 0.3
+          tol_abs: 0.000001
+          feedback: 'Somou desvios sem multiplicar por $|B_m|/n$.'
+    verified_by: 'verification/cap19_verify.py::verify_chk_ece'
+    answer:
+      - type: paragraph
+        text: '$B_1$: $\operatorname{acc} = 42/60 = 0{,}70 < 0{,}90$ (superconfiante, erro $0{,}20$). $B_2$: $\operatorname{acc} = 28/40 = 0{,}70 > 0{,}60$ (subconfiante, erro $0{,}10$). Logo, $\operatorname{ECE} = 0{,}60(0{,}20) + 0{,}40(0{,}10) = 0{,}16$. Critério: acertou se separou os módulos e ponderou por $|B_m|/n$.'
+
+  - type: heading
+    id: cap19-alucinacao-rag-seguranca
+    level: 2
+    text: 'Alucinação, RAG e Segurança Arquitetural'
+
+  - type: paragraph
+    text: 'Um LLM não “mente” nem consulta um banco interno de verdades. A alucinação factual decorre de três pressões estatísticas acopladas: fatos raros na **cauda longa** (*long-tail*) geram estimativas de verossimilhança ruidosas; a decodificação autorregressiva ([Capítulo 16](cap16)) carece de abstenção nativa e amplifica um único *token* impreciso em efeito bola de neve; e *benchmarks* que pagam $0$ tanto para “não sei” quanto para erro premiam o chute plausível.'
+
+  - type: paragraph
+    text: 'Para reduzir a dependência da **memória paramétrica** congelada nos pesos $W$, a **Geração Aumentada por Recuperação** (*Retrieval-Augmented Generation*, RAG) [@lewis2020retrieval] acopla o modelo a um índice externo atualizável. Dada uma consulta $x$, um recuperador escolhe trechos $z \sim p_\eta(z \mid x)$ e o gerador condiciona sua saída nessas evidências:'
+
+  - type: formula
+    id: cap19-eq-rag
+    label: "(19.2)"
+    latex: |
+      p_{\text{RAG}}(y \mid x) \approx \sum_{z \in \operatorname{top-}k(p_\eta(\cdot \mid x))} p_\eta(z \mid x)\, p_\theta(y \mid x, z)
+    intuition: 'Desloca fatos raros e mutáveis dos pesos estáticos $W$ para passagens recuperadas $z$ lidas no contexto.'
+    annotations:
+      - symbol: 'p_\eta(z \mid x)'
+        meaning: 'Probabilidade atribuída pelo recuperador ao trecho externo $z$.'
+      - symbol: 'p_\theta(y \mid x, z)'
+        meaning: 'Distribuição do gerador condicionada à consulta $x$ e ao contexto $z$.'
+
+  - type: paragraph
+    text: 'Quando $p_\eta(z^* \mid x) \to 1$ no trecho correto, a tarefa vira extração condicionada ao contexto. Porém, o RAG não elimina falhas: ele troca invenção paramétrica por **falha de recuperação** ou **infidelidade ao contexto**, quando o *prior* dos pesos sobrescreve o documento recuperado.'
+
+  - type: heading
+    id: cap19-seguranca-prompt-injection
+    level: 3
+    text: 'Injeção de prompt e fronteira de confiança'
+
+  - type: paragraph
+    text: 'Diferente de sistemas operacionais que separam plano de controle e plano de dados em *hardware*, o Transformer concatena instruções de sistema, entrada do usuário e documentos recuperados no **mesmo fluxo de *tokens*** e no mesmo espaço de atenção ($Q, K, V$). Texto malicioso em uma página externa pode, assim, redirecionar a atenção e sequestrar a execução — a raiz arquitetural da **injeção de *prompt*** (*prompt injection*).'
+
+  - type: paragraph
+    text: 'De forma análoga, ***jailbreaks*** exploram entradas fora da distribuição de recusa treinada no pós-treinamento (codificações, reformulações ou sufixos adversariais), fazendo o objetivo de utilidade aprendido em SFT/RLHF sobrepor-se às fronteiras de segurança.'
+
+  - type: callout
+    variant: pitfall
+    id: cap19-pitfall-alucinacao-seguranca
+    title: 'Por que “pedir no prompt de sistema” não fecha a brecha'
+    blocks:
+      - type: paragraph
+        text: 'Instruções de sistema competem no mesmo espaço vetorial de atenção que *tokens* não confiáveis. Em produção, mitigação real exige arquitetura fora do texto: isolamento de privilégios em ferramentas, validação determinística de chamadas externas e abstenção calibrada.'
+
+  - type: heading
+    id: cap19-interpretabilidade-mecanicista
+    level: 2
+    text: 'Interpretabilidade Mecanicista e Superposição'
+
+  - type: paragraph
+    text: 'Em vez de tratar o *Lumen-LM* como caixa-preta, a **interpretabilidade mecanicista** investiga circuitos e direções no fluxo residual ([Capítulo 03](cap03#cap03-fluxo-residual)). Como cada bloco apenas soma atualizações a $\mathbf{x}^{(l)} \in \mathbb{R}^d$ ([Capítulo 07](cap07#cap07-eq-pre-norm-bloco)), o ***Logit Lens*** projeta camadas intermediárias diretamente pela RMSNorm final e por $W_U \in \mathbb{R}^{d \times |V|}$:'
+
+  - type: formula
+    id: cap19-eq-logit-lens
+    label: "(19.3)"
+    latex: |
+      \mathbf{p}^{(l)} = \operatorname{softmax}\!\left(\operatorname{RMSNorm}_{\text{final}}\!\left(\mathbf{x}^{(l)}\right) W_U\right), \qquad l = 0, 1, \dots, L
+    intuition: 'Lê a previsão parcial de próximo *token* diretamente do fluxo residual na profundidade $l$.'
+    annotations:
+      - symbol: '\mathbf{x}^{(l)}'
+        meaning: 'Estado do fluxo residual após o $l$-ésimo bloco Transformer.'
+      - symbol: '\mathbf{p}^{(l)}'
+        meaning: 'Distribuição sobre o vocabulário projetada na camada $l$.'
+
+  - type: paragraph
+    text: 'Em $l = L$, a [Equação (19.3)](#cap19-eq-logit-lens) coincide com a saída oficial; em $l = 0$, revela apenas um *bigram* sem contexto. Nas camadas intermediárias, a entropia costuma decrescer gradualmente, confirmando o fluxo residual como espaço de comunicação compartilhado — exceto quando a camada usa uma base ainda rotacionada em relação a $W_U$.'
+
+  - type: heading
+    id: cap19-inducao-superposicao
+    level: 3
+    text: 'Cabeças de indução, superposição e SAEs'
+
+  - type: paragraph
+    text: 'Como o Transformer executa **Aprendizado em Contexto** (*In-Context Learning*, ICL) sem atualizar pesos? Olsson et al. [@olsson2022context] identificaram o circuito de duas camadas das **cabeças de indução** (*induction heads*), que implementa o padrão $[A][B]\dots[A] \to [B]$ e coincide com a transição de fase do ICL no pré-treinamento:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Camada 1 (cabeça de *token* anterior):'
+        text: 'Atende à posição $t - 1$ e grava a identidade de $A$ em um subespaço do fluxo residual da posição de $B$.'
+      - title: 'Camada 2 (cabeça de indução):'
+        text: 'Ao rever $A$, consulta chaves $K$ marcadas por “precedido por $A$”, localiza a posição de $B$ e copia $B$ via $V$ e $W_O$ para promover $B$ nos *logits*.'
+
+  - type: checkpoint
+    id: cap19-chk-cabeca-inducao
+    title: 'Rastreamento de uma cabeça de indução'
+    prompt: 'No prefixo `[Lumen] [7B] [usa] [GQA] [.] [Lumen]` ($t = 1 \dots 6$), o que a cabeça da Camada 1 grava em $t = 2$ (`[7B]`) e a qual posição a cabeça da Camada 2 atende a partir de $t = 6$ para prever $t = 7$?'
+    answer:
+      - type: paragraph
+        text: 'A Camada 1 atende de $t = 2$ para $t = 1$ e grava a marca de `[Lumen]` em $t = 2$. A Camada 2 em $t = 6$ consulta chaves marcadas com `[Lumen]`, atendendo a **$t = 2$** (e não $t = 1$) para copiar `[7B]`. Critério: acertou se apontou a escrita de `[Lumen]` em $t = 2$ e a atenção de $t = 6$ sobre $t = 2$.'
+
+  - type: paragraph
+    text: 'Ao inspecionar neurônios individuais de FFN, surge a **polissemantia**: um neurônio dispara para conceitos sem relação. Pela **hipótese da superposição** [@elhage2022toy], como o número de atributos esparsos $F$ excede largamente a dimensão $d$ ($F \gg d$), a rede empacota atributos como direções quase ortogonais em $\mathbb{R}^d$. Pelo **Lema de Johnson–Lindenstrauss**, cabem $\exp(\Omega(\varepsilon^2 d))$ vetores unitários com $|\langle \mathbf{w}_i, \mathbf{w}_j \rangle| \le \varepsilon$.'
+
+  - type: paragraph
+    text: 'Observe no gráfico abaixo como a interferência mínima inevitável $\mu_{\min} = \max_{i \ne j}|\langle \mathbf{w}_i, \mathbf{w}_j \rangle|$ reage à razão de empacotamento $F/d$ em três dimensões: note o abismo entre $d = 4$ e $d = 128$ (*Lumen-Nano*).'
+
+  - type: chart
+    id: cap19-chart-welch-superposicao
+    title: 'Interferência mínima (cota de Welch) vs. empacotamento F/d'
+    kind: line
+    x_label: 'Razão de empacotamento F / d'
+    y_label: 'Interferência mínima μ'
+    y_min: 0
+    y_max: 0.55
+    y_scale: linear
+    labels:
+      - '1x'
+      - '2x'
+      - '4x'
+      - '8x'
+      - '16x'
+    series:
+      - name: 'd = 4'
+        values: [0.0, 0.378, 0.4472, 0.4752, 0.488]
+        style: solid
+      - name: 'd = 16'
+        values: [0.0, 0.1796, 0.2182, 0.2348, 0.2425]
+        style: dashed
+      - name: 'd = 128 (Lumen-Nano)'
+        values: [0.0, 0.0626, 0.0766, 0.0827, 0.0856]
+        style: dotted
+    annotations:
+      - axis: 'x'
+        at: '1x'
+        label: 'Base ortogonal (μ = 0)'
+      - axis: 'x'
+        at: '16x'
+        label: 'Lumen-Nano: μ = 0,0856'
+    caption: 'Piso teórico de interferência máxima entre $F$ vetores unitários em $\mathbb{R}^d$ (verificado em `verification/cap19_verify.py`).'
+    alt: 'Gráfico de linhas mostrando a cota inferior de interferência máxima mu em função de F/d para d=4, d=16 e d=128; em d=128, mesmo em 16x a interferência mínima permanece em 0,0856.'
+    source: 'Cálculo analítico exato (cota de Welch); ver [Exercício 4](#cap19-ex-04).'
+
+  - type: paragraph
+    text: 'O gráfico revela a vantagem geométrica da largura: em $d = 128$, mesmo empacotando $16\times$ mais atributos que dimensões ($F = 2\,048$), o piso de interferência permanece em $0{,}0856$, facilmente filtrado por não linearidades sob esparsidade. Para desembaraçar essas direções polissêmicas em $\mathbf{x} \in \mathbb{R}^d$, Cunningham et al. [@cunningham2023sparse] treinam um **Autoencoder Esparso** (*Sparse Autoencoder*, SAE) supercompleto ($F > d$) com penalidade $\ell_1$:'
+
+  - type: formula
+    id: cap19-eq-sae
+    label: "(19.4)"
+    latex: |
+      \begin{aligned}
+      \mathbf{f} &= \operatorname{ReLU}\!\left(W_{\text{enc}}(\mathbf{x} - \mathbf{b}_{\text{dec}}) + \mathbf{b}_{\text{enc}}\right),
+      \qquad \hat{\mathbf{x}} = W_{\text{dec}}\mathbf{f} + \mathbf{b}_{\text{dec}}, \\
+      \mathcal{L}_{\text{SAE}}(\mathbf{x}) &= \|\mathbf{x} - \hat{\mathbf{x}}\|_2^2 + \lambda \|\mathbf{f}\|_1
+      \end{aligned}
+    intuition: 'Reconstroi $\mathbf{x}$ como combinação esparsa de poucos vetores unitários de um dicionário supercompleto $W_{\text{dec}}$.'
+    annotations:
+      - symbol: 'W_{\text{enc}} \in \mathbb{R}^{F \times d},\; W_{\text{dec}} \in \mathbb{R}^{d \times F}'
+        meaning: 'Codificador e decodificador (com colunas $\|\mathbf{d}_j\|_2 = 1$ para evitar burlar a penalidade $\ell_1$).'
+      - symbol: '\lambda \|\mathbf{f}\|_1'
+        meaning: 'Regularização convexa que seleciona poucos atributos ativos por *token*.'
+
+  - type: paragraph
+    text: 'Se $\lambda = 0$, o SAE copia a base padrão sem eliminar polissemantia; se $\lambda$ for alto demais, surgem latentes mortos (*dead latents*) e o erro de reconstrução cresce.'
+
+  - type: heading
+    id: cap19-pratica-verificacao
+    level: 2
+    text: 'Auditoria Prática: ECE, Logit Lens e SAE'
+
+  - type: paragraph
+    text: 'Aplicamos agora as mesmas três submetas no exemplo numérico e no código executável em PyTorch: (1) particionar confiança e medir ECE, (2) medir interferência na superposição e (3) decompor representações com um SAE.'
+
+  - type: worked_example
+    id: cap19-we-ece-superposicao
+    kind: worked_example
+    title: 'Exemplo 19.1: ECE em 4 bins e superposição de 3 atributos em $\mathbb{R}^2$'
+    setup: 'Avaliamos um modelo pós-treinado em $n = 200$ questões ($M = 4$ *bins*) e medimos a interferência entre $F = 3$ vetores unitários separados por $120^\circ$ em $\mathbb{R}^2$.'
+    verified_by: 'verification/cap19_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Contabilidade dos 4 bins de confiança'
+        subgoal: '1. Particionar confiança e medir ECE'
+        text: 'Os $n = 200$ exemplos ($136$ acertos, acurácia global $68{,}0\%$) distribuem-se nas quatro faixas abaixo:'
+        blocks:
+          - type: table
+            id: cap19-tab-we-ece
+            variant: data
+            caption: 'Decomposição do ECE em $M = 4$ faixas ($n = 200$).'
+            columns:
+              - '*Bin*'
+              - '$|B_m|$ ($|B_m|/n$)'
+              - '$\operatorname{conf}$'
+              - 'Acertos ($\operatorname{acc}$)'
+              - 'Contribuição'
+            align:
+              - left
+              - right
+              - right
+              - right
+              - right
+            rows:
+              - - '$B_1$'
+                - '$20$ ($0{,}10$)'
+                - '$0{,}55$'
+                - '$10$ ($0{,}50$)'
+                - '$0{,}005$'
+              - - '$B_2$'
+                - '$40$ ($0{,}20$)'
+                - '$0{,}65$'
+                - '$24$ ($0{,}60$)'
+                - '$0{,}010$'
+              - - '$B_3$'
+                - '$60$ ($0{,}30$)'
+                - '$0{,}80$'
+                - '$42$ ($0{,}70$)'
+                - '$0{,}030$'
+              - - '$B_4$'
+                - '$80$ ($0{,}40$)'
+                - '$0{,}95$'
+                - '$60$ ($0{,}75$)'
+                - '$0{,}080$'
+      - label: 'Passo 2 — ECE total e foco de superconfiança'
+        subgoal: '1. Particionar confiança e medir ECE'
+        text: 'Somando as contribuições na [Equação (19.1)](#cap19-eq-ece), $B_4$ concentra $64\%$ do erro total ($0{,}080/0{,}125$):'
+        formula: |
+          \operatorname{ECE} = 0{,}005 + 0{,}010 + 0{,}030 + 0{,}080 = 0{,}125 \quad (12{,}5\%)
+      - label: 'Passo 3 — Interferência de 3 direções a $120^\circ$ (1 atributo ativo)'
+        subgoal: '2. Medir interferência na superposição'
+        text: 'Forme $W = [\mathbf{w}_1, \mathbf{w}_2, \mathbf{w}_3]$ com $\mathbf{w}_1 = [1, 0]^\top$, $\mathbf{w}_2 = [-1/2, \sqrt{3}/2]^\top$ e $\mathbf{w}_3 = [-1/2, -\sqrt{3}/2]^\top$. Todo par distinto tem $\mathbf{w}_i^\top\mathbf{w}_j = \cos(120^\circ) = -0{,}5$. Para $\mathbf{f} = [1, 0, 0]^\top$ ($\mathbf{x} = \mathbf{w}_1$), a ReLU filtra totalmente a interferência negativa:'
+        formula: |
+          W^\top W = \begin{bmatrix} 1 & -0{,}5 & -0{,}5 \\ -0{,}5 & 1 & -0{,}5 \\ -0{,}5 & -0{,}5 & 1 \end{bmatrix},
+          \qquad \operatorname{ReLU}(W^\top \mathbf{w}_1) = \operatorname{ReLU}\!\left(\begin{bmatrix} 1 \\ -0{,}5 \\ -0{,}5 \end{bmatrix}\right) = \begin{bmatrix} 1 \\ 0 \\ 0 \end{bmatrix}
+      - label: 'Passo 4 — Interferência quando dois atributos coocorrem'
+        subgoal: '2. Medir interferência na superposição'
+        faded: true
+        prompt: 'Para $\mathbf{f} = [1, 1, 0]^\top$ ($\mathbf{x} = \mathbf{w}_1 + \mathbf{w}_2$), calcule $W^\top\mathbf{x}$, $\hat{\mathbf{f}} = \operatorname{ReLU}(W^\top\mathbf{x})$ e o erro quadrático $\|\mathbf{f} - \hat{\mathbf{f}}\|_2^2$.'
+        text: '$W^\top(\mathbf{w}_1 + \mathbf{w}_2) = [0{,}5,\, 0{,}5,\, -1{,}0]^\top$, logo $\hat{\mathbf{f}} = [0{,}5,\, 0{,}5,\, 0]^\top$: o canal $3$ permanece zerado, mas os ativos perdem metade da amplitude, gerando erro quadrático $(0{,}5)^2 + (0{,}5)^2 = 0{,}5$.'
+    takeaway: 'Superposição reconstrói sem erro sob esparsidade estrita ($1$ ativo), mas paga interferência proporcional a $\langle\mathbf{w}_i,\mathbf{w}_j\rangle$ quando atributos coocorrem.'
+
+  - type: paragraph
+    text: 'O script executável em PyTorch [@paszke2019pytorch] abaixo reúne o ECE do [Exemplo 19.1](#cap19-we-ece-superposicao), o *Logit Lens* no *Lumen-Nano* ($L = 4, d = 128, |V| = 512$) e um mini-SAE ($d = 3 \to F = 6$) que recupera os $6$ vértices de um octaedro ($\pm\mathbf{e}_1, \pm\mathbf{e}_2, \pm\mathbf{e}_3$), geometria clássica de superposição em Elhage et al. [@elhage2022toy].'
+
+  - type: codewalk
+    id: cap19-code-auditoria-sae
+    title: 'ECE, Logit Lens no Lumen-Nano e mini-SAE (d = 3 para F = 6) em PyTorch'
+    language: python
+    executable: true
+    code: |
+      import math
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      torch.manual_seed(19)
+
+      def expected_calibration_error(confs, correct, n_bins=10):
+          edges = torch.linspace(0.0, 1.0, n_bins + 1)
+          ece = 0.0
+          for lo, hi in zip(edges[:-1], edges[1:]):
+              mask = (confs > lo) & (confs <= hi) if lo > 0 else (confs >= lo) & (confs <= hi)
+              if mask.any():
+                  w = mask.float().mean().item()
+                  ece += w * abs(correct[mask].float().mean().item() - confs[mask].mean().item())
+          return ece
+
+      # 1. ECE sobre os 4 bins do Exemplo 19.1 (n = 200)
+      confs = torch.tensor([0.55] * 20 + [0.65] * 40 + [0.80] * 60 + [0.95] * 80)
+      corr = torch.tensor([1] * 10 + [0] * 10 + [1] * 24 + [0] * 16
+                          + [1] * 42 + [0] * 18 + [1] * 60 + [0] * 20, dtype=torch.float32)
+      ece = expected_calibration_error(confs, corr, n_bins=10)
+      assert abs(ece - 0.125) < 1e-5
+
+      # 2. Logit Lens sobre o fluxo residual do Lumen-Nano (L=4, d=128, |V|=512)
+      L, d, V, target_id = 4, 128, 512, 42
+      rms_final = nn.RMSNorm(d)
+      W_U = torch.randn(d, V) / math.sqrt(d)
+      target_dir = F.normalize(W_U[:, target_id], dim=0)
+      x = torch.randn(1, d) * 0.4
+      entropies, p_target = [], []
+      for _ in range(L + 1):
+          probs = F.softmax(rms_final(x) @ W_U, dim=-1)
+          entropies.append(-(probs * probs.clamp_min(1e-12).log()).sum().item())
+          p_target.append(probs[0, target_id].item())
+          x = x + 1.2 * target_dir.unsqueeze(0)
+      assert entropies[-1] < entropies[0] and p_target[-1] > 0.5
+
+      # 3. Mini-SAE supercompleto (d=3 -> F=6) recuperando 6 atributos esparsos
+      d_in, F_lat, N_pts = 3, 6, 1500
+      W_true = torch.cat([torch.eye(d_in), -torch.eye(d_in)], dim=1)
+      active = (torch.rand(N_pts, F_lat) < 0.18).float()
+      X = (active * torch.empty(N_pts, F_lat).uniform_(0.5, 1.5)) @ W_true.T
+
+      init_dec = F.normalize(torch.randn(d_in, F_lat), dim=0)
+      W_dec = nn.Parameter(init_dec.clone())
+      W_enc = nn.Parameter(init_dec.T.clone())
+      b_enc, b_dec = nn.Parameter(torch.zeros(F_lat)), nn.Parameter(torch.zeros(d_in))
+      opt = torch.optim.Adam([W_enc, b_enc, W_dec, b_dec], lr=0.05)
+
+      for _ in range(500):
+          opt.zero_grad()
+          f_hat = F.relu((X - b_dec) @ W_enc.T + b_enc)
+          x_hat = f_hat @ W_dec.T + b_dec
+          loss = (X - x_hat).pow(2).sum(dim=-1).mean() + 0.12 * f_hat.abs().sum(dim=-1).mean()
+          loss.backward()
+          opt.step()
+          with torch.no_grad():
+              W_dec.data = F.normalize(W_dec.data, dim=0)
+
+      with torch.no_grad():
+          f_hat = F.relu((X - b_dec) @ W_enc.T + b_enc)
+          x_hat = f_hat @ W_dec.T + b_dec
+          mse = (X - x_hat).pow(2).mean().item()
+          l0 = (f_hat > 1e-2).float().sum(dim=-1).mean().item()
+          cos_sim = (W_true.T @ W_dec).max(dim=1).values.mean().item()
+      assert mse < 0.005 and 0.7 < l0 < 1.3 and cos_sim > 0.999
+      print(f"ECE={ece:.3f} | H(l=0->4)={entropies[0]:.2f}->{entropies[-1]:.2f} | SAE MSE={mse:.4f}, L0={l0:.2f}, cos={cos_sim:.4f}")
+    annotations:
+      - lines: "8-23"
+        note: '**1. Particionar confiança e medir ECE:** reproduz $\operatorname{ECE} = 0{,}125$ sobre os $4$ *bins* do exemplo.'
+        shape: '(200,) -> float'
+        eq_ref: '#cap19-eq-ece'
+      - lines: "26-37"
+        note: '**2. *Logit Lens* no *Lumen-Nano*:** aplica `RMSNorm` e $W_U$ de $l = 0$ a $4$, acompanhando queda de entropia.'
+        shape: '(1, 128) @ (128, 512) -> (1, 512)'
+        eq_ref: '#cap19-eq-logit-lens'
+      - lines: "40-59"
+        note: '**3. Decompor com SAE:** otimiza reconstrução + $\ell_1$ e renormaliza as colunas de $W_{\text{dec}}$ a cada passo.'
+        shape: '(1500, 3) -> (1500, 6) -> (1500, 3)'
+        eq_ref: '#cap19-eq-sae'
+      - lines: "61-67"
+        note: 'Valida $\text{MSE} < 0{,}005$, esparsidade $L_0 \approx 1$ e cosseno $> 0{,}999$ com as $6$ direções verdadeiras.'
+        shape: '(6, 3) @ (3, 6) -> (6, 6)'
+
+  - type: paragraph
+    text: 'O SAE recupera as seis direções em $\mathbb{R}^3$ com similaridade média de cosseno $> 0{,}999$ e $\text{MSE} < 0{,}005$. Como fronteira aberta, em modelos reais de bilhões de parâmetros SAEs ainda deixam erro residual não desprezível, exibem divisão de atributos (*feature splitting*) ao variar $F$ e exigem testes causais por intervenção.'
+
+  - type: heading
+    id: cap19-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap19-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap19
+      - cap16
+    title: 'Calibração em três bins e reescalonamento por temperatura'
+    prompt:
+      - type: paragraph
+        text: 'Em $n = 100$ respostas: $B_1$ ($30$ itens, conf. $0{,}60$, $15$ acertos), $B_2$ ($50$ itens, conf. $0{,}85$, $35$ acertos) e $B_3$ ($20$ itens, conf. $0{,}95$, $19$ acertos). **(a)** Calcule o $\operatorname{ECE}$ e classifique cada faixa; **(b)** explique por que dividir *logits* por $\tau > 1$ ([Capítulo 16](cap16)) reduz o ECE sem mudar o `argmax`. Informe o ECE.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $|B_m|/n$ e $\operatorname{acc}(B_m)$ por faixa.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Teste a monotonicidade de $z_i \mapsto z_i / \tau$ ($\tau > 0$).'
+    numeric_check:
+      expected: 0.105
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 0.08'
+      traps:
+        - value: 0.083333
+          tol_abs: 0.0001
+          feedback: 'Usou média simples sem ponderar por $30$, $50$ e $20$.'
+        - value: 0.25
+          tol_abs: 0.000001
+          feedback: 'Somou desvios sem multiplicar por $|B_m|/n$.'
+    solution:
+      strategy: 'Aplicar a [Equação (19.1)](#cap19-eq-ece) e a monotonicidade de $z/\tau$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $B_1$: $\operatorname{acc} = 0{,}50 < 0{,}60$ (superconfiante, $0{,}30 \times 0{,}10 = 0{,}030$); $B_2$: $\operatorname{acc} = 0{,}70 < 0{,}85$ (superconfiante, $0{,}50 \times 0{,}15 = 0{,}075$); $B_3$: $\operatorname{acc} = 0{,}95$ (calibrada, $0$). Logo, $\operatorname{ECE} = 0{,}105$.'
+        - type: paragraph
+          text: '**(b)** Como $z_i \mapsto z_i/\tau$ ($\tau > 0$) é crescente, $\arg\max_i (z_i/\tau) = \arg\max_i z_i$ (acurácia *top-1* intacta). Com $\tau > 1$, a *softmax* achata-se e a confiança máxima recua.'
+      audit_points:
+        - 'Obteve acurácias $0{,}50$, $0{,}70$ e $0{,}95$ e $\operatorname{ECE} = 0{,}105$.'
+        - 'Classificou $B_1, B_2$ como superconfiantes e $B_3$ como calibrada.'
+        - 'Ligou invariância do `argmax` à monotonicidade de $\tau > 0$.'
+      common_pitfall: 'Achar que *temperature scaling* altera a resposta gulosa.'
+      sanity_check: 'Em $\mathbf{z} = [2{,}4,\; 1{,}1,\; -0{,}5]$, $\tau = 2$ mantém o índice $0$ e reduz $p_0$ de $0{,}753$ para $0{,}570$.'
+      insight: 'Ajustar um escalar $\tau$ em validação corrige grande parte da superconfiança pós-RLHF.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap19-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap19
+    title: 'Permutação cega e viés de posição em LLM-as-a-Judge'
+    prompt:
+      - type: paragraph
+        text: 'Em $200$ *prompts* [@zheng2023judging], o juiz escolhe A em $130$ casos na ordem `(A, B)` e em $80$ na ordem `(B, A)`, votando consistentemente em A ($60$) e em B ($50$). **(a)** Ache $n_{AB}$ (1.ª posição vence) e $n_{BA}$ (2.ª vence); **(b)** calcule a consistência e a taxa rigorosa de vitória de A ($0{,}5$ por empate); **(c)** ache o erro da ordem fixa `(A, B)`. Informe a taxa rigorosa.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Particione os $200$ pares em $n_{AA}, n_{BB}, n_{AB}, n_{BA}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $n_{AA} + n_{AB} = 130$ e $n_{AA} + n_{BA} = 80$.'
+    numeric_check:
+      expected: 0.525
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 0.50'
+      traps:
+        - value: 0.65
+          tol_abs: 0.000001
+          feedback: 'Usou a taxa ingênua `(A, B)` ($130/200$), enviesada pela posição.'
+        - value: 0.3
+          tol_abs: 0.000001
+          feedback: 'Contou só vitórias consistentes ($60/200$), omitindo os $90$ empates.'
+        - value: 0.545455
+          tol_abs: 0.0001
+          feedback: 'Descartou os $90$ empates do denominador ($60/110$).'
+    solution:
+      strategy: 'Montar a tabela $2 \times 2$ pareada e atribuir $0{,}5$ a pares inconsistentes.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $n_{AB} = 130 - 60 = 70$ e $n_{BA} = 80 - 60 = 20$ ($60 + 50 + 70 + 20 = 200$).'
+        - type: paragraph
+          text: '**(b)** Consistência: $110/200 = 0{,}55$ ($55\%$). Taxa rigorosa de A: $(60 + 0{,}5 \times 90)/200 = 0{,}525$ ($52{,}5\%$).'
+        - type: paragraph
+          text: '**(c)** A ordem fixa dá $130/200 = 0{,}65$, erro absoluto de $0{,}125$ ($12{,}5$ p.p.).'
+      audit_points:
+        - 'Obteve $n_{AB} = 70$ e $n_{BA} = 20$ fechando os totais de B.'
+        - 'Calculou consistência de $55\%$ e taxa rigorosa de $0{,}525$.'
+        - 'Mediu distorção de $12{,}5$ p.p. na ordem fixa.'
+      common_pitfall: 'Remover pares inconsistentes do denominador, ocultando $45\%$ de ruído posicional.'
+      sanity_check: 'As taxas rigorosas de A ($0{,}525$) e B ($0{,}475$) somam $1{,}000$.'
+      insight: 'Sem permutação cega, o viés de posição cria vantagens ilusórias acima de $10$ p.p.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap19-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap19
+      - cap01
+    title: 'Incentivo à alucinação, limiar de abstenção e ganho de RAG'
+    prompt:
+      - type: paragraph
+        text: 'Num conjunto factual, $70\%$ são fatos frequentes (acerto $0{,}90$) e $30\%$ de cauda longa ($p_{\text{cauda}} = 0{,}20$). **(a)** Com $+1$ acerto, $0$ abstenção e $0$ erro, mostre que chutar domina e ache a alucinação global; **(b)** trocando erro por $-c$, ache o limiar $c^*$ de abstenção na cauda longa; **(c)** com RAG [@lewis2020retrieval] acertando a busca em $80\%$ da cauda (acerto $0{,}95$; falha $20\%$ com acerto $0{,}15$), calcule a nova acurácia na cauda e a queda global de alucinação. Informe $c^*$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare a utilidade esperada de chutar com $0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (c), aplique probabilidade total sobre sucesso ($0{,}80$) e falha ($0{,}20$).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Isole $c$ em $p_{\text{cauda}} - c(1 - p_{\text{cauda}}) < 0$.'
+    numeric_check:
+      expected: 0.25
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 1.0'
+      traps:
+        - value: 4.0
+          tol_abs: 0.000001
+          feedback: 'Inverteu para $(1 - p)/p$ em vez de $p/(1 - p)$.'
+        - value: 0.2
+          tol_abs: 0.000001
+          feedback: 'Não dividiu $p_{\text{cauda}}$ por $1 - p_{\text{cauda}} = 0{,}80$.'
+        - value: 0.8
+          tol_abs: 0.000001
+          feedback: 'Informou $1 - p_{\text{cauda}}$ em vez de $c^*$.'
+    solution:
+      strategy: 'Usar utilidade esperada na abstenção e a [Equação (19.2)](#cap19-eq-rag) no RAG.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com penalidade nula para erro, a utilidade esperada de responder é $E[\text{chute}] = p > 0 = E[\text{abster}]$, logo o chute sempre domina. A taxa global de alucinação resulta em $0{,}70(0{,}10) + 0{,}30(0{,}80) = 0{,}31$ ($31\%$).'
+        - type: paragraph
+          text: '**(b)** Penalizando erros por $-c$, abster-se vence quando $p_{\text{cauda}} - c(1 - p_{\text{cauda}}) < 0$, ou seja, $c > \frac{p_{\text{cauda}}}{1 - p_{\text{cauda}}} = \frac{0{,}20}{0{,}80} = \mathbf{0{,}25}$.'
+        - type: paragraph
+          text: '**(c)** Com RAG na cauda longa, a probabilidade total dá $p_{\text{cauda}}^{\text{RAG}} = 0{,}80(0{,}95) + 0{,}20(0{,}15) = 0{,}79$ (erro $0{,}21$). A taxa global de alucinação cai para $0{,}70(0{,}10) + 0{,}30(0{,}21) = 0{,}133$, redução absoluta de $0{,}177$ ($17{,}7$ p.p.).'
+      audit_points:
+        - 'Mostrou $E[\text{chute}] = p > 0$ e alucinação inicial de $31\%$.'
+        - 'Obteve $c^* = 0{,}25$ e $p_{\text{cauda}}^{\text{RAG}} = 0{,}79$.'
+        - 'Ponderou pelos $30\%$ da cauda longa, achando queda de $17{,}7$ p.p.'
+      common_pitfall: 'Relatar $0{,}59$ como queda global sem multiplicar pelos $30\%$ da cauda longa.'
+      sanity_check: 'Em $c = 0{,}25$, $0{,}20 - 0{,}25(0{,}80) = 0$; $0{,}30 \times 0{,}59 = 0{,}177$.'
+      insight: 'Abstenção ótima exige calibração (ECE baixo) para estimar quando $p < c/(1 + c)$.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap19-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap19
+      - cap03
+    title: 'Cota de Welch na superposição e limites do Logit Lens'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou exiba contraexemplo mínimo para cada afirmação: **(a)** “Se $F > d$ vetores unitários em $\mathbb{R}^d$ têm interferência máxima $\mu = \max_{i \ne j}|\langle\mathbf{w}_i,\mathbf{w}_j\rangle|$, então $\mu \ge \sqrt{\frac{F - d}{d(F - 1)}}$.” **(b)** “Se o *Logit Lens* ([Equação (19.3)](#cap19-eq-logit-lens)) na camada $l$ dá probabilidade quase zero ao *token* correto $y^*$, então a informação para prever $y^*$ ainda não foi computada até a camada $l$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), analise a matriz de Gram $G = W^\top W$ e seu posto.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $\operatorname{tr}(G^2) = \|G\|_F^2$ com Cauchy–Schwarz nos $r \le d$ autovalores não nulos.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), teste uma rotação ortogonal de $\mathbf{x}^{(l)}$ desfeita numa camada posterior.'
+    solution:
+      verdict: 'Mista: **(a) é verdadeira** (cota inferior de Welch) e **(b) é falsa** (a informação pode residir em $\mathbf{x}^{(l)}$ numa base rotacionada não alinhada a $W_U$).'
+      strategy: 'Limitar $\operatorname{tr}(G^2)$ por cima e por baixo em (a); construir rotação de $90^\circ$ em $\mathbb{R}^2$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Verdadeira.** Seja $G = W^\top W \in \mathbb{R}^{F \times F}$ com posto $r \le d$ e autovalores positivos $\lambda_1, \dots, \lambda_r$. Como $\|\mathbf{w}_i\|_2 = 1$, temos $\operatorname{tr}(G) = \sum_{k=1}^r \lambda_k = F$. Aplicando Cauchy–Schwarz aos $r \le d$ autovalores e comparando com $\|G\|_F^2$:'
+        - type: formula
+          latex: |
+            \frac{F^2}{d}
+            \le \frac{1}{r}\!\left(\sum_{k=1}^{r} \lambda_k\right)^2
+            \le \sum_{k=1}^{r} \lambda_k^2
+            = \operatorname{tr}(G^2)
+            = F + \sum_{i \ne j} \langle\mathbf{w}_i, \mathbf{w}_j\rangle^2
+            \le F + F(F - 1)\mu^2
+        - type: paragraph
+          text: 'Isolando $\mu^2$ segue $\mu^2 \ge \frac{F - d}{d(F - 1)}$, logo $\mu \ge \sqrt{\frac{F - d}{d(F - 1)}}$.'
+        - type: paragraph
+          text: '**(b) Falsa.** Em $\mathbb{R}^2$ com $W_U = \mathbf{I}_2$, tome o estado final $\mathbf{u} = [10, 0]^\top$ ($p(y^* = 0) > 0{,}9999$) e rotacione-o $90^\circ$ na camada $l$ via $R = \begin{bmatrix}0 & -1 \\ 1 & 0\end{bmatrix}$, dando $\mathbf{x}^{(l)} = [0, 10]^\top$. O *Logit Lens* cru lê $p^{(l)}(0) = e^0/(e^0 + e^{10}) < 5 \times 10^{-5}$, embora toda a informação de $\mathbf{u}$ já esteja linearmente em $\mathbf{x}^{(l)}$ e seja restaurada pela soma residual $(R^\top - \mathbf{I}_2)\mathbf{x}^{(l)}$ na camada seguinte.'
+      audit_points:
+        - 'Restringiu Cauchy–Schwarz aos $r \le d$ autovalores não nulos de $G$.'
+        - 'Conectou $\operatorname{tr}(G^2) = \|G\|_F^2 \le F + F(F - 1)\mu^2$ sem saltos.'
+        - 'Exibiu contraexemplo explícito com base rotacionada desfeita aditivamente.'
+      common_pitfall: 'Aplicar Cauchy–Schwarz aos $F$ autovalores sem usar $r \le d$, obtendo apenas $\mu \ge 0$.'
+      sanity_check: 'Em $F = 3, d = 2$ ([Exemplo 19.1](#cap19-we-ece-superposicao)), a cota dá $0{,}5$ exato; em $F = 6, d = 3$, dá $1/\sqrt{5} \approx 0{,}4472$.'
+      insight: 'A sensibilidade a rotações explica o uso de tradutores afins por camada (*tuned lens*) sobre o *Logit Lens*.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap19-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap03
+      - cap05
+      - cap12
+      - cap15
+      - cap19
+    title: 'Síntese do Lumen-7B: GQA na indução, SAE 16x e diagnóstico'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ($L = 32, d = 4\,096, h = 32, n_{\text{kv}} = 8$): **(a)** quantas cabeças $Q$ compartilham cada cabeça $K/V$ no GQA ([Capítulo 05](cap05)) e por que indução exige $L \ge 2$ com fluxo residual ([Capítulo 03](cap03))? **(b)** Quantos parâmetros e quantos `GiB` ($2^{30}$) em `BF16` tem um SAE $16\times$ ($F = 16d$, matrizes independentes + vieses) sobre $\mathbf{x}^{(16)}$? **(c)** Diagnostique e prescreva contramedidas para: (i) $\text{PPL} = 4{,}2$ ([Capítulo 01](cap01)), (ii) $\operatorname{ECE} = 0{,}21$ após SFT/RLVR ([Capítulo 12](cap12), [Capítulo 15](cap15)) e (iii) vazamento via documento RAG. Informe os parâmetros do SAE.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $h/n_{\text{kv}}$ em (a) e some $W_{\text{enc}}, W_{\text{dec}}, \mathbf{b}_{\text{enc}}, \mathbf{b}_{\text{dec}}$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Converta `BF16` multiplicando por $2$ e dividindo por $1\,024^3$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Separe fluência distribucional, superconfiança pós-treino e mistura controle/dados.'
+    numeric_check:
+      expected: 536940544
+      tol_abs: 0.5
+      placeholder: 'Ex.: 268435456'
+      traps:
+        - value: 536870912
+          tol_abs: 0.5
+          feedback: 'Contou $2dF$, esquecendo $\mathbf{b}_{\text{enc}}$ e $\mathbf{b}_{\text{dec}}$.'
+        - value: 268435456
+          tol_abs: 0.5
+          feedback: 'Contou apenas uma matriz ($dF$).'
+        - value: 268505088
+          tol_abs: 0.5
+          feedback: 'Supôs pesos amarrados em vez de matrizes independentes.'
+    solution:
+      strategy: 'Articular GQA, contabilidade do SAE e diagnóstico causal de produção.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $32/8 = 4$ cabeças $Q$ por cabeça $K/V$. A Camada 1 desloca o *token* anterior para o fluxo residual da posição seguinte e só a Camada 2 consulta essa assinatura em $K$.'
+        - type: paragraph
+          text: '**(b)** Com $F = 65\,536$: $2(65\,536 \times 4\,096) + 65\,536 + 4\,096 = \mathbf{536\,940\,544}$ parâmetros. Em `BF16`: $1\,073\,881\,088 / 2^{30} \approx 1{,}00013\text{ GiB}$.'
+        - type: paragraph
+          text: '**(c)** (i) PPL mede só fluência; auditar em *benchmarks* limpos com permutação cega. (ii) Superconfiança pós-SFT/RLVR; aplicar *temperature scaling* e abstenção penalizada ($-c$). (iii) Injeção indireta controle/dados; remover segredos do *prompt* de sistema e isolar privilégios fora do modelo.'
+      audit_points:
+        - 'Obteve $4$ cabeças $Q$ por $K/V$ e explicou a composição em $2$ camadas.'
+        - 'Calculou $536\,940\,544$ parâmetros e $\approx 1{,}00013\text{ GiB}$ em `BF16`.'
+        - 'Associou cada sintoma de (c) à causa estrutural e contramedida.'
+      common_pitfall: 'Omitir vieses, usar $\text{GB}$ ($10^9$) em vez de $\text{GiB}$ ($2^{30}$) ou sugerir “pedir no prompt”.'
+      sanity_check: '$2dF = 2^{29}$ parâmetros em `BF16` dão $1{,}00000\text{ GiB}$; os vieses somam $+0{,}00013\text{ GiB}$.'
+      insight: 'Um SAE $16\times$ em todas as $32$ camadas do *Lumen-7B* exigiria $32\text{ GiB}$ extras só de dicionários.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Chegamos ao fechamento do arco do *Lumen-LM*. Partimos da entropia de Shannon e do BPE, construímos o Transformer moderno (GQA, RoPE, Pré-RMSNorm, SwiGLU e MoE), escalamos o treino com FlashAttention e paralelismo 3D, alinhamos por SFT, RLHF, DPO e RLVR, otimizamos o *serving* paginado e quantizado e, por fim, auditamos seus limites estatísticos, de segurança e de representação interna. Consulte o [Apêndice A](apendice-a), o [Apêndice B](apendice-b) e o [Apêndice C](apendice-c) como referência permanente e teste sua síntese no [Exame Integrador](exame-integrador).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: shannon1948mathematical
+        context: 'Fundamenta a entropia cruzada cujos limites separam perplexidade distribucional de avaliação de capacidades.'
+      - cite: ouyang2022training
+        context: 'Descreve o pipeline SFT e RLHF que melhora seguimento de instruções e altera a calibração probabilística.'
+      - cite: zheng2023judging
+        context: 'Analisa *LLM-as-a-Judge* em *MT-Bench* e *Chatbot Arena*, quantificando vieses de posição, verbosidade e autopreferência.'
+      - cite: lewis2020retrieval
+        context: 'Formula a Geração Aumentada por Recuperação (RAG), acoplando pesos paramétricos a um índice recuperável.'
+      - cite: olsson2022context
+        context: 'Identifica cabeças de indução em duas camadas como circuito mecanicista do aprendizado em contexto.'
+      - cite: elhage2022toy
+        context: 'Apresenta a hipótese da superposição e geometrias de empacotamento quase ortogonal em dimensões reduzidas.'
+      - cite: cunningham2023sparse
+        context: 'Propõe *Sparse Autoencoders* (SAEs) supercompletos com penalidade $\ell_1$ para extrair atributos interpretáveis.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca PyTorch utilizada no `codewalk` executável de ECE, *Logit Lens* e mini-SAE.'
+      - cite: numpy2020harris
+        context: 'Biblioteca NumPy usada na verificação numérica da cota de Welch e das métricas do capítulo.'

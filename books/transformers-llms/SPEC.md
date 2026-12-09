@@ -235,7 +235,7 @@
 | `cap16-lab-sampling` | `cap16` | `interactive_lab` | `sampling-kv-lab` | `{ temperature?: number, topK?: number, topP?: number, minP?: number, batchSize?: number, contextLen?: number, attentionType?: 'mha' \| 'gqa8' \| 'mqa' }` | `predict_prompt` sobre a variação de entropia ao reduzir $T$ ou $p$ e a mudança de regime (*memory-bound* vs. *compute-bound*) ao aumentar o lote $B$. |
 | `cap16-chart-roofline-kv` | `cap16` | `chart` | `line` (`y_scale: log`) | Intensidade aritmética (FLOP/byte) e vazão alcançável em *prefill* vs. *decode* para *Lumen-7B* (MHA vs. GQA) em função de $B$ e $T$ | Dados verificados por `verification/cap16_verify.py`. |
 | `cap17-anim-especulativa` | `cap17` | `animation` | `manim_video` (`assets/animations/decodificacao-especulativa.{mp4,webm}` + `-poster.png`) | `steps` com `time_s` crescentes (confirmados no *Wave Rollup* 5) | Rascunho de $\gamma=4$ tokens pelo modelo leve, verificação paralela em 1 passe pelo alvo e reamostragem exata no 1.º token rejeitado. |
-| `cap18-chart-quantizacao-erro` | `cap18` | `chart` | `bar` (`y_scale: log`) | Erro quadrático médio (MSE) de multiplicação linear sob presença de canal *outlier* ($100\times$) em INT8/INT4 por tensor, por canal, por grupo e SmoothQuant/AWQ | Dados sintéticos verificados por `verification/cap18_verify.py`. |
+| `cap18-chart-quantizacao-erro` | `cap18` | `chart` | `line` (`y_scale: log`) | Erro quadrático médio (MSE) de multiplicação linear sob presença de canal *outlier* ($1\times\text{–}100\times$) em INT8/INT4 por tensor, por grupo e SmoothQuant/AWQ | Dados sintéticos verificados por `verification/cap18_verify.py`. |
 
 ---
 

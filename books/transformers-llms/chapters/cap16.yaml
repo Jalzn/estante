@@ -1,0 +1,877 @@
+id: cap16
+kind: chapter
+number: "16"
+title: 'Decodificação, Amostragem e a Física do *KV Cache*'
+summary: 'Decodificação gulosa, *beam search*, temperatura (monotonicidade da entropia), *top-$k$*, *top-$p$* e *min-$p$*; física e memória do *KV cache* no *Lumen-LM*; *prefill* vs. *decode* no *roofline*, TTFT/TPOT e PyTorch verificado.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Uma GPU de $989\text{ TFLOP/s}$ processa um *prompt* de $4\,096$ *tokens* no *Lumen-7B* em dezenas de milissegundos, mas, ao gerar o *token* seguinte para um usuário, usa menos de $0{,}4\%$ de seus núcleos. O chip espera $11{,}06\text{ GiB}$ de pesos atravessarem a memória só para emitir um símbolo. Do lado estatístico, surge um paradoxo irmão: escolher sempre o *token* mais provável aprisiona o modelo em repetições mecânicas.'
+
+  - type: chapter_contract
+    context: 'Abre a Parte V respondendo ao custo das cadeias longas do [Capítulo 15](cap15), ligando GQA ([Capítulo 05](cap05)) e *roofline* ([Capítulo 10](cap10)) aos algoritmos de amostragem.'
+    prerequisites:
+      - 'Fatoração autorregressiva e entropia ([Capítulo 01](cap01#cap01-def-entropia-kl)).'
+      - 'MHA, GQA e estado $K, V$ ([Capítulo 05](cap05#cap05-eq-contabilidade-gqa)).'
+      - 'HBM3/SRAM e *roofline* na H100 ([Capítulo 10](cap10#cap10-eq-roofline)).'
+    objectives:
+      - 'Provar que a entropia cresce com $\tau > 0$ e contrastar *greedy*, *beam search*, *top-$k$*, *top-$p$* e *min-$p$*.'
+      - 'Derivar $O(T^3) \to O(T^2)$ e $M_{\text{KV}} = 2 L n_{\text{kv}} d_k T B b$ no *Lumen-7B* e *Lumen-70B*.'
+      - 'Separar *prefill* (*compute-bound*, TTFT) e *decode* (*memory-bandwidth-bound*, TPOT) no *roofline*.'
+      - 'Implementar *KV cache* incremental e filtros de amostragem no *Lumen-Nano* em PyTorch.'
+    key_terms:
+      - term: '*Top-$p$* (núcleo)'
+        role: 'Menor prefixo ordenado cuja massa acumulada atinge $p$.'
+      - term: '*Min-$p$*'
+        role: 'Filtro relativo ao pico: $p(v) \ge p_{\min} \cdot p_{\max}$.'
+      - term: '*KV cache*'
+        role: 'Armazenamento incremental de $K, V$ passados na GPU.'
+      - term: 'TTFT e TPOT'
+        role: 'Latência até o 1.º *token* (*prefill*) e por *token* gerado (*decode*).'
+
+  - type: heading
+    id: cap16-decodificacao-amostragem
+    level: 2
+    text: 'Decodificação, temperatura e truncamento'
+
+  - type: paragraph
+    text: 'Na inferência autorregressiva ([Capítulo 01](cap01#cap01-eq-regra-cadeia)), cada passo produz *logits* $\mathbf{z} \in \mathbb{R}^{|V|}$. A **decodificação gulosa** (*greedy*) toma $x_t = \arg\max_v P(v \mid x_{<t})$, enquanto o ***beam search*** mantém as $k_b$ sequências parciais de maior log-probabilidade acumulada $\sum_{\tau=1}^t \ln P(x_\tau \mid x_{<\tau})$.'
+
+  - type: paragraph
+    text: 'Em tradução, onde o conjunto de saídas válidas é estreito, o *beam search* funciona bem. Em geração aberta, Holtzman et al. [@holtzman2019curious] mostraram que maximizar verossimilhança gera **degeneração repetitiva**: ao repetir um trecho, a atenção de cópia reforça a probabilidade da repetição seguinte em um ciclo autoalimentado, longe da variabilidade do texto humano.'
+
+  - type: paragraph
+    text: 'Para escapar da moda degenerada com controle contínuo de dispersão, escalamos os *logits* por uma **temperatura** $\tau > 0$ antes da *softmax*:'
+
+  - type: formula
+    id: cap16-eq-temperatura
+    label: "(16.1)"
+    latex: |
+      p_i(\tau) = \frac{\exp(z_i / \tau)}{\sum_{j=1}^{|V|} \exp(z_j / \tau)}, \qquad \tau > 0
+    intuition: 'Dividir por $\tau$ amplia contrastes quando $\tau < 1$ e nivela a distribuição quando $\tau > 1$.'
+    annotations:
+      - symbol: '\tau > 0'
+        meaning: 'Temperatura que regula a concentração da categórica.'
+      - symbol: 'z_i'
+        meaning: 'Escore bruto (*logit*) do *token* $i \in \{1, \dots, |V|\}$.'
+
+  - type: paragraph
+    text: 'Nos limites da [Equação (16.1)](#cap16-eq-temperatura), $\tau \to 0^+$ concentra massa em $\arg\max_i z_i$ (regra gulosa para máximo único), $\tau = 1$ preserva o modelo e $\tau \to \infty$ converge à uniforme $1/|V|$ (entropia $\ln |V|$). A proposição a seguir prova que essa variação é estritamente monótona.'
+
+  - type: callout
+    variant: proposition
+    id: cap16-prop-entropia-temperatura
+    title: 'Monotonicidade estrita da entropia com $\tau$'
+    blocks:
+      - type: paragraph
+        text: 'Se $\mathbf{z} \in \mathbb{R}^{|V|}$ não é constante, então para todo $\tau > 0$ a entropia $H(p(\tau)) = -\sum_i p_i(\tau)\ln p_i(\tau)$ cresce estritamente com $\tau$:'
+      - type: formula
+        id: cap16-eq-derivada-entropia
+        label: "(16.2)"
+        latex: |
+          \frac{\partial H(p(\tau))}{\partial \tau}
+          = \frac{1}{\tau^3}\,\operatorname{Var}_{p(\tau)}(Z) > 0
+        intuition: 'A sensibilidade da entropia à temperatura é proporcional à variância dos *logits* sob $p(\tau)$.'
+        annotations:
+          - symbol: '\operatorname{Var}_{p(\tau)}(Z)'
+            meaning: 'Variância de $Z$ sob $p(\tau)$, estritamente positiva para $\mathbf{z}$ não constante.'
+    proof:
+      idea: 'Escrevemos $\beta = 1/\tau$ e $H(\beta) = \ln Z(\beta) - \beta\mathbb{E}_p[Z]$; diferenciar revela $\frac{d}{d\beta}\mathbb{E}_p[Z] = \operatorname{Var}_p(Z)$ e a regra da cadeia traz o fator $-1/\tau^2$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1:** com $\beta = 1/\tau > 0$ e $Z(\beta) = \sum_{j=1}^{|V|} e^{\beta z_j}$, vale $\ln p_i = \beta z_i - \ln Z(\beta)$, donde $H(\beta) = \ln Z(\beta) - \beta\,\mathbb{E}_{p}[Z]$.'
+        - type: paragraph
+          text: '**Passo 2:** como $\frac{d}{d\beta}\ln Z(\beta) = \mathbb{E}_p[Z]$ e $\frac{d}{d\beta}\mathbb{E}_p[Z] = \mathbb{E}_p[Z^2] - (\mathbb{E}_p[Z])^2 = \operatorname{Var}_p(Z)$, segue:'
+        - type: formula
+          latex: |
+            \frac{dH}{d\beta}
+            = \mathbb{E}_p[Z] - \bigl(\mathbb{E}_p[Z] + \beta\operatorname{Var}_p(Z)\bigr)
+            = -\beta\operatorname{Var}_p(Z).
+        - type: paragraph
+          text: '**Passo 3:** pela regra da cadeia com $\frac{d\beta}{d\tau} = -1/\tau^2$, resulta $\frac{\partial H}{\partial \tau} = \frac{1}{\tau^3}\operatorname{Var}_{p(\tau)}(Z) > 0$, pois $p_i(\tau) > 0$ para todo $i$ e $\mathbf{z}$ não é constante.'
+
+  - type: paragraph
+    text: 'A temperatura altera a inclinação global sem zerar nenhum *token*. Com $|V| = 32\,768$, milhares de candidatos implausíveis com $p_i \sim 10^{-5}$ acumulam massa na cauda e corrompem a geração quando sorteados.'
+
+  - type: heading
+    id: cap16-truncamento-cauda
+    level: 3
+    text: 'Truncamento: *top-$k$*, *top-$p$* e *min-$p$*'
+
+  - type: paragraph
+    text: 'O filtro ***top-$k$*** ordena $p_{(1)} \ge \dots \ge p_{(|V|)}$ e retém apenas os $k$ primeiros *tokens*. Por ter tamanho fixo, é largo demais em picos agudos ($p_{(1)} = 0{,}98$) e estreito demais em distribuições planas.'
+
+  - type: paragraph
+    text: 'Holtzman et al. [@holtzman2019curious] adaptaram o suporte à entropia com a **amostragem por núcleo** (***top-$p$***): retém-se o menor conjunto $V^{(p)}$ cuja massa soma ao menos $p$. Já o ***min-$p$*** fixa um limiar proporcional ao pico $p_{\max} = p_{(1)}$, preservando apenas alternativas relevantes frente ao melhor candidato.'
+
+  - type: formula
+    id: cap16-eq-truncamento
+    label: "(16.3)"
+    latex: |
+      \begin{aligned}
+      V^{(p)} &= \arg\min_{S \subseteq V} |S| \;\;\text{tal que}\;\; \sum_{v \in S} p(v) \ge p, \\
+      V^{(\min)} &= \bigl\{\, v \in V \;\big|\; p(v) \ge p_{\min}\cdot p_{\max} \,\bigr\},
+      \qquad
+      \tilde{p}(v) = \frac{p(v)\,\mathbf{1}_{v \in S}}{\sum_{u \in S} p(u)}
+      \end{aligned}
+    intuition: '*Top-$p$* fixa a massa acumulada; *min-$p$* fixa a razão mínima em relação ao pico $p_{\max}$.'
+    annotations:
+      - symbol: 'V^{(p)}'
+        meaning: 'Menor prefixo ordenado (núcleo) somando $\ge p$.'
+      - symbol: 'p_{\min} \in (0, 1]'
+        meaning: 'Fração do pico $p_{\max}$ (garante $V^{(\min)} \ne \emptyset$).'
+      - symbol: '\tilde{p}(v)'
+        meaning: 'Distribuição truncada e renormalizada sobre $S$.'
+
+  - type: paragraph
+    text: 'Na [Equação (16.3)](#cap16-eq-truncamento), quando $p_{\max} = 0{,}92$ e $p_{\min} = 0{,}10$, o limiar sobe para $0{,}092$ e poda a cauda fraca; quando $p_{\max} = 0{,}12$, o limiar desce para $0{,}012$ e preserva alternativas plausíveis sem arrastar ruído só para fechar a cota $p$. A tabela resume as cinco regras.'
+
+  - type: table
+    id: cap16-tab-estrategias-decodificacao
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação das estratégias de decodificação e truncamento de cauda.'
+    columns:
+      - 'Estratégia'
+      - 'Suporte'
+      - 'Adapta à entropia?'
+      - 'Modo de falha típico'
+    align:
+      - left
+      - left
+      - center
+      - left
+    rows:
+      - - '*Greedy* ($\tau \to 0^+$)'
+        - '$1$ *token*'
+        - 'Não'
+        - 'Loops repetitivos [@holtzman2019curious].'
+      - - '*Beam search* ($k_b$)'
+        - '$k_b$ ramos'
+        - 'Não'
+        - 'Viés por saídas curtas e repetição aberta.'
+      - - '*Top-$k$*'
+        - 'Fixo ($k$)'
+        - 'Não'
+        - 'Frouxo em picos; restritivo em distribuições planas.'
+      - - '*Top-$p$* (núcleo)'
+        - '$|V^{(p)}|$'
+        - 'Sim'
+        - 'Com $p$ alto, pode puxar cauda ruidosa.'
+      - - '*Min-$p$*'
+        - '$|V^{(\min)}|$'
+        - 'Sim'
+        - '$p_{\min}$ excessivo aproxima-se do *greedy*.'
+
+  - type: paragraph
+    text: 'Temperatura e truncamento formam a submeta **1. Filtrar e normalizar a distribuição**. Teste a diferença entre *min-$p$* e *top-$p$* em cinco probabilidades concretas.'
+
+  - type: checkpoint
+    id: cap16-chk-truncamento-suporte
+    title: 'Renormalização sob *min-$p$* vs. *top-$p$*'
+    prompt: 'Para $\mathbf{p} = (0{,}60,\; 0{,}25,\; 0{,}10,\; 0{,}03,\; 0{,}02)$, aplique *min-$p$* ($p_{\min} = 0{,}10$) e informe $\tilde{p}_1$. Compare quantos *tokens* sobrevivem frente a *top-$p$* ($p = 0{,}85$).'
+    verified_by: 'verification/cap16_verify.py::verify_section_1_sampling_and_checkpoint'
+    numeric_check:
+      expected: 0.631578947368
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.68'
+      traps:
+        - value: 0.705882352941
+          tol_abs: 0.001
+          feedback: 'Calculou $0{,}60 / 0{,}85$ (*top-$p$* $= 0{,}85$) em vez de *min-$p$*.'
+        - value: 0.6
+          tol_abs: 0.001
+          feedback: 'Faltou renormalizar $p_1$ pela massa sobrevivente.'
+        - value: 0.612244897959
+          tol_abs: 0.001
+          feedback: 'Manteve $4$ *tokens*; teste $0{,}03 \ge 0{,}10 \times 0{,}60$.'
+    answer:
+      - type: paragraph
+        text: 'Em *min-$p$*, o limiar $0{,}10 \times 0{,}60 = 0{,}06$ retém $3$ *tokens* (massa $0{,}95$), dando $\tilde{p}_1 = 0{,}60 / 0{,}95 = 12/19 \approx 0{,}6316$. Já *top-$p$* ($0{,}85$) para em $2$ *tokens* ($\tilde{p}_1 = 12/17 \approx 0{,}7059$). Critério: acertou se usou limiar $0{,}06$ e dividiu por $0{,}95$.'
+
+  - type: heading
+    id: cap16-fisica-kv-cache
+    level: 2
+    text: 'A física do *KV cache*'
+
+  - type: paragraph
+    text: 'Se recomputarmos todo o prefixo $x_{1:t}$ a cada passo $t = 1, \dots, T$, a atenção custa $\Theta(t^2 d)$ por passo e soma $\sum_{t=1}^T t^2 d = \Theta(T^3 d)$ no total. Sob a máscara causal ([Capítulo 04](cap04#cap04-eq-sdpa)), porém, as chaves $\mathbf{k}_j$ e valores $\mathbf{v}_j$ de posições passadas $j < t$ não dependem de $x_t$, e sua rotação RoPE ([Capítulo 06](cap06)) depende só do índice fixo $j$.'
+
+  - type: paragraph
+    text: 'Guardando $(K_{1:t-1}, V_{1:t-1})$ na GPU (**KV cache**), o passo $t$ projeta apenas $\mathbf{x}_t$ em $(\mathbf{q}_t, \mathbf{k}_t, \mathbf{v}_t)$, anexa $(\mathbf{k}_t, \mathbf{v}_t)$ ao cache e calcula uma única linha $\mathbf{q}_t K_{1:t}^\top$ e $\mathbf{p}_t V_{1:t}$. O custo cai para $O(t d + d^2)$ por passo e $O(T^2 d + T d^2)$ no total.'
+
+  - type: paragraph
+    text: 'Generalizando a [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa) para um lote $B$ de comprimento $T$ com $b$ bytes por elemento, obtemos a submeta **2. Atualizar e dimensionar o KV cache**:'
+
+  - type: formula
+    id: cap16-eq-memoria-kv
+    label: "(16.4)"
+    latex: |
+      M_{\text{KV}} = 2 \cdot L \cdot n_{\text{kv}} \cdot d_k \cdot T \cdot B \cdot b \quad (\text{bytes})
+    intuition: 'O cache cresce linearmente em $L$, $n_{\text{kv}}$, $T$ e $B$, disputando HBM diretamente com os pesos.'
+    annotations:
+      - symbol: '2'
+        meaning: 'Chaves $K$ e valores $V$ armazenados por camada e posição.'
+      - symbol: 'n_{\text{kv}} \cdot d_k'
+        meaning: 'Largura do estado $K, V$ por camada (encolhe por $n_{\text{kv}}/h$ em GQA).'
+      - symbol: 'T, B, b'
+        meaning: 'Contexto, lote e bytes por elemento (`BF16`: $b = 2$).'
+
+  - type: paragraph
+    text: 'Em `BF16` ($b = 2$, base binária $2^{10}, 2^{30}$), a [Equação (16.4)](#cap16-eq-memoria-kv) no *Lumen-7B* ($L = 32, d_k = 128$) cai exatamente $4\times$ de MHA ($n_{\text{kv}} = 32$: $512\text{ KiB/token}$, $4{,}0\text{ GiB}$ em $T = 8\,192$) para a GQA congelada ($n_{\text{kv}} = 8$, [@ainslie2023gqa]: $128\text{ KiB/token}$, $1{,}0\text{ GiB}$ em $T = 8\,192$), e $32\times$ em MQA ($n_{\text{kv}} = 1$, [@shazeer2019fast]: $16\text{ KiB/token}$). No *Lumen-70B* ($L = 80, d_k = 128$), a GQA ($n_{\text{kv}} = 8$) reduz $8\times$: de $2{,}5\text{ MiB/token}$ ($20{,}0\text{ GiB}$ em $8\,192$) para $320\text{ KiB/token}$ ($2{,}5\text{ GiB}$).'
+
+  - type: table
+    id: cap16-tab-kv-cache-lote
+    variant: data
+    row_headers: true
+    caption: 'Contabilidade do *KV cache* em `BF16` ($b = 2$) no *Lumen-7B* e *Lumen-70B* (base binária).'
+    columns:
+      - 'Configuração'
+      - 'Pesos `BF16`'
+      - '$M_{\text{KV/tok}}$'
+      - '$T = 4\,096$ ($B=1$)'
+      - '$T = 8\,192$ ($B=1$)'
+      - '$B_{\max}$ em $80\text{ GiB}$ ($4\,096$)'
+    align:
+      - left
+      - right
+      - right
+      - right
+      - right
+      - right
+    rows:
+      - - '*Lumen-7B* MHA ($n_{\text{kv}}=32$)'
+        - '$12{,}56\text{ GiB}$'
+        - '$512\text{ KiB}$'
+        - '$2{,}00\text{ GiB}$'
+        - '$4{,}00\text{ GiB}$'
+        - '$33$'
+      - - '***Lumen-7B* GQA** ($n_{\text{kv}}=8$)'
+        - '$11{,}06\text{ GiB}$'
+        - '$128\text{ KiB}$'
+        - '$0{,}50\text{ GiB}$'
+        - '$1{,}00\text{ GiB}$'
+        - '$137$'
+      - - '*Lumen-7B* MQA ($n_{\text{kv}}=1$)'
+        - '$10{,}69\text{ GiB}$'
+        - '$16\text{ KiB}$'
+        - '$64\text{ MiB}$'
+        - '$128\text{ MiB}$'
+        - '$1\,108$'
+      - - '*Lumen-70B* MHA ($n_{\text{kv}}=64$)'
+        - '$146{,}00\text{ GiB}$'
+        - '$2{,}5\text{ MiB}$'
+        - '$10{,}00\text{ GiB}$'
+        - '$20{,}00\text{ GiB}$'
+        - 'Multi-GPU'
+      - - '***Lumen-70B* GQA** ($n_{\text{kv}}=8$)'
+        - '$128{,}50\text{ GiB}$'
+        - '$320\text{ KiB}$'
+        - '$1{,}25\text{ GiB}$'
+        - '$2{,}50\text{ GiB}$'
+        - 'Multi-GPU'
+    source: 'Cálculo exato via [Equação (16.4)](#cap16-eq-memoria-kv), verificado em `verification/cap16_verify.py`.'
+
+  - type: paragraph
+    text: 'Pela [Tabela 16.2](#cap16-tab-kv-cache-lote), MQA [@shazeer2019fast] e GQA [@ainslie2023gqa] são alavancas diretas de capacidade de *serving*: no *Lumen-7B* ($T = 4\,096$), a GQA eleva o lote máximo em $80\text{ GiB}$ de $33$ para $137$ sequências simultâneas.'
+
+  - type: heading
+    id: cap16-prefill-decode-roofline
+    level: 2
+    text: 'Regimes *prefill* e *decode* no *roofline*'
+
+  - type: paragraph
+    text: 'No modelo *roofline* do [Capítulo 10](cap10#cap10-eq-roofline) (H100 SXM5: $\pi_{\text{pico}} = 989\text{ TFLOP/s}$ em `BF16`, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$, $I^* = 295{,}2\text{ FLOP/byte}$), a inferência cinde-se em duas fases físicas opostas.'
+
+  - type: paragraph
+    text: 'No ***prefill***, os $T_p$ *tokens* do *prompt* entram juntos em $B$ sequências via GEMMs densas: os pesos ($b\Psi$ bytes) são reutilizados sobre $T_p B$ vetores, elevando a intensidade para $I_{\text{prefill}} \approx T_p B / b \gg I^*$. O *prefill* é ***compute-bound*** e governa o **TTFT** (*Time to First Token*, latência até o 1.º *token*), com memória $O(T_p)$ via FlashAttention [@dao2022flashattention].'
+
+  - type: paragraph
+    text: 'No ***decode***, geramos $1$ *token* por requisição via **GEMV** (*General Matrix-Vector Multiplication*, multiplicação matriz-vetor geral) ou GEMM estreita: a GPU lê **todos os pesos** ($b\Psi$ bytes) e **todo o *KV cache*** ($M_{\text{KV}}$ bytes) da HBM3 a cada *token* emitido. Isso governa o **TPOT** (*Time Per Output Token*, tempo por *token* gerado), fechando as submetas **3. Separar regimes prefill e decode** e **4. Converter em latência e vazão**:'
+
+  - type: formula
+    id: cap16-eq-roofline-decode
+    label: "(16.5)"
+    latex: |
+      \begin{aligned}
+      I_{\text{decode}} &\approx \frac{2\Psi B}{b\Psi + M_{\text{KV}}}
+      \;\xrightarrow[\text{BF16},\; M_{\text{KV}} \ll 2\Psi]{}\; B, \\
+      \text{TTFT}_{\min} &\approx \frac{2\Psi T_p B + 2 L d T_p^2 B}{\pi_{\text{pico}}}, \qquad
+      \text{TPOT}_{\min} \approx \frac{b\Psi + M_{\text{KV}}}{\beta_{\text{HBM}}}
+      \end{aligned}
+    intuition: 'No *decode*, $B$ amortiza os pesos, mas o *KV cache* cresce com $B$ e trava a intensidade abaixo de $I^*$.'
+    annotations:
+      - symbol: 'I_{\text{decode}}'
+        meaning: 'Intensidade aritmética linear do *decode* ($\text{FLOP/byte}$).'
+      - symbol: '\text{TTFT}_{\min}'
+        meaning: 'Piso *compute-bound* do *prefill* (projeções $2\Psi T_p B$ + atenção causal $2LdT_p^2 B$).'
+      - symbol: '\text{TPOT}_{\min}'
+        meaning: 'Piso *memory-bandwidth-bound* por *token* gerado.'
+
+  - type: paragraph
+    text: 'Para $B = 1$ no *Lumen-7B* (`BF16`, $T = 4\,096$), a [Equação (16.5)](#cap16-eq-roofline-decode) dá $I_{\text{decode}} = 0{,}96\text{ FLOP/byte}$, apenas $0{,}33\%$ do joelho $I^* = 295{,}2\text{ FLOP/byte}$ (explicando os $< 0{,}4\%$ da abertura; incluir os $4 L d T$ FLOPs da atenção eleva o valor só para $1{,}13\text{ FLOP/byte}$).'
+
+  - type: callout
+    variant: pitfall
+    id: cap16-pitfall-b-grande-compute
+    title: 'Armadilha: supor que $B$ grande sempre torna o *decode* *compute-bound*'
+    blocks:
+      - type: paragraph
+        text: 'Em contexto minúsculo ($M_{\text{KV}} \ll 2\Psi$), $I_{\text{decode}} \approx B$ cruzaria $I^*$ perto de $B = 296$. Em contexto longo, porém, $M_{\text{KV}} = B M_{\text{KV/seq}}$ cresce com $B$ e cria o teto assintótico $I_{\max} = 2\Psi / M_{\text{KV/seq}}$: em $T = 4\,096$ no *Lumen-7B*, apenas $22{,}1\text{ FLOP/byte}$ (GQA) e $6{,}3\text{ FLOP/byte}$ (MHA), sempre abaixo de $I^*$.'
+
+  - type: paragraph
+    text: 'O gráfico logarítmico abaixo traça, no *Lumen-7B* ($T = 4\,096$, `BF16`, H100), a intensidade aritmética (curvas inferiores) e a vazão teórica (curvas superiores) de GQA vs. MHA em função de $B \in [1, 512]$, frente a $I^*$ e ao *prefill*.'
+
+  - type: chart
+    id: cap16-chart-roofline-kv
+    title: 'Intensidade aritmética e vazão: *decode* vs. *prefill* no *Lumen-7B* ($T = 4\,096$)'
+    kind: line
+    x_label: 'Tamanho do lote (B)'
+    y_label: 'Intensidade (FLOP/byte) ou vazão (tokens/s)'
+    y_min: 0.5
+    y_max: 200000
+    y_scale: log
+    labels: ['1', '2', '4', '8', '16', '32', '64', '128', '256', '512']
+    series:
+      - name: 'I_decode GQA (FLOP/byte)'
+        values: [0.96, 1.83, 3.39, 5.88, 9.29, 13.08, 16.44, 18.87, 20.37, 21.21]
+        style: solid
+      - name: 'I_decode MHA (FLOP/byte)'
+        values: [0.86, 1.52, 2.44, 3.52, 4.51, 5.25, 5.72, 5.99, 6.13, 6.21]
+        style: dashed
+      - name: 'Vazão decode GQA (tokens/s)'
+        values: [269.8, 517.3, 955.3, 1657.0, 2618.6, 3689.1, 4636.8, 5320.2, 5743.5, 5981.4]
+        style: solid
+      - name: 'Vazão decode MHA (tokens/s)'
+        values: [214.2, 376.7, 606.9, 873.8, 1120.2, 1304.0, 1420.5, 1487.0, 1522.6, 1541.1]
+        style: dashed
+      - name: 'Vazão prefill GQA (tokens/s)'
+        values: [76355.7, 76355.7, 76355.7, 76355.7, 76355.7, 76355.7, 76355.7, 76355.7, 76355.7, 76355.7]
+        style: dotted
+    annotations:
+      - axis: y
+        at: 295.2
+        label: 'Joelho I* = 295,2 FLOP/byte'
+      - axis: x
+        at: '32'
+        label: 'VRAM 80 GiB MHA (B<=33)'
+      - axis: x
+        at: '128'
+        label: 'VRAM 80 GiB GQA (B<=137)'
+    caption: 'Curvas analíticas no *Lumen-7B* (`BF16`, H100, $T = 4\,096$) verificadas com NumPy [@numpy2020harris] em `verification/cap16_verify.py`.'
+    alt: 'Gráfico logarítmico para B de 1 a 512: intensidade de decode satura em 21,21 (GQA) e 6,21 FLOP/byte (MHA), abaixo de 295,2; vazão de decode sobe a 5981 (GQA) e 1541 tokens/s (MHA), contra 76356 tokens/s no prefill.'
+    source: 'Verificado em `verification/cap16_verify.py`.'
+
+  - type: paragraph
+    text: 'A GQA quadruplica o teto de VRAM ($137$ vs. $33$) e o teto assintótico de vazão ($6\,240$ vs. $1\,560\text{ tokens/s}$), mas o *decode* segue mais de $12\times$ abaixo dos $76\,356\text{ tokens/s}$ do *prefill*. Explore os filtros de amostragem e o regime *roofline* em conjunto no laboratório abaixo.'
+
+  - type: interactive_lab
+    id: cap16-lab-sampling
+    title: 'Laboratório de amostragem e física do *KV cache*'
+    widget: sampling-kv-lab
+    props:
+      temperature: 0.8
+      topK: 5
+      topP: 0.9
+      minP: 0.05
+      batchSize: 8
+      contextLen: 4096
+      attentionType: 'gqa8'
+    predict_prompt: 'Preveja antes: (1) baixar $\tau$ de $0{,}8$ para $0{,}4$ encolhe ou amplia *top-$p$* ($0{,}9$)? (2) Em $B = 8, T = 4\,096$, trocar `gqa8` por `mha` quase dobra $\text{TPOT}_{\min}$?'
+    instructions: 'Teste os filtros nos *logits*; depois varie `attentionType` e `batchSize` para ver $M_{\text{KV}}$, $I_{\text{decode}}$ e TPOT.'
+    fallback_summary: 'Em $B = 8, T = 4\,096$, `gqa8` usa $4{,}00\text{ GiB}$ de cache ($I_{\text{decode}} = 5{,}88$, $\text{TPOT}_{\min} = 4{,}83\text{ ms}$, $1\,657\text{ tokens/s}$); `mha` sobe a $16{,}00\text{ GiB}$ ($\text{TPOT}_{\min} = 9{,}16\text{ ms}$); $\tau = 0{,}4$ reduz entropia e suporte.'
+
+  - type: paragraph
+    text: 'O laboratório separa as duas alavancas: a amostragem molda a entropia no passo final sem quase custar FLOPs, enquanto $n_{\text{kv}}$, $T$ e $B$ governam o tráfego de HBM. Confira o limite de lote na janela máxima do *Lumen-7B*.'
+
+  - type: checkpoint
+    id: cap16-chk-teto-vram-lote
+    title: 'Lote máximo em $T = 8\,192$'
+    prompt: 'No *Lumen-7B* congelado (GQA $n_{\text{kv}} = 8$, pesos `BF16` de $11{,}06\text{ GiB}$), qual é o maior lote inteiro $B_{\max}$ cujo *KV cache* (`BF16`, $T = 8\,192$) cabe em $80\text{ GiB}$ (sem ativações temporárias)?'
+    verified_by: 'verification/cap16_verify.py::verify_section_3_chart_and_checkpoint'
+    numeric_check:
+      expected: 68
+      tol_abs: 0.000001
+      unit: 'sequências'
+      placeholder: 'Ex.: 50'
+      traps:
+        - value: 80
+          tol_abs: 0.000001
+          feedback: 'Esqueceu de descontar os $11{,}06\text{ GiB}$ dos pesos `BF16`.'
+        - value: 69
+          tol_abs: 0.000001
+          feedback: 'Arredondou para cima; o 69.º *KV cache* estoura $80\text{ GiB}$.'
+        - value: 16
+          tol_abs: 0.000001
+          feedback: 'Usou $4\text{ GiB/seq}$ (MHA) em vez de $1\text{ GiB/seq}$ (GQA).'
+        - value: 137
+          tol_abs: 0.000001
+          feedback: 'Calculou para $T = 4\,096$ em vez de $T = 8\,192$.'
+    answer:
+      - type: paragraph
+        text: 'Sobram $80 - 11{,}063 = 68{,}937\text{ GiB}$. Com $1{,}00\text{ GiB/seq}$ em GQA ($T = 8\,192$), cabem $\lfloor 68{,}937 \rfloor = 68$ sequências. Critério: acertou se descontou pesos e aplicou piso.'
+
+  - type: heading
+    id: cap16-exemplo-implementacao
+    level: 2
+    text: 'Cálculo completo e *KV cache* executável'
+
+  - type: paragraph
+    text: 'Reunimos agora as quatro submetas em um rastreamento único: truncamento *top-$p$* vs. *min-$p$* em cinco *logits* e orçamento completo de $M_{\text{KV}}$, TTFT e TPOT do *Lumen-7B* na H100.'
+
+  - type: worked_example
+    id: cap16-we-amostragem-kv-roofline
+    kind: worked_example
+    title: 'Exemplo 16.1: Truncamento em cinco *logits* e orçamento do *Lumen-7B* ($B = 8, T_p = 4\,096$)'
+    setup: 'Parte A: $\mathbf{z} = [2{,}4,\; 1{,}2,\; 0{,}4,\; 0{,}2,\; 0{,}0]$, $\tau = 0{,}8$, *top-$p$* $= 0{,}90$ vs. *min-$p$* $= 0{,}10$. Parte B: *Lumen-7B* GQA ($\Psi = 5\,939\,400\,704$, `BF16`) em uma H100 ($\pi_{\text{pico}} = 989\text{ TFLOP/s}$, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$) com $B = 8, T_p = 4\,096$.'
+    verified_by: 'verification/cap16_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Temperatura e truncamento'
+        subgoal: '1. Filtrar e normalizar a distribuição'
+        text: 'Temos $\mathbf{z}/0{,}8 = [3{,}0,\; 1{,}5,\; 0{,}5,\; 0{,}25,\; 0{,}0]$ e $\mathbf{p} \approx [0{,}7048,\; 0{,}1573,\; 0{,}0578,\; 0{,}0451,\; 0{,}0351]$. *Top-$p$* ($0{,}90$) soma $0{,}8620$ nos dois primeiros e inclui o 3.º (massa $0{,}9199 \to [0{,}7662,\; 0{,}1710,\; 0{,}0629]$). *Min-$p$* ($0{,}10$) fixa limiar $0{,}0705$, mantendo só $2$ *tokens* (massa $0{,}8620 \to [0{,}8176,\; 0{,}1824]$).'
+      - label: 'Passo 2 — Memória de pesos e cache'
+        subgoal: '2. Atualizar e dimensionar o KV cache'
+        text: 'Pela [Equação (16.4)](#cap16-eq-memoria-kv), $M_{\text{KV/tok}} = 128\text{ KiB}$, dando $M_{\text{KV}} = 4{,}00\text{ GiB}$ em $T_p = 4\,096, B = 8$. Com os pesos `BF16` ($2\Psi = 11{,}06\text{ GiB}$), o *decode* trafega $15{,}06\text{ GiB} = 16{,}1738\text{ GB}$ por passo.'
+      - label: 'Passo 3 — *Prefill* e TTFT mínimo'
+        subgoal: '3. Separar regimes prefill e decode'
+        text: 'Em $T_p B = 32\,768$ *tokens*, projeções ($2\Psi T_p B = 389{,}24\text{ TFLOP}$) mais atenção causal ($2LdT_p^2 B = 35{,}18\text{ TFLOP}$) somam $424{,}43\text{ TFLOP}$. No regime *compute-bound* ([Equação (16.5)](#cap16-eq-roofline-decode)), $\text{TTFT}_{\min} = 424{,}43 / 989 \approx 429{,}15\text{ ms}$ ($393{,}57\text{ ms}$ só lineares).'
+      - label: 'Passo 4 — *Decode*, intensidade e TPOT'
+        subgoal: '4. Converter em latência e vazão'
+        faded: true
+        prompt: 'No 1.º passo de *decode* ($B = 8, T = 4\,096$), calcule $I_{\text{decode}}$ linear, $\text{TPOT}_{\min}$ (ms) e a vazão agregada (*tokens*/s).'
+        text: 'Com $2\Psi B = 95{,}03\text{ GFLOP}$ sobre $16{,}1738\text{ GB}$, resulta $I_{\text{decode}} \approx 5{,}88\text{ FLOP/byte} \ll 295{,}2$ (*memory-bound*). Logo $\text{TPOT}_{\min} = 16{,}1738 / 3{,}35 \approx 4{,}83\text{ ms}$ ($207{,}1\text{ tokens/s}$ por usuário; $1\,657\text{ tokens/s}$ agregados).'
+    takeaway: '*Min-$p$* poda a cauda que *top-$p$* puxaria; no hardware, o *prefill* leva $429\text{ ms}$ saturando FLOPs e cada *token* de *decode* leva $4{,}83\text{ ms}$ preso à HBM3.'
+
+  - type: paragraph
+    text: 'Implementemos agora o *KV cache* e os filtros no *Lumen-Nano* ([Capítulo 07](cap07#cap07-code-lumen-nano)) em PyTorch [@paszke2019pytorch]. Dois invariantes são inegociáveis: passar `offset = past_len` ao RoPE do novo *token* e usar `is_causal=(T > 1)` em `scaled_dot_product_attention`, pois com `T = 1` a nova consulta atende a todo o prefixo em cache.'
+
+  - type: codewalk
+    id: cap16-code-kv-cache-sampling
+    title: 'Geração autorregressiva do *Lumen-Nano* com *KV cache*, *top-$p$* e *min-$p$*'
+    language: python
+    executable: true
+    code: |
+      import torch, torch.nn as nn, torch.nn.functional as F
+      def apply_rope(x: torch.Tensor, offset: int = 0, base: float = 10000.0) -> torch.Tensor:
+          _, _, T, d_k = x.shape
+          freqs = base ** (-torch.arange(0, d_k, 2, device=x.device).float() / d_k)
+          ang = torch.outer(torch.arange(offset, offset + T, device=x.device).float(), freqs)
+          c, s = ang.cos()[None, None], ang.sin()[None, None]
+          xe, xo = x[..., 0::2], x[..., 1::2]
+          return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+      class RMSNorm(nn.Module):
+          def __init__(self, d: int, eps: float = 1e-6) -> None:
+              super().__init__()
+              self.eps, self.gamma = eps, nn.Parameter(torch.ones(d))
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.gamma
+      class CachedGQA(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int) -> None:
+              super().__init__()
+              self.h, self.n_kv, self.d_k = h, n_kv, d // h
+              self.w_q, self.w_o = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+              self.w_k, self.w_v = nn.Linear(d, n_kv * self.d_k, bias=False), nn.Linear(d, n_kv * self.d_k, bias=False)
+          def forward(self, x: torch.Tensor, kv=None):
+              B, T, d = x.shape
+              off = 0 if kv is None else kv[0].size(2)
+              q = apply_rope(self.w_q(x).view(B, T, self.h, self.d_k).transpose(1, 2), off)
+              k = apply_rope(self.w_k(x).view(B, T, self.n_kv, self.d_k).transpose(1, 2), off)
+              v = self.w_v(x).view(B, T, self.n_kv, self.d_k).transpose(1, 2)
+              if kv is not None:
+                  k, v = torch.cat([kv[0], k], dim=2), torch.cat([kv[1], v], dim=2)
+              rep = self.h // self.n_kv
+              out = F.scaled_dot_product_attention(
+                  q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), is_causal=(T > 1)
+              )
+              return self.w_o(out.transpose(1, 2).contiguous().view(B, T, d)), (k, v)
+      class CachedBlock(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int, d_ff: int) -> None:
+              super().__init__()
+              self.n1, self.attn, self.n2 = RMSNorm(d), CachedGQA(d, h, n_kv), RMSNorm(d)
+              self.wg, self.wu = nn.Linear(d, d_ff, bias=False), nn.Linear(d, d_ff, bias=False)
+              self.wd = nn.Linear(d_ff, d, bias=False)
+          def forward(self, x: torch.Tensor, kv=None):
+              h, new_kv = self.attn(self.n1(x), kv)
+              x = x + h
+              return x + self.wd(F.silu(self.wg(self.n2(x))) * self.wu(self.n2(x))), new_kv
+      class LumenNanoCached(nn.Module):
+          def __init__(self, V: int = 512, L: int = 4, d: int = 128, h: int = 4, n_kv: int = 2, d_ff: int = 384):
+              super().__init__()
+              self.w_e, self.nf = nn.Embedding(V, d), RMSNorm(d)
+              self.blocks = nn.ModuleList([CachedBlock(d, h, n_kv, d_ff) for _ in range(L)])
+              for m in self.modules():
+                  if isinstance(m, (nn.Linear, nn.Embedding)):
+                      nn.init.normal_(m.weight, std=0.02)
+          def forward(self, ids: torch.Tensor, cache=None):
+              x, next_cache = self.w_e(ids), []
+              for i, blk in enumerate(self.blocks):
+                  x, kv = blk(x, None if cache is None else cache[i])
+                  next_cache.append(kv)
+              return F.linear(self.nf(x), self.w_e.weight), next_cache
+
+      def filter_probs(logits: torch.Tensor, tau: float = 0.8, top_p: float = 0.9, min_p: float = 0.05) -> torch.Tensor:
+          probs = F.softmax(logits / tau, dim=-1)
+          sp, idx = probs.sort(dim=-1, descending=True)
+          keep = ((sp.cumsum(dim=-1) - sp) < top_p) & (sp >= min_p * sp[..., :1])
+          keep[..., 0] = True
+          filt = torch.where(keep, sp, 0.0)
+          return torch.zeros_like(probs).scatter(-1, idx, filt / filt.sum(dim=-1, keepdim=True))
+
+      torch.manual_seed(16)
+      model = LumenNanoCached().eval()
+      prompt = torch.randint(0, 512, (1, 6))
+      with torch.no_grad():
+          logits, cache = model(prompt)
+          seq, max_diff = prompt.clone(), 0.0
+          for _ in range(5):
+              nxt = torch.multinomial(filter_probs(logits[:, -1, :]), num_samples=1)
+              seq = torch.cat([seq, nxt], dim=1)
+              logits, cache = model(nxt, cache)
+              full_logits, _ = model(seq)
+              max_diff = max(max_diff, (logits[:, -1, :] - full_logits[:, -1, :]).abs().max().item())
+      print(f"tokens={seq.size(1)} cache_kv={tuple(cache[0][0].shape)} max_diff={max_diff:.2e}")
+      assert max_diff < 1e-5
+    annotations:
+      - lines: "2-8"
+        note: '**RoPE incremental:** `offset` rotaciona o novo *token* na posição $t$, preservando chaves antigas.'
+        shape: '(B, h|n_kv, T, 32)'
+      - lines: "23-33"
+        note: '**2. Atualizar cache:** concatena `(k, v)` em `dim=2` com `is_causal=(T > 1)`.'
+        shape: 'kv:(1, 2, t, 32), q:(1, 4, 1, 32)'
+        eq_ref: '#cap16-eq-memoria-kv'
+      - lines: "59-65"
+        note: '**1. Filtrar e normalizar:** aplica $\tau$, núcleo *top-$p$* e limiar *min-$p$*.'
+        shape: '(1, 512) -> (1, 512)'
+        eq_ref: '#cap16-eq-truncamento'
+      - lines: "71-80"
+        note: '**3–4. *Prefill* e *decode*:** gera $5$ *tokens* e checa `max_diff < 1e-5` contra *forward* completo.'
+        shape: 'prompt:(1, 6) -> seq:(1, 11)'
+        eq_ref: '#cap16-eq-roofline-decode'
+
+  - type: paragraph
+    text: 'A saída entrega `tokens=11`, `cache_kv=(1, 2, 11, 32)` e `max_diff=3.58e-07 < 1e-5`, provando equivalência exata. Contudo, o cache contíguo acima expõe dois limites em produção: reservar blocos fixos por requisição fragmenta a VRAM sob comprimentos variáveis, e o *decode* segue lendo todos os pesos a cada *token*.'
+
+  - type: heading
+    id: cap16-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap16-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap16
+    title: 'Memória do *KV cache* no *Lumen-70B*'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-70B* congelado ($L = 80, h = 64, n_{\text{kv}} = 8, d_k = 128$, `BF16`, $b = 2$): **(a)** ache $M_{\text{KV/tok}}$ ($\text{KiB}$); **(b)** ache $M_{\text{KV}}$ ($\text{GiB}$, base $2^{30}$) para $B = 16, T = 4\,096$; **(c)** compare com MHA ($n_{\text{kv}} = 64$). Informe **(b)** em $\text{GiB}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro os bytes por *token* em uma sequência.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Substitua na [Equação (16.4)](#cap16-eq-memoria-kv) e divida por $2^{30}$.'
+    numeric_check:
+      expected: 20
+      tol_abs: 0.001
+      unit: 'GiB'
+      placeholder: 'Ex.: 16.0'
+      traps:
+        - value: 160
+          tol_abs: 0.01
+          feedback: 'Esse é o valor de MHA; o item (b) pede GQA ($n_{\text{kv}} = 8$).'
+        - value: 10
+          tol_abs: 0.01
+          feedback: 'Omitiu o fator $2$ (K+V) ou $b = 2$ (`BF16`).'
+        - value: 40
+          tol_abs: 0.01
+          feedback: 'Usou $T = 8\,192$ em vez de $T = 4\,096$.'
+        - value: 1.25
+          tol_abs: 0.01
+          feedback: 'Calculou $B = 1$; faltou multiplicar por $B = 16$.'
+    solution:
+      strategy: 'Aplicar a [Equação (16.4)](#cap16-eq-memoria-kv) em base binária.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Multiplicando os fatores de chaves, valores, camadas e `BF16`: $M_{\text{KV/tok}} = 2 \cdot 80 \cdot 8 \cdot 128 \cdot 2 = 327\,680\text{ B} = 320\text{ KiB}$.'
+        - type: paragraph
+          text: '**(b)** Para $T = 4\,096$ e $B = 16$, o cache soma $21\,474\,836\,480\text{ B} = \mathbf{20{,}0\text{ GiB}}$ ($1{,}25\text{ GiB/seq}$).'
+        - type: paragraph
+          text: '**(c)** Em MHA ($n_{\text{kv}} = 64$, $8\times$ maior): $8 \times 20{,}0 = 160{,}0\text{ GiB}$.'
+      audit_points:
+        - 'Obteve $320\text{ KiB/token}$ com fatores $2$ e $b = 2$.'
+        - 'Converteu para $20{,}0\text{ GiB}$ ($2^{30}$) e $160{,}0\text{ GiB}$ (MHA).'
+      common_pitfall: 'Trocar $n_{\text{kv}} d_k = 1\,024$ por $d = 8\,192$.'
+      sanity_check: 'Metade de $2{,}5\text{ GiB}$ ([Tabela 16.2](#cap16-tab-kv-cache-lote)) vezes $16$ dá $20\text{ GiB}$.'
+      insight: 'Em $70\text{ B}$, GQA reduz o cache de duas GPUs para um quarto de placa.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap16-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap16
+    title: 'Temperatura, derivada da entropia e filtros'
+    prompt:
+      - type: paragraph
+        text: 'Para $\mathbf{z} = [2{,}0,\; 1{,}0,\; 0{,}0,\; -1{,}0]$: **(a)** em $\tau = 1{,}0$, ache $\mathbf{p}(1{,}0)$, $H(p(1{,}0))$ e $\left.\frac{\partial H}{\partial \tau}\right|_{\tau=1}$ ([Equação (16.2)](#cap16-eq-derivada-entropia)); **(b)** em $\tau = 0{,}5$, ache $p_1$ e $H$; **(c)** em $\tau = 1{,}0$, compare o suporte de *top-$p$* ($0{,}90$) vs. *min-$p$* ($0{,}20$). Informe $\left.\frac{\partial H}{\partial \tau}\right|_{\tau=1}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $\mathbf{p}(1{,}0)$ com $e^2 \approx 7{,}389$, $e \approx 2{,}718$, $1$ e $e^{-1} \approx 0{,}368$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em $\tau = 1$, a [Equação (16.2)](#cap16-eq-derivada-entropia) iguala $\operatorname{Var}_{p(1)}(Z)$.'
+    numeric_check:
+      expected: 0.616586274856
+      tol_abs: 0.002
+      unit: 'nats'
+      placeholder: 'Ex.: 0.80'
+      traps:
+        - value: 0.947536963975
+          tol_abs: 0.002
+          feedback: 'Informou $H(p(1{,}0))$ em vez de $\partial H / \partial \tau$.'
+        - value: 1.492652734586
+          tol_abs: 0.002
+          feedback: 'Informou $\mathbb{E}[Z]$ em vez de $\operatorname{Var}(Z)$.'
+        - value: -0.616586274856
+          tol_abs: 0.002
+          feedback: 'Sinal invertido: $\partial H / \partial \tau > 0$.'
+        - value: 1.25
+          tol_abs: 0.005
+          feedback: 'Usou variância uniforme ($1{,}25$) sem ponderar por $\mathbf{p}(1{,}0)$.'
+    solution:
+      strategy: 'Aplicar a submeta 1 via Equações [(16.1)](#cap16-eq-temperatura)–[(16.3)](#cap16-eq-truncamento).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $Z(1) \approx 11{,}4752$, temos $\mathbf{p}(1{,}0) \approx [0{,}6439,\; 0{,}2369,\; 0{,}0871,\; 0{,}0321]$, $H \approx 0{,}9475\text{ nats}$, $\mathbb{E}[Z] \approx 1{,}4927$ e $\mathbb{E}[Z^2] \approx 2{,}8446$. Logo $\left.\frac{\partial H}{\partial \tau}\right|_{\tau=1} = \operatorname{Var}_{p(1)}(Z) \approx \mathbf{0{,}6166}\text{ nats}$.'
+        - type: paragraph
+          text: '**(b)** Em $\tau = 0{,}5$, $p_1(0{,}5) \approx 0{,}8650$ e $H(p(0{,}5)) \approx 0{,}4554\text{ nats} < 0{,}9475$.'
+        - type: paragraph
+          text: '**(c)** Em $\tau = 1{,}0$, *top-$p$* ($0{,}90$) acumula $0{,}8808$ nos dois primeiros e retém **$3$ *tokens***; *min-$p$* ($0{,}20$, limiar $0{,}1288$) retém apenas **$2$ *tokens***.'
+      audit_points:
+        - 'Obteve $\mathbf{p}(1{,}0)$ e $H \approx 0{,}9475\text{ nats}$.'
+        - 'Ponderou $\operatorname{Var}_{p(1)}(Z) \approx 0{,}6166$ com sinal positivo.'
+        - 'Separou $3$ *tokens* (*top-$p$*) vs. $2$ *tokens* (*min-$p$*).'
+      common_pitfall: 'Calcular a variância uniforme dos *logits* sem ponderar por $p(\tau)$.'
+      sanity_check: 'Diferenças finitas em $\tau = 1 \pm 10^{-6}$ dão $0{,}616586$ até a 6.ª casa.'
+      insight: 'Distribuições já concentradas têm $\operatorname{Var}_p(Z)$ pequena e respondem menos a variações de $\tau$.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap16-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap10
+      - cap16
+    title: 'Teto assintótico de *decode* no *Lumen-7B* ($T = 8\,192$)'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* GQA ($\Psi = 5\,939\,400\,704$, `BF16`) em uma H100 ($989\text{ TFLOP/s}$, $3{,}35\text{ TB/s}$, [Capítulo 10](cap10#cap10-eq-roofline)), $T = 8\,192$: **(a)** ache $I_{\text{decode}}$ e $\text{TPOT}_{\min}$ (ms) para $B = 1$ e $32$; **(b)** ache $I_{\max}$ e vazão assintótica ($B \to \infty$); **(c)** compare $B = 32$ com *prefill* ($T_p = 8\,192$). Informe $\text{TPOT}_{\min}(32)$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use bytes exatos ($1\text{ GiB} = 2^{30}\text{ B}$) antes de dividir por $3{,}35 \times 10^{12}\text{ B/s}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (16.5)](#cap16-eq-roofline-decode) com $M_{\text{KV/seq}} = 1{,}00\text{ GiB}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em $B \to \infty$, qual termo do denominador $2\Psi + B M_{\text{KV/seq}}$ some em importância?'
+    numeric_check:
+      expected: 13.802549186866
+      tol_abs: 0.05
+      unit: 'ms'
+      placeholder: 'Ex.: 10.5'
+      traps:
+        - value: 3.866430815522
+          tol_abs: 0.02
+          feedback: 'Calculou para $B = 1$; pede-se $B = 32$.'
+        - value: 3.54591086806
+          tol_abs: 0.02
+          feedback: 'Omitiu os $32\text{ GiB}$ de *KV cache*.'
+        - value: 12.854625644969
+          tol_abs: 0.05
+          feedback: 'Misturou $\text{GiB}$ binário com $\text{GB}$ decimal.'
+        - value: 10.256638318806
+          tol_abs: 0.02
+          feedback: 'Omitiu os pesos $2\Psi$ do tráfego de HBM.'
+    solution:
+      strategy: 'Aplicar as submetas 2–4 sobre a [Equação (16.5)](#cap16-eq-roofline-decode) em bytes exatos.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pesos: $11{,}8788\text{ GB}$ ($11{,}06\text{ GiB}$); cache/seq: $1{,}0737\text{ GB}$ ($1{,}00\text{ GiB}$). Em $B = 1$: $12{,}9525\text{ GB}$, $I_{\text{decode}} = 0{,}92\text{ FLOP/byte}$ e $\text{TPOT}_{\min} = 3{,}87\text{ ms}$. Em $B = 32$: $46{,}2385\text{ GB}$, $I_{\text{decode}} = 8{,}22\text{ FLOP/byte}$, $\text{TPOT}_{\min} = \mathbf{13{,}80\text{ ms}}$ e vazão $2\,318\text{ tokens/s}$.'
+        - type: paragraph
+          text: '**(b)** Quando $B \to \infty$: $I_{\max} = 2\Psi / M_{\text{KV/seq}} \approx 11{,}06\text{ FLOP/byte} \ll 295{,}2$ e $\text{vazão}_{\max} = \beta_{\text{HBM}} / M_{\text{KV/seq}} \approx 3\,120\text{ tokens/s}$.'
+        - type: paragraph
+          text: '**(c)** O *prefill* causal de $T_p = 8\,192$ consome $114{,}92\text{ TFLOP}$ ($\text{TTFT}_{\min} \approx 116{,}2\text{ ms}$, $70\,510\text{ tokens/s}$), mais de $30\times$ acima do *decode* em $B = 32$.'
+      audit_points:
+        - 'Converteu $32\text{ GiB} = 34{,}3597\text{ GB}$ antes de dividir por $3{,}35\text{ TB/s}$.'
+        - 'Obteve $3{,}87\text{ ms}$ ($B=1$) e $13{,}80\text{ ms}$ ($B=32$).'
+        - 'Derivou $I_{\max} \approx 11{,}06$ e $\text{vazão}_{\max} \approx 3\,120\text{ tokens/s}$.'
+      common_pitfall: 'Dividir $43{,}063\text{ GiB}$ direto por $3{,}35\text{ TB/s}$, subestimando $\text{TPOT}_{\min}$ em $7{,}4\%$.'
+      sanity_check: 'Em $B = 32$, o cache é $74{,}3\%$ do tráfego, logo $2\,318 / 3\,120 = 74{,}3\%$ do teto assintótico.'
+      insight: 'Dobrar $T$ de $4\,096$ para $8\,192$ corta exatamente pela metade o teto de intensidade e vazão do *decode*.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap16-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap16
+    title: 'Entropia sob truncamento e efeito de $\tau$ no *top-$p$*'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute com contraexemplo: **(a)** “Para $p_1 \ge \dots \ge p_k > 0$ e qualquer truncamento no prefixo $S = \{1, \dots, m\}$ ($m < k$) de massa $Q = \sum_{i=1}^m p_i$, vale $H(\tilde{p}) \le H(p) + \ln Q < H(p)$.” **(b)** “Para *logits* $\mathbf{z}$ estritamente distintos, baixar $\tau$ de $1{,}0$ para $0{,}5$ mantém igual o suporte de *top-$p$* ($p$ fixo), pois $\exp(\cdot)$ preserva a ordenação.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Agrupe $H(p)$ pelo evento $\{X \in S\}$ ([Capítulo 01](cap01#cap01-def-entropia-kl)).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cote $H(X \mid S)$ e $H(X \mid S^c)$ via $p_i \ge p_m \ge p_j$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), manter a ordem preserva a soma acumulada?'
+    solution:
+      verdict: 'Mista: **(a) verdadeira** ($H(\tilde{p}) \le H(p) + \ln Q$) e **(b) falsa** (reduzir $\tau$ pode encolher $|V^{(p)}|$).'
+      strategy: 'Usar agrupamento de entropia em (a) e $3$ *logits* distintos em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Verdadeira:** seja $R = 1 - Q > 0$. Para todo índice no prefixo $S$, $p_i \ge p_m$ implica $-\ln(p_i/Q) \le \ln Q - \ln p_m$, logo $H(\tilde{p}) \le \ln Q - \ln p_m$. Fora de $S$, $p_j \le p_m$ implica $H(X \mid S^c) \ge \ln R - \ln p_m$.'
+        - type: paragraph
+          text: 'Substituindo ambas as cotas na decomposição exata $H(p) = H_2(Q) + Q H(\tilde{p}) + R H(X \mid S^c)$:'
+        - type: formula
+          latex: |
+            H(p) - H(\tilde{p})
+            = -Q\ln Q - R\ln R + R\bigl(H(X \mid S^c) - H(\tilde{p})\bigr)
+            \ge -(Q + R)\ln Q = -\ln Q > 0.
+        - type: paragraph
+          text: 'Portanto $H(\tilde{p}) \le H(p) + \ln Q < H(p)$, pois $\ln Q < 0$.'
+        - type: paragraph
+          text: '**(b) Falsa:** tome $\mathbf{z} = [1{,}0,\; 0{,}2,\; 0{,}0]$ e $p = 0{,}70$. Em $\tau = 1{,}0$, $p_1 \approx 0{,}5503 < 0{,}70$ e $p_1 + p_2 \approx 0{,}7976$ dão $|V^{(0{,}70)}| = 2$; em $\tau = 0{,}5$, $p_1 \approx 0{,}7478 \ge 0{,}70$ reduz o suporte para $|V^{(0{,}70)}| = 1$.'
+      audit_points:
+        - 'Aplicou $H(p) = H_2(Q) + Q H(\tilde{p}) + R H(X \mid S^c)$.'
+        - 'Cancelou $\ln p_m$ via $p_i \ge p_m \ge p_j$, obtendo $-\ln Q$.'
+        - 'Exibiu contraexemplo distinto com queda em $|V^{(p)}|$.'
+      common_pitfall: 'Supor que $H(\tilde{p}) \le H(p)$ vale para qualquer subconjunto (falha se cortarmos o pico).'
+      sanity_check: 'Com $Q = 0{,}95$ em $(0{,}60, 0{,}25, 0{,}10, 0{,}03, 0{,}02)$, $H(p) - H(\tilde{p}) = 0{,}1992 > 0{,}0513$.'
+      insight: 'Como $-\ln Q = D_{\text{KL}}(\tilde{p} \| p)$, truncar a cauda reduz entropia por ao menos a KL criada.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap16-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap05
+      - cap10
+      - cap16
+    title: 'Dimensionamento do *Lumen-70B* em $4\times$ H100'
+    prompt:
+      - type: paragraph
+        text: 'Um nó de $4\times$ H100 ($320\text{ GiB}$, $13{,}40\text{ TB/s}$, [Capítulo 10](cap10)) serve o *Lumen-70B* GQA ($\Psi = 68\,989\,231\,104$, `BF16`, [Capítulo 05](cap05)) com $T_p = T_g = 2\,048$ ($T_{\text{final}} = 4\,096$, sem comunicação/ativações): **(a)** ache $B_{\max}$ e compare com MHA ($\Psi_{\text{MHA}} = 78\,384\,472\,064$); **(b)** em $B = 32$, ache $I_{\text{decode}}$, $\text{TPOT}_{\min}$ (ms) e vazão; **(c)** ligando ao [Capítulo 01](cap01#cap01-def-entropia-kl), explique por que *top-$p$* não muda $\text{TPOT}_{\min}$ e por que $T_g \gg T_p$ domina o custo. Informe $\text{TPOT}_{\min}$ em **(b)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Desconte $2\Psi$ de $320\text{ GiB}$ e use $1{,}25\text{ GiB/seq}$ (GQA) em $T = 4\,096$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Divida os bytes decimais de $2\Psi + 32 M_{\text{KV/seq}}$ por $13{,}40\text{ TB/s}$ ([Equação (16.5)](#cap16-eq-roofline-decode)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: '*Top-$p$* reduz leituras na HBM? Como $T_g$ afeta número de passos e $M_{\text{KV}}$?'
+    numeric_check:
+      expected: 13.502099639403
+      tol_abs: 0.05
+      unit: 'ms'
+      placeholder: 'Ex.: 18.0'
+      traps:
+        - value: 54.008398557612
+          tol_abs: 0.1
+          feedback: 'Usou banda de $1$ GPU ($3{,}35\text{ TB/s}$) em vez de $4$ GPUs ($13{,}40\text{ TB/s}$).'
+        - value: 10.296900164776
+          tol_abs: 0.05
+          feedback: 'Omitiu os $40\text{ GiB}$ de *KV cache*.'
+        - value: 35.938495961791
+          tol_abs: 0.1
+          feedback: 'Usou cache MHA ($320\text{ GiB}$) em vez de GQA ($40\text{ GiB}$).'
+        - value: 12.574810198884
+          tol_abs: 0.05
+          feedback: 'Confundiu $168{,}50\text{ GiB}$ com $\text{GB}$ decimais.'
+    solution:
+      strategy: 'Cruzar GQA ([Capítulo 05](cap05)), *roofline* ([Capítulo 10](cap10)) e entropia ([Capítulo 01](cap01)).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pesos GQA: $128{,}50\text{ GiB}$ ($191{,}50\text{ GiB}$ livres; $1{,}25\text{ GiB/seq}$) $\implies B_{\max} = 153$. Em MHA ($146{,}00\text{ GiB}$; $10\text{ GiB/seq}$), $B_{\max} = 17$ ($9\times$ menor).'
+        - type: paragraph
+          text: '**(b)** Em $B = 32$, cache soma $40\text{ GiB}$ (total $168{,}50\text{ GiB} = 180{,}928\text{ GB}$). Logo $I_{\text{decode}} \approx 24{,}40 \ll 295{,}2$, $\text{TPOT}_{\min} = 180{,}928 / 13{,}40 \approx \mathbf{13{,}50\text{ ms}}$ e vazão $= 2\,370\text{ tokens/s}$.'
+        - type: paragraph
+          text: '**(c)** *Top-$p$* atua só em $|V| = 32\,768$ *logits* (microssegundos), sem alterar os $180{,}9\text{ GB}$ lidos da HBM. Já $T_g$ grande impõe $T_g$ passos seriais *memory-bound* inflando $M_{\text{KV}}$.'
+      audit_points:
+        - 'Obteve $B_{\max} = 153$ (GQA) vs. $17$ (MHA).'
+        - 'Converteu $168{,}50\text{ GiB} \to 180{,}928\text{ GB}$ e achou $13{,}50\text{ ms}$.'
+        - 'Separou custo de *top-$p$* do gargalo HBM em $T_g$.'
+      common_pitfall: 'Esquecer que $4$ GPUs ([Capítulo 11](cap11)) agregam banda ($13{,}40\text{ TB/s}$), não só VRAM.'
+      sanity_check: 'Pesos ($128{,}5\text{ GiB}$) são $76{,}3\%$ do tráfego, batendo com $10{,}30 / 13{,}50$.'
+      insight: 'Em $4\times$ H100 com GQA, $B = 32$ usa só $8{,}3\%$ do pico aritmético no *decode*.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos as duas leis da inferência autorregressiva: controle de entropia na amostragem e gargalo de banda de HBM no *decode*. Em servidores reais, chegadas assíncronas e comprimentos variados fragmentam o *KV cache* contíguo e subutilizam lotes estáticos; o [Capítulo 17](cap17) resolve ambos com *continuous batching*, *PagedAttention* e decodificação especulativa.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: holtzman2019curious
+        context: 'Diagnostica degeneração repetitiva em *greedy*/*beam search* e propõe *top-$p$*.'
+      - cite: shazeer2019fast
+        context: 'Propõe *Multi-Query Attention* (MQA) para aliviar o gargalo de banda do *KV cache*.'
+      - cite: ainslie2023gqa
+        context: 'Introduz *Grouped-Query Attention* (GQA), base da redução $4\times$ e $8\times$ no *Lumen-LM*.'
+      - cite: dao2022flashattention
+        context: 'Garante *prefill* de contextos longos com memória auxiliar $O(T_p)$.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca usada na implementação verificada do *Lumen-Nano* com *KV cache*.'
+      - cite: numpy2020harris
+        context: 'Base numérica de `verification/cap16_verify.py` e do gráfico *roofline*.'
