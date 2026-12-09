@@ -26,6 +26,8 @@ import { truthTableSatWidget } from './matematica-discreta/truth-table-sat';
 import { relationClosureLabWidget } from './matematica-discreta/relation-closure-lab';
 import { euclidRsaLabWidget } from './matematica-discreta/euclid-rsa-lab';
 import { recurrenceGrowthLabWidget } from './matematica-discreta/recurrence-growth-lab';
+import { graphTraversalLabWidget } from './matematica-discreta/graph-traversal-lab';
+import { maxflowMincutLabWidget } from './matematica-discreta/maxflow-mincut-lab';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -46,6 +48,8 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [relationClosureLabWidget.id]: relationClosureLabWidget,
   [euclidRsaLabWidget.id]: euclidRsaLabWidget,
   [recurrenceGrowthLabWidget.id]: recurrenceGrowthLabWidget,
+  [graphTraversalLabWidget.id]: graphTraversalLabWidget,
+  [maxflowMincutLabWidget.id]: maxflowMincutLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

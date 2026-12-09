@@ -1,0 +1,803 @@
+id: cap19
+kind: chapter
+number: "19"
+title: 'Redes de Fluxo e o Teorema Fluxo Máximo–Corte Mínimo'
+summary: 'Redes capacitadas, cortes s-t e dualidade fraca, grafos residuais com arestas reversas, Teorema Fluxo Máximo–Corte Mínimo, Edmonds–Karp, integridade com corolários de Hall e Menger e síntese final do volume.'
+status: rascunho
+reading_time_min: 14
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Na Rede de Comunicação Confiável, quatro roteadores formam um diamante de $s$ a $t$: quatro enlaces laterais suportam $1\,000\,000$ pacotes por segundo, e um atalho central liga os dois nós intermediários com capacidade $1$. Alternar envios pelo atalho central exige dois milhões de rodadas; escolher caminhos curtos termina em duas.'
+
+  - type: paragraph
+    text: 'Além disso, se um algoritmo não puder cancelar fluxo já enviado para redirecioná-lo, ele pode travar abaixo da vazão máxima. Neste capítulo final, provamos quando um fluxo é ótimo e unificamos toda a Parte V.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Invariantes e variantes em $\mathbb{N}$ ([Capítulo 09](cap09#cap09-teo-metodo-invariante)).'
+      - 'Grafos direcionados e busca em largura (BFS) ([Capítulo 16](cap16#cap16-def-grafo)).'
+      - 'Grafos bipartidos e Teorema de Hall ([Capítulo 18](cap18#cap18-teo-hall)).'
+    objectives:
+      - 'Definir redes capacitadas, fluxos válidos e cortes $s$-$t$, provando a dualidade fraca $|f| = f(S, T) \le c(S, T)$.'
+      - 'Construir grafos residuais com arestas reversas e provar as três equivalências do Teorema Fluxo Máximo–Corte Mínimo.'
+      - 'Analisar terminação via variante inteiro e comparar Ford–Fulkerson ingênuo com Edmonds–Karp em $O(|V||E|^2)$.'
+      - 'Demonstrar o Teorema da Integridade e deduzir Hall e Menger como corolários.'
+
+  - type: heading
+    id: cap19-redes-cortes-dualidade
+    level: 2
+    text: 'Redes capacitadas, cortes e dualidade fraca'
+
+  - type: paragraph
+    text: 'Imagine a rede como tubulações orientadas de capacidade fixa sem armazenamento interno. A imagem esclarece conservação e gargalos, embora a aresta reversa adiante represente cancelamento de fluxo, não água em contracorrente.'
+
+  - type: paragraph
+    text: 'Formalizamos redes sobre um [grafo direcionado](cap16#cap16-def-grafo) finito sem laços [@ford1956maximal; @cormen2022clrs, cap. 24], sem arestas antiparalelas no mesmo par (se coexistirem, basta subdividir uma delas).'
+
+  - type: callout
+    variant: definition
+    id: cap19-def-rede-fluxo
+    title: 'Rede de fluxo capacitada, fluxo válido e corte $s$-$t$'
+    blocks:
+      - type: paragraph
+        text: 'Uma **rede de fluxo** é $(G, s, t, c)$, com grafo direcionado finito $G = (V, E)$, **fonte** $s \in V$, **sumidouro** $t \in V$ ($s \ne t$) e **capacidade** $c \colon E \to \mathbb{R}_{\ge 0}$ ($c(u, v) = 0$ fora de $E$).'
+      - type: list
+        style: definition
+        items:
+          - title: 'Fluxo válido'
+            text: 'Função $f \colon E \to \mathbb{R}_{\ge 0}$ com $0 \le f(u, v) \le c(u, v)$ e conservação em todo $v \in V \setminus \{s, t\}$ ($f(u, v) = 0$ fora de $E$).'
+          - title: 'Valor $|f|$'
+            text: 'Fluxo líquido que deixa $s$ (igual ao fluxo líquido que chega a $t$).'
+          - title: 'Corte $s$-$t$ $(S, T)$'
+            text: 'Partição de $V$ com $s \in S$ e $t \in T$; sua **capacidade** soma apenas arestas de $S$ para $T$: $c(S, T) = \sum_{u \in S,\, v \in T} c(u, v)$.'
+
+  - type: paragraph
+    text: 'As três equações abaixo resumem restrição de capacidade, conservação interna e valor total $|f|$.'
+
+  - type: formula
+    id: cap19-eq-conservacao-valor
+    label: "(19.1)"
+    latex: |
+      0 \le f(u, v) \le c(u, v), \qquad
+      \sum_{u \in V} f(u, v) = \sum_{w \in V} f(v, w) \;\; (v \notin \{s, t\}), \qquad
+      |f| = \sum_{v \in V} f(s, v) - \sum_{v \in V} f(v, s)
+    intuition: 'Todo enlace respeita seu limite, todo nó interno repassa o que recebe, e $|f|$ mede a taxa líquida da fonte.'
+    annotations:
+      - symbol: 'f(u, v),\, c(u, v)'
+        meaning: 'Fluxo atribuído e capacidade máxima na aresta $(u, v)$.'
+      - symbol: '|f|'
+        meaning: 'Valor total do fluxo líquido gerado em $s$.'
+
+  - type: paragraph
+    text: 'No caso extremo $f \equiv 0$, [(19.1)](#cap19-eq-conservacao-valor) vale com $|f| = 0$. Para limitar $|f|$ por cima, todo tráfego de $s$ a $t$ cruza qualquer corte $(S, T)$.'
+
+  - type: formula
+    id: cap19-eq-dualidade-fraca
+    label: "(19.2)"
+    latex: |
+      |f| = f(S, T)
+      = \sum_{u \in S,\, v \in T} f(u, v) - \sum_{v \in T,\, u \in S} f(v, u)
+      \;\le\; \sum_{u \in S,\, v \in T} c(u, v) = c(S, T)
+    intuition: 'O fluxo líquido que atravessa $(S, T)$ coincide com $|f|$ e nunca excede a capacidade das arestas $S \to T$.'
+    annotations:
+      - symbol: 'f(S, T)'
+        meaning: 'Fluxo líquido através do corte: saída $S \to T$ menos retorno $T \to S$.'
+      - symbol: 'c(S, T)'
+        meaning: 'Soma das capacidades apenas no sentido $S \to T$.'
+
+  - type: paragraph
+    text: 'A proposição seguinte prova essa **dualidade fraca** e mostra que atingir $|f| = c(S, T)$ certifica simultaneamente fluxo máximo e corte mínimo.'
+
+  - type: callout
+    variant: proposition
+    id: cap19-prop-dualidade-fraca
+    title: 'Lema da Dualidade Fraca'
+    blocks:
+      - type: paragraph
+        text: 'Para todo fluxo válido $f$ e todo corte $s$-$t$ $(S, T)$ em $(G, s, t, c)$, vale $|f| = f(S, T) \le c(S, T)$. Se $|f| = c(S, T)$, então $f$ é máximo e $(S, T)$ é corte mínimo.'
+    proof:
+      idea: 'Somamos o balanço (saída menos entrada) sobre $u \in S$: nós internos zeram por conservação e arestas com ambos os extremos em $S$ cancelam-se.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1) Soma em $S$:** como $s \in S$ e $t \notin S$, todo $u \in S \setminus \{s\}$ tem balanço nulo por [(19.1)](#cap19-eq-conservacao-valor). Somando em $u \in S$, sobra apenas $u = s$: $|f| = \sum_{u \in S}\big(\sum_{v \in V} f(u, v) - \sum_{v \in V} f(v, u)\big)$.'
+        - type: paragraph
+          text: '**(2) Cancelamento:** termos com $u, v \in S$ aparecem com sinais opostos e cancelam-se, restando $|f| = \sum_{u \in S, v \in T} f(u, v) - \sum_{v \in T, u \in S} f(v, u) = f(S, T)$.'
+        - type: paragraph
+          text: '**(3) Cota:** como $f(u, v) \le c(u, v)$ em $S \times T$ e $f(v, u) \ge 0$ em $T \times S$, temos $|f| \le c(S, T)$. Havendo igualdade, nenhum fluxo supera $c(S, T)$ e nenhum corte cai abaixo de $|f|$.'
+
+  - type: paragraph
+    text: 'Dois erros recorrentes quebram cálculos de cortes e buscas por caminhos aumentantes.'
+
+  - type: callout
+    variant: pitfall
+    id: cap19-pitfall-corte-reversa
+    title: 'Arestas de retorno no corte e ausência de arestas reversas'
+    blocks:
+      - type: paragraph
+        text: '**Direção do corte:** em $c(S, T)$ entram **apenas** arestas de $S$ para $T$. Uma aresta $(v, u)$ com $v \in T, u \in S$ subtrai-se em $f(S, T)$, mas nunca se soma nem se subtrai em $c(S, T)$.'
+      - type: paragraph
+        text: '**Sem reversas:** buscar caminhos só nas arestas originais de $G$ pode travar em um fluxo maximal estritamente menor que $|f^*|$.'
+
+  - type: paragraph
+    text: 'Verifique a regra de orientação em um corte com aresta de retorno.'
+
+  - type: checkpoint
+    id: cap19-chk-corte-direcao
+    title: 'Capacidade de corte com aresta de retorno'
+    prompt: 'Na rede sobre $\{s, a, b, c, t\}$ com capacidades $(s, a) \colon 8$, $(s, b) \colon 5$, $(a, b) \colon 4$, $(b, c) \colon 6$, $(c, t) \colon 3$ e $(b, t) \colon 7$, calcule $c(S, T)$ para $S = \{s, a, c\}$, $T = \{b, t\}$, e diga em uma frase o papel de $(b, c)$.'
+    numeric_check:
+      expected: 12
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 15'
+      traps:
+        - value: 18
+          tol_abs: 0.000001
+          feedback: '$(b, c)$ sai de $T$ para $S$; não entra em $c(S, T)$.'
+        - value: 6
+          tol_abs: 0.000001
+          feedback: 'Não subtraia $c(b, c)$: só arestas $S \to T$ entram em $c(S, T)$.'
+        - value: 9
+          tol_abs: 0.000001
+          feedback: 'Faltou incluir $(c, t)$ entre as arestas de $S$ para $T$.'
+    verified_by: 'verification/cap19_verify.py::verify_chk_corte_direcao'
+    answer:
+      - type: paragraph
+        text: 'As arestas $S \to T$ são $(s, b)$ ($5$), $(a, b)$ ($4$) e $(c, t)$ ($3$), donde $c(S, T) = 12$. A aresta $(b, c)$ vai de $T$ para $S$ e não altera $c(S, T)$, embora fluxo nela reduza $f(S, T)$. Critério: excluiu $(b, c)$ de $c(S, T)$ e distinguiu capacidade de fluxo líquido.'
+
+  - type: heading
+    id: cap19-residual-fluxo-corte
+    level: 2
+    text: 'Grafo residual e Teorema Fluxo–Corte'
+
+  - type: paragraph
+    text: 'Em $\{s, u, v, t\}$ com $(s, u) \colon 3$, $(s, v) \colon 2$, $(u, v) \colon 2$, $(u, t) \colon 2$ e $(v, t) \colon 3$, enviar $2$ por $s \to u \to v \to t$, $1$ por $s \to u \to t$ e $1$ por $s \to v \to t$ dá $|f| = 4$ e bloqueia caminhos diretos, embora $|f^*| = 5$.'
+
+  - type: paragraph
+    text: 'A saída é criar a aresta reversa $(v, u)$ de capacidade $f(u, v) = 2$ para **cancelar** fluxo: empurrar $1$ por $s \to v \to u \to t$ reduz $f(u, v)$ para $1$ e atinge $|f^*| = 5$.'
+
+  - type: formula
+    id: cap19-eq-capacidade-residual
+    label: "(19.3)"
+    latex: |
+      c_f(u, v) =
+      \begin{cases}
+        c(u, v) - f(u, v), & \text{se } (u, v) \in E, \\
+        f(v, u), & \text{se } (v, u) \in E, \\
+        0, & \text{caso contrário.}
+      \end{cases}
+    intuition: 'Mede quanto fluxo extra pode ir de $u$ a $v$, usando folga direta ou cancelando fluxo oposto.'
+    annotations:
+      - symbol: 'G_f = (V, E_f)'
+        meaning: 'Grafo residual com as arestas $(u, v)$ tais que $c_f(u, v) > 0$.'
+      - symbol: '\Delta(P)'
+        meaning: 'Gargalo $\min_{(u, v) \in P} c_f(u, v) > 0$ de um caminho aumentante $P$ em $G_f$.'
+
+  - type: paragraph
+    text: 'Um caminho simples $P$ de $s$ a $t$ em $G_f$ é um **caminho aumentante**: somar $\Delta(P)$ nas arestas diretas e subtrair $\Delta(P)$ nas reversas preserva [(19.1)](#cap19-eq-conservacao-valor) e eleva $|f|$ para $|f| + \Delta(P)$. Observe no diagrama como a rede, $G_f$ e o corte saturado $(S, T)$ se acoplam.'
+
+  - type: diagram
+    id: cap19-diag-fluxo-corte
+    title: 'Fluxo capacitado, grafo residual e corte mínimo'
+    engine: svg_asset
+    src: 'assets/diagrams/fluxo-corte.svg'
+    caption: 'Fluxo $f$, grafo residual $G_f$ com arestas reversas e corte mínimo $(S, T)$ saturado com $|f| = c(S, T)$.'
+    alt: 'Rede capacitada com fluxo f, grafo residual G_f com arestas reversas e corte mínimo (S, T) saturado.'
+
+  - type: paragraph
+    text: 'Quando $t$ deixa de ser alcançável a partir de $s$ em $G_f$, o conjunto $S$ de nós alcançáveis recorta o gargalo exato da rede [@ford1956maximal].'
+
+  - type: callout
+    variant: theorem
+    id: cap19-teo-fluxo-corte
+    title: 'Teorema Fluxo Máximo–Corte Mínimo (Ford–Fulkerson)'
+    blocks:
+      - type: paragraph
+        text: 'Para qualquer fluxo válido $f$ em $(G, s, t, c)$, são equivalentes:'
+      - type: list
+        style: numbered
+        items:
+          - text: '$f$ é fluxo máximo em $(G, s, t, c)$.'
+          - text: '$G_f$ não possui caminho aumentante de $s$ a $t$.'
+          - text: 'Existe corte $s$-$t$ $(S, T)$ tal que $|f| = c(S, T)$.'
+      - type: formula
+        id: cap19-eq-fluxo-corte
+        label: "(19.4)"
+        latex: |
+          \max_{f} |f| \;=\; \min_{(S, T)} c(S, T)
+        intuition: 'A maior taxa viável de $s$ a $t$ iguala exatamente a menor capacidade de corte que separa $s$ de $t$.'
+    proof:
+      idea: 'Provamos $(1) \Rightarrow (2) \Rightarrow (3) \Rightarrow (1)$. Na etapa $(2) \Rightarrow (3)$, tomamos $S$ como os vértices alcançáveis a partir de $s$ em $G_f$: toda aresta $S \to T$ está saturada e toda $T \to S$ tem fluxo zero.'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) $\Rightarrow$ (2):** pela contrapositiva, se existir caminho aumentante $P$ em $G_f$, seu gargalo $\Delta(P) > 0$ gera fluxo válido $f''$ (somando $\Delta(P)$ nas diretas e subtraindo nas reversas) com $|f''| = |f| + \Delta(P) > |f|$. Logo $f$ não é máximo.'
+        - type: paragraph
+          text: '**(2) $\Rightarrow$ (3):** suponha não haver caminho de $s$ a $t$ em $G_f$. Defina $S = \{v \in V \mid \text{existe caminho } s \leadsto v \text{ em } G_f\}$ e $T = V \setminus S$. Como $s \in S$ e $t \in T$, $(S, T)$ é corte $s$-$t$. Para quaisquer $u \in S$ e $v \in T$, vale $c_f(u, v) = 0$ (senão $v$ entraria em $S$). Por [(19.3)](#cap19-eq-capacidade-residual), se $(u, v) \in E$ então $f(u, v) = c(u, v)$, e se $(v, u) \in E$ então $f(v, u) = 0$. Pelo [Lema da Dualidade Fraca](#cap19-prop-dualidade-fraca):'
+        - type: formula
+          latex: |
+            |f| = f(S, T) = \sum_{u \in S,\, v \in T} c(u, v) - 0 = c(S, T).
+        - type: paragraph
+          text: '**(3) $\Rightarrow$ (1):** se $|f| = c(S, T)$, o [Lema da Dualidade Fraca](#cap19-prop-dualidade-fraca) implica $|f''| \le c(S, T) = |f|$ para todo fluxo $f''$, provando que $f$ é máximo, $(S, T)$ é corte mínimo e vale [(19.4)](#cap19-eq-fluxo-corte).'
+
+  - type: paragraph
+    text: 'Quatro submetas organizam cada execução: **1. Construir $G_f$**, **2. Escolher caminho aumentante mais curto**, **3. Atualizar fluxo e reversas** e **4. Certificar $(S, T)$**.'
+
+  - type: worked_example
+    id: cap19-we-edmonds-karp-reversa
+    kind: worked_example
+    title: 'Exemplo 19.1: Aresta reversa sob BFS e corte mínimo'
+    setup: 'Em $\{s, a, b, c, d, t\}$ com $(s, a) \colon 6$, $(s, c) \colon 5$, $(a, b) \colon 4$, $(a, c) \colon 5$, $(a, d) \colon 5$, $(c, b) \colon 3$, $(b, t) \colon 6$ e $(d, t) \colon 3$, aplique BFS (ordem alfabética) desde $f \equiv 0$.'
+    verified_by: 'verification/cap19_verify.py::verify_we_edmonds_karp_reversa'
+    steps:
+      - label: 'Passo 1 — Caminho de 3 arestas'
+        subgoal: 'Construir G_f'
+        text: 'Em $f \equiv 0$, a BFS toma $P_1 \colon s \to a \to b \to t$ ($\Delta = 4$, $|f| = 4$), satura $(a, b)$ e cria a reversa $(b, a)$ de capacidade $4$.'
+      - label: 'Passo 2 — Caminhos de 4 arestas'
+        subgoal: 'Escolher caminho aumentante mais curto'
+        text: 'Seguimos por $P_2 \colon s \to a \to d \to t$ ($\Delta = 2$, $|f| = 6$, satura $(s, a)$) e $P_3 \colon s \to c \to b \to t$ ($\Delta = 2$, $|f| = 8$, satura $(b, t)$).'
+      - label: 'Passo 3 — Cancelamento via reversa $(b, a)$'
+        subgoal: 'Atualizar fluxo e reversas'
+        text: 'Sem caminhos diretos, a BFS usa a reversa $(b, a)$ em $P_4 \colon s \to c \to b \to a \to d \to t$:'
+        formula: |
+          \Delta(P_4) = \min(3, 1, 4, 3, 1) = 1.
+        blocks:
+          - type: paragraph
+            text: 'Assim $f(a, b)$ cai de $4$ para $3$, $(c, b)$ e $(d, t)$ saturam, e $|f| = 9$.'
+      - label: 'Passo 4 — Certificar o corte mínimo'
+        subgoal: 'Certificar (S, T)'
+        faded: true
+        prompt: 'Quais nós são alcançáveis desde $s$ em $G_f$? Calcule $c(S, T)$ e explique por que $(a, c)$ fica fora.'
+        text: 'Só $(s, c)$ tem folga ($2$) e $(c, b)$ está saturada ($3/3$). Logo $S = \{s, c\}$, $T = \{a, b, d, t\}$ e $c(S, T) = 6 + 3 = 9 = |f|$; $(a, c)$ vai de $T$ para $S$ e não entra em $c(S, T)$.'
+    takeaway: 'Mesmo sob BFS, a reversa $(b, a)$ destrava o fluxo de $8$ para o ótimo certificado $9$.'
+
+  - type: paragraph
+    text: 'Explore esse cancelamento residual passo a passo no laboratório interativo abaixo.'
+
+  - type: interactive_lab
+    id: cap19-lab-fluxo
+    title: 'Laboratório de Fluxo Máximo e Corte Mínimo'
+    widget: maxflow-mincut-lab
+    props:
+      preset: gargalo-reverso
+      step: 0
+    predict_prompt: 'Em “Gargalo Reverso (Aresta de Volta)”, ative “Mostrar grafo residual” e preveja qual aresta terá fluxo cancelado em “Próximo caminho”. Em “Múltiplos Cortes Mínimos”, preveja qual corte o conjunto alcançável escolhe.'
+    instructions: 'Alterne entre “Rede Base (6 Nós)”, “Gargalo Reverso (Aresta de Volta)”, “Emparelhamento Bipartido (Hall)” e “Múltiplos Cortes Mínimos”. Use “Etapa de aumento”, “Anterior”, “Próximo caminho”, “Fluxo máximo”, “Mostrar grafo residual” e “Restaurar padrão”.'
+    fallback_summary: 'Simula caminhos aumentantes, grafo residual com reversas e corte mínimo (S, T) em quatro redes.'
+
+  - type: paragraph
+    text: 'O laboratório confirma que a última travessia em $G_f$ destaca automaticamente um corte mínimo $(S, T)$ saturado com $|f| = c(S, T)$.'
+
+  - type: heading
+    id: cap19-terminacao-edmonds-karp
+    level: 2
+    text: 'Terminação, armadilha exponencial e Edmonds–Karp'
+
+  - type: paragraph
+    text: 'Se todas as capacidades são inteiras, o [Teorema do Invariante](cap09#cap09-teo-metodo-invariante) mantém $f(u, v)$ e $c_f(u, v)$ inteiros em cada passo, garantindo $\Delta(P) \ge 1$. Pelo [variante bem fundado](cap09#cap09-eq-variante) $V(f) = c(S^*, T^*) - |f| \in \mathbb{N}$, Ford–Fulkerson para em no máximo $|f^*|$ iterações, com tempo $O(|E| \cdot |f^*|)$.'
+
+  - type: paragraph
+    text: 'Esse custo é **pseudopolinomial**: na rede diamante com laterais $C$ e central $(u, v) \colon 1$, alternar $s \to u \to v \to t$ e $s \to v \to u \to t$ leva $2C$ rodadas. Edmonds e Karp [@edmonds1972theoretical] resolveram o problema escolhendo sempre o caminho aumentante de menor número de arestas via BFS ([Capítulo 16](cap16)).'
+
+  - type: formula
+    id: cap19-eq-cota-edmonds-karp
+    label: "(19.5)"
+    latex: |
+      T_{\text{Ford–Fulkerson}} = O(|E| \cdot |f^*|),
+      \qquad
+      T_{\text{Edmonds–Karp}} = O(|V|\,|E|^2)
+    intuition: 'Escolher caminhos mais curtos em arestas elimina a dependência de $|f^*|$ e garante tempo fortemente polinomial.'
+    annotations:
+      - symbol: '|f^*|'
+        meaning: 'Valor do fluxo máximo (exponencial nos bits das capacidades).'
+      - symbol: 'O(|V|\,|E|^2)'
+        meaning: '$O(|V||E|)$ aumentos de $O(|E|)$ cada.'
+
+  - type: paragraph
+    text: 'Na prova de Edmonds–Karp [@cormen2022clrs, cap. 24], a distância em arestas $d_f(s, v)$ em $G_f$ nunca decresce; cada vez que uma aresta $(u, v)$ satura e retorna após uso da reversa $(v, u)$, $d_f(s, u)$ sobe pelo menos $2$. Com $d_f(s, u) \le |V| - 1$, ocorrem $O(|V||E|)$ aumentos mesmo para capacidades reais.'
+
+  - type: paragraph
+    text: 'No gráfico logarítmico a seguir, compare as $2C$ iterações do método ingênuo com as $2$ iterações constantes de Edmonds–Karp na rede diamante.'
+
+  - type: chart
+    id: cap19-chart-complexidade-discreta
+    title: 'Iterações na rede diamante: Ford–Fulkerson ingênuo vs. Edmonds–Karp'
+    kind: line
+    y_scale: log
+    x_label: 'Capacidade lateral C'
+    y_label: 'Iterações (escala log)'
+    y_min: 1
+    y_max: 5000000
+    labels:
+      - '10¹'
+      - '10²'
+      - '10³'
+      - '10⁴'
+      - '10⁵'
+      - '10⁶'
+    series:
+      - name: 'Ford–Fulkerson ingênuo (2C)'
+        style: solid
+        values: [20, 200, 2000, 20000, 200000, 2000000]
+      - name: 'Edmonds–Karp via BFS (constante)'
+        style: dashed
+        values: [2, 2, 2, 2, 2, 2]
+    annotations:
+      - axis: x
+        at: '10²'
+        label: '200 vs. 2'
+      - axis: x
+        at: '10⁶'
+        label: '2×10⁶ vs. 2'
+    caption: 'Iterações na rede diamante com arestas laterais $C \in \{10^1, \dots, 10^6\}$ e central $1$.'
+    alt: 'Gráfico logarítmico comparando iterações para C de 10¹ a 10⁶: Ford–Fulkerson sobe de 20 a 2 milhões; Edmonds–Karp fica constante em 2.'
+    source: 'verification/cap19_verify.py'
+
+  - type: paragraph
+    text: 'Em $C = 10^6$, o contraste atinge um milhão de vezes ($2\,000\,000$ contra $2$). O código abaixo implementa Edmonds–Karp com `collections.deque`, devolve `(fluxo_max, corte_S, corte_T, iters)` e checa `assert fluxo_max == cap_corte(...)`.'
+
+  - type: codewalk
+    id: cap19-code-edmonds-karp
+    title: 'Edmonds–Karp com certificação do corte mínimo em Python'
+    language: python
+    executable: true
+    code: |
+      from collections import deque
+
+      def edmonds_karp(cap, s, t):
+          nos = {s, t} | set(cap) | {v for viz in cap.values() for v in viz}
+          res = {u: {} for u in nos}
+          for u, viz in cap.items():
+              for v, c in viz.items():
+                  res[u][v] = res[u].get(v, 0) + c
+                  res[v].setdefault(u, 0)
+          fluxo_max, iters = 0, 0
+          while True:
+              pai, fila = {s: None}, deque([s])
+              while fila and t not in pai:
+                  u = fila.popleft()
+                  for v in sorted(res[u]):
+                      if v not in pai and res[u][v] > 0:
+                          pai[v] = u
+                          fila.append(v)
+              if t not in pai:
+                  break
+              gargalo, v = 10**18, t
+              while v != s:
+                  gargalo, v = min(gargalo, res[pai[v]][v]), pai[v]
+              v = t
+              while v != s:
+                  u = pai[v]
+                  res[u][v] -= gargalo
+                  res[v][u] += gargalo
+                  v = u
+              fluxo_max += gargalo
+              iters += 1
+          corte_S = set(pai)
+          return fluxo_max, corte_S, nos - corte_S, iters
+
+      def cap_corte(cap, S, T):
+          return sum(c for u in S for v, c in cap.get(u, {}).items() if v in T)
+
+      diamante = {"s": {"u": 10**6, "v": 10**6}, "u": {"v": 1, "t": 10**6}, "v": {"t": 10**6}}
+      f_d, S_d, T_d, it_d = edmonds_karp(diamante, "s", "t")
+      assert f_d == 2_000_000 and it_d == 2 and f_d == cap_corte(diamante, S_d, T_d)
+
+      menger = {"s": {"a": 1, "b": 1, "c": 1}, "a": {"d": 1, "b": 1}, "b": {"e": 1, "t": 1}, "c": {"e": 1, "d": 1}, "d": {"t": 1}, "e": {"t": 1}}
+      f_m, S_m, T_m, _ = edmonds_karp(menger, "s", "t")
+      assert f_m == 3 and f_m == cap_corte(menger, S_m, T_m)
+      print(f"Diamante: {f_d} em {it_d} iters | Menger: {f_m} rotas")
+    annotations:
+      - lines: "4-9"
+        note: '**1. Construir $G_f$:** folgas diretas e reversas zeradas.'
+        eq_ref: '#cap19-eq-capacidade-residual'
+      - lines: "12-18"
+        note: '**2. Caminho mais curto:** BFS em $G_f$ com `res[u][v] > 0`.'
+        eq_ref: '#cap19-eq-cota-edmonds-karp'
+      - lines: "21-31"
+        note: '**3. Atualizar fluxo:** subtrai `gargalo` na ida e soma na reversa.'
+        eq_ref: '#cap19-eq-capacidade-residual'
+      - lines: "32-36"
+        note: '**4. Certificar $(S, T)$:** $S$ visitado na última BFS; soma só $S \to T$.'
+        eq_ref: '#cap19-eq-fluxo-corte'
+
+  - type: paragraph
+    text: 'Teste agora até onde o argumento do variante em $\mathbb{N}$ se estende sem precisar de BFS.'
+
+  - type: checkpoint
+    id: cap19-chk-racionais-variante
+    title: 'Terminação com capacidades racionais'
+    prompt: 'Com capacidades **racionais** positivas em uma rede finita, Ford–Fulkerson ingênuo ainda termina sempre? Justifique em duas frases via variante em $\mathbb{N}$.'
+    answer:
+      - type: paragraph
+        text: 'Sim: multiplicando todas as capacidades pelo MMC $D \in \mathbb{Z}^+$ dos denominadores obtemos capacidades inteiras, logo cada aumento sobe $|f|$ em pelo menos $1/D$. Assim $V(f) = D(c(S^*, T^*) - |f|) \in \mathbb{N}$ cai pelo menos $1$ por passo (o que falha com irracionais). Critério: escalonou pelos denominadores para construir um variante em $\mathbb{N}$.'
+
+  - type: heading
+    id: cap19-integridade-unificacao
+    level: 2
+    text: 'Integridade, Hall, Menger e síntese'
+
+  - type: paragraph
+    text: 'A preservação de valores inteiros em Ford–Fulkerson unifica os grandes teoremas combinatórios da Parte V sob uma mesma máquina de demonstração.'
+
+  - type: callout
+    variant: theorem
+    id: cap19-teo-integridade-hall
+    title: 'Teorema da Integridade e Corolários de Hall e Menger'
+    blocks:
+      - type: paragraph
+        text: 'Se $c(u, v) \in \mathbb{N}$ para toda aresta de $(G, s, t, c)$, valem:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Integridade'
+            text: 'Existe fluxo máximo $f^*$ com $f^*(u, v) \in \mathbb{N}$ para todo $(u, v) \in E$.'
+          - title: 'Teorema de Hall'
+            text: 'Um grafo bipartido $H = (U \cup W, F)$ admite emparelhamento que cobre $U$ se, e somente se, $|N(A)| \ge |A|$ para todo $A \subseteq U$ ([Capítulo 18](cap18#cap18-teo-hall) [@hall1935representatives]).'
+          - title: 'Teorema de Menger (aresta-disjunto)'
+            text: 'Em todo dígrafo $D = (V, E)$ ($s \ne t$), o máximo de caminhos direcionados aresta-disjuntos de $s$ a $t$ iguala o mínimo de arestas cuja remoção desconecta $s$ de $t$ [@diestel2017graph, cap. 3; @west2001graph, cap. 4].'
+    proof:
+      idea: 'Preservamos integridade pelo método do invariante em (1); em (2), orientamos $s \to U \to W \to t$ (cap $1, \infty, 1$) e extraímos $A = S \cap U$ de um corte mínimo finito; em (3), damos capacidade $1$ a cada aresta e decompomos $f^*$ em caminhos.'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1) Integridade:** na máquina de estados de Ford–Fulkerson, $I(f) \colon f(u, v) \in \mathbb{N}$ vale em $f \equiv 0$ e preserva-se pois $c_f(u, v) \in \mathbb{N} \implies \Delta(P) \in \mathbb{Z}^+$ ([Capítulo 09](cap09#cap09-teo-metodo-invariante)). Como o algoritmo termina, o fluxo final $f^*$ é máximo e inteiro.'
+        - type: paragraph
+          text: '**(2) Hall:** a necessidade é imediata. Na volta, suponha $|N(A)| \ge |A|$ ($\forall A \subseteq U$) e monte a rede $s \to u$ (cap $1$), $(u, w)$ (cap $M = |U| + 1$) e $w \to t$ (cap $1$). Por (1), existe fluxo máximo inteiro $f^*$ correspondendo a um emparelhamento de tamanho $|f^*| = c(S, T)$. Como $c(\{s\}, V \setminus \{s\}) = |U| < M$, nenhuma aresta de capacidade $M$ cruza $(S, T)$; pondo $A = S \cap U$, temos $N(A) \subseteq S \cap W$ e:'
+        - type: formula
+          latex: |
+            c(S, T) = |U \setminus A| + |S \cap W| \ge |U| - |A| + |N(A)| \ge |U|.
+        - type: paragraph
+          text: 'Como $|f^*| \le |U|$, segue $|f^*| = |U|$, cobrindo todo $U$.'
+        - type: paragraph
+          text: '**(3) Menger:** dê capacidade $1$ a toda aresta de $D$. Conjuntos separadores mínimos correspondem a cortes mínimos de capacidade $c(S^*, T^*) = |f^*|$. Por (1), há fluxo máximo $f^*$ com valores em $\{0, 1\}$. Eliminando ciclos de fluxo, a conservação permite extrair iterativamente $|f^*|$ caminhos simples aresta-disjuntos de $s$ a $t$.'
+
+  - type: paragraph
+    text: 'Quando $|f^*| < |U|$ na redução bipartida, o corte mínimo devolve pronto o conjunto $A = S \cap U$ que viola Hall.'
+
+  - type: worked_example
+    id: cap19-we-hall-fluxo
+    kind: worked_example
+    title: 'Exemplo 19.2: Redução bipartida e extração de violador de Hall'
+    setup: 'Quatro serviços $U = \{u_1, \dots, u_4\}$ e servidores $W = \{w_1, \dots, w_4\}$ têm compatibilidades $N(u_1) = N(u_2) = N(u_3) = \{w_1, w_2\}$ e $N(u_4) = \{w_2, w_3, w_4\}$. Reduza a fluxo máximo.'
+    verified_by: 'verification/cap19_verify.py::verify_we_hall_fluxo'
+    steps:
+      - label: 'Passo 1 — Rede bipartida e aumento'
+        subgoal: 'Construir G_f'
+        text: 'Ligamos $s \to u_i$ ($1$), $u_i \to w_j$ ($M = 10$) e $w_j \to t$ ($1$). Os caminhos $s \to u_1 \to w_1 \to t$, $s \to u_2 \to w_2 \to t$ e $s \to u_4 \to w_3 \to t$ produzem $|f| = 3$.'
+      - label: 'Passo 2 — Corte mínimo e violador'
+        subgoal: 'Certificar (S, T)'
+        text: 'Em $G_f$, a partir de $s$ seguimos por $(s, u_3)$, alcançamos $w_1, w_2$ e voltamos pelas reversas $(w_1, u_1), (w_2, u_2)$, dando $S = \{s, u_1, u_2, u_3, w_1, w_2\}$ e $c(S, T) = c(s, u_4) + c(w_1, t) + c(w_2, t) = 3$. Assim $A = S \cap U = \{u_1, u_2, u_3\}$ tem $|A| = 3 > 2 = |N(A)|$.'
+      - label: 'Passo 3 — Destravar o emparelhamento'
+        subgoal: 'Atualizar fluxo e reversas'
+        faded: true
+        prompt: 'Adicionando $(u_3, w_4)$, qual caminho aumentante surge e qual o novo $|f^*|$?'
+        text: 'Surge $s \to u_3 \to w_4 \to t$ ($\Delta = 1$), levando $|f^*| = 4$ (emparelhamento completo).'
+    takeaway: 'Na redução bipartida, o fluxo máximo mede o maior emparelhamento e $A = S \cap U$ explica qualquer obstrução.'
+
+  - type: paragraph
+    text: 'A tabela consolida os algoritmos e as reduções canônicas a fluxo máximo [@cormen2022clrs, cap. 24; @west2001graph, cap. 4].'
+
+  - type: table
+    id: cap19-tab-algoritmos-reducoes
+    variant: comparison
+    row_headers: true
+    caption: 'Algoritmos de fluxo máximo e reduções combinatórias clássicas.'
+    columns:
+      - 'Método / Redução'
+      - 'Modelagem ou critério'
+      - 'Garantia / Complexidade'
+      - 'Certificado dual $(S, T)$'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - 'Ford–Fulkerson'
+        - 'Qualquer caminho em $G_f$'
+        - '$O(|E|\,|f^*|)$ em inteiras'
+        - 'Corte mínimo ao parar'
+      - - 'Edmonds–Karp'
+        - 'Menor número de arestas (BFS)'
+        - '$O(|V||E|^2)$ fortemente polinomial'
+        - 'Corte canônico na última BFS'
+      - - 'Emparelhamento (Hall)'
+        - '$s \to U$ ($1$), $U \to W$ ($\infty$), $W \to t$ ($1$)'
+        - 'Inteiro $=$ maior emparelhamento'
+        - '$A = S \cap U$ viola Hall'
+      - - 'Menger (arestas)'
+        - 'Capacidade $1$ por aresta'
+        - 'Máx. rotas aresta-disjuntas'
+        - 'Menor corte de enlaces'
+      - - 'Circulação ($s_i, t_j$)'
+        - 'Superfonte $s^*$ e supersumidouro $t^*$ ($\infty$)'
+        - 'Reduz ao caso $(s^*, t^*)$'
+        - 'Corte finito mínimo global'
+
+  - type: heading
+    id: cap19-sintese-volume
+    level: 2
+    text: 'Fronteiras e fechamento da jornada'
+
+  - type: paragraph
+    text: 'O modelo tem limites: com custos por unidade de fluxo, a BFS não basta; em grafos grandes, Dinic roda em $O(|V|^2|E|)$; capacidades em vértices resolvem-se duplicando cada nó em $v_{\text{in}} \to v_{\text{out}}$.'
+
+  - type: paragraph
+    text: 'Fechamos o arco da **Rede de Comunicação Confiável**: lógica e provas (Parte I), conjuntos, ordens e Cantor (Parte II), invariantes e RSA (Parte III), contagem, recorrências e funções geradoras (Parte IV), e grafos, Hall e Fluxo Máximo–Corte Mínimo (Parte V).'
+
+  - type: paragraph
+    text: 'O volume dialoga com *Álgebra Linear* (matrizes companheiras e $A^k$) e abre caminho para *Probabilidade*, *Algoritmos & Complexidade*, *Lógica Matemática* e *Álgebra Abstrata*.'
+
+  - type: heading
+    id: cap19-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: paragraph
+    text: 'Resolva os cinco exercícios no papel antes de consultar as dicas.'
+
+  - type: exercise
+    id: cap19-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 7
+    title: 'Conservação de fluxo, valor $|f|$ e corte'
+    prompt:
+      - type: paragraph
+        text: 'Em $\{s, p, q, r, t\}$ com $(c, f)$: $(s, p)\colon(6,4)$, $(s, q)\colon(5,5)$, $(q, p)\colon(3,2)$, $(p, r)\colon(7,6)$, $(q, r)\colon(4,1)$, $(q, t)\colon(3,2)$ e $(r, t)\colon(8,7)$, cheque conservação, ache $|f|$, $f(S,T)$ e $c(S,T)$ para $S=\{s,p\}$, $T=\{q,r,t\}$, e informe $|f|$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare entradas e saídas em $p, q, r$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em [(19.2)](#cap19-eq-dualidade-fraca), subtraia $f(q, p)$ e ignore $(q, p)$ em $c(S, T)$.'
+    numeric_check:
+      expected: 9
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 10'
+      traps:
+        - value: 11
+          tol_abs: 0.000001
+          feedback: 'Subtraia o retorno $f(q, p) = 2$.'
+        - value: 12
+          tol_abs: 0.000001
+          feedback: '$12$ é $c(S, T)$, não $|f|$.'
+    solution:
+      strategy: 'Checar conservação, calcular $|f| = f(S, T)$ e comparar com $c(S, T)$.'
+      steps:
+        - type: paragraph
+          text: 'Todas as arestas respeitam a capacidade, e a conservação fecha em $p$ ($4+2=6$), $q$ ($5=2+1+2$) e $r$ ($6+1=7$). Na fonte, $|f|=4+5=9$. Para $S=\{s,p\}$, subtraímos o retorno $f(q,p)=2$, dando $f(S,T)=5+6-2=9$, enquanto $c(S,T)=5+7=12$. Como $9 < 12$, o corte não certifica otimalidade (o máximo real é $11$).'
+      audit_points:
+        - 'Checou conservação em $p, q, r$ e $0 \le f \le c$.'
+        - 'Obteve $|f| = f(S, T) = 9$ e $c(S, T) = 12$.'
+      common_pitfall: 'Somar $(q, p)$ em $c(S, T)$ ou em $f(S, T)$.'
+      sanity_check: 'Entrada em $t$: $2 + 7 = 9 = |f|$.'
+      insight: 'Retornos $T \to S$ descontam $f(S, T)$, sem entrar em $c(S, T)$.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap19-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    title: 'Edmonds–Karp com cancelamento residual e corte mínimo'
+    prompt:
+      - type: paragraph
+        text: 'Aplique Edmonds–Karp (BFS alfabética) em $\{s, v_1, v_2, v_3, v_4, t\}$ com $(s, v_1)\colon 8$, $(s, v_3)\colon 6$, $(v_1, v_2)\colon 5$, $(v_1, v_4)\colon 6$, $(v_2, t)\colon 8$, $(v_3, v_2)\colon 5$ e $(v_4, t)\colon 4$. Liste aumentos, $(S, T)$ e informe $|f^*|$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Esgote caminhos de $3$ e $4$ arestas primeiro.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a reversa saindo de $v_2$ em [(19.3)](#cap19-eq-capacidade-residual).'
+    numeric_check:
+      expected: 12
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 10'
+      traps:
+        - value: 11
+          tol_abs: 0.000001
+          feedback: 'Faltou percorrer a reversa $(v_2, v_1)$.'
+        - value: 14
+          tol_abs: 0.000001
+          feedback: 'A chegada em $t$ limita o fluxo.'
+    solution:
+      strategy: 'Quatro passos de BFS com a reversa $(v_2, v_1)$ e extração de $S$ em $G_f$.'
+      steps:
+        - type: paragraph
+          text: 'A BFS escolhe $P_1\colon s\to v_1\to v_2\to t$ ($\Delta=5$), $P_2\colon s\to v_1\to v_4\to t$ ($\Delta=3$) e $P_3\colon s\to v_3\to v_2\to t$ ($\Delta=3$), atingindo $|f|=11$. No passo seguinte, a reversa $(v_2, v_1)$ abre $P_4\colon s\to v_3\to v_2\to v_1\to v_4\to t$ ($\Delta=1$), levando $f(v_1, v_2)=4$ e $|f^*|=12$. Na última BFS, $s$ alcança $v_3, v_2$, retorna a $v_1$ e chega a $v_4$, mas $(v_2,t)$ e $(v_4,t)$ estão saturadas: $S=\{s,v_1,v_2,v_3,v_4\}$, $T=\{t\}$ e $c(S,T)=8+4=12$.'
+      audit_points:
+        - 'Listou os quatro caminhos ($\Delta = 5, 3, 3, 1$) com $(v_2, v_1)$.'
+        - 'Obteve $S = \{s, v_1, v_2, v_3, v_4\}$ e $c(S, T) = 12$.'
+      common_pitfall: 'Parar em $11$ sem $(v_2, v_1)$ ou omitir $v_1, v_4$ de $S$.'
+      sanity_check: 'Saídas $(s,v_1)=8, (s,v_3)=4$; chegadas $(v_2,t)=8, (v_4,t)=4$.'
+      insight: 'Arestas reversas desbloqueiam aumentos e propagam alcançabilidade para $S$.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap19-ex-03
+    number: 3
+    level: application
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 14
+    title: 'Redundância de enlaces e Teorema de Menger'
+    prompt:
+      - type: paragraph
+        text: 'Em $\{s, a_1, a_2, a_3, b_1, b_2, b_3, t\}$ com enlaces $(s, a_1), (s, a_2), (s, a_3), (a_2, a_1), (a_2, a_3), (a_1, b_1), (a_3, b_3), (b_1, b_2), (b_3, b_2), (b_1, t), (b_2, t), (b_3, t)$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com capacidade $1$, ache $k$ (rotas aresta-disjuntas) e um corte separador mínimo. Informe $k$.'
+          - title: '(b)'
+            text: 'Com $10\text{ Gbps}$ cada, compare dobrar para $20\text{ Gbps}$ só $(s, a_2)$ vs. só $(a_1, b_1)$.'
+          - title: '(c)'
+            text: 'Ao somar $\Delta > 0$ em uma aresta $e$, qual o ganho máximo e quando é positivo?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe $\{s, a_1, a_2, a_3\}$ de $\{b_1, b_2, b_3, t\}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [Menger](#cap19-teo-integridade-hall) e teste os cortes mínimos.'
+    numeric_check:
+      expected: 2
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'A ponte central tem menos enlaces que $\deg^+(s)=3$.'
+        - value: 1
+          tol_abs: 0.000001
+          feedback: 'Há mais de uma rota independente entre as metades.'
+    solution:
+      strategy: 'Aplicar Menger à ponte central e usar dualidade para sensibilidade.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $S=\{s,a_1,a_2,a_3\}$ tem corte $\{(a_1,b_1),(a_3,b_3)\}$ ($c=2$), igualado por $s\to a_1\to b_1\to t$ e $s\to a_3\to b_3\to t$; logo $k=2$. **(b)** Dobrar $(s,a_2)$ mantém $20\text{ Gbps}$; dobrar $(a_1,b_1)$ abre $s\to a_2\to a_1\to b_1\to b_2\to t$, dando $30\text{ Gbps}$. **(c)** O ganho é $\le\Delta$ e só é positivo se $e$ cruzar **todos** os cortes mínimos originais.'
+      audit_points:
+        - 'Exibiu $2$ rotas disjuntas e o corte $\{(a_1, b_1), (a_3, b_3)\}$.'
+        - 'Mostrou $20$ vs. $30\text{ Gbps}$ e a interseção dos cortes mínimos.'
+      common_pitfall: 'Chutar $k = 3$ pelos graus de $s$ e $t$, ou ignorar múltiplos cortes mínimos.'
+      sanity_check: 'Com $(a_1, b_1) = 20$, três rotas de $10\text{ Gbps}$ saturam o corte $30$.'
+      insight: 'A interseção dos cortes mínimos aponta enlaces críticos para expansão.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap19-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 15
+    title: 'Integridade, deslocamento aditivo e escala'
+    prompt:
+      - type: paragraph
+        text: 'Julgue verdadeira ou falsa, provando ou refutando:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Se $c(u, v) \in \mathbb{N}$ em toda aresta, então **todo** fluxo máximo $f^*$ é inteiro.'
+          - title: '(b)'
+            text: 'Somar $k > 0$ a todas as capacidades preserva os cortes mínimos.'
+          - title: '(c)'
+            text: 'Multiplicar todas as capacidades por $\alpha > 0$ preserva cortes mínimos e multiplica $|f^*|$ por $\alpha$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste $\frac{1}{2}f_1 + \frac{1}{2}f_2$ em (a) e escreva $c''(S, T)$ via $|E(S, T)|$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare cortes com quantidades distintas de arestas em (b).'
+    solution:
+      verdict: '(a) Falsa; (b) Falsa; (c) Verdadeira.'
+      strategy: 'Média de fluxos inteiros em (a), cortes de tamanhos distintos em (b) e linearidade em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Em $\{s, u, v, w, t\}$ com arestas unitárias $(s,u),(s,v),(u,w),(v,w),(w,t)$, temos $|f^*|=1$, mas $f=\frac{1}{2}$ nos ramos e $1$ em $(w,t)$ é máximo fracionário. **(b) Falsa.** $c''(S,T)=c(S,T)+k|E(S,T)|$: em $(s,a)\colon 5$, $(a,b)\colon 2$, $(a,c)\colon 2$, $(b,t)\colon 10$, $(c,t)\colon 10$, $S_2=\{s,a\}$ ($c=4$) é único corte mínimo; com $k=2$, $c''(\{s\})=7 < 8=c''(S_2)$ troca o mínimo. **(c) Verdadeira.** $c''(S,T)=\alpha c(S,T)$ preserva minimizadores e escala $|f^*|$ por $\alpha$ via [(19.4)](#cap19-eq-fluxo-corte).'
+      audit_points:
+        - 'Exibiu rede inteira com fluxo máximo fracionário em (a).'
+        - 'Usou $c'' = c + k|E(S, T)|$ em (b) e linearidade em (c).'
+      common_pitfall: 'Confundir “existe fluxo máximo inteiro” com “todo fluxo máximo é inteiro”.'
+      sanity_check: 'Em (b), com $k = 2$, $|f^*|$ passa de $4$ para $7$.'
+      insight: 'Fluxos máximos formam um politopo convexo de vértices inteiros.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap19-ex-05
+    number: 5
+    level: interleaved
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap09
+      - cap16
+      - cap18
+      - cap19
+    title: 'Auditoria: terminação, BFS, Hall e vazão bipartida'
+    prompt:
+      - type: paragraph
+        text: 'Em $U=\{u_1,\dots,u_5\}$, $W=\{w_1,\dots,w_5\}$ com $N(u_1)=N(u_2)=N(u_3)=\{w_1,w_2\}$, $N(u_4)=\{w_2,w_3,w_4\}$ e $N(u_5)=\{w_4,w_5\}$, audite:'
+      - type: quote
+        text: '“Como $|f|$ cresce e é limitado por $c(\{s\}, V \setminus \{s\})$, o variante do Capítulo 09 garante parada de Ford–Fulkerson para quaisquer reais positivos. A BFS em Edmonds–Karp escolhe o caminho de maior gargalo. Como todo $u_i$ tem grau $\ge 2$, Hall garante emparelhamento de tamanho $5$.”'
+        attribution: 'Rascunho para auditoria'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Audite a parada em reais via [(9.2)](cap09#cap09-eq-variante) e o papel da BFS ([Capítulo 16](cap16)) em [(19.5)](#cap19-eq-cota-edmonds-karp).'
+          - title: '(b)'
+            text: 'Audite [Hall](cap18#cap18-teo-hall) via fluxo: ache $|f^*|$, $(S, T)$ e o violador $A \subseteq U$. Informe $|f^*|$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cheque contradomínio do variante, critério da BFS e quantificador de Hall.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $\mathbb{N}$ vs. $\mathbb{R}_{\ge 0}$ e aplique [Integridade e Hall](#cap19-teo-integridade-hall).'
+    numeric_check:
+      expected: 4
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 3'
+      traps:
+        - value: 5
+          tol_abs: 0.000001
+          feedback: 'Grau $\ge 2$ não basta: teste $\{u_1, u_2, u_3\}$.'
+        - value: 3
+          tol_abs: 0.000001
+          feedback: '$u_4$ e $u_5$ ampliam o emparelhamento.'
+    solution:
+      strategy: 'Refutar os três erros via boa ordenação em $\mathbb{N}$, menor número de arestas na BFS e corte bipartido.'
+      steps:
+        - type: paragraph
+          text: '**(a)** [(9.2)](cap09#cap09-eq-variante) exige contradomínio bem ordenado como $\mathbb{N}$; em $\mathbb{R}_{\ge 0}$ há descidas infinitas e Ford–Fulkerson pode não parar com irracionais. A BFS ([Capítulo 16](cap16)) escolhe o caminho de **menor número de arestas** (não maior gargalo), dando $d_f(s,v)$ não decrescente e $O(|V||E|^2)$. **(b)** Hall exige $|N(A)| \ge |A|$ para **todo** $A \subseteq U$. O emparelhamento $\{(u_1,w_1),(u_2,w_2),(u_4,w_3),(u_5,w_4)\}$ dá $|f^*|=4$. Em $G_f$, $S=\{s,u_1,u_2,u_3,w_1,w_2\}$ tem $c(S,T)=4=|f^*|$, e $A=\{u_1,u_2,u_3\}$ viola Hall ($3>2$).'
+      audit_points:
+        - 'Apontou falha em $\mathbb{R}_{\ge 0}$ e corrigiu BFS para menor número de arestas.'
+        - 'Obteve $|f^*| = 4$, $S = \{s, u_1, u_2, u_3, w_1, w_2\}$ e $A = \{u_1, u_2, u_3\}$.'
+      common_pitfall: 'Corrigir só Hall e aceitar o erro na BFS ou no variante.'
+      sanity_check: 'Déficit $3 - 2 = 1$ limita o emparelhamento a $5 - 1 = 4$.'
+      insight: 'Variantes, BFS, Hall e Fluxo Máximo–Corte Mínimo formam um único circuito.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com a dualidade Fluxo Máximo–Corte Mínimo e a unificação da Parte V, concluímos o percurso principal de *Matemática Discreta e Lógica*. Prossiga ao Caderno de Problemas da Parte V, ao Exame Integrador e aos formulários dos Apêndices A, B e C.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: ford1956maximal
+        context: 'Demonstração original do Teorema Fluxo Máximo–Corte Mínimo e caminhos aumentantes.'
+      - cite: edmonds1972theoretical
+        context: 'Complexidade polinomial $O(|V||E|^2)$ via caminhos aumentantes mais curtos (BFS).'
+      - cite: cormen2022clrs
+        context: 'Redes residuais, análise de Edmonds–Karp e emparelhamento bipartido.'
+      - cite: diestel2017graph
+        context: 'Conectividade e Teorema de Menger em teoria dos grafos.'
+      - cite: west2001graph
+        context: 'Fluxos em redes, integridade, corte mínimo e corolários combinatórios.'
+      - cite: hall1935representatives
+        context: 'Teorema do Casamento de Hall, deduzido aqui via integridade de fluxos.'

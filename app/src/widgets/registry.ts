@@ -176,6 +176,24 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.recurrenceGrowthLabWidget,
       ),
   },
+  'graph-traversal-lab': {
+    id: 'graph-traversal-lab',
+    bookSlug: 'matematica-discreta',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./matematica-discreta/graph-traversal-lab').then(
+        (m) => m.graphTraversalLabWidget,
+      ),
+  },
+  'maxflow-mincut-lab': {
+    id: 'maxflow-mincut-lab',
+    bookSlug: 'matematica-discreta',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./matematica-discreta/maxflow-mincut-lab').then(
+        (m) => m.maxflowMincutLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
