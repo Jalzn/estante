@@ -879,7 +879,7 @@ function SvdGeometryLab(props: SvdGeometryLabProps): JSX.Element {
         {regimeView.text}
       </RegimeBanner>
 
-      <KpiStrip ariaLabel="Valores singulares, condicionamento e erro de truncamento de posto 1" columns={4}>
+      <KpiStrip ariaLabel="Valores singulares, condicionamento e erro de truncamento de posto 1">
         <KpiCard
           label="σ₁ e σ₂"
           value={`${formatAdaptivePt(svd.sigma1)} ; ${formatAdaptivePt(svd.sigma2)}`}

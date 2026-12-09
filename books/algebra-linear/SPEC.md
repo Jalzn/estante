@@ -10,7 +10,7 @@
 - **Modo Epistêmico (`epistemic_mode`):** `formal`
   - **Justificativa do modo:** O rigor central deste volume repousa em definições axiomáticas precisas, proposições, teoremas com demonstrações verificáveis passo a passo, contraexemplos que demarcam hipóteses e checagem numérica exata/em ponto flutuante (Python/NumPy) que valida cada cálculo concreto e expõe limites de estabilidade.
 - **Overrides por capítulo *(livros híbridos)*:** `Nenhum` (todo o livro mantém consistência `academico`/`formal`, combinando exposição geométrica e verificação computacional em todos os capítulos).
-- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `em_producao` / `"0.1"` / `2026-12-08` *(aprovado pelo usuário)*
+- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `publicado` / `"1.0"` / `2026-12-08` *(aprovado em 3 camadas: Hard Gate 100%, 0 bloqueantes, BARS `[3, 3, 3, 3]`)*
 
 ---
 

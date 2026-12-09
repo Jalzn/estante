@@ -801,7 +801,7 @@ function LinearSystemGeometryLab(props: LinearSystemGeometryProps): JSX.Element 
         {regimeView.text}
       </RegimeBanner>
 
-      <KpiStrip ariaLabel="Indicadores algébricos e numéricos do sistema 2×2" columns={4}>
+      <KpiStrip ariaLabel="Indicadores algébricos e numéricos do sistema 2×2">
         <KpiCard
           label="det(A)"
           value={formatAdaptivePt(analysis.det)}

@@ -826,7 +826,7 @@ function LinearTransform2dLab(props: LinearTransform2dProps): JSX.Element {
         {regimeView.text}
       </RegimeBanner>
 
-      <KpiStrip ariaLabel="Invariantes algébricos e geométricos da matriz A" columns={4}>
+      <KpiStrip ariaLabel="Invariantes algébricos e geométricos da matriz A">
         <KpiCard
           label="det(A) (área orientada)"
           value={formatAdaptivePt(analysis.det)}

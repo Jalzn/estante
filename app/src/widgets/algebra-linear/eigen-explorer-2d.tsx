@@ -876,7 +876,7 @@ function EigenExplorer2dLab(props: EigenExplorer2dProps): JSX.Element {
         {regimeView.text}
       </RegimeBanner>
 
-      <KpiStrip ariaLabel="Indicadores espectrais e do vetor-teste" columns={4}>
+      <KpiStrip ariaLabel="Indicadores espectrais e do vetor-teste">
         <KpiCard
           label="Autovalores λ₁, λ₂"
           value={eigenKpi.value}

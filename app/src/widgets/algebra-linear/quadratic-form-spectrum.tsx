@@ -978,7 +978,7 @@ function QuadraticFormSpectrumLab(props: QuadraticFormSpectrumProps): JSX.Elemen
         {regimeView.text}
       </RegimeBanner>
 
-      <KpiStrip ariaLabel="Indicadores espectrais e de Sylvester da forma quadrática" columns={4}>
+      <KpiStrip ariaLabel="Indicadores espectrais e de Sylvester da forma quadrática">
         <KpiCard
           label="Autovalores λ₁ ≥ λ₂"
           value={`${formatAdaptivePt(analysis.lambda1)} ; ${formatAdaptivePt(analysis.lambda2)}`}
