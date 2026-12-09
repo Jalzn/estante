@@ -1,0 +1,1436 @@
+id: exame-integrador
+kind: practice
+number: "EX"
+title: 'Exame Integrador — Dos Fundamentos à Engenharia de Produção do *Lumen-LM*'
+summary: 'Dezesseis problemas *Paper-First* transversais (níveis 2 a 5) integrando todas as cinco partes do livro: BPE/BPB, *KV cache* GQA e PagedAttention; fluxo residual Pré-RMSNorm, inicialização e *weight tying*; FlashAttention, RoPE *NTK-aware* e *roofline* de *decode*; MoE *top-2* e estabilidade AdamW; ciclo completo do *Lumen-70B* (Chinchilla, paralelismo 3D, QLoRA e AWQ 4-bit); Context Parallelism (*Ring Attention*); PPO vs. DPO vs. GRPO, *best-of-N*, desigualdade de Pinsker e decodificação especulativa; *outliers* com SmoothQuant/AWQ; calibração ECE, *Logit Lens*, circuitos $QK/OV$, SAEs e segurança em RAG.'
+status: rascunho
+practice_time_min: 300
+covers_chapters:
+  - cap01
+  - cap02
+  - cap03
+  - cap04
+  - cap05
+  - cap06
+  - cap07
+  - cap08
+  - cap09
+  - cap10
+  - cap11
+  - cap12
+  - cap13
+  - cap14
+  - cap15
+  - cap16
+  - cap17
+  - cap18
+  - cap19
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este exame integrador reúne dezesseis problemas calibrados nos níveis $2$ a $5$ para resolver integralmente no papel, com lápis e borracha, cruzando deliberadamente duas a cinco partes do livro em cada questão. Da fertilidade de tokenizadores em português até o orçamento de *NVLink*, PagedAttention, alinhamento por preferências e auditoria mecanicista do *Lumen-LM*, nenhum problema pode ser resolvido com uma fórmula isolada. O tempo estimado de $300$ minutos foi desenhado para quatro sessões independentes de cerca de $75$ minutos, jamais para uma sentada única: abra cada camada de dica apenas se travar de fato, confira respostas escalares no verificador silencioso e audite sua demonstração ponto a ponto contra o gabarito.'
+
+  - type: heading
+    id: exame-integrador-bloco-tokenizacao-memoria
+    level: 2
+    text: 'Da tokenização à física de memória'
+
+  - type: exercise
+    id: exame-integrador-ex-01
+    number: 1
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap01
+      - cap02
+      - cap05
+      - cap16
+      - cap17
+    title: 'Fertilidade BPE em português: de BPB ao *KV cache* GQA e PagedAttention'
+    prompt:
+      - type: paragraph
+        text: 'Considere um documento em português com $B_{\text{bytes}} = 12\,000$ bytes e $W = 2\,000$ palavras, segmentado por dois tokenizadores BPE distintos: **T1** (anglocêntrico), que produz $T_1 = 4\,800$ *tokens*, e **T2** (multilíngue), que produz $T_2 = 3\,000$ *tokens*. Ambos alimentam variantes equivalentes do *Lumen-7B* ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, `BF16` com $b = 2$ bytes por elemento) que atingem exatamente a mesma qualidade de compressão $\mathrm{BPB} = 1{,}20\text{ bits/byte}$ nesse documento.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a fertilidade $F$, a taxa de compressão $R$ (bytes/*token*), a entropia cruzada média por *token* $\mathcal{L}_{\text{token}}$ (em nats) e a perplexidade por *token* ($\operatorname{PPL}$) de cada modelo. Explique por que o modelo com menor $\operatorname{PPL}$ não comprime melhor o texto.'
+          - title: '(b)'
+            text: 'Compute o tamanho do *KV cache* em `BF16` de uma sequência completa para T1 e T2 no *Lumen-7B* com GQA ($n_{\text{kv}} = 8$) e compare com a variante hipotética em MHA ($h = 32$).'
+          - title: '(c)'
+            text: 'Sob PagedAttention com tamanho de bloco $B_{\text{bloco}} = 16$ *tokens* e um *pool* físico dedicado de $48\text{ GiB}$ ($1\text{ GiB} = 2^{30}$ bytes, desprezando prefixos compartilhados), determine o número de blocos físicos exigidos por sequência em T1 e T2, o desperdício interno de cada um e o ganho absoluto de capacidade simultânea ($B_{\max}^{(2)} - B_{\max}^{(1)}$ sequências inteiras completas) obtido ao migrar de T1 para T2 no *Lumen-7B* com GQA. Informe esse ganho no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Conecte primeiro os comprimentos $T_1$ e $T_2$ às métricas por byte, depois converta cada comprimento em blocos físicos inteiros de PagedAttention antes de dividir a capacidade total do *pool*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a relação entre $\mathrm{BPB}$ e perda por *token* da [Equação (2.4)](cap02#cap02-eq-fertilidade-compressao), a contabilidade de *KV cache* GQA da [Equação (16.4)](cap16#cap16-eq-memoria-kv) e o arredondamento em blocos da [Equação (17.2)](cap17#cap17-eq-paged-desperdicio).'
+    numeric_check:
+      expected: 49
+      tol_abs: 0.001
+      unit: 'sequências'
+      placeholder: 'Ex.: 40'
+      traps:
+        - value: 50
+          tol_abs: 0.001
+          feedback: 'Faltou arredondar para cima o número de blocos físicos quando o comprimento em *tokens* não é múltiplo exato de $B_{\text{bloco}}$.'
+        - value: 12
+          tol_abs: 0.001
+          feedback: 'Você calculou o *KV cache* usando todas as cabeças de consulta (MHA) em vez das cabeças $K/V$ do GQA do *Lumen-7B*.'
+        - value: 130
+          tol_abs: 0.001
+          feedback: 'Esse valor corresponde apenas à capacidade total do segundo tokenizador; o item pede o ganho líquido de sequências em relação ao primeiro.'
+        - value: 98
+          tol_abs: 0.001
+          feedback: 'Faltou um fator $2$ no cálculo de bytes por *token* do *KV cache* (chaves e valores ou largura do formato `BF16`).'
+    solution:
+      strategy: 'Propagar a mudança de segmentação ($T_1 \to T_2$) em cadeia desde $\mathrm{BPB}$ até os bytes por *token* do *KV cache* GQA e à contagem discreta de blocos do PagedAttention.'
+      steps:
+        - type: paragraph
+          text: '**(a) Fertilidade, compressão e $\operatorname{PPL}$ sob $\mathrm{BPB}$ constante:** para T1 temos $F_1 = 4\,800 / 2\,000 = 2{,}4$ *tokens*/palavra e $R_1 = 12\,000 / 4\,800 = 2{,}5$ bytes/*token*. Para T2 temos $F_2 = 3\,000 / 2\,000 = 1{,}5$ *tokens*/palavra e $R_2 = 12\,000 / 3\,000 = 4{,}0$ bytes/*token*. Pela [Equação (1.7)](cap01#cap01-eq-bpb) e pela [Equação (2.4)](cap02#cap02-eq-fertilidade-compressao), $\mathcal{L}_{\text{token}} = \mathrm{BPB} \cdot R \cdot \ln 2$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathcal{L}_1 &= 1{,}20 \cdot 2{,}5 \cdot \ln 2 = 3{,}0\ln 2 \approx 2{,}0794\text{ nats}
+            \;\Longrightarrow\; \operatorname{PPL}_1 = 2^{3{,}0} = 8{,}00, \\
+            \mathcal{L}_2 &= 1{,}20 \cdot 4{,}0 \cdot \ln 2 = 4{,}8\ln 2 \approx 3{,}3271\text{ nats}
+            \;\Longrightarrow\; \operatorname{PPL}_2 = 2^{4{,}8} \approx 27{,}8576.
+            \end{aligned}
+        - type: paragraph
+          text: 'Embora $\operatorname{PPL}_1$ seja mais de três vezes menor que $\operatorname{PPL}_2$, ambos os modelos atribuem exatamente a mesma verossimilhança ao documento em bytes ($14\,400$ bits no total): T1 parece ter menor incerteza por passo apenas porque prevê fragmentos menores em $60\%$ mais passos.'
+        - type: paragraph
+          text: '**(b) *KV cache* por sequência em GQA vs. MHA:** pela [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa) e pela [Equação (16.4)](cap16#cap16-eq-memoria-kv), cada *token* no *Lumen-7B* com GQA ($n_{\text{kv}} = 8$) ocupa $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 = 131\,072\text{ B} = 128\text{ KiB} = 0{,}125\text{ MiB}$. Assim, T1 exige $4\,800 \times 0{,}125 = 600\text{ MiB}$ e T2 exige $3\,000 \times 0{,}125 = 375\text{ MiB}$. Em MHA ($h = 32$), os valores quadruplicam para $512\text{ KiB/token}$, totalizando $2\,400\text{ MiB}$ (T1) e $1\,500\text{ MiB}$ (T2).'
+        - type: paragraph
+          text: '**(c) Blocos PagedAttention e capacidade simultânea:** com $B_{\text{bloco}} = 16$ *tokens*, cada bloco físico ocupa $16 \times 128\text{ KiB} = 2\text{ MiB}$. Um *pool* de $48\text{ GiB} = 49\,152\text{ MiB}$ comporta exatamente $49\,152 / 2 = 24\,576$ blocos físicos. Pela [Equação (17.2)](cap17#cap17-eq-paged-desperdicio):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            N_{\text{blocos}}(T_1) &= \left\lceil \frac{4\,800}{16} \right\rceil = 300\text{ blocos (desperdício: } 0\text{ tokens)}, \\
+            N_{\text{blocos}}(T_2) &= \left\lceil \frac{3\,000}{16} \right\rceil = 188\text{ blocos (desperdício: } 8\text{ tokens} = 1\text{ MiB)}.
+            \end{aligned}
+        - type: paragraph
+          text: 'As capacidades máximas em sequências completas são $B_{\max}^{(1)} = \lfloor 24\,576 / 300 \rfloor = 81$ e $B_{\max}^{(2)} = \lfloor 24\,576 / 188 \rfloor = 130$. O ganho líquido ao trocar o tokenizador é $130 - 81 = \mathbf{49}$ sequências simultâneas.'
+      audit_points:
+        - 'Calculou $F_1 = 2{,}4$, $R_1 = 2{,}5$, $F_2 = 1{,}5$, $R_2 = 4{,}0$, $\operatorname{PPL}_1 = 8{,}00$, $\operatorname{PPL}_2 \approx 27{,}86$ e justificou a invalidade de comparar $\operatorname{PPL}$ entre vocabulários distintos.'
+        - 'Obteve $128\text{ KiB/token}$ em GQA ($600\text{ MiB}$ vs. $375\text{ MiB}$) e o fator $4\times$ em MHA ($2\,400\text{ MiB}$ vs. $1\,500\text{ MiB}$).'
+        - 'Converteu o *pool* para $24\,576$ blocos de $2\text{ MiB}$, aplicou o teto em $3\,000 / 16 \to 188$ blocos ($8$ *tokens* ociosos) e chegou a $130 - 81 = 49$ sequências.'
+      common_pitfall: 'Dividir $49\,152\text{ MiB}$ diretamente por $375\text{ MiB}$ ignorando a granularidade discreta de $16$ *tokens* por página no PagedAttention, ou julgar T1 superior por ter menor perplexidade por *token*.'
+      sanity_check: 'A razão contínua de comprimentos é $T_1 / T_2 = 4\,800 / 3\,000 = 1{,}60$; a razão real de capacidades $130 / 81 \approx 1{,}6049$ acompanha fielmente esse fator, com pequeno desvio vindo apenas do piso inteiro e dos $8$ *tokens* ociosos no último bloco de T2.'
+      insight: 'Em idiomas não ingleses, o tokenizador não é um detalhe de pré-processamento: sua fertilidade multiplica diretamente o comprimento efetivo, a memória de *KV cache* e o custo por requisição em produção.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: exame-integrador-ex-02
+    number: 2
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap03
+      - cap07
+      - cap08
+    title: 'Invariância de variância em Pré-RMSNorm, inicialização residual e *weight tying*'
+    prompt:
+      - type: paragraph
+        text: 'Considere um Transformer *decoder-only* Pré-RMSNorm ([Equação (7.2)](cap07#cap07-eq-pre-norm-bloco)) com $\operatorname{RMSNorm}_{\text{final}}$ (ganhos iniciais $\boldsymbol{\gamma} = \mathbf{1}$), inicialização residual $\sigma_{\text{proj}} = \sigma_{\text{sub}} / \sqrt{2L}$ nas projeções de saída $W_O$ e $W_{\text{down}}$ ([Equação (8.1)](cap08#cap08-eq-init-residual)) e amarração de pesos $W_U = W_E^\top$ ([Equação (3.2)](cap03#cap03-eq-unembedding-softmax)) com entradas $W_{E, v, j} \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, \sigma_E^2)$ ($\sigma_E$ constante fixa, por exemplo $\sigma_E = 0{,}02$). Avalie rigorosamente a seguinte afirmação:'
+      - type: quote
+        text: '“Sob inicialização residual $1/\sqrt{2L}$ e $\operatorname{RMSNorm}_{\text{final}}$, a variância dos *logits* iniciais antes da *softmax* permanece invariante tanto quando dobramos a profundidade $L$ (mantendo $d$ fixo) quanto quando dobramos a largura $d$ (mantendo $L$ fixo).”'
+        attribution: 'Proposição de engenharia submetida à revisão'
+      - type: paragraph
+        text: 'Prove a afirmação ou construa um contraexemplo analítico e quantitativo (ou delimite com exatidão o regime em que ela se sustenta e aquele em que falha), verificando o impacto sobre o *Lumen-7B* ($d = 4\,096$) ao passar para $d = 8\,192$ com $\sigma_E = 0{,}02$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe a análise em dois eixos independentes: primeiro acompanhe a variância coordenada a coordenada do fluxo residual $\mathbf{x}^{(L)}$ e sua saída após $\operatorname{RMSNorm}_{\text{final}}$; depois calcule a variância do produto interno $\tilde{\mathbf{x}} \mathbf{w}_v^\top$ que gera cada *logit* $z_v$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a lei de variância no fluxo residual da [Equação (8.1)](cap08#cap08-eq-init-residual), a definição de RMSNorm na [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm) e a projeção de *unembedding* na [Equação (3.2)](cap03#cap03-eq-unembedding-softmax) para verificar como a variância de cada *logit* depende tanto de $L$ quanto de $d$.'
+    solution:
+      verdict: 'Condicional (verdadeira ao escalar a profundidade $L$ com $d$ fixo; falsa ao escalar a largura $d$ com $\sigma_E$ constante).'
+      strategy: 'Calcular separadamente $\operatorname{Var}(x_i^{(L)})$, o efeito de $\operatorname{RMSNorm}_{\text{final}}$ e a variância da soma de $d$ produtos independentes em $z_v = \tilde{\mathbf{x}} W_{E, v, :}^\top$.'
+      steps:
+        - type: paragraph
+          text: '**1. Invariância em relação à profundidade $L$ (parte verdadeira):** sob independência aproximada das $2L$ subcamadas residuais na inicialização, a [Equação (8.1)](cap08#cap08-eq-init-residual) fornece:'
+        - type: formula
+          latex: |
+            \operatorname{Var}\!\left(x_i^{(L)}\right)
+            = \sigma_E^2 + 2L \cdot \frac{\sigma_{\text{sub}}^2}{2L}
+            = \sigma_E^2 + \sigma_{\text{sub}}^2,
+        - type: paragraph
+          text: 'que independe de $L$. Além disso, a $\operatorname{RMSNorm}_{\text{final}}$ ([Equação (7.1)](cap07#cap07-eq-ln-rmsnorm)) com $\boldsymbol{\gamma} = \mathbf{1}$ normaliza $\tilde{\mathbf{x}} = \mathbf{x}^{(L)} / \operatorname{RMS}(\mathbf{x}^{(L)})$ de modo que $\frac{1}{d}\sum_{i=1}^{d} \tilde{x}_i^2 = 1$ (e $\mathbb{E}[\tilde{x}_i^2] = 1$) para qualquer $L$. Logo, mantendo $d$ e $\sigma_E$ fixos, dobrar $L$ de $32$ para $64$ preserva intacta a variância dos *logits* iniciais.'
+        - type: paragraph
+          text: '**2. Quebra de invariância ao dobrar a largura $d$ (parte falsa):** na projeção amarrada $\mathbf{z} = \tilde{\mathbf{x}} W_E^\top$ ([Equação (3.2)](cap03#cap03-eq-unembedding-softmax)), cada *logit* $z_v = \sum_{i=1}^{d} \tilde{x}_i W_{E, v, i}$ é a soma de $d$ produtos com média nula e entradas de $W_E$ independentes de $\tilde{\mathbf{x}}$ na inicialização (para *tokens* distintos da entrada atual). Condicionando em $\tilde{\mathbf{x}}$:'
+        - type: formula
+          latex: |
+            \operatorname{Var}(z_v \mid \tilde{\mathbf{x}})
+            = \sum_{i=1}^{d} \tilde{x}_i^2 \operatorname{Var}(W_{E, v, i})
+            = \sigma_E^2 \sum_{i=1}^{d} \tilde{x}_i^2
+            = \sigma_E^2 \cdot d \cdot \underbrace{\operatorname{RMS}(\tilde{\mathbf{x}})^2}_{=\,1}
+            = d\,\sigma_E^2.
+        - type: paragraph
+          text: 'A variância de $z_v$ cresce **linearmente** com $d$, apesar de $\operatorname{RMSNorm}_{\text{final}}$ manter cada coordenada de $\tilde{\mathbf{x}}$ em ordem $1$. Com $\sigma_E = 0{,}02$, ao dobrar $d$ de $4\,096$ (*Lumen-7B*) para $8\,192$ (*Lumen-70B*), $\operatorname{Var}(z_v)$ dobra de $4\,096 \cdot 0{,}02^2 = 1{,}6384$ ($\sigma_z = 1{,}28$) para $8\,192 \cdot 0{,}02^2 = 3{,}2768$ ($\sigma_z \approx 1{,}8102$), empurrando os *logits* iniciais para caudas mais extremas da *softmax*.'
+        - type: paragraph
+          text: '**3. Correção estrutural:** preservar a escala dos *logits* ao variar $d$ requer escalonar $W_E$ como $\sigma_E \propto 1/\sqrt{d}$ (o que altera o módulo dos *embeddings* de entrada) ou aplicar um fator multiplicativo de *unembedding* $1/\sqrt{d}$ (ou $1/d$ em $\mu$P, [Equação (8.6)](cap08#cap08-eq-mup)) antes da *softmax*.'
+      audit_points:
+        - 'Classificou o veredito como condicional: verdadeiro para $L$ (com $d$ fixo) e falso para $d$ (com $\sigma_E$ constante).'
+        - 'Mostrou explicitamente o cancelamento de $2L$ em $\operatorname{Var}(x_i^{(L)})$ e o fato de $\operatorname{RMSNorm}_{\text{final}}$ impor $\sum_{i=1}^d \tilde{x}_i^2 = d$.'
+        - 'Derivou $\operatorname{Var}(z_v) = d\,\sigma_E^2$ e exibiu os números $1{,}6384 \to 3{,}2768$ ao dobrar $d$ de $4\,096$ para $8\,192$.'
+        - 'Apontou a correção via escala $\sigma_E \propto 1/\sqrt{d}$ ou fator explícito no *unembedding* ($\mu$P).'
+      common_pitfall: 'Acreditar que $\operatorname{RMSNorm}_{\text{final}}$ garante *logits* de variância constante em qualquer largura $d$, esquecendo que RMS normaliza a média quadrática por coordenada ($\|\tilde{\mathbf{x}}\|_2^2 = d$), não a norma euclidiana $\|\tilde{\mathbf{x}}\|_2 = 1$.'
+      sanity_check: 'Para $d = 128$ e $\sigma_E = 0{,}02$, $\operatorname{Var}(z_v) = 128 \cdot 4\times 10^{-4} = 0{,}0512$; dobrando para $d = 256$, obtém-se $0{,}1024$ (exatamente $2\times$), enquanto dobrar $L$ de $32$ para $64$ mantém $\operatorname{Var}(z_v) = 0{,}0512$ invariante.'
+      insight: 'A tensão entre norma de entrada e escala dos *logits* no *weight tying* explica por que modelos grandes como *Lumen-7B* e *Lumen-70B* desamarram $W_E$ e $W_U$ ou introduzem escalonamento explícito estilo $\mu$P.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: exame-integrador-ex-03
+    number: 3
+    archetype: critique
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap05
+      - cap10
+      - cap16
+    title: 'Auditoria de um relatório sobre FlashAttention e *roofline* de *decode*'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe de infraestrutura redigiu o seguinte memorando técnico visando acelerar a fase de geração autorregressiva (*decode*) do *Lumen-7B* ($\Psi = 5\,939\,400\,704$, $L = 32$, $h = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, `BF16` com $b = 2$) em uma única GPU H100 SXM5 ($\pi_{\text{pico}} = 989\text{ TFLOP/s}$, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$, $I_{\text{ridge}} \approx 295{,}22\text{ FLOP/byte}$) sob lote $B = 4$ e contexto $T = 4\,096$ *tokens*:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Passo 1 — Custo de atenção'
+            text: '“Como a autoatenção tem complexidade de I/O $\Theta(T^2 + Td_k)$ em atenção padrão e $\Theta(T^2 d_k^2 / M)$ no FlashAttention, a matriz $T \times T$ em HBM é o gargalo dominante durante o *decode* em $T = 4\,096$.”'
+          - title: 'Passo 2 — Tráfego de *KV cache*'
+            text: '“Em $T = 4\,096$ e $B = 4$, o *KV cache* do *Lumen-7B* em `BF16` ocupa $2{,}0\text{ GiB}$ na HBM, lidos a cada novo *token* gerado.”'
+          - title: 'Passo 3 — Regime de execução'
+            text: '“Como os $4$ usuários compartilham os mesmos pesos em cada passo de *decode*, os *Tensor Cores* operam em regime limitado por computação (*compute-bound*), bastando eliminar a matriz $T \times T$ com FlashAttention para atingir até $8\times$ de aceleração na latência por *token*.”'
+          - title: 'Passo 4 — Alocação de memória'
+            text: '“Os pesos do *Lumen-7B* em `BF16` ocupam $11{,}0630\text{ GiB}$ ($2\Psi$ bytes), cabendo com folga junto ao *KV cache* nos $80\text{ GiB}$ da H100.”'
+      - type: paragraph
+        text: 'Audite cada um dos quatro passos separando o que está correto do que está errado, derive o teto máximo de aceleração (Lei de Amdahl) alcançável mesmo que o tempo de atenção fosse reduzido a zero e calcule a intensidade aritmética real $I_{\text{decode}}$ do sistema (em `FLOP/byte`, com $4$ casas decimais) para conferir no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Examine separadamente o tamanho real da matriz de *scores* gerada em um passo de *decode* versus *prefill*, e compare os bytes lidos dos pesos contra os bytes lidos do *KV cache*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a forma exata de $Q K^\top$ para um único novo *token* na [Equação (4.2)](cap04#cap04-eq-sdpa), o custo de I/O do FlashAttention na [Equação (10.5)](cap10#cap10-eq-io-flashattention) e o modelo *roofline* de *decode* da [Equação (16.5)](cap16#cap16-eq-roofline-decode).'
+    numeric_check:
+      expected: 3.3876
+      tol_abs: 0.002
+      unit: 'FLOP/byte'
+      placeholder: 'Ex.: 4.5000'
+      traps:
+        - value: 4.0
+          tol_abs: 0.002
+          feedback: 'Você omitiu a leitura do *KV cache* no denominador da intensidade aritmética de *decode*.'
+        - value: 2.3214
+          tol_abs: 0.002
+          feedback: 'Você calculou o *KV cache* como MHA em vez de usar o GQA nativo do *Lumen-7B*.'
+        - value: 5.8756
+          tol_abs: 0.002
+          feedback: 'Faltou multiplicar o número de parâmetros $\Psi$ pelos $2$ bytes por elemento do formato `BF16` no denominador.'
+        - value: 0.8469
+          tol_abs: 0.002
+          feedback: 'Faltou multiplicar os FLOPs de *decode* pelo tamanho do lote $B$ no numerador.'
+    solution:
+      strategy: 'Auditar os quatro passos distinguindo *prefill* de *decode*, calcular $I_{\text{decode}}$ pela [Equação (16.5)](cap16#cap16-eq-roofline-decode) e aplicar a Lei de Amdahl sobre a fração de tráfego de HBM.'
+      steps:
+        - type: paragraph
+          text: '**Auditoria passo a passo:** os **Passos 2 e 4 estão corretos** ($M_{\text{KV}} = 2 \cdot 32 \cdot 8 \cdot 128 \cdot 4\,096 \cdot 4 \cdot 2 = 2\,147\,483\,648\text{ B} = 2{,}0\text{ GiB}$ e $2\Psi = 11\,878\,801\,408\text{ B} \approx 11{,}0630\text{ GiB}$). Já os **Passos 1 e 3 contêm dois erros fundamentais**:'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Erro no Passo 1 (confusão entre *prefill* e *decode*)'
+              text: 'A complexidade de I/O $\Theta(T^2 + Td_k)$ da [Equação (10.5)](cap10#cap10-eq-io-flashattention) refere-se ao *prefill* (ou pré-treino), onde $Q \in \mathbb{R}^{T \times d_k}$ produz matriz de *scores* $T \times T$. No *decode*, há apenas $1$ consulta nova por sequência ($Q \in \mathbb{R}^{1 \times d_k}$), gerando um vetor $1 \times T$ de *scores* (não $T \times T$). O gargalo da atenção no *decode* é ler o *KV cache* $O(T)$, não materializar $O(T^2)$.'
+            - title: 'Erro no Passo 3 (regime *memory-bound* e teto de Amdahl)'
+              text: 'Em $B = 4$, o *decode* está profundamente em regime **limitado por banda de memória** (*memory-bandwidth-bound*), não *compute-bound*. Além disso, os pesos respondem por $11{,}0630 / (11{,}0630 + 2{,}0) \approx 84{,}69\%$ de todo o tráfego de HBM, enquanto o *KV cache* responde por apenas $15{,}31\%$.'
+        - type: paragraph
+          text: '**Cálculo da intensidade aritmética real $I_{\text{decode}}$:** pela [Equação (16.5)](cap16#cap16-eq-roofline-decode), os FLOPs do passo de *decode* somam $2\Psi B = 2 \cdot 5\,939\,400\,704 \cdot 4 = 47\,515\,205\,632\text{ FLOPs}$, enquanto os bytes transferidos da HBM somam $2\Psi + M_{\text{KV}} = 14\,026\,285\,056\text{ B}$:'
+        - type: formula
+          latex: |
+            I_{\text{decode}}
+            = \frac{2\Psi B}{2\Psi + M_{\text{KV}}}
+            = \frac{47\,515\,205\,632}{14\,026\,285\,056}
+            \approx \mathbf{3{,}3876\text{ FLOP/byte}}.
+        - type: paragraph
+          text: '**Teto de Amdahl e tempo mínimo:** como $I_{\text{decode}} \approx 3{,}39 \ll I_{\text{ridge}} \approx 295{,}22$, a GPU usa cerca de $1{,}15\%$ de seu pico de TFLOP/s ($t_{\text{HBM}} \approx 4{,}19\text{ ms}$ contra $t_{\text{comp}} \approx 0{,}048\text{ ms}$). Mesmo que a leitura do *KV cache* e toda a atenção caíssem para custo zero, a leitura obrigatória dos pesos ($84{,}69\%$ do tráfego) limitaria o *speedup* global a no máximo $1 / 0{,}8469 \approx \mathbf{1{,}18\times}$, tornando a promessa de $8\times$ fisicamente impossível sem comprimir pesos (quantização, [Capítulo 18](cap18)) ou aumentar $B$ / aplicar decodificação especulativa ([Capítulo 17](cap17)).'
+      audit_points:
+        - 'Validou os números dos Passos 2 ($2{,}0\text{ GiB}$) e 4 ($11{,}0630\text{ GiB}$) e identificou os defeitos exatos nos Passos 1 e 3.'
+        - 'Explicou que no *decode* $Q$ tem comprimento $1$ (vetor $1 \times T$, sem matriz $T \times T$).'
+        - 'Calculou $I_{\text{decode}} \approx 3{,}3876\text{ FLOP/byte} \ll I_{\text{ridge}} \approx 295{,}22\text{ FLOP/byte}$.'
+        - 'Derivou o teto de Amdahl de $1{,}18\times$ a partir da fração de $84{,}69\%$ de tráfego dos pesos.'
+      common_pitfall: 'Tratar FlashAttention como acelerador universal de *decode* em lote pequeno ou confundir o fator de redução do *KV cache* com o *speedup* de ponta a ponta.'
+      sanity_check: 'Sem *KV cache*, $I_{\text{decode}}$ em `BF16` teria teto exato igual a $B = 4{,}0\text{ FLOP/byte}$; como $M_{\text{KV}}$ adiciona $18{,}08\%$ ao volume dos pesos, $4{,}0 / 1{,}1808 \approx 3{,}3876\text{ FLOP/byte}$ fecha perfeitamente.'
+      insight: 'No *decode* em lote pequeno, o gargalo físico é transportar os pesos inteiros da HBM para gerar poucos *tokens*: ganhos de ordem de grandeza vêm de elevar $B$, quantizar pesos ou amortizá-los por especulação.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: exame-integrador-ex-04
+    number: 4
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap01
+      - cap03
+      - cap07
+      - cap16
+      - cap19
+    title: 'Calibração por temperatura $\tau$, desigualdade de Gibbs e distorção no *Logit Lens*'
+    prompt:
+      - type: paragraph
+        text: 'Em uma tarefa binária de avaliação (dois *tokens* competidores $v_+$ e $v_-$ após o *unembedding* $W_U$), um modelo produz consistentemente em um *bin* homogêneo de $n = 1\,000$ exemplos a diferença de *logit* $\Delta z = z_+ - z_- = \ln 9 \approx 2{,}1972$, prevendo $v_+$ com confiança $p_1 = \sigma(\Delta z)$. A acurácia empírica real nesse *bin*, porém, é apenas $a = 0{,}75$ ($750$ acertos e $250$ erros).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a confiança inicial $p_1$, o erro esperado de calibração ($\operatorname{ECE}$, [Equação (19.1)](cap19#cap19-eq-ece)) e a perda média de entropia cruzada ($\mathrm{NLL}$, [Equação (1.2)](cap01#cap01-eq-nll)) em nats para $\tau = 1$.'
+          - title: '(b)'
+            text: 'Reescalonando os *logits* por uma temperatura $\tau > 0$ ([Equação (16.1)](cap16#cap16-eq-temperatura)), mostre que a predição *top-1* (e logo a acurácia $a$) permanece inalterada para todo $\tau > 0$. Em seguida, encontre analiticamente o valor exato $\tau^*$ que zera o $\operatorname{ECE}$ e prove, usando a decomposição de Gibbs ([Teorema 1.1](cap01#cap01-thm-gibbs)), que esse mesmo $\tau^*$ minimiza globalmente a $\mathrm{NLL}$ sobre $\tau > 0$. Informe $\tau^*$ no verificador abaixo.'
+          - title: '(c)'
+            text: 'Conecte o resultado ao *Logit Lens* ([Equação (19.3)](cap19#cap19-eq-logit-lens)) e à monotonicidade da entropia ([Proposição 16.1](cap16#cap16-prop-entropia-temperatura)): explique por que projetar $\mathbf{x}^{(l)} W_U$ diretamente sem aplicar $\operatorname{RMSNorm}_{\text{final}}$ distorce a entropia e a calibração aparente ao longo das camadas quando $\|\mathbf{x}^{(l)}\|_2$ cresce com $l$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Na relação sigmoide $p(\tau) = \sigma(\Delta z / \tau)$, inverta a função logística ($\operatorname{logit}(p) = \ln\frac{p}{1 - p}$) para isolar a temperatura que iguala a probabilidade prevista à frequência empírica.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a definição de entropia cruzada e divergência KL na [Equação (1.5)](cap01#cap01-eq-decomp-gibbs), o escalonamento de temperatura na [Equação (16.1)](cap16#cap16-eq-temperatura) e a forma do *Logit Lens* na [Equação (19.3)](cap19#cap19-eq-logit-lens).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Escreva $\mathrm{NLL}(\tau)$ como $H(\text{Bern}(a)) + D_{\text{KL}}(\text{Bern}(a) \| \text{Bern}(p(\tau)))$ e pergunte em qual valor de $p(\tau)$ a divergência KL se anula; depois compare $\mathbf{x}^{(l)} W_U$ com $(\mathbf{x}^{(l)} / \operatorname{RMS}(\mathbf{x}^{(l)})) W_U$ como um reescalonamento implícito de $\tau$.'
+    numeric_check:
+      expected: 2.0
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.4'
+      traps:
+        - value: 1.2
+          tol_abs: 0.001
+          feedback: 'Você dividiu as probabilidades diretamente ($p_1 / a$), mas a temperatura divide os *logits* (log-chances), não as probabilidades.'
+        - value: 0.5
+          tol_abs: 0.001
+          feedback: 'Você inverteu a razão entre os *logits*: para reduzir superconfiança e elevar a entropia, a temperatura ótima precisa ser maior que $1$.'
+        - value: 3.0
+          tol_abs: 0.001
+          feedback: 'Você tomou a razão das chances diretamente em vez da razão dos logaritmos naturais das chances.'
+        - value: 0.15
+          tol_abs: 0.001
+          feedback: 'Esse valor corresponde ao $\operatorname{ECE}$ inicial antes do reescalonamento, não à temperatura ótima $\tau^*$.'
+    solution:
+      strategy: 'Inverter a sigmoide $\sigma(\Delta z / \tau^*) = a$, usar a decomposição de Gibbs para provar otimalidade simultânea em $\mathrm{NLL}$ e interpretar a omissão de $\operatorname{RMSNorm}_{\text{final}}$ no *Logit Lens* como variação artificial de $\tau$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Estado inicial ($\tau = 1$):** com $\Delta z = \ln 9$, temos $p_1 = \sigma(\ln 9) = \frac{9}{1 + 9} = 0{,}90$. Como a acurácia real é $a = 0{,}75$, o $\operatorname{ECE}$ da [Equação (19.1)](cap19#cap19-eq-ece) em um único *bin* é $|0{,}75 - 0{,}90| = 0{,}15$ ($15$ pontos percentuais de superconfiança). A perda média de entropia cruzada vale:'
+        - type: formula
+          latex: |
+            \mathrm{NLL}(1) = -\bigl(0{,}75 \ln 0{,}90 + 0{,}25 \ln 0{,}10\bigr) \approx 0{,}6547\text{ nat}.
+        - type: paragraph
+          text: '**(b) Temperatura ótima $\tau^*$ e prova via Gibbs:** dividir todos os *logits* por $\tau > 0$ é transformação estritamente crescente ($z_+ / \tau > z_- / \tau \iff z_+ > z_-$), logo preserva a escolha *top-1* e a acurácia $a = 0{,}75$. Para zerar o $\operatorname{ECE}$, impomos $p(\tau^*) = \sigma(\Delta z / \tau^*) = a = 3/4$:'
+        - type: formula
+          latex: |
+            \frac{\Delta z}{\tau^*} = \ln\!\left(\frac{a}{1 - a}\right) = \ln\!\left(\frac{0{,}75}{0{,}25}\right) = \ln 3
+            \;\Longrightarrow\;
+            \tau^* = \frac{\ln 9}{\ln 3} = \frac{2\ln 3}{\ln 3} = \mathbf{2{,}0}.
+        - type: paragraph
+          text: 'Pelo [Teorema 1.1](cap01#cap01-thm-gibbs), para qualquer $\tau > 0$, $\mathrm{NLL}(\tau) = H(P) + D_{\text{KL}}(P \| Q_\tau) \ge H(P)$, com igualdade se e somente se $Q_\tau = P$, isto é, $p(\tau) = a = 0{,}75$. Logo $\tau^* = 2{,}0$ atinge simultaneamente $\operatorname{ECE} = 0$ e o mínimo global $\mathrm{NLL}(2{,}0) = H(\text{Bern}(0{,}75)) \approx 0{,}5623\text{ nat}$, reduzindo a perda exatamente em $D_{\text{KL}}(\text{Bern}(0{,}75) \| \text{Bern}(0{,}90)) \approx 0{,}0923\text{ nat}$.'
+        - type: paragraph
+          text: '**(c) Conexão com o *Logit Lens*:** se $\tilde{\mathbf{x}}^{(l)} = \mathbf{x}^{(l)} / s_l$ é o vetor normalizado (onde $s_l = \operatorname{RMS}(\mathbf{x}^{(l)})$), projetar diretamente $\mathbf{x}^{(l)} W_U = s_l (\tilde{\mathbf{x}}^{(l)} W_U)$ equivale a aplicar a [Equação (16.1)](cap16#cap16-eq-temperatura) com temperatura efetiva $\tau_{\text{ef}} = 1 / s_l$. À medida que a norma do fluxo residual cresce ao longo das camadas, $1/s_l$ cai; pela [Proposição 16.1](cap16#cap16-prop-entropia-temperatura) ($\partial H / \partial \tau > 0$), a entropia da *softmax* despenca artificialmente mesmo sem qualquer rotação de direção rumo ao *token* correto.'
+      audit_points:
+        - 'Obteve $p_1 = 0{,}90$, $\operatorname{ECE}(1) = 0{,}15$ e $\mathrm{NLL}(1) \approx 0{,}6547\text{ nat}$.'
+        - 'Provou a preservação da acurácia *top-1* para $\tau > 0$ e derivou exatamente $\tau^* = \ln 9 / \ln 3 = 2{,}0$.'
+        - 'Usou a desigualdade de Gibbs para mostrar que $\tau^* = 2{,}0$ também minimiza globalmente a $\mathrm{NLL}$ (ganho de $0{,}0923\text{ nat}$).'
+        - 'Traduziu a omissão de $\operatorname{RMSNorm}_{\text{final}}$ no *Logit Lens* em temperatura efetiva $\tau_{\text{ef}} = 1 / \operatorname{RMS}(\mathbf{x}^{(l)})$.'
+      common_pitfall: 'Tentar ajustar a temperatura por regra de três direta sobre probabilidades ($0{,}90 / 0{,}75 = 1{,}2$) em vez de operar no espaço linear dos *logits*, ou confundir queda de entropia bruta no *Logit Lens* com ganho genuíno de certeza epistêmica.'
+      alternative_approach:
+        title: 'Via derivada direta $\mathrm{d}\,\mathrm{NLL}/\mathrm{d}\tau = 0$'
+        steps:
+          - type: paragraph
+            text: 'Diferenciando $\mathrm{NLL}(\tau) = -a \ln \sigma(u) - (1 - a)\ln(1 - \sigma(u))$ com $u = \Delta z / \tau$ e usando $\frac{\mathrm{d}}{\mathrm{d}u}\ln \sigma(u) = 1 - \sigma(u)$, obtemos $\frac{\mathrm{d}\,\mathrm{NLL}}{\mathrm{d}\tau} = \bigl(a - \sigma(\Delta z / \tau)\bigr)\frac{\Delta z}{\tau^2} = 0$, cuja única raiz finita é $\sigma(\Delta z / \tau^*) = a \implies \tau^* = 2{,}0$.'
+      sanity_check: 'Para $\tau = 2{,}0$, $\Delta z / 2 = \ln 3$, donde $\sigma(\ln 3) = 3 / (1 + 3) = 0{,}75 = a$, zerando o $\operatorname{ECE}$ e reduzindo a $\mathrm{NLL}$ em $0{,}6547 - 0{,}5623 = 0{,}0924 \approx D_{\text{KL}}$.'
+      insight: 'O *temperature scaling* pós-treino ilustra por que a entropia cruzada é uma regra de escore própria: recalibrar probabilidades sem alterar a fronteira de decisão reduz simultaneamente $\operatorname{ECE}$ e $\mathrm{NLL}$.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_04'
+
+  - type: heading
+    id: exame-integrador-bloco-arquitetura-hardware
+    level: 2
+    text: 'Arquitetura, estabilidade e hardware'
+
+  - type: exercise
+    id: exame-integrador-ex-05
+    number: 5
+    archetype: synthesis
+    difficulty: 3
+    paper_time_min: 18
+    source_chapters:
+      - cap05
+      - cap06
+      - cap10
+      - cap16
+    title: 'Extensão de contexto para $32\text{k}$: GQA, RoPE *NTK-aware*, FlashAttention e *roofline*'
+    prompt:
+      - type: paragraph
+        text: 'Queremos estender o contexto do *Lumen-7B* ($\Psi = 5\,939\,400\,704$, $L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, `BF16` com $b = 2$) de $T_{\text{treino}} = 4\,096$ ($\theta_0 = 10\,000$) para $T = 32\,768$ *tokens* (fator $s = 8$) em uma única GPU H100 SXM5 ($80\text{ GiB}$ de VRAM, $\pi_{\text{pico}} = 989\text{ TFLOP/s}$, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a nova base RoPE *NTK-aware* $\theta^{\prime\prime} = \theta_0 \cdot s^{d_k / (d_k - 2)}$ e verifique que o maior comprimento de onda $\lambda_{d_k/2 - 1}$ ([Equação (6.7)](cap06#cap06-eq-comprimento-onda)) cresce exatamente por um fator $s = 8$, enquanto $\omega_0 = 1$ (resolução entre vizinhos) permanece intocado.'
+          - title: '(b)'
+            text: 'Calcule o tamanho do *KV cache* por sequência em `BF16` para $T = 32\,768$ no *Lumen-7B* com GQA e contraste com o valor que seria exigido em MHA.'
+          - title: '(c)'
+            text: 'Durante o *prefill* de uma única sequência ($B = 1$, $T = 32\,768$), calcule a memória em `GiB` que a atenção padrão exigiria apenas para materializar a matriz de *scores* $S$ de uma única camada em `BF16`, e compare com a memória auxiliar $O(T)$ dos vetores $(m, \ell)$ em `FP32` mantidos pelo FlashAttention.'
+          - title: '(d)'
+            text: 'Reservando $8{,}0\text{ GiB}$ da H100 de $80\text{ GiB}$ para ativações e *workspace* (além dos $2\Psi$ bytes dos pesos em `BF16`), determine o lote máximo inteiro $B_{\max}$ que cabe na GPU em $T = 32\,768$, calcule a intensidade aritmética $I_{\text{decode}}$ nesse $B_{\max}$ e mostre o teto assintótico de $I_{\text{decode}}$ quando $B \to \infty$. Informe $I_{\text{decode}}$ no $B_{\max}$ (em `FLOP/byte`, $4$ casas) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (d), subtraia primeiro os pesos em `BF16` e a reserva fixa de $8{,}0\text{ GiB}$ dos $80\text{ GiB}$ totais para descobrir quantas sequências inteiras cabem no orçamento restante de *KV cache*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique o comprimento de onda RoPE da [Equação (6.7)](cap06#cap06-eq-comprimento-onda), o *KV cache* da [Equação (16.4)](cap16#cap16-eq-memoria-kv), a memória auxiliar do FlashAttention do [Capítulo 10](cap10#cap10-eq-io-flashattention) e o *roofline* de *decode* da [Equação (16.5)](cap16#cap16-eq-roofline-decode).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Ao substituir $M_{\text{KV}} = B \cdot M_{\text{KV}, 1}$ no denominador de $I_{\text{decode}} = \frac{2\Psi B}{2\Psi + B M_{\text{KV}, 1}}$, observe o que acontece quando $B M_{\text{KV}, 1}$ passa a superar $2\Psi$: dividir numerador e denominador por $B$ revela o teto assintótico.'
+    numeric_check:
+      expected: 2.3352
+      tol_abs: 0.002
+      unit: 'FLOP/byte'
+      placeholder: 'Ex.: 3.1000'
+      traps:
+        - value: 15.0
+          tol_abs: 0.01
+          feedback: 'Você omitiu o tráfego do *KV cache* no denominador da intensidade aritmética, usando a aproximação válida apenas em contextos curtos.'
+        - value: 2.3787
+          tol_abs: 0.002
+          feedback: 'Faltou descontar os $8{,}0\text{ GiB}$ de reserva antes de calcular o lote máximo $B_{\max}$ que cabe na H100.'
+        - value: 0.5619
+          tol_abs: 0.002
+          feedback: 'Você calculou $B_{\max}$ e o tráfego de *KV cache* supondo MHA em vez do GQA do *Lumen-7B*.'
+        - value: 2.7657
+          tol_abs: 0.002
+          feedback: 'Esse é o limite assintótico para $B \to \infty$, não a intensidade aritmética exata no lote finito $B_{\max}$ que cabe na GPU.'
+    solution:
+      strategy: 'Articular a geometria de frequências do RoPE, o gargalo $O(T^2)$ do *prefill* eliminado pelo FlashAttention e a saturação da intensidade aritmética pelo *KV cache* em $T = 32\,768$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Base RoPE *NTK-aware* e comprimentos de onda:** com $d_k = 128$ e $s = 8$, o expoente é $128/126 = 64/63$, gerando:'
+        - type: formula
+          latex: |
+            \theta'' = 10\,000 \cdot 8^{128/126} \approx 82\,684{,}62.
+        - type: paragraph
+          text: 'Para o plano mais lento $i = 63$ ($2i / d_k = 126 / 128$), a [Equação (6.7)](cap06#cap06-eq-comprimento-onda) fornece $\lambda_{63}^{\prime\prime} = 2\pi(\theta^{\prime\prime})^{126/128} = 2\pi \theta_0^{126/128} \cdot s = 8 \lambda_{63}$, passando exatamente de $54\,410{,}1$ para $435\,281{,}1$ *tokens*. Já no plano mais rápido ($i = 0$), $\omega_0 = \theta^{-0} = 1$ independe de $\theta$, preservando a resolução entre *tokens* adjacentes.'
+        - type: paragraph
+          text: '**(b) *KV cache* em $T = 32\,768$:** no *Lumen-7B* com GQA ($n_{\text{kv}} = 8$), $M_{\text{KV}, 1} = 2 \cdot 32 \cdot 8 \cdot 128 \cdot 32\,768 \cdot 2 = 4\,294\,967\,296\text{ B} = \mathbf{4{,}0\text{ GiB}}$ por sequência. Em MHA ($h = 32$), cada sequência exigiria $16{,}0\text{ GiB}$ ($4\times$ mais).'
+        - type: paragraph
+          text: '**(c) *Prefill* sem vs. com FlashAttention:** para $B = 1$ e $T = 32\,768$, a atenção padrão materializaria $h \cdot T^2 \cdot 2 = 32 \cdot 32\,768^2 \cdot 2 = 68\,719\,476\,736\text{ B} = \mathbf{64{,}0\text{ GiB}}$ apenas para a matriz $S$ de uma única camada (mais $64\text{ GiB}$ para $P$, inviabilizando a H100 de $80\text{ GiB}$). Com FlashAttention, os vetores auxiliares $(m, \ell)$ em `FP32` ocupam apenas $2 \cdot 32 \cdot 32\,768 \cdot 4 = 8\text{ MiB}$ por camada ($8\,192\times$ menos memória).'
+        - type: paragraph
+          text: '**(d) Lote máximo $B_{\max}$ e $I_{\text{decode}}$:** os pesos em `BF16` ocupam $2\Psi / 2^{30} \approx 11{,}0630\text{ GiB}$. Descontando pesos e $8{,}0\text{ GiB}$ de reserva, restam $80 - 11{,}0630 - 8{,}0 = 60{,}9370\text{ GiB}$, permitindo $B_{\max} = \lfloor 60{,}9370 / 4{,}0 \rfloor = \mathbf{15}$ sequências ($M_{\text{KV}} = 60{,}0\text{ GiB} = 64\,424\,509\,440\text{ B}$). Logo:'
+        - type: formula
+          latex: |
+            I_{\text{decode}}(B_{\max} = 15)
+            = \frac{2\Psi \cdot 15}{2\Psi + 64\,424\,509\,440}
+            = \frac{178\,182\,021\,120}{76\,303\,310\,848}
+            \approx \mathbf{2{,}3352\text{ FLOP/byte}}.
+        - type: paragraph
+          text: 'Mesmo se $B \to \infty$, a razão satura em $I_{\text{assint}} = 2\Psi / M_{\text{KV}, 1} \approx 2{,}7657\text{ FLOP/byte}$ ($107\times$ abaixo de $I_{\text{ridge}} \approx 295{,}22$), pois em $T = 32\,768$ o *KV cache* já domina $84{,}4\%$ do tráfego de HBM.'
+      audit_points:
+        - 'Obteve $\theta^{\prime\prime} \approx 82\,684{,}62$ e comprovou o fator exato $8\times$ em $\lambda_{63}$ com $\omega_0 = 1$ preservado.'
+        - 'Calculou $4{,}0\text{ GiB/seq}$ em GQA ($16{,}0\text{ GiB/seq}$ em MHA) e $64{,}0\text{ GiB}$ para $S$ versus $8\text{ MiB}$ em FlashAttention.'
+        - 'Determinou $B_{\max} = 15$, $I_{\text{decode}} \approx 2{,}3352\text{ FLOP/byte}$ e o teto assintótico $2{,}7657\text{ FLOP/byte}$.'
+      common_pitfall: 'Supor que elevar o lote $B$ sempre conduz o *decode* ao regime *compute-bound*, ignorando que o termo $B \cdot M_{\text{KV}, 1}$ também cresce com $B$ e impõe um teto finito $2\Psi / M_{\text{KV}, 1}$ em contextos longos.'
+      sanity_check: 'Multiplicando $B_{\max} \cdot M_{\text{KV}, 1} = 60{,}0\text{ GiB}$ e somando $11{,}0630\text{ GiB}$ de pesos e $8{,}0\text{ GiB}$ de reserva, obtêm-se $79{,}0630\text{ GiB} \le 80\text{ GiB}$, enquanto $B = 16$ exigiria $83{,}0630\text{ GiB}$ (OOM).'
+      insight: 'Estender o contexto para $32\text{k}$ exige três soluções acopladas: RoPE *NTK-aware* para geometria posicional, FlashAttention para quebrar a barreira $O(T^2)$ no *prefill* e GQA (ou quantização de *KV*) para conter o teto *memory-bound* no *decode*.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_05'
+
+  - type: exercise
+    id: exame-integrador-ex-06
+    number: 6
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap07
+      - cap08
+      - cap09
+    title: 'Do *Lumen-7B* denso ao *Lumen-MoE-8×2*: FLOPs, memória e colapso sob AdamW'
+    prompt:
+      - type: paragraph
+        text: 'Construa a variante esparsa **Lumen-MoE-8×2** a partir do *Lumen-7B* denso ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, $d_{\text{ff}} = 11\,008$, $|V| = 32\,768$, sem *weight tying*, $\Psi_{\text{7B}} = 5\,939\,400\,704$), substituindo a subcamada FFN SwiGLU de cada um dos $32$ blocos por $E = 8$ especialistas SwiGLU idênticos ($d_{\text{ff}} = 11\,008$ cada) selecionados em *top-$k$* ($k = 2$) por um roteador linear $W_r \in \mathbb{R}^{d \times E}$ ([Equação (7.6)](cap07#cap07-eq-moe-roteamento)).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule os parâmetros totais $\Psi_{\text{tot}}$ e os parâmetros ativos por *token* $\Psi_{\text{at}}$ do *Lumen-MoE-8×2* (incluindo GQA, roteador, RMSNorms, *embedding* e *unembedding*). Informe a razão $\Psi_{\text{tot}} / \Psi_{\text{at}}$ (com $4$ casas decimais) no verificador abaixo e explique por que ela é estritamente menor que $E / k = 4$.'
+          - title: '(b)'
+            text: 'Usando a [Equação (9.2)](cap09#cap09-eq-flops-bloco) (atenção causal em $T = 8\,192$, somando também $6|V|d$ da cabeça de *unembedding* $W_U$), compare os FLOPs de treinamento por *token* do *Lumen-MoE-8×2* com os do *Lumen-7B* denso.'
+          - title: '(c)'
+            text: 'Compute a memória estática total de treinamento $16\Psi_{\text{tot}}$ em `GiB` ([Equação (9.3)](cap09#cap09-eq-memoria-16psi)) frente ao modelo denso e explique como a esparsidade MoE altera a razão entre memória de VRAM e FLOPs por passo.'
+          - title: '(d)'
+            text: 'No roteamento *top-2* ($k = 2$), cada *token* ativa obrigatoriamente dois especialistas distintos ($0 \le f_e \le 1/2$). Suponha o colapso de roteamento extremo em que $100\%$ dos *tokens* são enviados sempre ao mesmo par de especialistas $1$ e $2$ ($f_1 = f_2 = 0{,}5$, $P_1 = P_2 = 0{,}5$, e $0$ nos demais): calcule o salto da perda auxiliar $\mathcal{L}_{\text{aux}}$ ([Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe)) em relação ao equilíbrio uniforme e analise o que o decaimento desacoplado do AdamW ([Equação (8.2)](cap08#cap08-eq-adamw)) faz com os $6$ especialistas ociosos que recebem gradiente nulo $\mathbf{g}_t = \mathbf{0}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Decomponha cada bloco em componentes compartilhados (sempre ativos: GQA, roteador, normas) e componentes esparsos (especialistas FFN), lembrando de incluir $W_E$, $W_U$ e a norma final fora do laço dos $L = 32$ blocos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a contabilidade SwiGLU e MoE do [Capítulo 07](cap07#cap07-eq-perda-auxiliar-moe), a atualização desacoplada do AdamW na [Equação (8.2)](cap08#cap08-eq-adamw) e os FLOPs/memória das [Equações (9.2)](cap09#cap09-eq-flops-bloco) e [(9.3)](cap09#cap09-eq-memoria-16psi).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na atualização do AdamW, repare no termo multiplicativo $-\eta_t \lambda \boldsymbol{\theta}_{t-1}$: ele depende do gradiente $\mathbf{g}_t$ ou atua mesmo quando nenhum *token* passa pelo especialista?'
+    numeric_check:
+      expected: 3.5291
+      tol_abs: 0.002
+      placeholder: 'Ex.: 3.2000'
+      traps:
+        - value: 4.0
+          tol_abs: 0.002
+          feedback: 'Você tomou diretamente a razão $E / k$ dos especialistas, ignorando os blocos compartilhados que permanecem sempre ativos.'
+        - value: 3.5970
+          tol_abs: 0.002
+          feedback: 'Você considerou apenas os $32$ blocos Transformer e esqueceu de somar as matrizes de *embedding*, *unembedding* e a norma final.'
+        - value: 6.1016
+          tol_abs: 0.002
+          feedback: 'Essa é a razão entre $\Psi_{\text{tot}}$ do MoE e $\Psi_{\text{7B}}$ do modelo denso, não entre parâmetros totais e parâmetros ativos do próprio MoE.'
+        - value: 0.2834
+          tol_abs: 0.002
+          feedback: 'Você inverteu a fração, calculando $\Psi_{\text{at}} / \Psi_{\text{tot}}$ em vez de $\Psi_{\text{tot}} / \Psi_{\text{at}}$.'
+    solution:
+      strategy: 'Separar parâmetros compartilhados de especialistas FFN, propagar $\Psi_{\text{at}}$ para FLOPs e $\Psi_{\text{tot}}$ para memória $16\Psi$, e avaliar o colapso em $\mathcal{L}_{\text{aux}}$ e no passo do AdamW.'
+      steps:
+        - type: paragraph
+          text: '**(a) Parâmetros totais e ativos:** em cada bloco do *Lumen-7B*, temos $P_{\text{GQA}} = 2d^2 + 2d(n_{\text{kv}} d_k) = 41\,943\,040$, $P_{\text{FFN}, 1} = 3 d d_{\text{ff}} = 135\,266\,304$, $P_{\text{roteador}} = d E = 32\,768$ e $P_{\text{norm}} = 2d = 8\,192$. Fora dos blocos, $2|V|d + d = 268\,439\,552$. Logo:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \Psi_{\text{tot}} &= 32\bigl(41\,943\,040 + 32\,768 + 8 \cdot 135\,266\,304 + 8\,192\bigr) + 268\,439\,552 = 36\,240\,101\,376, \\
+            \Psi_{\text{at}} &= 32\bigl(41\,943\,040 + 32\,768 + 2 \cdot 135\,266\,304 + 8\,192\bigr) + 268\,439\,552 = 10\,268\,971\,008.
+            \end{aligned}
+        - type: paragraph
+          text: 'A razão vale $\Psi_{\text{tot}} / \Psi_{\text{at}} = 36\,240\,101\,376 / 10\,268\,971\,008 \approx \mathbf{3{,}5291}$. Ela fica abaixo de $E/k = 4$ porque atenção GQA, roteadores, normas, $W_E$ e $W_U$ são compartilhados e permanecem $100\%$ ativos em todos os *tokens*.'
+        - type: paragraph
+          text: '**(b) FLOPs de treino por *token* em $T = 8\,192$:** pela [Equação (9.2)](cap09#cap09-eq-flops-bloco) (atenção causal $6dT = 201\,326\,592$ FLOPs/bloco) mais $6|V|d = 805\,306\,368$ FLOPs da projeção $W_U$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            C_{\text{tok}}^{\text{denso}} &= 32\bigl(6 \cdot 177\,209\,344 + 201\,326\,592\bigr) + 805\,306\,368 \approx 41{,}272\text{ GFLOPs/token}, \\
+            C_{\text{tok}}^{\text{MoE}} &= 32\bigl(6 \cdot 312\,508\,416 + 201\,326\,592\bigr) + 805\,306\,368 \approx 67{,}249\text{ GFLOPs/token}.
+            \end{aligned}
+        - type: paragraph
+          text: 'Os FLOPs sobem apenas $1{,}6294\times$ apesar de o modelo possuir $6{,}1016\times$ mais parâmetros que o *Lumen-7B* denso.'
+        - type: paragraph
+          text: '**(c) Memória estática de treino $16\Psi_{\text{tot}}$:** enquanto o *Lumen-7B* denso exige $16 \cdot 5\,939\,400\,704 / 2^{30} \approx 88{,}50\text{ GiB}$, o *Lumen-MoE-8×2* exige $16 \cdot 36\,240\,101\,376 / 2^{30} \approx \mathbf{540{,}02\text{ GiB}}$ ($6{,}1016\times$ mais VRAM). Como todos os $E = 8$ especialistas e seus estados AdamW residem em memória simultaneamente, a arquitetura MoE troca custo computacional por alta demanda de memória e de comunicação *All-to-All*.'
+        - type: paragraph
+          text: '**(d) Colapso de roteamento *top-2* e AdamW:** no equilíbrio uniforme ($f_e = P_e = 1/8$ para $e = 1, \dots, 8$), $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \cdot 8 \sum_{e=1}^8 \frac{1}{64} = \alpha_{\text{aux}}$. Em roteamento *top-2*, cada *token* seleciona dois especialistas distintos ($0 \le f_e \le 1/2$); sob colapso extremo no par $\{1, 2\}$ ($f_1 = f_2 = 0{,}5$ e $P_1 = P_2 = 0{,}5$), a [Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe) fornece $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \cdot 8 (0{,}5 \cdot 0{,}5 + 0{,}5 \cdot 0{,}5) = 4\alpha_{\text{aux}} = \frac{E}{k}\alpha_{\text{aux}}$ (salto de **$4\times$**). Nos $6$ especialistas ociosos ($\mathbf{g}_t = \mathbf{0}$), o decaimento de peso desacoplado do AdamW ([Equação (8.2)](cap08#cap08-eq-adamw)) aplica $\boldsymbol{\theta}_t = (1 - \eta_t \lambda)\boldsymbol{\theta}_{t-1}$ mesmo sem gradiente, encolhendo continuamente seus pesos (por exemplo, após $100$ passos com $\eta = 3 \times 10^{-4}$ e $\lambda = 0{,}1$, cada peso cai para $0{,}9970$ do valor original) e agravando a dificuldade de reativação.'
+      audit_points:
+        - 'Calculou $\Psi_{\text{tot}} = 36\,240\,101\,376$, $\Psi_{\text{at}} = 10\,268\,971\,008$ e a razão $3{,}5291 < 4$, explicando o papel dos blocos compartilhados.'
+        - 'Obteve os FLOPs causais por *token* ($41{,}272$ vs. $67{,}249\text{ GFLOPs/token}$, razão $1{,}63\times$) e a memória estática $16\Psi_{\text{tot}} \approx 540{,}02\text{ GiB}$ ($6{,}10\times$).'
+        - 'Mostrou o salto de $4\times$ ($\alpha_{\text{aux}} \to \frac{E}{k}\alpha_{\text{aux}} = 4\alpha_{\text{aux}}$) em $\mathcal{L}_{\text{aux}}$ sob colapso *top-2* e diagnosticou o encolhimento multiplicativo $(1 - \eta_t \lambda)$ do AdamW nos $6$ especialistas ociosos.'
+      common_pitfall: 'Supor que a memória estática de treino escala com $\Psi_{\text{at}}$ em vez de $\Psi_{\text{tot}}$, ou imaginar que gradiente zero congela os pesos sob AdamW.'
+      sanity_check: 'Os especialistas representam $32 \cdot 8 \cdot 135\,266\,304 \approx 34{,}63\text{ B}$ ($95{,}55\%$) de $\Psi_{\text{tot}}$, enquanto os blocos compartilhados somam $1{,}61\text{ B}$; logo a razão efetiva $\frac{34{,}63 + 1{,}61}{8{,}66 + 1{,}61} \approx 3{,}53$ aproxima-se de $4$ por baixo como esperado.'
+      insight: 'Modelos esparsos MoE desacoplam capacidade paramétrica de FLOPs por *token*, mas deslocam o gargalo para VRAM, balanceamento de carga e cuidado com decaimento de pesos em especialistas subutilizados.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: exame-integrador-ex-07
+    number: 7
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 18
+    source_chapters:
+      - cap07
+      - cap08
+      - cap12
+      - cap14
+    title: 'Auditoria de quatro decisões acopladas em pré-treino, LoRA e DPO'
+    prompt:
+      - type: paragraph
+        text: 'Durante o desenvolvimento de um *pipeline* completo do *Lumen-Nano* (pré-treino Pré-RMSNorm, adaptação com LoRA de posto $r = 4$ e alinhamento com DPO em modo determinístico sem *dropout*), a equipe tomou quatro decisões de implementação abaixo. Avalie **cada decisão individualmente**, classificando-a como **matematicamente correta/invariante** ou **defeituosa**, demonstre o mecanismo algébrico exato de cada caso e prescreva a correção onde houver defeito:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Decisão I — Inicialização simétrica do LoRA'
+            text: 'Para assegurar que $\Delta W = \frac{\alpha}{r} A B = \mathbf{0}$ no passo $t = 0$, inicializou-se tanto $A = \mathbf{0}$ quanto $B = \mathbf{0}$ em todas as camadas lineares adaptadas.'
+          - title: 'Decisão II — Regularização $L_2$ acoplada no Adam'
+            text: 'Em vez de AdamW, adicionou-se o termo $+\lambda \boldsymbol{\theta}$ diretamente ao gradiente antes de atualizar os momentos $\mathbf{m}_t$ e $\mathbf{v}_t$ do Adam nos parâmetros $A$ e $B$ do LoRA.'
+          - title: 'Decisão III — Margem DPO sem máscara de *prompt*'
+            text: 'No cálculo da perda DPO ([Equação (14.3)](cap14#cap14-eq-dpo-loss)) com $\pi_\theta$ e $\pi_{\text{ref}}$ determinísticos (`dropout = 0`), somaram-se as log-probabilidades sobre toda a sequência $(x, y)$ (incluindo os *tokens* do *prompt* $x$) ao avaliar $\hat{r}_w - \hat{r}_l$.'
+          - title: 'Decisão IV — Remoção do fator $1/\sqrt{2L}$ em Pré-RMSNorm profundo'
+            text: 'Ao escalar o modelo para $L = 64$ camadas, removeu-se a escala $1/\sqrt{2L}$ das projeções de saída $W_O$ e $W_{\text{down}}$, sob o argumento de que a RMSNorm aplicada antes de cada subcamada já mantém controlada a escala das ativações.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Nem todas as quatro decisões quebram a matemática do objetivo: escreva explicitamente as fórmulas de gradiente ou de margem de cada item antes de julgar.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte cada decisão com a [Proposição 12.1](cap12#cap12-prop-lora-init-merge), a [Proposição 8.1](cap08#cap08-prop-adam-vs-adamw), a regra da cadeia na [Equação (14.3)](cap14#cap14-eq-dpo-loss) e a lei de variância da [Equação (8.1)](cap08#cap08-eq-init-residual).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Verifique separadamente: (1) os gradientes $\nabla_A \mathcal{L}$ e $\nabla_B \mathcal{L}$ quando $A = B = \mathbf{0}$; (2) a dependência do termo de decaimento em relação a $s_{t,i}$; (3) se $\log \pi(x)$ varia entre $y_w$ e $y_l$; e (4) como a variância acumulada em $\mathbf{x}^{(L)}$ evolui com $L$ frente à normalização na entrada de cada subcamada.'
+    solution:
+      strategy: 'Auditar as quatro decisões por meio das equações exatas de gradiente, pré-condicionamento, cancelamento aditivo de *prompt* e acumulação de variância no fluxo residual.'
+      steps:
+        - type: paragraph
+          text: '**Decisão I — Defeituosa (ponto de sela estacionário):** pela [Proposição 12.1](cap12#cap12-prop-lora-init-merge), os gradientes do adaptador LoRA valem $\nabla_A \mathcal{L} = \frac{\alpha}{r} \mathbf{x}^\top \mathbf{g}_y B^\top$ e $\nabla_B \mathcal{L} = \frac{\alpha}{r} A^\top \mathbf{x}^\top \mathbf{g}_y$. Se $A = \mathbf{0}$ e $B = \mathbf{0}$ simultaneamente, ambos os gradientes anulam-se identicamente em $t = 0$ e os adaptadores nunca saem de zero. **Correção:** inicializar $A$ aleatoriamente (por exemplo, gaussiana com variância pequena) e manter $B = \mathbf{0}$, assegurando $\Delta W_0 = \mathbf{0}$ enquanto $\nabla_B \mathcal{L} \neq \mathbf{0}$ já no primeiro passo.'
+        - type: paragraph
+          text: '**Decisão II — Defeituosa (decaimento distorcido pelo pré-condicionador):** pela [Proposição 8.1](cap08#cap08-prop-adam-vs-adamw), somar $\lambda \boldsymbol{\theta}$ ao gradiente produz atualização de regularização proporcional a $-\eta_t \frac{\lambda \theta_i}{s_{t,i}}$, onde $s_{t,i} = \sqrt{\hat{v}_{t,i}} + \varepsilon$. Coordenadas com gradientes históricos pequenos ($g \sim 10^{-4}$) sofrem decaimento efetivo milhares de vezes mais agressivo que coordenadas de gradiente grande ($g \sim 1$), distorcendo a regularização dos adaptadores. **Correção:** empregar AdamW desacoplado ([Equação (8.2)](cap08#cap08-eq-adamw)).'
+        - type: paragraph
+          text: '**Decisão III — Matematicamente invariante no DPO (porém ineficiente e frágil em variantes):** pela regra da cadeia $\log \pi(x, y) = \log \pi(x) + \log \pi(y \mid x)$, incluir o *prompt* soma a constante idêntica $\beta\bigl(\log \pi_\theta(x) - \log \pi_{\text{ref}}(x)\bigr)$ tanto a $\hat{r}_w$ quanto a $\hat{r}_l$. Na margem $\Delta_{\text{DPO}} = \hat{r}_w - \hat{r}_l$, esse termo cancela-se exatamente quando `dropout = 0`, preservando o valor da perda e do gradiente. Ainda assim, manter a máscara *assistant-only* ([Equação (12.1)](cap12#cap12-eq-sft-loss)) é boa prática de engenharia porque evita computação desnecessária de *backward* no *prompt* e impede corrupção caso se migre para SimPO ([Equação (14.6)](cap14#cap14-eq-simpo)), onde o denominador $|x| + |y|$ varia entre $y_w$ e $y_l$.'
+        - type: paragraph
+          text: '**Decisão IV — Defeituosa (crescimento linear de variância no fluxo residual):** embora a Pré-RMSNorm ([Equação (7.2)](cap07#cap07-eq-pre-norm-bloco)) mantenha a entrada de cada subcamada em RMS unitário, o vetor acumulado no fluxo residual soma $2L$ contribuições não atenuadas. Sem $1/\sqrt{2L}$, a [Equação (8.1)](cap08#cap08-eq-init-residual) implica $\operatorname{Var}(x_i^{(L)}) = \sigma_0^2 + 2L \sigma_{\text{sub}}^2$ ($128\times$ maior em $L = 64$ do que com a escala), reduzindo a razão relativa entre cada atualização $\Delta^{(l)}$ e o fluxo acumulado nas camadas profundas. **Correção:** restaurar a inicialização residual $1/\sqrt{2L}$ em $W_O$ e $W_{\text{down}}$.'
+      audit_points:
+        - 'Classificou corretamente: I, II e IV são defeituosas; III é matematicamente invariante no DPO determinístico.'
+        - 'Provou $\nabla_A \mathcal{L} = \nabla_B \mathcal{L} = \mathbf{0}$ em I e a distorção $1/s_{t,i}$ em II.'
+        - 'Mostrou o cancelamento exato de $\log \pi_\theta(x) - \log \pi_{\text{ref}}(x)$ em III e advertiu sobre o custo extra e a quebra no SimPO.'
+        - 'Distinguiu normalização na entrada da subcamada de crescimento linear $2L\sigma_{\text{sub}}^2$ no fluxo residual em IV.'
+      common_pitfall: 'Marcar a Decisão III como “bug fatal do DPO” por analogia apressada com SFT ou SimPO, sem verificar algebricamente o cancelamento do *prompt* na diferença $\hat{r}_w - \hat{r}_l$.'
+      sanity_check: 'Em simulação PyTorch no *Lumen-Nano*, $A = B = \mathbf{0}$ produz gradientes exatamente zero em $100\%$ das entradas, enquanto a margem DPO com e sem máscara coincide até $10^{-12}$ com `dropout = 0`.'
+      insight: 'Auditar um *pipeline* de LLMs exige distinguir o que altera a matemática do gradiente (inicialização simétrica, $L_2$ acoplado, variância residual) do que é matematicamente invariante mas impacta eficiência ou extensões futuras.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: exame-integrador-ex-08
+    number: 8
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap02
+      - cap03
+      - cap09
+      - cap16
+    title: 'Vocabulário $|V|$ de $32\text{k}$ para $128\text{k}$: ciclo de vida $6ND + 2ND_{\text{inf}}$ e memória'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *Lumen-7B* original ($d = 4\,096$, $|V_1| = 32\,768$, sem *weight tying*, $\Psi_1 = 5\,939\,400\,704$, dos quais $|V_1|d = 134\,217\,728$ estão em $W_E$ e $|V_1|d$ em $W_U$) e uma variante com vocabulário quadruplicado para $|V_2| = 131\,072$, mantendo o corpo do modelo idêntico. Avalie a afirmação abaixo:'
+      - type: quote
+        text: '“Quadruplicar o vocabulário BPE de $32\,768$ para $131\,072$ reduz a contagem de *tokens* por byte no corpus de produção e, portanto, reduz incondicionalmente tanto os FLOPs totais de ciclo de vida $C_{\text{total}} = 6 N_{\text{matmul}} D + 2 N_{\text{matmul}} D_{\text{inf}}$ quanto a memória estática de pesos na inferência.”'
+        attribution: 'Tese de dimensionamento submetida à banca'
+      - type: paragraph
+        text: 'Como o *lookup* em $W_E$ não realiza multiplicações matriciais, $N_{\text{matmul}} = \Psi - |V|d$ inclui o corpo mais a cabeça $W_U$. **(a)** Prove ou refute cada parte da afirmação calculando $\Psi_2$, $N_{\text{matmul}, 2}$ e o impacto na memória estática `BF16` ($2\Psi$). **(b)** Caso o impacto em $C_{\text{total}}$ ([Equação (9.6)](cap09#cap09-eq-ciclo-vida)) dependa da taxa de compressão, determine o limiar mínimo de redução percentual de *tokens* $\delta_{\min}$ (em `%`, com $2$ casas decimais) necessário para empatar os FLOPs sobre um mesmo corpus em bytes, testando os cenários $\delta = 15\%$ (português) e $\delta = 5\%$ (inglês técnico). Informe $\delta_{\min}$ no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe os dois custos concorrentes de ampliar $|V|$: o ganho de compressão (menos *tokens* $D_2 = (1 - \delta)D_1$ para o mesmo texto em bytes) e o peso adicional da matriz de *unembedding* $W_U$ a cada *token*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a contabilidade de $W_E$ e $W_U$ do [Capítulo 03](cap03#cap03-eq-unembedding-softmax), a taxa de compressão da [Equação (2.4)](cap02#cap02-eq-fertilidade-compressao) e o custo de ciclo de vida da [Equação (9.6)](cap09#cap09-eq-ciclo-vida).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Escreva a razão $C_{\text{total}, 2} / C_{\text{total}, 1}$ como produto entre o fator de custo por *token* e o fator de comprimento $(1 - \delta)$, verificando quando ela fica abaixo de $1$.'
+    numeric_check:
+      expected: 6.49
+      tol_abs: 0.02
+      unit: '%'
+      placeholder: 'Ex.: 8.00'
+      traps:
+        - value: 11.94
+          tol_abs: 0.02
+          feedback: 'Você incluiu o *lookup* $W_E$ na contagem $N_{\text{matmul}}$ de multiplicações matriciais por *token*.'
+        - value: 6.94
+          tol_abs: 0.02
+          feedback: 'Esse valor é o aumento relativo $(N_2 - N_1)/N_1$, mas a condição de empate $(1 - \delta)N_2 = N_1$ divide por $N_2$.'
+        - value: 13.56
+          tol_abs: 0.02
+          feedback: 'Esse valor é o crescimento percentual da memória estática de pesos ($2\Psi$), não o limiar de redução de *tokens* para FLOPs.'
+        - value: 9.10
+          tol_abs: 0.02
+          feedback: 'Esse é o ganho líquido no cenário particular de $15\%$, não o limiar mínimo de empate $\delta_{\min}$.'
+    solution:
+      verdict: 'Falsa no geral (a memória estática sempre aumenta $+13{,}56\%$, e os FLOPs de ciclo de vida só caem condicionalmente quando a compressão em *tokens* supera $\delta_{\min} \approx 6{,}49\%$).'
+      strategy: 'Calcular exatamente $\Delta(2|V|d)$ para VRAM e $\Delta(|V|d)$ para $N_{\text{matmul}}$, e resolver a condição de ponto de equilíbrio $N_{\text{matmul}, 2}(1 - \delta) = N_{\text{matmul}, 1}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Parâmetros totais, memória estática e $N_{\text{matmul}}$:** quadruplicar $|V|$ de $32\,768$ para $131\,072$ acrescenta $\Delta(|V|d) = (131\,072 - 32\,768)\cdot 4\,096 = 402\,653\,184$ parâmetros em $W_E$ e outros $402\,653\,184$ em $W_U$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \Psi_2 &= 5\,939\,400\,704 + 2 \cdot 402\,653\,184 = 6\,744\,707\,072 \quad (+13{,}56\%), \\
+            N_{\text{matmul}, 1} &= \Psi_1 - |V_1|d = 5\,805\,182\,976, \\
+            N_{\text{matmul}, 2} &= \Psi_2 - |V_2|d = 6\,207\,836\,160 \quad (+6{,}94\%).
+            \end{aligned}
+        - type: paragraph
+          text: 'Portanto, a segunda parte da tese é **sempre falsa**: a memória estática de pesos em `BF16` ($2\Psi$) sobe inevitavelmente de $11{,}06\text{ GiB}$ para $12{,}56\text{ GiB}$ ($+13{,}56\%$), independentemente da compressão obtida.'
+        - type: paragraph
+          text: '**(b) Limiar de empate em FLOPs de ciclo de vida:** mantendo o mesmo volume de texto em bytes tanto no pré-treino quanto na inferência, $D_2 = (1 - \delta)D_1$ e $D_{\text{inf}, 2} = (1 - \delta)D_{\text{inf}, 1}$. Pela [Equação (9.6)](cap09#cap09-eq-ciclo-vida), $C_{\text{total}, 2} / C_{\text{total}, 1} = (N_{\text{matmul}, 2} / N_{\text{matmul}, 1})(1 - \delta)$. O ponto de empate ($C_{\text{total}, 2} = C_{\text{total}, 1}$) ocorre em:'
+        - type: formula
+          latex: |
+            \delta_{\min}
+            = 1 - \frac{N_{\text{matmul}, 1}}{N_{\text{matmul}, 2}}
+            = 1 - \frac{5\,805\,182\,976}{6\,207\,836\,160}
+            \approx 0{,}064862
+            = \mathbf{6{,}49\%}.
+        - type: paragraph
+          text: 'Assim, a primeira parte da tese é **condicional**: no cenário multilíngue em português ($\delta = 15\% > 6{,}49\%$), há ganho líquido real de $1 - 1{,}0694 \times 0{,}85 \approx 9{,}10\%$ em FLOPs (além de reduzir em $15\%$ o *KV cache* por documento); já em inglês técnico ($\delta = 5\% < 6{,}49\%$), há **prejuízo líquido** de $+1{,}59\%$ em FLOPs ($1{,}0694 \times 0{,}95 = 1{,}0159$), além do acréscimo de $1{,}50\text{ GiB}$ na VRAM.'
+      audit_points:
+        - 'Classificou a tese como falsa na memória estática ($+13{,}56\%$, $11{,}06 \to 12{,}56\text{ GiB}$) e condicional nos FLOPs de ciclo de vida.'
+        - 'Excluiu o *lookup* $W_E$ de $N_{\text{matmul}}$ mantendo $W_U$, obtendo $N_{\text{matmul}, 1} = 5{,}805\text{ B}$ e $N_{\text{matmul}, 2} = 6{,}208\text{ B}$ ($+6{,}94\%$).'
+        - 'Derivou $\delta_{\min} = 1 - N_{\text{matmul}, 1}/N_{\text{matmul}, 2} \approx 6{,}49\%$ e contrastou $\delta = 15\%$ ($-9{,}10\%$) contra $\delta = 5\%$ ($+1{,}59\%$).'
+      common_pitfall: 'Incluir $W_E$ no custo de FLOPs por *token* ou concluir que qualquer compressão positiva de *tokens* compensa o crescimento da projeção de saída $W_U$.'
+      sanity_check: 'Para $\delta = 6{,}4862\%$, o fator multiplicativo vale $(6\,207\,836\,160 / 5\,805\,182\,976)(1 - 0{,}064862) = 1{,}069361 \times 0{,}935138 = 1{,}0000$, confirmando o empate exato.'
+      insight: 'Vocabulários grandes ($128\text{k}$–$256\text{k}$) tornam-se economicamente superiores à medida que o corpo do modelo cresce ($70\text{B}+$) ou quando a carga é fortemente multilíngue, mas penalizam modelos pequenos e monolíngues.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_08'
+
+  - type: heading
+    id: exame-integrador-bloco-escala-paralelismo-compressao
+    level: 2
+    text: 'Escala, paralelismo e compressão'
+
+  - type: exercise
+    id: exame-integrador-ex-09
+    number: 9
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 22
+    source_chapters:
+      - cap09
+      - cap11
+      - cap12
+      - cap18
+    title: 'Ciclo completo do *Lumen-70B*: Chinchilla, 3D + ZeRO-1, QLoRA e AWQ 4-bit'
+    prompt:
+      - type: paragraph
+        text: 'Acompanhe o ciclo de vida completo do ***Lumen-70B*** ($L = 80$, $d = 8\,192$, $h = 64$, $n_{\text{kv}} = 8$, $d_k = 128$, $d_{\text{kv}} = 1\,024$, $d_{\text{ff}} = 28\,672$, $|V| = 32\,768$, sem *weight tying*), com contabilidade congelada $\Psi = 68\,989\,231\,104$, sendo $\Psi_{\text{lin}} = 68\,451\,041\,280$ nas $7$ projeções lineares dos $80$ blocos e $\Psi_{\text{emb+norm}} = 538\,189\,824$ em $W_E$, $W_U$ e RMSNorms.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'No pré-treino *compute-optimal* Chinchilla ($D = 20\Psi$, [Capítulo 09](cap09#cap09-eq-6nd)), calcule o total de *tokens* $D$, os FLOPs $C = 6\Psi D$ e o tempo de parede em dias em um *cluster* de $512$ GPUs H100 SXM5 ($989\text{ TFLOP/s}$ `BF16` cada) operando a $\mathrm{MFU} = 45\%$.'
+          - title: '(b)'
+            text: 'Organizando essas $512$ GPUs em paralelismo 3D com $N_t = 8$ (intra-nó), $N_p = 8$ (1F1B com $m = 32$ microlotes) e $N_d = 8$ sob ZeRO-1, calcule a memória estática por GPU em `GiB` ([Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1)) e a fração de bolha do *pipeline* ([Equação (11.4)](cap11#cap11-eq-bolha-1f1b)).'
+          - title: '(c)'
+            text: 'Após o pré-treino, uma equipe deseja ajustar o *Lumen-70B* em uma única H100 de $80\text{ GiB}$ usando QLoRA (`NF4` com dupla quantização $B_1 = 64$, $B_2 = 256$, [Equação (12.4)](cap12#cap12-eq-qlora-memoria)) sobre $\Psi_{\text{lin}}$, mantendo $\Psi_{\text{emb+norm}}$ em `BF16` e acoplando adaptadores LoRA de posto $r = 16$ nas $7$ projeções lineares de cada bloco. Calcule $\Psi_{\text{LoRA}}$ e a memória estática total $M_{\text{QLoRA}}$ em `GiB`, verificando a folga na GPU.'
+          - title: '(d)'
+            text: 'Para *serving* em produção, os pesos lineares $\Psi_{\text{lin}}$ são comprimidos com AWQ `INT4` simétrico por grupo $g = 128$ (escalas `FP16`, $b_s = 16$ bits, [Equação (18.3)](cap18#cap18-eq-bits-efetivos)), preservando $\Psi_{\text{emb+norm}}$ em `BF16`. Calcule a memória total de pesos $M_{\text{AWQ}}$ do *Lumen-70B* em `GiB` (base $2^{30}$, $4$ casas) e informe-a no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe $\Psi_{\text{lin}}$ (quantizado) de $\Psi_{\text{emb+norm}}$ (mantido em `BF16`) e converta todos os volumes de memória usando a base binária $2^{30}$ (`GiB`).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use as [Equações (9.1)](cap09#cap09-eq-6nd), [(11.4)](cap11#cap11-eq-bolha-1f1b), [(11.6)](cap11#cap11-eq-memoria-3d-zero1), [(12.3)](cap12#cap12-eq-lora-params), [(12.4)](cap12#cap12-eq-qlora-memoria) e [(18.3)](cap18#cap18-eq-bits-efetivos).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'No item (d), converta os bits efetivos $k + b_s / g$ para bytes antes de multiplicar por $\Psi_{\text{lin}}$ e some as camadas não quantizadas.'
+    numeric_check:
+      expected: 33.8736
+      tol_abs: 0.01
+      unit: 'GiB'
+      placeholder: 'Ex.: 35.0000'
+      traps:
+        - value: 32.8711
+          tol_abs: 0.01
+          feedback: 'Você contabilizou apenas $\Psi_{\text{lin}}$ quantizado e esqueceu de somar as camadas de *embedding*, *unembedding* e normas mantidas em `BF16`.'
+        - value: 32.8775
+          tol_abs: 0.01
+          feedback: 'Você usou $4{,}0$ bits puros por peso em $\Psi_{\text{lin}}$, omitindo a sobrecarga dos fatores de escala por grupo ($b_s / g$).'
+        - value: 33.1295
+          tol_abs: 0.01
+          feedback: 'Você aplicou a quantização `INT4` também sobre *embeddings*, *unembedding* e normas, que no enunciado permanecem em `BF16`.'
+        - value: 36.3714
+          tol_abs: 0.01
+          feedback: 'Você converteu para gigabytes decimais ($10^9$) em vez de gibibytes binários ($2^{30}$).'
+    solution:
+      strategy: 'Encadear as fórmulas exatas de FLOPs Chinchilla, memória 3D com ZeRO-1, dupla quantização QLoRA + LoRA $r=16$ e bits efetivos do AWQ por grupo sobre a partição congelada do *Lumen-70B*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Pré-treino Chinchilla em $512$ H100:** seguindo a razão *compute-optimal* $D = 20\Psi$ do [Capítulo 09](cap09#cap09-eq-6nd), o treinamento consome $D \approx 1{,}3798 \times 10^{12}$ *tokens* e $C = 6\Psi D = 120\Psi^2 \approx 5{,}7114 \times 10^{23}\text{ FLOPs}$. Com $512$ GPUs H100 a $989\text{ TFLOP/s}$ e $\mathrm{MFU} = 45\%$, a taxa sustentada do *cluster* vale $512 \cdot 989 \times 10^{12} \cdot 0{,}45 \approx 2{,}2787 \times 10^{17}\text{ FLOP/s}$, produzindo tempo total $t = C / (2{,}2787 \times 10^{17} \cdot 86\,400) \approx \mathbf{29{,}01\text{ dias}}$.'
+        - type: paragraph
+          text: '**(b) Paralelismo 3D + ZeRO-1 e bolha 1F1B:** aplicando a [Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1) com $N_t = N_p = N_d = 8$, pesos e gradientes são particionados em $N_t N_p = 64$ fatias e os estados do otimizador em $512$ fatias:'
+        - type: formula
+          latex: |
+            M_{\text{est}}^{\text{3D+Z1}}
+            = \frac{4\Psi}{64} + \frac{12\Psi}{512}
+            = \frac{44\Psi}{512}
+            \approx 5{,}9288 \times 10^{9}\text{ B}
+            \approx \mathbf{5{,}5216\text{ GiB/GPU}}.
+        - type: paragraph
+          text: 'Esse particionamento reduz o estado estático por GPU em mais de $186\times$ em relação aos $1\,028\text{ GiB}$ totais do modelo. Na agenda 1F1B ([Equação (11.4)](cap11#cap11-eq-bolha-1f1b)) com $p = 8$ estágios e $m = 32$ microlotes, a fração de bolha vale $f_{\text{bolha}} = \frac{8 - 1}{32 + 8 - 1} = \frac{7}{39} \approx \mathbf{17{,}95\%}$.'
+        - type: paragraph
+          text: '**(c) Ajuste fino QLoRA em $1$ H100:** pela [Equação (12.4)](cap12#cap12-eq-qlora-memoria), a dupla quantização `NF4` com blocos $B_1 = 64$ e $B_2 = 256$ consome exatamente $b_{\text{DQ}} = 4 + \frac{8}{64} + \frac{32}{64 \cdot 256} = 4{,}126953125\text{ bits/peso}$. Nas $7$ projeções lineares por bloco ($Q, O$ de $8\,192 \times 8\,192$; $K, V$ de $8\,192 \times 1\,024$; gate, up, down de $8\,192 \times 28\,672$), a [Equação (12.3)](cap12#cap12-eq-lora-params) com posto $r = 16$ resulta em:'
+        - type: formula
+          latex: |
+            \Psi_{\text{LoRA}}
+            = 80 \cdot 16 \cdot \bigl[2(16\,384) + 2(9\,216) + 3(36\,864)\bigr]
+            = 1\,280 \cdot 161\,792
+            = 207\,093\,760\text{ parâmetros}.
+        - type: paragraph
+          text: 'Somando a base quantizada em `NF4` ($32{,}8867\text{ GiB}$), as camadas não quantizadas em `BF16` ($1{,}0025\text{ GiB}$) e os estados completos $16\Psi_{\text{LoRA}}$ dos adaptadores ($3{,}0859\text{ GiB}$), obtemos $M_{\text{QLoRA}} \approx \mathbf{36{,}9751\text{ GiB}}$, deixando mais de $43\text{ GiB}$ livres na H100 de $80\text{ GiB}$ para ativações e *gradient checkpointing*.'
+        - type: paragraph
+          text: '**(d) Inferência AWQ `INT4` ($g = 128$, $b_s = 16$):** pela [Equação (18.3)](cap18#cap18-eq-bits-efetivos), cada peso linear ocupa $b_{\text{ef}} = 4 + 16/128 = 4{,}125\text{ bits/peso}$, enquanto $W_E$, $W_U$ e as RMSNorms permanecem em `BF16` ($2$ bytes por parâmetro):'
+        - type: formula
+          latex: |
+            M_{\text{AWQ}}
+            = \frac{(4{,}125/8) \cdot 68\,451\,041\,280 + 2 \cdot 538\,189\,824}{2^{30}}
+            = \frac{35\,295\,068\,160 + 1\,076\,379\,648}{2^{30}}
+            \approx \mathbf{33{,}8736\text{ GiB}}.
+      audit_points:
+        - 'Calculou $D \approx 1{,}38\text{ T}$ *tokens*, $C \approx 5{,}71 \times 10^{23}\text{ FLOPs}$ e $t \approx 29{,}01\text{ dias}$.'
+        - 'Obteve $M_{\text{est}}^{\text{3D+Z1}} \approx 5{,}5216\text{ GiB/GPU}$ e fração de bolha $7/39 \approx 17{,}95\%$.'
+        - 'Computou $\Psi_{\text{LoRA}} = 207\,093\,760$ e $M_{\text{QLoRA}} \approx 36{,}9751\text{ GiB} < 80\text{ GiB}$.'
+        - 'Aplicou $b_{\text{ef}} = 4{,}125\text{ bits}$ apenas a $\Psi_{\text{lin}}$ somado a $2\Psi_{\text{emb+norm}}$ em `GiB`, chegando a $33{,}8736\text{ GiB}$.'
+      common_pitfall: 'Esquecer os $1{,}0025\text{ GiB}$ de $W_E$, $W_U$ e normas em `BF16` ou dividir bytes por $10^9$ em vez de $2^{30}$ ao reportar em `GiB`.'
+      sanity_check: 'Compare $M_{\text{QLoRA}} - 16\Psi_{\text{LoRA}} \approx 33{,}8891\text{ GiB}$ ($b_{\text{DQ}} = 4{,}1270$ bits) com $M_{\text{AWQ}} \approx 33{,}8736\text{ GiB}$ ($b_{\text{ef}} = 4{,}1250$ bits): a pequena diferença de $0{,}0156\text{ GiB}$ reflete exatamente os $0{,}00195\text{ bits/peso}$ extras da dupla quantização.'
+      insight: 'O mesmo modelo de $69\text{ B}$ parâmetros transita de $1\,028\text{ GiB}$ de estado estático em pré-treino ($512$ GPUs em 3D) para $37{,}0\text{ GiB}$ em ajuste fino QLoRA ($1$ GPU) e $33{,}9\text{ GiB}$ em inferência AWQ 4-bit.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_09'
+
+  - type: exercise
+    id: exame-integrador-ex-10
+    number: 10
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 22
+    source_chapters:
+      - cap04
+      - cap06
+      - cap10
+      - cap11
+    title: 'Projetando *Ring Attention* (*Context Parallelism*) com FlashAttention e RoPE'
+    prompt:
+      - type: paragraph
+        text: 'Para pré-treinar o *Lumen-7B* ($d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, `BF16`) em sequências de $T = 65\,536$ *tokens* ($B = 1$) sobre $N_c = 4$ GPUs em *Context Parallelism*, cada GPU armazena um subconjunto de $T_c = T / 4 = 16\,384$ *tokens* de $Q$, $K$ e $V$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Projete o protocolo de passagem em anel (*Ring Attention*) combinando a troca circular de blocos $(K_j, V_j)$ com a recorrência do *online softmax* ([Equação (10.3)](cap10#cap10-eq-online-softmax)), garantindo equivalência exata à atenção causal global sem jamais materializar a matriz $65\,536 \times 65\,536$ (calcule quantos `GiB` essa matriz consumiria por camada em `BF16`).'
+          - title: '(b)'
+            text: 'Determine exatamente em que etapa e com quais índices posicionais as rotações RoPE $R_{\Theta, m}$ e $R_{\Theta, n}$ ([Equação (6.6)](cap06#cap06-eq-rope-relativo)) devem ser aplicadas antes ou depois da circulação no anel, demonstrando o que quebra se cada GPU aplicar índices locais $0, \dots, T_c - 1$.'
+          - title: '(c)'
+            text: 'Sob particionamento contíguo em $4$ blocos de $16\,384$ *tokens*, calcule a fração de pares causais válidos ($n \le m$, [Equação (4.5)](cap04#cap04-eq-mascara-causal)) processados por cada GPU e a razão de desbalanceamento entre a GPU mais carregada e a mais leve. Em seguida, construa um particionamento em $2N_c = 8$ fatias de $8\,192$ *tokens* que iguale exatamente a carga causal entre as $4$ GPUs.'
+          - title: '(d)'
+            text: 'Calcule o volume total de bytes de $(K, V)$ em `BF16` transmitido por cada GPU durante um passo *forward* completo de $1$ bloco do *Lumen-7B* (após $N_c - 1 = 3$ saltos no anel) e informe esse valor em `MiB` (base $2^{20}$) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Trate cada bloco remoto $(K_j, V_j)$ que chega pelo anel exatamente como um bloco de chaves/valores $j$ do laço externo do FlashAttention, atualizando $(m_i, \ell_i, O_i)$ localmente com atenção à máscara causal global.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Integre a máscara causal da [Equação (4.5)](cap04#cap04-eq-mascara-causal), a invariância relativa do RoPE no [Teorema 6.2](cap06#cap06-thm-rope-invariancia), as atualizações de $(m_i, \ell_i, O_i)$ na [Equação (10.3)](cap10#cap10-eq-online-softmax) e a geometria do GQA no [Capítulo 05](cap05#cap05-eq-gqa).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Expresse a carga causal de cada fatia horizontal de largura $T/(2N_c)$ como função linear do seu índice $i$ e pergunte como atribuir pares de índices às $N_c$ GPUs para que a soma das cargas em cada GPU seja idêntica.'
+    numeric_check:
+      expected: 192
+      tol_abs: 0.01
+      unit: 'MiB'
+      placeholder: 'Ex.: 128'
+      traps:
+        - value: 256
+          tol_abs: 0.01
+          feedback: 'Você multiplicou o bloco por $N_c$ em vez de $N_c - 1$: cada GPU já possui seu bloco inicial localmente e só precisa circular os outros $N_c - 1$ blocos.'
+        - value: 96
+          tol_abs: 0.01
+          feedback: 'Faltou um fator $2$ na contabilidade do pacote transmitido (tanto $K$ quanto $V$, ou $2$ bytes por elemento em `BF16`).'
+        - value: 768
+          tol_abs: 0.01
+          feedback: 'Você calculou o tráfego com $h = 32$ cabeças (MHA) em vez das $n_{\text{kv}} = 8$ cabeças do GQA do *Lumen-7B*.'
+        - value: 64
+          tol_abs: 0.01
+          feedback: 'Esse é o volume de apenas um salto no anel; um passo *forward* completo exige $N_c - 1$ saltos.'
+    solution:
+      strategy: 'Acoplar *online softmax* ao anel de blocos $(K_j, V_j)$, aplicar RoPE com índices globais antes da comunicação, balancear o triângulo causal via pareamento simétrico $\{r, 2N_c - 1 - r\}$ e contabilizar $(N_c - 1)$ envios de GQA.'
+      steps:
+        - type: paragraph
+          text: '**(a) Protocolo *Ring Attention* + *online softmax*:** materializar $S \in \mathbb{R}^{h \times T \times T}$ em `BF16` exigiria $32 \cdot 65\,536^2 \cdot 2 = 256\text{ GiB}$ em uma única camada. No *Ring Attention*, cada GPU $r$ mantém fixo seu bloco local $Q_r$ e os acumuladores $(m_r, \ell_r, O_r)$ do [Teorema 10.1](cap10#cap10-thm-equivalencia-online). Em $N_c = 4$ iterações (a inicial local mais $N_c - 1 = 3$ saltos assíncronos no anel), a GPU computa o bloco de atenção contra o $(K_j, V_j)$ residente, aplica a máscara causal global ($n \le m$, pulando inteiramente blocos com $n_{\min} > m_{\max}$) e atualiza $(m_r, \ell_r, O_r)$ pela [Equação (10.3)](cap10#cap10-eq-online-softmax). Ao final dos $3$ saltos, $O_r / \ell_r$ coincide exatamente com a atenção global.'
+        - type: paragraph
+          text: '**(b) Aplicação do RoPE com índices globais:** o RoPE deve ser aplicado **localmente antes de iniciar o anel**, usando os **índices globais** $m, n \in \{0, \dots, 65\,535\}$ da sequência inteira. Pela [Equação (6.6)](cap06#cap06-eq-rope-relativo), $(R_{\Theta, m}\mathbf{q}_m)^\top (R_{\Theta, n}\mathbf{k}_n) = \mathbf{q}_m^\top R_{\Theta, n - m}\mathbf{k}_n$ depende apenas da distância global $n - m$. Se cada GPU aplicasse índices locais $0, \dots, 16\,383$, uma consulta em $m = 16\,384$ (GPU 1) veria a chave em $n = 0$ (GPU 0) com distância relativa $0$ em vez de $-16\,384$, destruindo a estrutura posicional.'
+        - type: paragraph
+          text: '**(c) Desbalanceamento causal e pareamento simétrico:** dividindo $[0, T)$ em $4$ blocos contíguos, a GPU $r \in \{0, 1, 2, 3\}$ calcula a faixa trapezoidal de área proporcional a $2r + 1$ sobre $16$: frações $1/16$, $3/16$, $5/16$ e $7/16$, gerando desbalanceamento de **$7:1$** entre a GPU 3 e a GPU 0. Particionando a sequência em $2N_c = 8$ fatias de $8\,192$ *tokens* ($s_0, \dots, s_7$, áreas proporcionais a $1, 3, 5, 7, 9, 11, 13, 15$ sobre $64$) e atribuindo à GPU $r$ o par simétrico $\{s_r,\, s_{7 - r}\}$ (isto é, $\{0, 7\}$, $\{1, 6\}$, $\{2, 5\}$, $\{3, 4\}$), cada GPU executa exatamente:'
+        - type: formula
+          latex: |
+            \frac{(2r + 1) + \bigl(2(7 - r) + 1\bigr)}{64} = \frac{16}{64} = \frac{1}{4}\text{ exato do triângulo causal (razão } 1:1\text{)}.
+        - type: paragraph
+          text: '**(d) Volume de comunicação por GPU por bloco:** no *Lumen-7B* com GQA ($n_{\text{kv}} = 8$, $d_k = 128$, `BF16` $b = 2$), cada bloco $(K_j, V_j)$ de $T_c = 16\,384$ *tokens* ocupa $2 \cdot 16\,384 \cdot 8 \cdot 128 \cdot 2 = 67\,108\,864\text{ B} = 64\text{ MiB}$. Em $N_c - 1 = 3$ saltos completos no anel, cada GPU transmite exatamente $3 \times 64 = \mathbf{192\text{ MiB}}$ por bloco ($4\times$ menos que os $768\text{ MiB}$ de MHA).'
+      audit_points:
+        - 'Conectou a troca circular de $(K_j, V_j)$ à recorrência de $(m_i, \ell_i, O_i)$ e obteve $256\text{ GiB}$ para a matriz $T \times T$ evitada.'
+        - 'Exigiu RoPE com índices globais antes da rotação no anel e demonstrou a quebra sob índices locais.'
+        - 'Derivou a razão causal $7:1$ no particionamento contíguo e construiu o pareamento $\{0,7\}, \{1,6\}, \{2,5\}, \{3,4\}$ com carga exata $1/4$ por GPU.'
+        - 'Calculou $64\text{ MiB}$ por salto e $3 \times 64 = 192\text{ MiB}$ em $N_c - 1 = 3$ saltos sob GQA.'
+      common_pitfall: 'Multiplicar por $N_c = 4$ saltos (retransmitindo o próprio bloco local desnecessariamente) ou esquecer que a máscara causal cria $7:1$ de ociosidade sem o fatiamento simétrico em $2N_c$ blocos.'
+      sanity_check: 'Na contagem discreta exata de pares $(m, n)$ com $0 \le n \le m < 65\,536$, cada GPU sob pareamento $\{r, 7 - r\}$ processa exatamente $536\,879\,104$ pares causais, soma $4 \times 536\,879\,104 = \frac{65\,536 \cdot 65\,537}{2}$ (igualdade exata).'
+      insight: 'O *Context Parallelism* só se torna prático em produção graças à convergência de três ideias de partes distintas do livro: *online softmax* (Parte III), RoPE por índice global (Parte II) e compressão de chaves/valores via GQA (Parte II).'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_10'
+
+  - type: exercise
+    id: exame-integrador-ex-11
+    number: 11
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+      - cap16
+      - cap17
+    title: 'Do pós-treinamento (PPO, DPO, GRPO/LoRA) ao *best-of-$N$* especulativo'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe adapta o *Lumen-7B* ($\Psi = 5\,939\,400\,704$, $L = 32$, $d = 4\,096$, $d_{\text{kv}} = 1\,024$, $d_{\text{ff}} = 11\,008$) para raciocínio matemático verificável e serve o modelo em produção com escalonamento em tempo de teste.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Compare a memória estática total (em `GiB`, base $2^{30}$) de quatro configurações de pós-treinamento em `BF16`/`FP32`: PPO completo ($36\Psi$, [Equação (13.7)](cap13#cap13-eq-memoria-ppo)), DPO completo ($18\Psi$), GRPO completo sem rede crítica ($18\Psi$, [Capítulo 15](cap15#cap15-derivacao-grpo)) e **GRPO + LoRA** ($r = 16$ nas $7$ projeções lineares por bloco), aproveitando o fato de que desligar os adaptadores recupera $\pi_{\text{ref}}$ sem duplicar os pesos base ($2\Psi + 16\Psi_{\text{LoRA}}$).'
+          - title: '(b)'
+            text: 'Em tempo de teste, o modelo alinhado gera cadeias de pensamento (*Chain-of-Thought*, CoT) de $M = 512$ *tokens* com probabilidade de sucesso independente $p = 0{,}20$ por tentativa e usa *best-of-$N$* com verificador exato ([Equação (15.6)](cap15#cap15-eq-pass-at-k)). Determine o menor inteiro $N_{\min}$ necessário para atingir $P(\text{sucesso}) \ge 0{,}90$ e o total de *tokens* gerados por problema.'
+          - title: '(c)'
+            text: 'Para acelerar a geração desses $N_{\min} \cdot M$ *tokens* preservando exatamente a distribuição da política alinhada ([Teorema 17.1](cap17#cap17-thm-equivalencia-especulativa)), acopla-se um modelo rascunho de razão de latência $c = 0{,}08$, janela $\gamma = 4$ e taxa média de aceitação $\alpha = 0{,}80$. Calcule o *speedup* esperado $S(\alpha, \gamma, c)$ ([Equação (17.4)](cap17#cap17-eq-speedup-especulativa), $4$ casas decimais) e informe-o no verificador abaixo.'
+          - title: '(d)'
+            text: 'Explique por que a redução de entropia induzida pelo treinamento RLVR (ou por uma temperatura $\tau < 1$, [Equação (16.1)](cap16#cap16-eq-temperatura)) tende a aumentar $\alpha$ na decodificação especulativa sem violar a equivalência distribucional exata.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), compute $\Psi_{\text{LoRA}}$ somando as dimensões de entrada e saída das $7$ matrizes por bloco; em (b), use logaritmos para isolar $N$ em $1 - (1 - p)^N \ge 0{,}90$; em (c), não esqueça o *token* bônus garantido a cada ciclo de verificação.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (12.3)](cap12#cap12-eq-lora-params), a [Equação (13.7)](cap13#cap13-eq-memoria-ppo), a [Equação (15.6)](cap15#cap15-eq-pass-at-k) e a [Equação (17.4)](cap17#cap17-eq-speedup-especulativa).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na fórmula do *speedup* especulativo, o numerador soma a progressão geométrica $\sum_{k=0}^{\gamma} \alpha^k$ (incluindo $k = 0$), enquanto o denominador reflete $1$ passo do modelo alvo mais $\gamma$ passos do modelo rascunho de custo relativo $c$.'
+    numeric_check:
+      expected: 2.5467
+      tol_abs: 0.002
+      placeholder: 'Ex.: 2.1000'
+      traps:
+        - value: 3.3616
+          tol_abs: 0.002
+          feedback: 'Esse é apenas o número esperado de *tokens* por ciclo; faltou dividir pelo custo relativo $(1 + \gamma c)$ do ciclo especulativo.'
+        - value: 1.7891
+          tol_abs: 0.002
+          feedback: 'Você omitiu o *token* bônus garantido a cada ciclo de verificação (iniciando a soma em $k = 1$ em vez de $k = 0$).'
+        - value: 3.1126
+          tol_abs: 0.002
+          feedback: 'Você usou $(1 + c)$ no denominador em vez de $(1 + \gamma c)$, ignorando que o rascunho executa $\gamma$ passos sequenciais por ciclo.'
+        - value: 3.7879
+          tol_abs: 0.002
+          feedback: 'Você aplicou o limite $\gamma \to \infty$ no numerador em vez de truncar a soma geométrica na janela finita $\gamma = 4$.'
+    solution:
+      strategy: 'Contabilizar a compressão de memória estática de PPO até GRPO+LoRA, dimensionar $N_{\min}$ em *best-of-$N$* e avaliar o *speedup* exato da decodificação especulativa.'
+      steps:
+        - type: paragraph
+          text: '**(a) Memória estática no *Lumen-7B*:** PPO completo consome $36\Psi / 2^{30} \approx 199{,}13\text{ GiB}$; DPO completo e GRPO completo consomem $18\Psi / 2^{30} \approx 99{,}57\text{ GiB}$ ($50\%$ menos). Para GRPO + LoRA ($r = 16$ nas $7$ projeções lineares por bloco), a [Equação (12.3)](cap12#cap12-eq-lora-params) fornece:'
+        - type: formula
+          latex: |
+            \Psi_{\text{LoRA}}
+            = 32 \cdot 16 \cdot \bigl[2(8\,192) + 2(5\,120) + 3(15\,104)\bigr]
+            = 512 \cdot 71\,936
+            = 36\,831\,232.
+        - type: paragraph
+          text: 'Como desligar os adaptadores devolve $\pi_{\text{ref}}$ sem duplicar os pesos base, $M_{\text{GRPO+LoRA}} = (2\Psi + 16\Psi_{\text{LoRA}}) / 2^{30} \approx 11{,}0630 + 0{,}5488 = \mathbf{11{,}6118\text{ GiB}}$ (redução de $17{,}15\times$ frente ao PPO completo).'
+        - type: paragraph
+          text: '**(b) Orçamento de *best-of-$N$*:** impondo $1 - (1 - 0{,}20)^N \ge 0{,}90 \iff 0{,}80^N \le 0{,}10$ ([Equação (15.6)](cap15#cap15-eq-pass-at-k)):'
+        - type: formula
+          latex: |
+            N_{\min} = \left\lceil \frac{\ln 0{,}10}{\ln 0{,}80} \right\rceil = \lceil 10{,}3189 \rceil = \mathbf{11\text{ tentativas}},
+        - type: paragraph
+          text: 'totalizando $11 \times 512 = 5\,632$ *tokens* gerados por problema (com $N = 10$, a probabilidade de sucesso ainda seria $1 - 0{,}8^{10} \approx 0{,}8926 < 0{,}90$).'
+        - type: paragraph
+          text: '**(c) *Speedup* especulativo:** pela [Equação (17.4)](cap17#cap17-eq-speedup-especulativa) com $\alpha = 0{,}80$, $\gamma = 4$ e $c = 0{,}08$:'
+        - type: formula
+          latex: |
+            \mathbb{E}[\#\text{tokens}] = \frac{1 - 0{,}80^5}{1 - 0{,}80} = \frac{1 - 0{,}32768}{0{,}20} = 3{,}3616,
+            \qquad
+            S(0{,}80, 4, 0{,}08) = \frac{3{,}3616}{1 + 4 \cdot 0{,}08} = \frac{3{,}3616}{1{,}32} \approx \mathbf{2{,}5467}.
+        - type: paragraph
+          text: '**(d) Efeito da entropia mais baixa sobre $\alpha$:** políticas pós-RLVR (ou amostradas com temperatura $\tau < 1$) concentram massa probabilística em poucos *tokens* estruturais de raciocínio e sintaxe matemática, reduzindo a distância de variação total $\operatorname{TV}(p, q)$ entre um bom rascunho e o alvo e elevando $\alpha = 1 - \operatorname{TV}(p, q)$. Como o mecanismo de aceitação-rejeição e a distribuição residual $p^{\prime}(x)$ da [Equação (17.3)](cap17#cap17-eq-dist-residual) valem para quaisquer distribuições discretas $p$ e $q$, o [Teorema 17.1](cap17#cap17-thm-equivalencia-especulativa) preserva exatamente a distribuição do modelo alvo.'
+      audit_points:
+        - 'Obteve $199{,}13\text{ GiB}$ (PPO), $99{,}57\text{ GiB}$ (DPO/GRPO), $\Psi_{\text{LoRA}} = 36\,831\,232$ e $11{,}6118\text{ GiB}$ (GRPO+LoRA).'
+        - 'Calculou $N_{\min} = 11$ tentativas ($5\,632$ *tokens*) verificando que $N = 10$ falha a meta de $90\%$.'
+        - 'Derivou $\mathbb{E}[\#\text{tokens}] = 3{,}3616$, custo $1{,}32$ e $S \approx 2{,}5467$.'
+        - 'Conectou menor entropia ao aumento de $\alpha$ mantendo a exatidão do [Teorema 17.1](cap17#cap17-thm-equivalencia-especulativa).'
+      common_pitfall: 'Duplicar os $2\Psi$ de $\pi_{\text{ref}}$ mesmo sob LoRA (quando basta desativar os adaptadores) ou esquecer o *token* bônus em $\mathbb{E}[\#\text{tokens}]$.'
+      sanity_check: 'Com $S \approx 2{,}5467$, os $5\,632$ *tokens* gerados consomem o tempo de parede equivalente a cerca de $2\,211$ passos do modelo alvo, mantendo $100\%$ da taxa de acerto $p = 0{,}20$ do modelo original.'
+      insight: 'O custo do raciocínio em tempo de teste ($N \cdot M$ *tokens* gerados) torna a eficiência de *serving* tão decisiva quanto a eficiência do próprio pós-treinamento.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_11'
+
+  - type: exercise
+    id: exame-integrador-ex-12
+    number: 12
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap03
+      - cap07
+      - cap10
+      - cap18
+    title: 'Canais *outliers* através de Pré-RMSNorm, SmoothQuant, AWQ e `FP16`/`BF16`'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma projeção linear $Y = X W$ precedida por uma Pré-RMSNorm ([Equação (7.1)](cap07#cap07-eq-ln-rmsnorm)) em um LLM de grande porte. Um único canal *outlier* $j^*$ nas ativações atinge amplitude máxima $\max |X_{:, j^*}| = 40$, enquanto todos os canais normais $j \neq j^*$ têm amplitude $\max |X_{:, j}| = 1$. Nos pesos, todas as linhas possuem amplitude uniforme $\max |W_{j, :}| = 1$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Sob quantização simétrica `INT8` por tensor ($k = 8$, $2^{k-1} - 1 = 127$, [Equações (18.1)](cap18#cap18-eq-quant-simetrica-afim) e [(18.2)](cap18#cap18-eq-erro-snr)), calcule o passo $s_X$ e o erro quadrático médio de quantização ($\mathrm{MSE} = s_X^2 / 12$) nos canais normais de $X$ **antes** e **depois** de aplicar a migração de escala do SmoothQuant ([Equação (18.5)](cap18#cap18-eq-smoothquant)) com $\alpha_{\text{SQ}} = 0{,}5$. Informe o fator exato de redução do $\mathrm{MSE}$ ($\mathrm{MSE}_{\text{antes}} / \mathrm{MSE}_{\text{depois}}$) no verificador abaixo e expresse também o ganho correspondente de $\mathrm{SQNR}$ em decibéis.'
+          - title: '(b)'
+            text: 'Prove que a transformação $\tilde{X} = X \operatorname{diag}(\mathbf{s})^{-1}$, $\tilde{W} = \operatorname{diag}(\mathbf{s}) W$ preserva exatamente $Y = \tilde{X}\tilde{W}$ e mostre como absorver $\operatorname{diag}(\mathbf{s})^{-1}$ diretamente no vetor de ganhos $\boldsymbol{\gamma}$ da Pré-RMSNorm anterior sem custo adicional em tempo de inferência.'
+          - title: '(c)'
+            text: 'Contraste o regime `W8A8` do SmoothQuant com o regime `W4A16` do AWQ ([Equação (18.7)](cap18#cap18-eq-awq-erro)): por que o AWQ amplifica os pesos do canal saliente ($s_{j^*} > 1$) para proteger o erro de arredondamento em $4$ bits mantendo as ativações em `BF16`/`FP16`?'
+          - title: '(d)'
+            text: 'Relacione o fenômeno dos canais *outliers* ao formato de ponto flutuante da [Equação (10.1)](cap10#cap10-eq-ponto-flutuante): por que ativações extremas em camadas profundas correm risco de *overflow* em `FP16` (teto $65\,504$), mas permanecem seguras em `BF16`?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule os fatores $s_j$ do SmoothQuant separadamente para o canal *outlier* ($j^*$) e para os canais normais ($j \neq j^*$), encontre o novo máximo global de $|\tilde{X}|$ e compare o quadrado do passo de quantização antes e depois.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use o modelo de ruído uniforme $s^2/12$ da [Equação (18.2)](cap18#cap18-eq-erro-snr), a fórmula $s_j = \max|X_{:,j}|^{\alpha} / \max|W_{j,:}|^{1-\alpha}$ da [Equação (18.5)](cap18#cap18-eq-smoothquant), a [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm) e os expoentes de `FP16`/`BF16` na [Equação (10.1)](cap10#cap10-eq-ponto-flutuante).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare como os fatores $s_j$ atuam no canal *outlier* versus nos canais normais quando as linhas de $W$ têm amplitude uniforme; determine em que razão cai o máximo global de $|\tilde{X}|$ e lembre que o $\mathrm{MSE}$ escala quadraticamente com o passo $s_X$.'
+    numeric_check:
+      expected: 40
+      tol_abs: 0.01
+      placeholder: 'Ex.: 20'
+      traps:
+        - value: 6.3246
+          tol_abs: 0.01
+          feedback: 'Esse é o fator de redução do passo linear $s_X$; o erro quadrático médio escala com o quadrado do passo.'
+        - value: 16.0206
+          tol_abs: 0.01
+          feedback: 'Esse é o ganho de $\mathrm{SQNR}$ em decibéis ($10\log_{10}$); o verificador pede a razão linear $\mathrm{MSE}_{\text{antes}} / \mathrm{MSE}_{\text{depois}}$.'
+        - value: 1600
+          tol_abs: 0.1
+          feedback: 'Você elevou a amplitude inicial ao quadrado sem dividir pelo quadrado da nova amplitude máxima após a migração.'
+        - value: 0.025
+          tol_abs: 0.001
+          feedback: 'Você inverteu a razão, calculando $\mathrm{MSE}_{\text{depois}} / \mathrm{MSE}_{\text{antes}}$ em vez do fator de redução.'
+    solution:
+      strategy: 'Calcular a redução quadrática do passo de quantização no SmoothQuant, fundir $\operatorname{diag}(\mathbf{s})^{-1}$ nos ganhos da Pré-RMSNorm e contrastar com AWQ (`W4A16`) e faixa dinâmica de `FP16` vs. `BF16`.'
+      steps:
+        - type: paragraph
+          text: '**(a) Redução do $\mathrm{MSE}$ no SmoothQuant ($\alpha_{\text{SQ}} = 0{,}5$):** antes da migração, o máximo global de $|X|$ é $40$, impondo passo $s_X^{\text{antes}} = 40/127$ e $\mathrm{MSE}_{\text{antes}} = \frac{(40/127)^2}{12} = \frac{1\,600}{12 \cdot 127^2}$. Pela [Equação (18.5)](cap18#cap18-eq-smoothquant), os fatores de migração valem:'
+        - type: formula
+          latex: |
+            s_{j^*} = \frac{40^{0{,}5}}{1^{0{,}5}} = \sqrt{40} \approx 6{,}3246,
+            \qquad
+            s_j = \frac{1^{0{,}5}}{1^{0{,}5}} = 1 \quad (j \neq j^*).
+        - type: paragraph
+          text: 'Em $\tilde{X} = X \operatorname{diag}(\mathbf{s})^{-1}$, o canal *outlier* cai para $\max|\tilde{X}_{:, j^*}| = 40/\sqrt{40} = \sqrt{40}$ (mesmo máximo de $|\tilde{W}_{j^*, :}|$), enquanto os canais normais permanecem com $\max|\tilde{X}_{:, j}| = 1$. O novo passo global cai para $s_{\tilde{X}} = \sqrt{40}/127$ e $\mathrm{MSE}_{\text{depois}} = \frac{40}{12 \cdot 127^2}$. Como $s_j = 1$ nos canais normais, a razão de redução do $\mathrm{MSE}$ vale:'
+        - type: formula
+          latex: |
+            \frac{\mathrm{MSE}_{\text{antes}}}{\mathrm{MSE}_{\text{depois}}}
+            = \frac{40^2}{(\sqrt{40})^2}
+            = \mathbf{40},
+            \qquad
+            \Delta \mathrm{SQNR} = 10\log_{10}(40) \approx 16{,}02\text{ dB}.
+        - type: paragraph
+          text: '**(b) Equivalência exata e fusão na Pré-RMSNorm:** como $\operatorname{diag}(\mathbf{s})^{-1}\operatorname{diag}(\mathbf{s}) = I_d$, temos $\tilde{X}\tilde{W} = X \operatorname{diag}(\mathbf{s})^{-1}\operatorname{diag}(\mathbf{s}) W = X W$ ([Proposição 18.1](cap18#cap18-prop-equivalencia-escala)). Pela [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm), a saída da Pré-RMSNorm é $(\mathbf{x} / \operatorname{RMS}(\mathbf{x})) \odot \boldsymbol{\gamma}$; basta substituir estaticamente $\boldsymbol{\gamma}^{\prime} = \boldsymbol{\gamma} \odot \mathbf{s}^{-1}$ e $W^{\prime} = \operatorname{diag}(\mathbf{s}) W$ antes do *deploy*, eliminando qualquer operação extra na inferência.'
+        - type: paragraph
+          text: '**(c) Contraste com AWQ (`W4A16`):** no AWQ, as ativações ficam em `BF16`/`FP16` (não sofrem quantização `INT8`), e o gargalo é o arredondamento grosseiro de $W$ em $4$ bits. Pela [Equação (18.7)](cap18#cap18-eq-awq-erro), escalar os pesos salientes por $s_{j^*} > 1$ (e dividir $x_{j^*}$ por $s_{j^*}$ via $\boldsymbol{\gamma}^{\prime}$) reduz o erro relativo de arredondamento daquele canal por aproximadamente $1/s_{j^*}$, desde que $s_{j^*}$ não infle o passo máximo $\Delta^{\prime}$ do grupo $g = 128$.'
+        - type: paragraph
+          text: '**(d) `FP16` versus `BF16`:** pela [Equação (10.1)](cap10#cap10-eq-ponto-flutuante), o `FP16` dispõe de apenas $5$ bits de expoente (teto finito $(2 - 2^{-10})\cdot 2^{15} = 65\,504$), de modo que produtos internos e somas residuais sobre canais *outliers* podem saturar em `Inf`/`NaN`. Já o `BF16` preserva os $8$ bits de expoente do `FP32` (alcance até $\sim 3{,}4 \times 10^{38}$), absorvendo *outliers* sem *overflow*.'
+      audit_points:
+        - 'Calculou $s_{j^*} = \sqrt{40}$, $s_j = 1$ ($j \neq j^*$), redução do passo por $\sqrt{40}$, redução exata de $40\times$ no $\mathrm{MSE}$ e $+16{,}02\text{ dB}$ de $\mathrm{SQNR}$.'
+        - 'Mostrou a absorção estática $\boldsymbol{\gamma}^{\prime} = \boldsymbol{\gamma} \odot \mathbf{s}^{-1}$ na Pré-RMSNorm com latência extra zero.'
+        - 'Distinguiu o alvo do SmoothQuant (`W8A8`, equalizar picos de $X$ e $W$) do alvo do AWQ (`W4A16`, proteger pesos salientes sob erro de $4$ bits).'
+        - 'Contrastou os $5$ bits de expoente do `FP16` (teto $65\,504$) com os $8$ bits do `BF16`.'
+      common_pitfall: 'Confundir a redução do passo linear ($\sqrt{40}$) com a redução do erro quadrático ($40$), ou imaginar que SmoothQuant exige uma multiplicação diagonal extra durante o *decode*.'
+      sanity_check: 'Se a amplitude do *outlier* fosse $1$ (sem *outlier*), $s_{j^*} = 1$, a razão de $\mathrm{MSE}$ seria $1$ ($0\text{ dB}$); para amplitude $M$, o fator de redução no $\mathrm{MSE}$ com $\alpha_{\text{SQ}} = 0{,}5$ é exatamente $M$ ($40$ neste caso).'
+      insight: 'A presença de poucos canais *outliers* atravessa toda a pilha de um LLM: nasce na geometria do fluxo residual, dita a escolha de `BF16` no pré-treino e orienta a fusão de escalas com a Pré-RMSNorm na quantização.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_12'
+
+  - type: heading
+    id: exame-integrador-bloco-alinhamento-inferencia-auditoria
+    level: 2
+    text: 'Alinhamento, inferência e auditoria'
+
+  - type: exercise
+    id: exame-integrador-ex-13
+    number: 13
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap13
+      - cap14
+      - cap19
+    title: 'Assimetria KL, *reward hacking*, calibração ECE e vieses de *LLM-as-a-Judge*'
+    prompt:
+      - type: paragraph
+        text: 'Avalie rigorosamente a tese abaixo, articulando teoria da informação ([Capítulo 01](cap01)), alinhamento RLHF/DPO ([Capítulos 13](cap13) e [14](cap14)) e métricas de avaliação e calibração ([Capítulo 19](cap19)):'
+      - type: quote
+        text: '“Como o pré-treino minimiza $D_{\text{KL}}(P_{\text{dados}} \| \pi_\theta)$ e o alinhamento RLHF/DPO penaliza $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$, ambos os termos exercem a mesma pressão sobre cobertura de modos e calibração ($\operatorname{ECE}$); logo, reduzir $\beta$ para maximizar a recompensa de um *LLM-as-a-Judge* preserva a calibração probabilística da política SFT.”'
+        attribution: 'Tese metodológica submetida à auditoria'
+      - type: paragraph
+        text: 'Prove ou refute a afirmação. Para sustentar sua análise de forma quantitativa, considere um espaço discreto com três respostas candidatas $\{y_1, y_2, y_3\}$ sob política de referência $\pi_{\text{ref}} = (0{,}45,\, 0{,}45,\, 0{,}10)$ e recompensa *proxy* $r = (1{,}0,\, 0{,}0,\, 2{,}0)$ (onde $y_3$ é uma resposta verbosa premiada pelo juiz, porém com taxa de correção factual real igual a $0{,}50$). Calcule a política ótima fechada $\pi^*(y \mid x)$ ([Equação (14.1)](cap14#cap14-eq-politica-otima)), as divergências **reversa** $D_{\text{KL}}(\pi^* \| \pi_{\text{ref}})$ e **direta** $D_{\text{KL}}(\pi_{\text{ref}} \| \pi^*)$, a entropia $H(\pi^*)$ e o $\operatorname{ECE}$ no modo dominante para $\beta \in \{2{,}0;\; 0{,}5;\; 0{,}1\}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Observe em que direção aparece o quociente $\ln(p / q)$ nas duas divergências KL quando uma das distribuições atribui probabilidade próxima de zero a um modo onde a outra tem massa alta.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a definição de $D_{\text{KL}}$ na [Equação (1.4)](cap01#cap01-eq-entropia-kl), a política fechada do [Teorema 14.1](cap14#cap14-thm-politica-otima), o objetivo KL-regularizado na [Equação (13.3)](cap13#cap13-eq-objetivo-kl) e o $\operatorname{ECE}$ da [Equação (19.1)](cap19#cap19-eq-ece).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Calcule $\pi^*(y \mid x)$ nos três valores de $\beta$ e compare numericamente como evoluem $D_{\text{KL}}(\pi^* \| \pi_{\text{ref}})$, $D_{\text{KL}}(\pi_{\text{ref}} \| \pi^*)$, a entropia $H(\pi^*)$ e o $\operatorname{ECE}$ no modo dominante à medida que $\beta$ diminui.'
+    solution:
+      verdict: 'Falsa: a assimetria da divergência KL induz regimes opostos (*mass-covering* no pré-treino vs. *mode-seeking* no RLHF/DPO), e reduzir $\beta$ sob recompensa *proxy* concentra massa nos vieses do juiz e degrada severamente a calibração ($\operatorname{ECE}$).'
+      strategy: 'Contrastar analiticamente KL direta vs. KL reversa e calcular explicitamente $\pi^*$, ambas as KLs, entropia e $\operatorname{ECE}$ para $\beta = 2{,}0$, $0{,}5$ e $0{,}1$.'
+      steps:
+        - type: paragraph
+          text: '**1. Assimetria estrutural das duas divergências KL:** na [Equação (1.4)](cap01#cap01-eq-entropia-kl), a KL **direta** do pré-treino $D_{\text{KL}}(P_{\text{dados}} \| \pi_\theta) = \sum_y P_{\text{dados}}(y) \ln \frac{P_{\text{dados}}(y)}{\pi_\theta(y)}$ diverge para $+\infty$ se $\pi_\theta(y) \to 0$ onde $P_{\text{dados}}(y) > 0$, forçando comportamento ***mass-covering*** (cobrindo todos os modos e calibrando probabilidades). Já a KL **reversa** do RLHF/DPO $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}}) = \sum_y \pi_\theta(y) \ln \frac{\pi_\theta(y)}{\pi_{\text{ref}}(y)}$ anula o termo $0 \ln 0 = 0$ sempre que $\pi_\theta(y) = 0$, permitindo colapso ***mode-seeking*** sobre o modo de maior recompensa com penalidade finita (no máximo $\ln(1/\pi_{\text{ref}}(y_{\text{modo}}))$).'
+        - type: paragraph
+          text: '**2. Demonstração quantitativa sobre $\pi_{\text{ref}} = (0{,}45;\, 0{,}45;\, 0{,}10)$ e $r = (1{,}0;\, 0{,}0;\, 2{,}0)$:** pela [Equação (14.1)](cap14#cap14-eq-politica-otima), $\pi^*(y_i) \propto \pi_{\text{ref}}(y_i)\exp(r_i / \beta)$:'
+        - type: table
+          caption: 'Evolução de $\pi^*$, divergências KL reversa e direta e entropia sob redução de $\beta$.'
+          columns:
+            - '$\beta$'
+            - '$\pi^*(y_1, y_2, y_3)$'
+            - '$D_{\text{KL}}(\pi^* \| \pi_{\text{ref}})$'
+            - '$D_{\text{KL}}(\pi_{\text{ref}} \| \pi^*)$'
+            - '$H(\pi^*)$ (nats)'
+          align:
+            - right
+            - center
+            - right
+            - right
+            - right
+          rows:
+            - - '$2{,}0$'
+              - '$(0{,}5069;\; 0{,}3074;\; 0{,}1857)$'
+              - '$0{,}0581$'
+              - '$0{,}0560$'
+              - '$1{,}0197$'
+            - - '$0{,}5$'
+              - '$(0{,}3601;\; 0{,}0487;\; 0{,}5912)$'
+              - '$0{,}8620$'
+              - '$0{,}9230$'
+              - '$0{,}8258$'
+            - - '$0{,}1$'
+              - '$(0{,}0002;\; 0{,}0000;\; 0{,}9998)$'
+              - '$2{,}3003$'
+              - '$11{,}1976$'
+              - '$0{,}0019$'
+        - type: paragraph
+          text: '**3. Colapso, Lei de Goodhart e degradação do $\operatorname{ECE}$:** em $\beta = 0{,}1$, $y_3$ absorve $99{,}98\%$ da massa e a entropia despenca de $1{,}02$ para $0{,}0019$ nat. A KL reversa permanece abaixo de $\ln(1/0{,}10) = 2{,}3026\text{ nats}$, enquanto a KL direta explode para $11{,}20\text{ nats}$ por causa do desaparecimento de $y_1$ e $y_2$. Como a acurácia factual real de $y_3$ é apenas $0{,}50$, o $\operatorname{ECE}$ ([Equação (19.1)](cap19#cap19-eq-ece)) dispara para $|0{,}50 - 0{,}9998| = \mathbf{0{,}4998}$ (quase $50$ pontos percentuais de superconfiança). Quando o avaliador é um *LLM-as-a-Judge* com viés de verbosidade ou autopreferência, o regime *mode-seeking* com $\beta$ pequeno amplifica exatamente esses artefatos (Lei de Goodhart).'
+      audit_points:
+        - 'Refutou a tese distinguindo formalmente KL direta (*mass-covering*) de KL reversa (*mode-seeking*) via comportamento em $\pi_\theta(y) \to 0$.'
+        - 'Calculou $\pi^*$, $D_{\text{KL}}(\pi^* \| \pi_{\text{ref}})$, $D_{\text{KL}}(\pi_{\text{ref}} \| \pi^*)$ e $H(\pi^*)$ para $\beta \in \{2{,}0;\, 0{,}5;\, 0{,}1\}$.'
+        - 'Mostrou o teto finito $\ln 10 \approx 2{,}3026\text{ nats}$ da KL reversa contra a explosão ($11{,}20\text{ nats}$) da KL direta em $\beta = 0{,}1$.'
+        - 'Conectou a compressão de entropia à piora do $\operatorname{ECE}$ ($\approx 0{,}50$) e à exploração de vieses em *LLM-as-a-Judge*.'
+      common_pitfall: 'Tratar $D_{\text{KL}}(P \| Q)$ como distância simétrica ou inferir que maior pontuação em um juiz automático implica probabilidades melhor calibradas.'
+      sanity_check: 'Para $\beta \to 0^+$, $\pi^*$ concentra-se integralmente em $y_3 = \arg\max r_i$, logo $D_{\text{KL}}(\pi^* \| \pi_{\text{ref}}) \to 1 \cdot \ln(1 / 0{,}10) = \ln 10 \approx 2{,}3026$, confirmado pelo valor $2{,}3003$ já em $\beta = 0{,}1$.'
+      insight: 'Modelos pós-alinhados frequentemente precisam de recalibração explícita (ou $\beta$ bem ajustado e juízes auditados contra vieses de verbosidade/posição) justamente porque a otimização por KL reversa troca cobertura probabilística por concentração em modos de alta recompensa.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: exame-integrador-ex-14
+    number: 14
+    archetype: critique
+    difficulty: 5
+    paper_time_min: 24
+    source_chapters:
+      - cap03
+      - cap05
+      - cap12
+      - cap19
+    title: 'Auditoria mecanicista de um protocolo contra alucinações e injeção de *prompt*'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe de segurança propõe implantar o protocolo de quatro etapas abaixo para “eliminar alucinações e certificar a ausência de injeção de *prompt*” em um *Lumen-7B* ajustado com LoRA. Audite criticamente cada etapa, separando o que é tecnicamente válido do que contém falhas conceituais ou matemáticas, e ilustre as falhas com argumentos quantitativos:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Etapa 1 — Circuitos $QK/OV$ e cabeças de indução'
+            text: 'Decompõe-se cada cabeça de atenção em $W_{QK}^{(i)}$ e $W_{OV}^{(i)}$ ([Proposição 5.1](cap05#cap05-prop-equivalencia-soma)) para identificar cabeças de indução que copiam padrões `[A][B] ... [A] -> [B]` do contexto, propondo zerar essas cabeças para impedir que o modelo siga comandos maliciosos inseridos no texto.'
+          - title: 'Etapa 2 — Monitoramento por *Logit Lens* bruto'
+            text: 'Calculam-se distribuições intermediárias $\mathbf{p}_{\text{bruto}}^{(l)} = \operatorname{softmax}(\mathbf{x}^{(l)} W_U)$ diretamente sobre o fluxo residual (sem $\operatorname{RMSNorm}_{\text{final}}$) nas camadas $l = 8$ e $l = 24$; ao notar que a entropia cai drasticamente da camada $8$ para a $24$, conclui-se que a camada $24$ já convergiu factualmente para a resposta correta.'
+          - title: 'Etapa 3 — Certificado negativo via SAE *overcomplete*'
+            text: 'Treina-se um *Sparse Autoencoder* (SAE) com $M = 4d$ atributos sob perda $\mathcal{L}_{\text{SAE}} = \|\mathbf{x} - \hat{\mathbf{x}}\|_2^2 + \lambda_{\text{SAE}} \|\mathbf{f}\|_1$ ([Equação (19.4)](cap19#cap19-eq-sae)) e define-se a regra de segurança: “se o atributo monossêmico $f_k$ de recusa ficar em zero e nenhum atributo conhecido de ataque disparar, está provada a ausência de injeção de *prompt*”.'
+          - title: 'Etapa 4 — Substituição integral por RAG'
+            text: 'Acopla-se um recuperador externo $p_\eta(z \mid x)$ segundo a [Equação (19.2)](cap19#cap19-eq-rag) ($p_{\text{RAG}}(y \mid x) \approx \sum_{z \in \operatorname{top-}k} p_\eta(z \mid x)\, p_\theta(y \mid x, z)$), afirmando que ancorar a resposta em documentos recuperados elimina simultaneamente alucinações e injeções de *prompt*.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Para cada etapa, distinga primeiro o valor legítimo da ferramenta diagnóstica (o que ela de fato mede) da conclusão excessiva ou da premissa omitida (o que ela não consegue garantir).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Revise os circuitos $QK/OV$ na [Equação (5.2)](cap05#cap05-eq-mha-soma), o papel de $\operatorname{RMSNorm}_{\text{final}}$ na [Equação (19.3)](cap19#cap19-eq-logit-lens), a perda $L_1$ e o resíduo do SAE na [Equação (19.4)](cap19#cap19-eq-sae) e a mistura RAG na [Equação (19.2)](cap19#cap19-eq-rag).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Avalie quatro questões diagnósticas: (1) quais capacidades benignas dependem do mecanismo de cópia em contexto; (2) como a entropia da *softmax* reage a um reescalonamento radial do vetor residual; (3) se o suporte ativo $\mathbf{f} > \mathbf{0}$ do SAE captura integralmente o vetor $\mathbf{x}$; e (4) o quanto a distribuição $p_\theta(y \mid x, z)$ depende da confiabilidade e integridade do documento recuperado $z$.'
+    solution:
+      strategy: 'Dissecar as quatro etapas mostrando a utilidade diagnóstica parcial e as falhas estruturais (efeito colateral de ablação, escala no *Logit Lens*, erro residual/limiar em SAEs e injeção indireta em RAG).'
+      steps:
+        - type: paragraph
+          text: '**Etapa 1 — Diagnóstico válido, intervenção defeituosa:** decompor a atenção nos circuitos $W_{QK}^{(i)}$ e $W_{OV}^{(i)}$ ([Proposição 5.1](cap05#cap05-prop-equivalencia-soma)) é legítimo para localizar cabeças de indução. Porém, **zerar essas cabeças destrói o aprendizado em contexto legítimo** (*in-context learning*, tradução, formatação e cópia de entidades fornecidas pelo usuário) e ainda não resolve o problema raiz da injeção: o Transformer não possui separação arquitetural rígida entre canal de controle (sistema) e canal de dados (usuário/contexto), pois ambos compartilham a mesma sequência de *tokens* e os mesmos pesos (inclusive atualizados pelo LoRA).'
+        - type: paragraph
+          text: '**Etapa 2 — Defeituosa (viés de norma no *Logit Lens* bruto):** a [Equação (19.3)](cap19#cap19-eq-logit-lens) exige $\operatorname{RMSNorm}_{\text{final}}(\mathbf{x}^{(l)}) W_U$. Como a norma $\|\mathbf{x}^{(l)}\|_2$ cresce ao longo do fluxo residual, se $\mathbf{x}^{(24)} = 3\,\mathbf{x}^{(8)}$ (mesma direção exata, nenhuma informação nova), aplicar $\operatorname{softmax}(\mathbf{x}^{(l)} W_U)$ sem normalização multiplica todos os *logits* por $3$ (equivalente a dividir a temperatura por $3$, [Proposição 16.1](cap16#cap16-prop-entropia-temperatura)), derrubando a entropia artificialmente. Além disso, camadas intermediárias frequentemente escrevem em subespaços rotacionados em relação às linhas de $W_U$; baixa entropia no *Logit Lens* tampouco distingue convergência para um fato verdadeiro de convergência para uma alucinação confiante.'
+        - type: paragraph
+          text: '**Etapa 3 — Defeituosa (ausência de disparo em SAE não é prova formal):** a decomposição do SAE satisfaz $\mathbf{x} = \hat{\mathbf{x}} + \mathbf{e}$, onde $\hat{\mathbf{x}} = W_{\text{dec}}\mathbf{f} + \mathbf{b}_{\text{dec}}$ e $\mathbf{e}$ é o erro de reconstrução não nulo acentuado pelo encolhimento (*shrinkage*) do termo $\lambda_{\text{SAE}}\|\mathbf{f}\|_1$ e pelo limiar da $\operatorname{ReLU}$ ($W_{\text{enc}}(\mathbf{x} - \mathbf{b}_{\text{dec}}) + \mathbf{b}_{\text{enc}} \le 0$). Um sinal adversarial de amplitude abaixo do limiar de ativação ou em direções fora da distribuição de treino do SAE (incluindo novas rotas criadas pelo ajuste LoRA) passa integralmente pelo termo residual $\mathbf{e}$ com $f_k = 0$. Portanto, SAEs são instrumentos exploratórios de auditoria, jamais certificados formais negativos de segurança.'
+        - type: paragraph
+          text: '**Etapa 4 — Defeituosa (propagação de erro de recuperação e injeção indireta):** na [Equação (19.2)](cap19#cap19-eq-rag), RAG desloca a memória factual dos pesos para o índice, mas cria duas novas falhas: (i) **erro de recuperação** — se $p_\eta$ aloca $0{,}60$ a um documento correto ($p_\theta = 0{,}95$) e $0{,}40$ a um documento ruidoso/contaminado ($p_\theta = 0{,}05$), a probabilidade marginal da resposta correta cai para $0{,}60 \cdot 0{,}95 + 0{,}40 \cdot 0{,}05 = \mathbf{0{,}59}$ ($41\%$ de erro); (ii) **injeção indireta de *prompt*** — documentos externos recuperados em $z$ entram concatenados no mesmo contexto autorregressivo que a instrução do sistema, ampliando (em vez de eliminar) a superfície de ataque.'
+      audit_points:
+        - 'Na Etapa 1, validou o diagnóstico $QK/OV$ mas refutou a ablação cega de cabeças de indução pelo colapso do *in-context learning* e pela ausência de separação controle/dados.'
+        - 'Na Etapa 2, demonstrou que omitir $\operatorname{RMSNorm}_{\text{final}}$ transforma crescimento de norma residual em queda artificial de entropia (efeito $\tau_{\text{ef}}$).'
+        - 'Na Etapa 3, expôs o erro residual $\mathbf{e} = \mathbf{x} - \hat{\mathbf{x}}$, o *shrinkage* de $L_1$ e o limiar $\operatorname{ReLU}$ invalidando o “certificado negativo”.'
+        - 'Na Etapa 4, mostrou quantitativamente a propagação de erro de $p_\eta$ na mistura RAG e o surgimento da injeção indireta via documentos recuperados.'
+      common_pitfall: 'Tratar interpretabilidade por SAE como verificação formal completa ou supor que RAG blinda o modelo contra injeções quando, na realidade, introduz injeção indireta.'
+      sanity_check: 'Em simulação no espaço de *Lumen-Nano*, triplicar $\|\mathbf{x}\|$ na mesma direção reduz a entropia bruta em mais de $50\%$ enquanto o *Logit Lens* com $\operatorname{RMSNorm}_{\text{final}}$ mantém a distribuição idêntica até $10^{-12}$; e uma perturbação abaixo do limiar de $\mathbf{b}_{\text{enc}}$ deixa $\mathbf{f} = \mathbf{0}$ com norma residual intacta.'
+      insight: 'Segurança robusta em LLMs exige defesa em profundidade (isolamento de privilégios, validação externa de ferramentas, auditoria de recuperação e calibradores), nunca confiança exclusiva em uma heurística mecanicista isolada.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_14'
+
+  - type: exercise
+    id: exame-integrador-ex-15
+    number: 15
+    archetype: construct
+    difficulty: 5
+    paper_time_min: 24
+    source_chapters:
+      - cap01
+      - cap14
+      - cap15
+      - cap17
+    title: 'Recompensa implícita do DPO, desigualdade de Pinsker e piso de *speedup* especulativo'
+    prompt:
+      - type: paragraph
+        text: 'Conecte o alinhamento regularizado por KL ([Capítulos 14](cap14) e [15](cap15)), a teoria da informação ([Capítulo 01](cap01)) e a decodificação especulativa exata ([Capítulo 17](cap17)) demonstrando um limitante teórico rigoroso que acopla intensidade de alinhamento e velocidade de inferência.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Considere a decodificação especulativa de uma política alvo $p = \pi_\theta(\cdot \mid h)$ usando uma política de referência ou rascunho $q = \pi_{\text{ref}}(\cdot \mid h)$ no passo $t$. Mostre que a probabilidade condicional de aceitação $a(x) = \min\bigl(1,\, p(x)/q(x)\bigr)$ ([Teorema 17.1](cap17#cap17-thm-equivalencia-especulativa)) escreve-se diretamente em função do incremento por *token* da recompensa implícita do DPO $\delta\hat{r}_t(x) = \beta \ln\frac{\pi_\theta(x \mid h)}{\pi_{\text{ref}}(x \mid h)}$ ([Equação (14.2)](cap14#cap14-eq-recompensa-inversa)).'
+          - title: '(b)'
+            text: 'Prove que a taxa média de aceitação em um passo $\alpha = \sum_{x \in V} \min\bigl(p(x), q(x)\bigr)$ satisfaz exatamente $\alpha = 1 - \operatorname{TV}(p, q)$, onde $\operatorname{TV}(p, q) = \frac{1}{2}\sum_{x \in V} |p(x) - q(x)|$ é a distância de variação total. Aplicando a desigualdade de Pinsker $\operatorname{TV}(p, q) \le \sqrt{\frac{1}{2} D_{\text{KL}}(p \| q)}$, derive o limitante inferior garantido para $\alpha$ em função de $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$.'
+          - title: '(c)'
+            text: 'Suponha um modelo rascunho leve ($c = 0{,}10$, janela $\gamma = 4$) cuja divergência KL média por passo em relação ao modelo alvo alinhado vale $D_{\text{KL}}(p \| q) = 0{,}045\text{ nat/token}$. Calcule o piso garantido de aceitação $\alpha_{\min}$ e o piso garantido de *speedup* $S(\alpha_{\min}, 4, 0{,}10)$ ([Equação (17.4)](cap17#cap17-eq-speedup-especulativa)). Informe $S(\alpha_{\min}, 4, 0{,}10)$ (com $4$ casas decimais) no verificador abaixo.'
+          - title: '(d)'
+            text: 'Analise o *trade-off* sistêmico: calcule quanto cai o piso de *speedup* se um pós-treinamento agressivo (reduzindo $\beta$ em DPO/GRPO) quadruplicar a KL média para $0{,}18\text{ nat/token}$, e explique por que usar a própria $\pi_{\text{ref}}$ do mesmo porte ($c = 1$) como rascunho nunca gera aceleração ($S < 1$) mesmo sob KL muito baixa.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Para a identidade em (b), escreva $\min(u, v)$ em termos de $u + v$ e $|u - v|$ antes de somar sobre todo o vocabulário $x \in V$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Reúna a recompensa implícita da [Equação (14.2)](cap14#cap14-eq-recompensa-inversa), a divergência KL da [Equação (1.4)](cap01#cap01-eq-entropia-kl), o [Teorema 17.1](cap17#cap17-thm-equivalencia-especulativa) e a fórmula de *speedup* da [Equação (17.4)](cap17#cap17-eq-speedup-especulativa).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Depois de expressar $\sum_x \min(p(x), q(x))$ em termos de $\operatorname{TV}(p, q)$ usando $\sum_x p(x) = \sum_x q(x) = 1$, combine a desigualdade de Pinsker observando o sinal diante de $\operatorname{TV}$, e verifique se $S(\alpha, \gamma, c)$ é crescente em $\alpha$.'
+    numeric_check:
+      expected: 2.6490
+      tol_abs: 0.002
+      placeholder: 'Ex.: 2.2000'
+      traps:
+        - value: 3.7086
+          tol_abs: 0.002
+          feedback: 'Esse é apenas o número esperado de *tokens* aceitos por ciclo; faltou dividir pelo custo relativo $(1 + \gamma c)$.'
+        - value: 2.3450
+          tol_abs: 0.002
+          feedback: 'Você omitiu o fator $1/2$ dentro da raiz quadrada na desigualdade de Pinsker ($\sqrt{\frac{1}{2} D_{\text{KL}}}$).'
+        - value: 3.3715
+          tol_abs: 0.002
+          feedback: 'Você dividiu por $(1 + c)$ em vez de $(1 + \gamma c)$ no denominador do *speedup*.'
+        - value: 1.9347
+          tol_abs: 0.002
+          feedback: 'Você omitiu o *token* bônus garantido a cada ciclo de verificação na soma geométrica.'
+    solution:
+      strategy: 'Exprimir $p/q$ via recompensa implícita, provar $\alpha = 1 - \operatorname{TV}(p, q) \ge 1 - \sqrt{\frac{1}{2} D_{\text{KL}}(p \| q)}$ e avaliar a monotonicidade de $S(\alpha, \gamma, c)$ sob dois regimes de KL.'
+      steps:
+        - type: paragraph
+          text: '**(a) Aceitação especulativa e recompensa implícita:** a partir de $\delta\hat{r}_t(x) = \beta \ln\frac{\pi_\theta(x \mid h)}{\pi_{\text{ref}}(x \mid h)}$, isolamos a razão de probabilidades $\frac{p(x)}{q(x)} = \exp\bigl(\delta\hat{r}_t(x)/\beta\bigr)$, logo:'
+        - type: formula
+          latex: |
+            a(x) = \min\!\left(1,\; \frac{p(x)}{q(x)}\right) = \min\!\left(1,\; \exp\!\left(\frac{\delta\hat{r}_t(x)}{\beta}\right)\right).
+        - type: paragraph
+          text: 'Todo *token* promovido pelo alinhamento ($\delta\hat{r}_t(x) \ge 0$) é aceito com probabilidade $1$, enquanto *tokens* penalizados pelo alinhamento ($\delta\hat{r}_t(x) < 0$) sofrem rejeição proporcional a $1 - \exp(\delta\hat{r}_t(x)/\beta)$.'
+        - type: paragraph
+          text: '**(b) Identidade de variação total e cota de Pinsker:** usando $\min(u, v) = \frac{1}{2}(u + v - |u - v|)$ e somando sobre $x \in V$ (com $\sum_x p(x) = \sum_x q(x) = 1$):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \alpha
+            &= \sum_{x \in V} q(x) \min\!\left(1,\; \frac{p(x)}{q(x)}\right)
+            = \sum_{x \in V} \min\bigl(p(x),\, q(x)\bigr) \\
+            &= \frac{1}{2}\sum_{x \in V} p(x) + \frac{1}{2}\sum_{x \in V} q(x) - \frac{1}{2}\sum_{x \in V} |p(x) - q(x)|
+            = 1 - \operatorname{TV}(p, q).
+            \end{aligned}
+        - type: paragraph
+          text: 'Pela desigualdade de Pinsker $\operatorname{TV}(p, q) \le \sqrt{\frac{1}{2} D_{\text{KL}}(p \| q)}$, segue imediatamente o limitante inferior garantido:'
+        - type: formula
+          latex: |
+            \alpha \ge 1 - \sqrt{\frac{1}{2}\,D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})}.
+        - type: paragraph
+          text: '**(c) Aplicação numérica ($\overline{D}_{\text{KL}} = 0{,}045\text{ nat/token}$, $\gamma = 4$, $c = 0{,}10$):** pela concavidade da função raiz quadrada (desigualdade de Jensen), tomar a média ao longo dos passos preserva $\mathbb{E}[\alpha_t] \ge 1 - \mathbb{E}\bigl[\sqrt{\frac{1}{2} D_{\text{KL}, t}}\bigr] \ge 1 - \sqrt{\frac{1}{2}\overline{D}_{\text{KL}}}$, sustentando o limitante sob taxa efetiva homogênea. Com $\overline{D}_{\text{KL}} = 0{,}045$, obtemos $\sqrt{0{,}045 / 2} = \sqrt{0{,}0225} = 0{,}15$, donde $\alpha_{\min} = 1 - 0{,}15 = \mathbf{0{,}85}$ exato. Como $S(\alpha, \gamma, c)$ é estritamente crescente em $\alpha$:'
+        - type: formula
+          latex: |
+            \mathbb{E}[\#\text{tokens}]_{\min} = \frac{1 - 0{,}85^5}{1 - 0{,}85} = 3{,}70863125,
+            \qquad
+            S(\alpha_{\min}, 4, 0{,}10) = \frac{3{,}70863125}{1 + 4 \cdot 0{,}10} = \frac{3{,}70863125}{1{,}40} \approx \mathbf{2{,}6490}.
+        - type: paragraph
+          text: '**(d) *Trade-off* alinhamento versus *serving*:** quadruplicando a KL para $0{,}18\text{ nat/token}$ (por exemplo, relaxando $\beta$ em RLVR/DPO), $\alpha_{\min}$ cai para $1 - \sqrt{0{,}09} = 0{,}70$ e o piso de *speedup* cai para $S(0{,}70, 4, 0{,}10) = \frac{1 - 0{,}7^5}{0{,}3 \cdot 1{,}4} \approx 1{,}9808$ (queda de $25{,}23\%$). Além disso, se o rascunho tiver o mesmo porte da política alvo ($c = 1$), o denominador vale $1 + \gamma$, que excede estritamente $\sum_{k=0}^\gamma \alpha^k < 1 + \gamma$ para todo $\alpha < 1$, resultando em $S < 1$ (desaceleração). Em produção, portanto, o rascunho deve ser simultaneamente muito menor ($c \ll 1$) e **co-alinhado** (ou destilado) para manter $D_{\text{KL}}(p \| q)$ pequena.'
+      audit_points:
+        - 'Relacionou $a(x) = \min(1, \exp(\delta\hat{r}_t(x)/\beta))$ à recompensa implícita do DPO.'
+        - 'Provou $\alpha = 1 - \operatorname{TV}(p, q)$ sem saltos e derivou $\alpha \ge 1 - \sqrt{\frac{1}{2} D_{\text{KL}}(p \| q)}$ via Pinsker.'
+        - 'Obteve $\alpha_{\min} = 0{,}85$, $\mathbb{E}[\#\text{tokens}]_{\min} = 3{,}7086$ e $S \approx 2{,}6490$.'
+        - 'Quantificou a queda para $1{,}9808$ ($-25{,}23\%$) sob KL $4\times$ maior e provou $S < 1$ quando $c = 1$ e $\alpha < 1$.'
+      common_pitfall: 'Esquecer o fator $1/2$ dentro da desigualdade de Pinsker ou supor que usar a própria $\pi_{\text{ref}}$ sem redução de porte aceleraria a inferência.'
+      sanity_check: 'Em $200$ sorteios aleatórios de pares $(p, q)$ em $\Delta^7$ verificados em Python, $\alpha = 1 - \operatorname{TV}(p, q)$ vale até $10^{-12}$ e $\alpha \ge 1 - \sqrt{\frac{1}{2} D_{\text{KL}}(p \| q)}$ sustenta-se em $100\%$ das amostras.'
+      insight: 'A desigualdade de Pinsker estabelece uma ponte quantitativa direta entre o hiperparâmetro $\beta$ do alinhamento (Parte IV) e o piso de *speedup* da inferência especulativa (Parte V).'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_15'
+
+  - type: exercise
+    id: exame-integrador-ex-16
+    number: 16
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 26
+    source_chapters:
+      - cap02
+      - cap05
+      - cap07
+      - cap09
+      - cap11
+      - cap15
+      - cap16
+      - cap17
+      - cap18
+    title: 'Projeto ponta a ponta de *serving* do *Lumen-70B* em um nó de $8$ H100'
+    prompt:
+      - type: paragraph
+        text: 'Uma instituição dispõe de **um único nó com $8$ GPUs H100 SXM5** ($80\text{ GiB}$ de VRAM, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$ decimal e enlace *NVLink* de $450\text{ GB/s}$ unidirecionais por GPU, [Capítulo 11](cap11)) para servir o ***Lumen-70B*** ($\Psi = 68\,989\,231\,104$, $\Psi_{\text{lin}} = 68\,451\,041\,280$, $\Psi_{\text{emb+norm}} = 538\,189\,824$, $L = 80$, $d = 8\,192$, $h = 64$, $n_{\text{kv}} = 8$, $d_k = 128$). A carga de produção em português (fertilidade $F = 1{,}5$ *tokens*/palavra) consiste em $B_{\text{tot}} = 32$ requisições simultâneas, cada uma com $T = 8\,192$ *tokens* alocados no *KV cache* (incluindo $M = 512$ *tokens* de cadeia CoT) sob PagedAttention com $B_{\text{bloco}} = 16$ *tokens*, sujeita ao SLA $\mathrm{TPOT} \le 25\text{ ms}$.'
+      - type: paragraph
+        text: 'Compare duas arquiteturas completas no mesmo nó de $8$ GPUs (desprezando sobreposição de comunicação/cálculo para obter o piso analítico conservador $\mathrm{TPOT} = t_{\text{HBM}} + t_{\text{NVLink}}$):'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Configuração A (`BF16` puro, $N_t = 8$)'
+            text: '$1$ réplica distribuída nas $8$ GPUs via Megatron TP ($N_t = 8$, lote $B = 32$), mantendo pesos e *KV cache* em `BF16` ($b = 2$).'
+          - title: 'Configuração B (`AWQ INT4` + `KV INT8`, $N_t = 4$, $2$ réplicas)'
+            text: '$2$ réplicas independentes de $4$ GPUs cada ($N_t = 4$, lote $B_{\text{rep}} = 16$ por réplica, somando $32$ requisições), usando pesos lineares em AWQ `INT4` simétrico por grupo $g = 128$ (escalas `FP16`, $b_s = 16$ bits), $\Psi_{\text{emb+norm}}$ em `BF16` e *KV cache* quantizado em `INT8` ($b_{\text{kv}} = 1$ byte).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Verifique a contagem de páginas PagedAttention por sequência e calcule a memória por GPU (pesos + *KV cache*, em `GiB`) nas Configurações A e B, conferindo o enquadramento nos $80\text{ GiB}$ da H100 e a divisibilidade de $n_{\text{kv}} = 8$ por $N_t$ ([Proposição 11.1](cap11#cap11-prop-tp-equivalencia)).'
+          - title: '(b)'
+            text: 'Para ambas as configurações, calcule o tempo de leitura de HBM ($t_{\text{HBM}}$ em `ms`) por passo de *decode* e o tempo de comunicação dos $2L = 160$ coletivos *All-Reduce* em anel em *NVLink* ($450\text{ GB/s}$ unidirecionais, ativações em `BF16` de tamanho $B_{\text{local}} \cdot d \cdot 2$, [Equação (11.1)](cap11#cap11-eq-coletivos-anel)).'
+          - title: '(c)'
+            text: 'Determine o piso de $\mathrm{TPOT}$ (em `ms`, $4$ casas decimais) de cada configuração e informe $\mathrm{TPOT}_B$ no verificador abaixo.'
+          - title: '(d)'
+            text: 'Compare a vazão agregada total do nó de $8$ GPUs (em *tokens*/s e em palavras/s em português via $F = 1{,}5$) entre A e B, e discuta como o ganho em $\mathrm{TPOT}$ e folga de VRAM na Configuração B viabiliza cadeias CoT mais longas ou maior concorrência sem violar o SLA.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Resolva cada configuração na mesma sequência fixa de quatro passos: (1) memória de pesos e *KV cache* por GPU; (2) tempo de leitura dessa soma a $3{,}35 \times 10^{12}\text{ B/s}$; (3) volume de $160$ *Ring All-Reduce* a $450 \times 10^{9}\text{ B/s}$; (4) soma dos dois tempos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (11.1)](cap11#cap11-eq-coletivos-anel) e a [Proposição 11.1](cap11#cap11-prop-tp-equivalencia), a [Equação (16.4)](cap16#cap16-eq-memoria-kv), a [Equação (17.2)](cap17#cap17-eq-paged-desperdicio), a [Equação (18.3)](cap18#cap18-eq-bits-efetivos) e a fertilidade da [Equação (2.4)](cap02#cap02-eq-fertilidade-compressao).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na Configuração B, atenção ao tamanho do lote **por réplica** ($B_{\text{rep}} = 16$, não $32$) tanto no *KV cache* quanto na mensagem de cada *All-Reduce* ($16 \cdot d \cdot 2$), e ao fator $2 \cdot \frac{N_t - 1}{N_t}$ do anel com $N_t = 4$.'
+    numeric_check:
+      expected: 4.4567
+      tol_abs: 0.005
+      unit: 'ms'
+      placeholder: 'Ex.: 5.5000'
+      traps:
+        - value: 4.3169
+          tol_abs: 0.005
+          feedback: 'Você contabilizou apenas a leitura de HBM e omitiu a latência dos $160$ coletivos *All-Reduce* em *NVLink*.'
+        - value: 6.0593
+          tol_abs: 0.005
+          feedback: 'Você manteve o *KV cache* da Configuração B em `BF16` ($2$ bytes) em vez de aplicar a quantização `INT8` ($1$ byte) especificada.'
+        - value: 8.6799
+          tol_abs: 0.005
+          feedback: 'Esse é o piso de $\mathrm{TPOT}$ da Configuração A (`BF16`, $N_t = 8$); o verificador pede o da Configuração B.'
+        - value: 4.3769
+          tol_abs: 0.005
+          feedback: 'Você usou $4{,}0$ bits puros nos pesos AWQ, esquecendo a sobrecarga dos fatores de escala por grupo ($b_s / g$).'
+    solution:
+      strategy: 'Consolidar memória por GPU (pesos + *KV cache*), tempo de banda HBM3 e tempo de $160$ *Ring All-Reduce* em *NVLink* nas Configurações A e B, convertendo o resultado para vazão agregada em *tokens*/s e palavras/s.'
+      steps:
+        - type: paragraph
+          text: '**(a) Páginas PagedAttention e memória por GPU:** cada sequência de $T = 8\,192$ *tokens* ocupa exatamente $8\,192 / 16 = 512$ blocos físicos (desperdício interno máximo de $15$ *tokens* em comprimentos não alinhados). Como $n_{\text{kv}} = 8$ é divisível tanto por $N_t = 8$ ($1$ cabeça $K/V$ por GPU) quanto por $N_t = 4$ ($2$ cabeças $K/V$ por GPU), o particionamento TP da [Proposição 11.1](cap11#cap11-prop-tp-equivalencia) aplica-se sem replicação de chaves:'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Configuração A (`BF16`, $N_t = 8$, $B = 32$)'
+              text: 'Pesos totais $= 2\Psi \approx 128{,}5025\text{ GiB} \implies 16{,}0628\text{ GiB/GPU}$. *KV cache* total em `BF16` $= 2 \cdot 80 \cdot 8 \cdot 128 \cdot 8\,192 \cdot 32 \cdot 2 = 80{,}0\text{ GiB} \implies 10{,}0\text{ GiB/GPU}$. Total por GPU: **$26{,}0628\text{ GiB}$** ($27\,984\,726\,016\text{ B}$).'
+            - title: 'Configuração B (`AWQ INT4` + `KV INT8`, $N_t = 4$, $2$ réplicas de $B_{\text{rep}} = 16$)'
+              text: 'Pesos AWQ totais ([Exercício 9](#exame-integrador-ex-09)) $= 36\,371\,447\,808\text{ B} \approx 33{,}8736\text{ GiB} \implies 8{,}4684\text{ GiB/GPU}$. *KV cache* `INT8` por réplica ($B_{\text{rep}} = 16$, $b = 1$) $= 20{,}0\text{ GiB} \implies 5{,}0\text{ GiB/GPU}$. Total por GPU: **$13{,}4684\text{ GiB}$** ($14\,461\,571\,072\text{ B}$, deixando $66{,}5\text{ GiB}$ livres na H100).'
+        - type: paragraph
+          text: '**(b) e (c) Tempo de HBM3, comunicação *NVLink* e piso de $\mathrm{TPOT}$:** em cada passo de *decode*, há $2L = 160$ coletivos *Ring All-Reduce* ([Equação (11.1)](cap11#cap11-eq-coletivos-anel)) sobre a matriz de ativações `BF16` de tamanho $M_{\text{AR}} = B_{\text{local}} \cdot d \cdot 2$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \text{Config A:}\quad
+            t_{\text{HBM}, A} &= \frac{27\,984\,726\,016}{3{,}35 \times 10^{12}} \approx 8{,}3536\text{ ms},
+            \quad
+            V_{\text{AR}, A} = 160 \cdot 2 \cdot \frac{7}{8} \cdot (32 \cdot 8\,192 \cdot 2) \approx 146{,}80\text{ MB}, \\
+            t_{\text{NVL}, A} &= \frac{146{,}80064 \times 10^6}{450 \times 10^9} \approx 0{,}3262\text{ ms}
+            \;\Longrightarrow\;
+            \mathrm{TPOT}_A \approx 8{,}3536 + 0{,}3262 \approx \mathbf{8{,}6799\text{ ms}}. \\[6pt]
+            \text{Config B:}\quad
+            t_{\text{HBM}, B} &= \frac{14\,461\,571\,072}{3{,}35 \times 10^{12}} \approx 4{,}3169\text{ ms},
+            \quad
+            V_{\text{AR}, B} = 160 \cdot 2 \cdot \frac{3}{4} \cdot (16 \cdot 8\,192 \cdot 2) \approx 62{,}91\text{ MB}, \\
+            t_{\text{NVL}, B} &= \frac{62{,}91456 \times 10^6}{450 \times 10^9} \approx 0{,}1398\text{ ms}
+            \;\Longrightarrow\;
+            \mathrm{TPOT}_B \approx 4{,}3169 + 0{,}1398 \approx \mathbf{4{,}4567\text{ ms}}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(d) Vazão agregada e implicações sistêmicas:** embora ambas respeitem o SLA de $25\text{ ms}$, a Configuração A entrega $32 / 0{,}0086799 \approx 3\,686{,}7\text{ tokens/s}$ ($2\,457{,}8\text{ palavras/s}$), enquanto a Configuração B (somando as $2$ réplicas de $16$ requisições) entrega $32 / 0{,}0044567 \approx \mathbf{7\,180{,}2\text{ tokens/s}}$ (**$1{,}95\times$ mais vazão** e **$4\,786{,}8\text{ palavras/s}$** em português sob $F = 1{,}5$). A geração de uma cadeia CoT de $512$ *tokens* cai de $4{,}44\text{ s}$ para $2{,}28\text{ s}$ por usuário, e os $66{,}5\text{ GiB}$ livres por GPU permitem multiplicar a concorrência ou estender o contexto sem esgotar a VRAM.'
+      audit_points:
+        - 'Conferiu $512$ páginas/seq, divisibilidade de $n_{\text{kv}} = 8$ e obteve $26{,}0628\text{ GiB/GPU}$ (Config A) vs. $13{,}4684\text{ GiB/GPU}$ (Config B).'
+        - 'Calculou $t_{\text{HBM}}$ ($8{,}3536$ vs. $4{,}3169\text{ ms}$) e $t_{\text{NVL}}$ para $160$ *Ring All-Reduce* ($0{,}3262$ vs. $0{,}1398\text{ ms}$).'
+        - 'Obteve $\mathrm{TPOT}_A = 8{,}6799\text{ ms}$ e $\mathrm{TPOT}_B = 4{,}4567\text{ ms}$ ($< 25\text{ ms}$).'
+        - 'Computou a vazão agregada ($3\,686{,}7$ vs. $7\,180{,}2\text{ tokens/s}$, razão $1{,}95\times$) e traduziu para palavras/s via fertilidade $F = 1{,}5$.'
+      common_pitfall: 'Esquecer de dividir o lote em $B_{\text{rep}} = 16$ por réplica na Configuração B ou omitir a latência dos $160$ coletivos *All-Reduce* em *NVLink*.'
+      sanity_check: 'A razão de bytes lidos por GPU entre A e B é $26{,}0628 / 13{,}4684 \approx 1{,}9351$, enquanto o tráfego *NVLink* cai por um fator $146{,}80 / 62{,}91 = 2{,}3333$; combinados, produzem exatamente o ganho global de $1{,}9476\times$ em $\mathrm{TPOT}$ e vazão.'
+      insight: 'Servir um LLM de $70\text{ B}$ em produção é a síntese de todas as cinco partes do livro: fertilidade do tokenizador, cabeças GQA, coletivos *NVLink* de paralelismo de tensor, orçamento de raciocínio CoT, PagedAttention e quantização coordenada de pesos e *KV cache*.'
+      verified_by: 'verification/exame_integrador_verify.py::verify_ex_16'

@@ -10,7 +10,7 @@
 | Vol. | Livro (`slug`) | Domínio | Perfil | Modo | Escopo | Versão | Status | Relacionados | Artefatos |
 |---:|---|---|---|---|---|---|---|---|---|
 | 01 | `algebra-linear` — Álgebra Linear | Matemática | `academico` | `formal` | 20 cap. · 3 ap. | `0.1` | `em_producao` | — | [SPEC](books/algebra-linear/SPEC.md) · [book.yaml](books/algebra-linear/book.yaml) |
-| 02 | `transformers-llms` — Transformers e Modelos de Linguagem | Inteligência Artificial | `academico` | `construtivo` | 20 cap. · 0 ap. | `0.1` | `em_producao` | `algebra-linear` | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
+| 02 | `transformers-llms` — Transformers e Modelos de Linguagem | Inteligência Artificial | `academico` | `construtivo` | 20 cap. · 3 ap. | `0.1` | `em_producao` | `algebra-linear` | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
 | 03 | `china-moderna` — A China Moderna | História & Economia Política | `introdutorio` | `interpretativo` | 16 cap. · 3 ap. | `1.0` | `publicado` | — | [SPEC](books/china-moderna/SPEC.md) · [book.yaml](books/china-moderna/book.yaml) |
 
 > **Notas sobre as colunas:**

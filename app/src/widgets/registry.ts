@@ -86,6 +86,60 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.chinaMacroRebalanceWidget,
       ),
   },
+  'bpe-tokenizer-lab': {
+    id: 'bpe-tokenizer-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/bpe-tokenizer-lab').then(
+        (m) => m.bpeTokenizerLabWidget,
+      ),
+  },
+  'attention-matrix-lab': {
+    id: 'attention-matrix-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/attention-matrix-lab').then(
+        (m) => m.attentionMatrixLabWidget,
+      ),
+  },
+  'rope-rotation-lab': {
+    id: 'rope-rotation-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/rope-rotation-lab').then(
+        (m) => m.ropeRotationLabWidget,
+      ),
+  },
+  'scaling-budget-lab': {
+    id: 'scaling-budget-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/scaling-budget-lab').then(
+        (m) => m.scalingBudgetLabWidget,
+      ),
+  },
+  'preference-alignment-lab': {
+    id: 'preference-alignment-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/preference-alignment-lab').then(
+        (m) => m.preferenceAlignmentLabWidget,
+      ),
+  },
+  'sampling-kv-lab': {
+    id: 'sampling-kv-lab',
+    bookSlug: 'transformers-llms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./transformers-llms/sampling-kv-lab').then(
+        (m) => m.samplingKvLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();

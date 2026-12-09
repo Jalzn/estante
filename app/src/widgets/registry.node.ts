@@ -16,6 +16,12 @@ import { leastSquaresProjWidget } from './algebra-linear/least-squares-proj';
 import { svdGeometryLabWidget } from './algebra-linear/svd-geometry-lab';
 import { dualTrackReformWidget } from './china-moderna/dual-track-reform';
 import { chinaMacroRebalanceWidget } from './china-moderna/china-macro-rebalance';
+import { bpeTokenizerLabWidget } from './transformers-llms/bpe-tokenizer-lab';
+import { attentionMatrixLabWidget } from './transformers-llms/attention-matrix-lab';
+import { ropeRotationLabWidget } from './transformers-llms/rope-rotation-lab';
+import { scalingBudgetLabWidget } from './transformers-llms/scaling-budget-lab';
+import { preferenceAlignmentLabWidget } from './transformers-llms/preference-alignment-lab';
+import { samplingKvLabWidget } from './transformers-llms/sampling-kv-lab';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -26,6 +32,12 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [svdGeometryLabWidget.id]: svdGeometryLabWidget,
   [dualTrackReformWidget.id]: dualTrackReformWidget,
   [chinaMacroRebalanceWidget.id]: chinaMacroRebalanceWidget,
+  [bpeTokenizerLabWidget.id]: bpeTokenizerLabWidget,
+  [attentionMatrixLabWidget.id]: attentionMatrixLabWidget,
+  [ropeRotationLabWidget.id]: ropeRotationLabWidget,
+  [scalingBudgetLabWidget.id]: scalingBudgetLabWidget,
+  [preferenceAlignmentLabWidget.id]: preferenceAlignmentLabWidget,
+  [samplingKvLabWidget.id]: samplingKvLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

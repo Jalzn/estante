@@ -1,0 +1,751 @@
+id: apendice-a
+kind: appendix
+number: "A"
+title: 'Notação, *Shapes* e Formulário de Contabilidade'
+summary: >-
+  Referência rápida congelada do volume: símbolos globais, convenções de
+  tensores em formato `(B, T, d)`, fluxo completo de *shapes* de um bloco
+  Transformer moderno e formulário numérico de parâmetros, FLOPs, memória de
+  treino, paralelismo, alinhamento, *KV cache*, especulação e quantização para
+  a família *Lumen-LM*.
+status: rascunho
+reading_time_min: 14
+blocks:
+  - type: paragraph
+    lead: true
+    text: >-
+      Este apêndice reúne em um único lugar o dicionário simbólico, as
+      convenções dimensionais e todas as equações de contabilidade congeladas
+      nos vinte capítulos do livro. Ele serve como manual de consulta rápida
+      para verificar *shapes* de implementação, dimensionar orçamento de
+      memória ou conferir ordens de grandeza no *Lumen-Nano*, *Lumen-7B* e
+      *Lumen-70B* sem folhear cada parte do volume.
+
+  - type: heading
+    id: apendice-a-notacao-convencoes
+    level: 2
+    text: 'Notação global e convenções de tensores'
+
+  - type: paragraph
+    text: >-
+      Em todo o volume, ativações seguem o padrão *batch-first* de PyTorch e da
+      literatura moderna de Transformers: sequências em lote ocupam tensores
+      `(B, T, d)`, cabeças de consulta ocupam `(B, h, T, d_k)`, cabeças de
+      chave e valor em *Grouped-Query Attention* (GQA) ocupam
+      `(B, n_kv, T, d_k)` e *logits* de saída têm formato `(B, T, |V|)`. Cada
+      posição $t$ é tratada como **vetor linha**, de modo que projeções
+      lineares multiplicam à direita ($Q = X W_Q$, com $X \in \mathbb{R}^{T \times d}$
+      e $W_Q \in \mathbb{R}^{d \times d_k}$).
+
+  - type: paragraph
+    text: >-
+      Duas convenções de unidade evitam erros sistemáticos de fator $7{,}4\%$
+      ou $\ln 2$ nos cálculos de engenharia. Volumes de memória em GPU usam
+      **base binária** ($1\text{ KiB} = 2^{10}\text{ B}$,
+      $1\text{ MiB} = 2^{20}\text{ B}$, $1\text{ GiB} = 2^{30}\text{ B}$),
+      enquanto vazões de *hardware* seguem **base decimal**
+      ($1\text{ TFLOP/s} = 10^{12}\text{ FLOP/s}$,
+      $1\text{ TB/s} = 10^{12}\text{ B/s}$). Entropia e divergência KL são
+      expressas em *nats* ($\ln$) por padrão, passando a *bits* somente quando
+      $\log_2$ é indicado.
+
+  - type: table
+    id: apendice-a-tab-simbolos-globais
+    caption: 'Símbolos globais congelados no volume e capítulo de introdução.'
+    variant: comparison
+    row_headers: true
+    columns:
+      - 'Símbolo'
+      - 'Significado congelado'
+      - 'Introdução'
+    align:
+      - left
+      - left
+      - center
+    rows:
+      - - '$V,\; |V|$'
+        - 'Vocabulário discreto de *tokens* e sua cardinalidade.'
+        - '[Cap. 01](cap01), [Cap. 02](cap02)'
+      - - '$B,\; T,\; T_{\max},\; L$'
+        - 'Tamanho do lote (*batch*), comprimento da sequência, contexto máximo e número de blocos Transformer.'
+        - '[Cap. 00](cap00), [Cap. 03](cap03)'
+      - - '$d$ (ou $d_{\text{model}}$)'
+        - 'Dimensão oculta do fluxo residual (*residual stream*).'
+        - '[Cap. 03](cap03)'
+      - - '$h,\; n_{\text{kv}},\; d_k,\; g$'
+        - 'Cabeças de consulta ($h$), cabeças $K/V$ em GQA ($n_{\text{kv}}$), dimensão por cabeça ($d_k = d/h$) e razão de grupo ($g = h/n_{\text{kv}}$).'
+        - '[Cap. 04](cap04), [Cap. 05](cap05)'
+      - - '$d_{\text{ff}}$'
+        - 'Dimensão intermediária da subcamada FFN SwiGLU ($d_{\text{ff}} \approx \frac{8}{3}d$).'
+        - '[Cap. 07](cap07)'
+      - - '$X \in \mathbb{R}^{T \times d}$'
+        - 'Matriz de representações de uma sequência (vetores linha; em lote, `(B, T, d)`).'
+        - '[Cap. 03](cap03), [Cap. 04](cap04)'
+      - - '$Q,\; K,\; V$'
+        - 'Matrizes de consultas (*queries*), chaves (*keys*) e valores (*values*).'
+        - '[Cap. 04](cap04)'
+      - - '$W_E \in \mathbb{R}^{|V|\times d},\; W_U \in \mathbb{R}^{d\times |V|}$'
+        - 'Matrizes de *embedding* de entrada e *unembedding* de saída ($W_U = W_E^\top$ sob *weight tying*).'
+        - '[Cap. 03](cap03)'
+      - - '$N$ (ou $\Psi$), $D,\; C$'
+        - 'Parâmetros não-*embedding* ($N$) ou totais ($\Psi$, sempre explicitado), total de *tokens* de treino ($D$) e computação em FLOPs ($C$).'
+        - '[Cap. 09](cap09)'
+      - - '$H(P),\; H(P,Q),\; D_{\text{KL}}(P\|Q)$'
+        - 'Entropia de Shannon, entropia cruzada e divergência de Kullback–Leibler (em *nats* por padrão).'
+        - '[Cap. 01](cap01#cap01-def-entropia-kl)'
+      - - '$\pi_\theta(y\mid x),\; \pi_{\text{ref}}(y\mid x),\; \beta$'
+        - 'Política treinável, política de referência congelada e coeficiente de penalidade KL.'
+        - '[Cap. 13](cap13#cap13-eq-objetivo-kl), [Cap. 14](cap14)'
+      - - '$b$'
+        - 'Bytes por elemento numérico ($4$ em `FP32`, $2$ em `BF16`/`FP16`, $1$ em `FP8`/`INT8`, $0{,}5$ em `INT4`).'
+        - '[Cap. 09](cap09), [Cap. 10](cap10), [Cap. 18](cap18)'
+      - - '$\pi_{\text{pico}},\; \beta_{\text{HBM}},\; I^*$'
+        - 'Pico aritmético da GPU (`TFLOP/s`), largura de banda HBM (`TB/s`) e joelho *roofline* ($I^* = \pi_{\text{pico}}/\beta_{\text{HBM}}$).'
+        - '[Cap. 10](cap10#cap10-eq-roofline)'
+      - - '$N_d,\; N_t,\; N_p,\; p,\; m$'
+        - 'Graus de paralelismo de dados, tensor e *pipeline*; número de estágios ($p$) e minilotes ($m$) no 1F1B.'
+        - '[Cap. 11](cap11)'
+      - - '$\alpha,\; \gamma,\; c$'
+        - 'Taxa média de aceitação, horizonte de rascunho e razão de latência rascunho/alvo na decodificação especulativa.'
+        - '[Cap. 17](cap17#cap17-eq-speedup-especulativa)'
+      - - '$k,\; g,\; b_{\text{ef}}$'
+        - 'Bits nominais do quantizador, tamanho de grupo de quantização ($g$) e bits efetivos por peso.'
+        - '[Cap. 18](cap18#cap18-eq-bits-efetivos)'
+
+  - type: heading
+    id: apendice-a-shapes-bloco
+    level: 2
+    text: '*Shapes* no bloco Transformer moderno'
+
+  - type: paragraph
+    text: >-
+      A arquitetura padrão do *Lumen-LM* evolui o Transformer clássico
+      [@vaswani2017attention] combinando Pré-RMSNorm [@zhang2019root],
+      GQA [@ainslie2023gqa] com RoPE [@su2021roformer] e subcamada FFN SwiGLU
+      [@shazeer2020glu] sem termos de viés. Acompanhe no fluxograma abaixo a
+      evolução exata das dimensões do tensor de ativações desde os índices
+      inteiros de entrada até os *logits* sobre o vocabulário.
+
+  - type: diagram
+    id: apendice-a-diag-shapes-bloco
+    title: 'Fluxo de shapes em um bloco Transformer moderno (Pré-RMSNorm + GQA/RoPE + SwiGLU)'
+    engine: mermaid
+    source: |
+      flowchart TD
+        IDS["x_ids: (B, T) int64"] --> EMB["W_E lookup -> X^(0): (B, T, d)"]
+        EMB --> RN1["RMSNorm_1 -> X_tilde_1: (B, T, d)"]
+        RN1 --> QPROJ["W_Q + RoPE -> Q: (B, h, T, d_k)"]
+        RN1 --> KVPROJ["W_K, W_V + RoPE -> K, V: (B, n_kv, T, d_k)"]
+        QPROJ --> ATT["Scores QK^T/sqrt(d_k) + M -> P: (B, h, T, T)"]
+        KVPROJ --> ATT
+        ATT --> WO["PV -> (B, T, d) -> W_O + residual -> H^(l): (B, T, d)"]
+        EMB --> WO
+        WO --> RN2["RMSNorm_2 -> X_tilde_2: (B, T, d)"]
+        RN2 --> SWI["SiLU(X W_gate) * (X W_up) -> U: (B, T, d_ff)"]
+        SWI --> WD["U W_down + residual -> X^(l+1): (B, T, d)"]
+        WO --> WD
+        WD --> RNF["Após L blocos: RMSNorm_final -> (B, T, d)"]
+        RNF --> WU["Projeção W_U -> Logits Z: (B, T, |V|)"]
+    caption: 'Rastreamento de *shapes* de entrada a saída no *Lumen-LM* durante *prefill* ou treinamento; em *decode* passo a passo, o eixo temporal de $Q$ reduz-se a $1$ enquanto $K, V$ acumulam $T_{\text{ctx}}$.'
+    alt: 'Fluxograma de dimensões de tensores desde x_ids (B, T) passando por W_E (B, T, d), RMSNorm, projeções Q (B, h, T, d_k) e K, V (B, n_kv, T, d_k), matriz de atenção (B, h, T, T), projeção W_O, SwiGLU (B, T, d_ff) e unembedding W_U até logits (B, T, |V|).'
+
+  - type: paragraph
+    text: >-
+      Observe como o fluxo residual mantém o formato constante `(B, T, d)` em
+      todas as fronteiras entre subcamadas, enquanto a atenção expande
+      temporariamente o eixo espacial em `(B, h, T, T)` e a SwiGLU expande o
+      eixo de canais para `(B, T, d_ff)`. A tabela a seguir detalha cada
+      operação, o formato de seus pesos e a âncora da derivação correspondente.
+
+  - type: table
+    id: apendice-a-tab-shapes-bloco
+    caption: 'Tabela operacional de *shapes* no passo *forward* de um Transformer *decoder-only* moderno (sem viés).'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Estágio'
+      - 'Operação'
+      - 'Peso(s)'
+      - 'Saída'
+      - 'Ref.'
+    align:
+      - left
+      - left
+      - center
+      - center
+      - center
+    rows:
+      - - 'Entrada'
+        - 'Índices `x_ids` (`int64`)'
+        - '—'
+        - '`(B, T)`'
+        - '[Cap. 02](cap02)'
+      - - '*Embedding*'
+        - '$X^{(0)} = W_E[\text{x\_ids}]$'
+        - '$W_E$: `(|V|, d)`'
+        - '`(B, T, d)`'
+        - '[Cap. 03](cap03#cap03-eq-embedding-lookup)'
+      - - 'Pré-norma 1'
+        - '$\tilde{X}_1 = \operatorname{RMSNorm}_1(X^{(l)})$'
+        - '$\boldsymbol{\gamma}_1$: `(d,)`'
+        - '`(B, T, d)`'
+        - '[Cap. 07](cap07#cap07-eq-ln-rmsnorm)'
+      - - 'Projeção $Q$'
+        - '$\tilde{X}_1 W_Q$ + *view* / *transpose*'
+        - '$W_Q$: `(d, d)`'
+        - '`(B, h, T, d_k)`'
+        - '[Cap. 04](cap04#cap04-eq-projecoes-qkv)'
+      - - 'Projeções $K, V$'
+        - '$\tilde{X}_1 W_K,\; \tilde{X}_1 W_V$ (GQA)'
+        - '$W_K, W_V$: `(d, n_kv·d_k)`'
+        - '`(B, n_kv, T, d_k)`'
+        - '[Cap. 05](cap05#cap05-eq-gqa)'
+      - - 'RoPE + grupos'
+        - 'Rotação $R_{\Theta, m}$ em $Q, K$; $g = h/n_{\text{kv}}$'
+        - 'Sem pesos'
+        - '`(B, h, T, d_k)`'
+        - '[Cap. 06](cap06#cap06-eq-rope-matriz)'
+      - - '*Scores* e pesos'
+        - '$P = \operatorname{softmax}(Q K^\top/\sqrt{d_k} + M)$'
+        - 'Máscara $M$: `(1, 1, T, T)`'
+        - '`(B, h, T, T)`'
+        - '[Cap. 04](cap04#cap04-eq-sdpa)'
+      - - 'Contexto $PV$'
+        - '$O = P V$ + concatenação das $h$ cabeças'
+        - '—'
+        - '`(B, T, d)`'
+        - '[Cap. 05](cap05)'
+      - - 'Saída + residual 1'
+        - '$H^{(l)} = X^{(l)} + O W_O$'
+        - '$W_O$: `(d, d)`'
+        - '`(B, T, d)`'
+        - '[Cap. 07](cap07#cap07-eq-pre-norm-bloco)'
+      - - 'Pré-norma 2'
+        - '$\tilde{X}_2 = \operatorname{RMSNorm}_2(H^{(l)})$'
+        - '$\boldsymbol{\gamma}_2$: `(d,)`'
+        - '`(B, T, d)`'
+        - '[Cap. 07](cap07#cap07-eq-ln-rmsnorm)'
+      - - 'Portão SwiGLU'
+        - '$U = \operatorname{SiLU}(\tilde{X}_2 W_{\text{gate}}) \odot (\tilde{X}_2 W_{\text{up}})$'
+        - '$W_{\text{gate}}, W_{\text{up}}$: `(d, d_ff)`'
+        - '`(B, T, d_ff)`'
+        - '[Cap. 07](cap07#cap07-eq-swiglu)'
+      - - 'Descida + residual 2'
+        - '$X^{(l+1)} = H^{(l)} + U W_{\text{down}}$'
+        - '$W_{\text{down}}$: `(d_ff, d)`'
+        - '`(B, T, d)`'
+        - '[Cap. 07](cap07#cap07-eq-pre-norm-bloco)'
+      - - 'Norma final + $W_U$'
+        - '$Z = \operatorname{RMSNorm}_{\text{final}}(X^{(L)}) W_U$'
+        - '`(d,)` e $W_U$: `(d, |V|)`'
+        - '`(B, T, |V|)`'
+        - '[Cap. 03](cap03#cap03-eq-unembedding-softmax)'
+
+  - type: callout
+    variant: pitfall
+    id: apendice-a-pitfall-shapes
+    title: 'Dois erros clássicos de *shape* na implementação'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Confundir $h$ com $n_{\text{kv}}$ no *KV cache*'
+            text: >-
+              O cache armazena tensores no formato `(B, n_kv, T, d_k)`, nunca
+              `(B, h, T, d_k)`. Expandir $K$ e $V$ para $h$ cabeças antes de
+              gravar na HBM anula toda a economia de memória do GQA
+              ([Cap. 05](cap05#cap05-eq-contabilidade-gqa) e [Cap. 16](cap16)).
+          - title: 'Transposição implícita em `nn.Linear`'
+            text: >-
+              No PyTorch, `nn.Linear(d_in, d_out)` armazena `weight` como
+              `(d_out, d_in)` e executa `x @ weight.T`. Portanto, nossa matriz
+              matemática $W_Q \in \mathbb{R}^{d \times d}$ aparece transposta
+              na memória do módulo, e `W_U = W_E^T` compartilha diretamente o
+              tensor `(|V|, d)` de `nn.Embedding`.
+
+  - type: heading
+    id: apendice-a-parametros-lumen
+    level: 2
+    text: 'Contabilidade de parâmetros do *Lumen-LM*'
+
+  - type: paragraph
+    text: >-
+      A contagem exata de parâmetros sem viés separa as projeções lineares de
+      atenção GQA, as três matrizes da FFN SwiGLU, os vetores de ganho da
+      `RMSNorm` e as tabelas de vocabulário $W_E$ e $W_U$ ([Cap. 07](cap07#cap07-tab-anatomia-parametros)).
+      Em modelos compactos como o *Lumen-Nano*, *weight tying* ($W_U = W_E^\top$)
+      evita desperdiçar capacidade no vocabulário; nas escalas *Lumen-7B* e
+      *Lumen-70B*, as tabelas permanecem separadas (*untied*).
+
+  - type: formula
+    id: apendice-a-eq-parametros
+    label: "(A.1)"
+    latex: |
+      \begin{aligned}
+      P_{\text{attn}} &= 2d^2 + 2d\,n_{\text{kv}}d_k = 2d^2\!\left(1 + \frac{n_{\text{kv}}}{h}\right),
+      \qquad P_{\text{FFN}} = 3\,d\,d_{\text{ff}},
+      \qquad P_{\text{norm}} = 2d, \\
+      N_{\text{não-emb}} &= L\,(P_{\text{attn}} + P_{\text{FFN}} + 2d) + d,
+      \qquad \Psi_{\text{tied}} = N_{\text{não-emb}} + |V|d,
+      \qquad \Psi_{\text{untied}} = N_{\text{não-emb}} + 2|V|d
+      \end{aligned}
+    intuition: >-
+      Em um bloco moderno, GQA reduz apenas a parcela $K/V$ da atenção, de modo
+      que os três pesos da SwiGLU dominam mais de $75\%$ dos parâmetros de cada
+      camada.
+    annotations:
+      - symbol: 'N_{\text{não-emb}}'
+        meaning: 'Total de parâmetros nos $L$ blocos e na `RMSNorm` final, excluindo $W_E$ e $W_U$.'
+      - symbol: '\Psi'
+        meaning: 'Total efetivo de parâmetros armazenados em memória (*tied* no Nano; *untied* no 7B e 70B).'
+
+  - type: paragraph
+    text: >-
+      Como verificação rápida de escala, note que dobrar $d$ quadruplica
+      $P_{\text{attn}}$ e $P_{\text{FFN}}$, enquanto os termos de `RMSNorm`
+      ($2d$) crescem apenas linearmente e representam menos de $0{,}01\%$ do
+      bloco no *Lumen-7B*. A tabela abaixo consolida os números congelados das
+      três configurações oficiais da família *Lumen-LM* ([Cap. 00](cap00#cap00-tab-lumen-lm)).
+
+  - type: table
+    id: apendice-a-tab-parametros-lumen
+    caption: 'Contabilidade exata de parâmetros congelada para *Lumen-Nano*, *Lumen-7B* e *Lumen-70B* (sem viés).'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Componente / Grandeza'
+      - 'Fórmula'
+      - '*Lumen-Nano*'
+      - '*Lumen-7B*'
+      - '*Lumen-70B*'
+    align:
+      - left
+      - left
+      - right
+      - right
+      - right
+    rows:
+      - - 'Hiperparâmetros $(L, d, h, n_{\text{kv}}, d_k)$'
+        - '$d = h\,d_k$'
+        - '$(4, 128, 4, 2, 32)$'
+        - '$(32, 4\,096, 32, 8, 128)$'
+        - '$(80, 8\,192, 64, 8, 128)$'
+      - - 'FFN, vocabulário e contexto $(d_{\text{ff}}, |V|, T_{\max})$'
+        - '$d_{\text{ff}} \approx \frac{8}{3}d$'
+        - '$(384, 512, 256)$'
+        - '$(11\,008, 32\,768, 8\,192)$'
+        - '$(28\,672, 32\,768, 8\,192)$'
+      - - 'GQA por bloco ($W_Q, W_K, W_V, W_O$)'
+        - '$2d^2 + 2d\,n_{\text{kv}}d_k$'
+        - '$49\,152$'
+        - '$41\,943\,040$'
+        - '$150\,994\,944$'
+      - - 'SwiGLU por bloco ($W_{\text{gate}}, W_{\text{up}}, W_{\text{down}}$)'
+        - '$3\,d\,d_{\text{ff}}$'
+        - '$147\,456$'
+        - '$135\,266\,304$'
+        - '$704\,643\,072$'
+      - - '`RMSNorm` por bloco ($2\times$)'
+        - '$2d$'
+        - '$256$'
+        - '$8\,192$'
+        - '$16\,384$'
+      - - '**Total por bloco ($N_{\text{bloco}}$)**'
+        - '$P_{\text{attn}} + P_{\text{FFN}} + 2d$'
+        - '**$196\,864$**'
+        - '**$177\,217\,536$**'
+        - '**$855\,654\,400$**'
+      - - '`RMSNorm` final'
+        - '$d$'
+        - '$128$'
+        - '$4\,096$'
+        - '$8\,192$'
+      - - '*Embedding* $W_E$'
+        - '$|V|\,d$'
+        - '$65\,536$'
+        - '$134\,217\,728$'
+        - '$268\,435\,456$'
+      - - '**Não-*embedding* ($N_{\text{não-emb}}$)**'
+        - '$L\,N_{\text{bloco}} + d$'
+        - '**$787\,584$**'
+        - '**$5\,670\,965\,248$**'
+        - '**$68\,452\,360\,192$**'
+      - - 'Total *tied* ($\Psi_{\text{tied}}$)'
+        - '$N_{\text{não-emb}} + |V|d$'
+        - '**$853\,120$** *(congelado)*'
+        - '$5\,805\,182\,976$'
+        - '$68\,720\,795\,648$'
+      - - 'Total *untied* ($\Psi_{\text{untied}}$)'
+        - '$N_{\text{não-emb}} + 2|V|d$'
+        - '$918\,656$'
+        - '**$5\,939\,400\,704$** *(congelado)*'
+        - '**$68\,989\,231\,104$** *(congelado)*'
+
+  - type: heading
+    id: apendice-a-flops-escala
+    level: 2
+    text: 'FLOPs de treinamento e leis Chinchilla'
+
+  - type: paragraph
+    text: >-
+      Cada multiplicação matricial consome $2$ FLOPs por parâmetro no passo
+      *forward* e $4$ FLOPs no *backward*, gerando a aproximação $C \approx 6ND$
+      para projeções densas ([Cap. 09](cap09#cap09-eq-6nd) [@kaplan2020scaling]).
+      Quando ativamos *activation checkpointing* integral [@chen2016training],
+      recomputar as ativações no *backward* adiciona um segundo passe *forward*
+      de $2ND$, elevando o total para $8ND$ ([Cap. 11](cap11#cap11-eq-checkpointing-flops)).
+      Já a atenção acrescenta um termo quadrático em $T$, e a parametrização
+      Chinchilla [@hoffmann2022training] define a fronteira computacionalmente
+      ótima entre parâmetros e *tokens*:
+
+  - type: formula
+    id: apendice-a-eq-flops-chinchilla
+    label: "(A.2)"
+    latex: |
+      \begin{aligned}
+      C_{\text{denso}} &\approx 6ND, \qquad
+      C_{\text{ckpt}} \approx 8ND, \qquad
+      \frac{C_{\text{attn}}}{D} =
+      \begin{cases}
+        12\,L\,d\,T & \text{(denso)}, \\
+        6\,L\,d\,T & \text{(causal)},
+      \end{cases} \\
+      L(N, D) &= 1{,}69 + \frac{406{,}4}{N^{0{,}34}} + \frac{410{,}7}{D^{0{,}28}},
+      \qquad D_{\text{opt}} \approx 20\,N
+      \end{aligned}
+    intuition: >-
+      O custo por *token* cresce linearmente com $N$ nas camadas densas e
+      linearmente com $T$ na atenção; sob orçamento fixo $C$, o ponto ótimo
+      Chinchilla escala $N$ e $D$ em proporção quase simétrica.
+    annotations:
+      - symbol: '12 L d T \;/\; 6 L d T'
+        meaning: 'FLOPs de atenção por *token* somados nos $L$ blocos (*forward* + *backward*), sem ou com aproveitamento da máscara triangular.'
+      - symbol: 'T^*_{\text{denso}},\; T^*_{\text{causal}}'
+        meaning: 'Comprimentos de cruzamento em que a atenção iguala as projeções lineares: $N_{\text{lin,bloco}}/(2d)$ e $N_{\text{lin,bloco}}/d$.'
+
+  - type: paragraph
+    text: >-
+      Como teste de sanidade nos extremos, para $T \ll T^*_{\text{causal}}$ a
+      atenção responde por pequena fração do custo total, validando $C \approx 6ND$;
+      quando $T$ ultrapassa $T^*_{\text{causal}}$ ($43\,264$ no *Lumen-7B* e
+      $104\,448$ no *Lumen-70B*), o termo $6 L d T$ passa a dominar o orçamento
+      de FLOPs ([Cap. 09](cap09#cap09-tab-lumen-orcamento)). A tabela abaixo
+      reúne esses valores de referência nas três escalas do *Lumen-LM*.
+
+  - type: table
+    id: apendice-a-tab-flops-escala
+    caption: 'FLOPs por *token*, cruzamento quadrático da atenção e orçamento Chinchilla ($D_{\text{opt}} \approx 20 N_{\text{não-emb}}$).'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Métrica de computação'
+      - 'Fórmula'
+      - '*Lumen-Nano*'
+      - '*Lumen-7B*'
+      - '*Lumen-70B*'
+    align:
+      - left
+      - left
+      - right
+      - right
+      - right
+    rows:
+      - - 'FLOPs lineares por *token* (treino)'
+        - '$6\,N_{\text{lin}}$'
+        - '$4{,}72\text{ MFLOP}$'
+        - '$34{,}02\text{ GFLOP}$'
+        - '$410{,}71\text{ GFLOP}$'
+      - - 'Atenção causal em $T_{\max}$ (por *token*)'
+        - '$6\,L\,d\,T_{\max}$'
+        - '$0{,}79\text{ MFLOP}$'
+        - '$6{,}44\text{ GFLOP}$'
+        - '$32{,}21\text{ GFLOP}$'
+      - - 'Cruzamento $T^*_{\text{denso}}$ / $T^*_{\text{causal}}$'
+        - '$N_{\text{lin,bloco}}/(2d)$ / $/d$'
+        - '$768$ / $1\,536$'
+        - '$21\,632$ / $43\,264$'
+        - '$52\,224$ / $104\,448$'
+      - - 'Horizonte Chinchilla ($D_{\text{opt}} \approx 20N$)'
+        - '$20\,N_{\text{não-emb}}$'
+        - '$15{,}75\text{ M tok}$'
+        - '$113{,}42\text{ B tok}$'
+        - '$1{,}37\text{ T tok}$'
+      - - 'Orçamento $6ND$ no ótimo Chinchilla'
+        - '$6\,N_{\text{não-emb}}\,D_{\text{opt}}$'
+        - '$7{,}44 \times 10^{13}$'
+        - '$3{,}86 \times 10^{21}$'
+        - '$5{,}62 \times 10^{23}$'
+      - - 'Orçamento $8ND$ (com *checkpointing*)'
+        - '$8\,N_{\text{não-emb}}\,D_{\text{opt}}$'
+        - '$9{,}92 \times 10^{13}$'
+        - '$5{,}15 \times 10^{21}$'
+        - '$7{,}50 \times 10^{23}$'
+
+  - type: heading
+    id: apendice-a-memoria-treino-alinhamento
+    level: 2
+    text: 'Memória de treino, paralelismo e alinhamento'
+
+  - type: paragraph
+    text: >-
+      Em treinamento de precisão mista (`BF16` para pesos e gradientes, `FP32`
+      para cópia mestra e momentos $\mathbf{m}, \mathbf{v}$ do AdamW), os
+      estados estáticos consomem exatamente $16\Psi$ bytes por réplica
+      ([Cap. 09](cap09#cap09-eq-memoria-16psi)). O particionamento ZeRO
+      [@rajbhandari2020zero] divide esses estados entre $N_d$ GPUs, enquanto o
+      *pipeline* 1F1B [@narayanan2021efficient] introduz uma fração de bolha
+      regida por $p$ estágios e $m$ minilotes ([Cap. 11](cap11#cap11-eq-zero-memoria)
+      e [Cap. 11](cap11#cap11-eq-bolha-1f1b)). No pós-treinamento, o número de
+      redes residentes em GPU distingue PPO ($36\Psi$, [Cap. 13](cap13#cap13-eq-memoria-ppo) [@ouyang2022training])
+      de DPO [@rafailov2023direct] e GRPO [@shao2024deepseekmath] ($18\Psi$, [Cap. 14](cap14) e [Cap. 15](cap15#cap15-tab-memoria-ppo-grpo)):
+
+  - type: formula
+    id: apendice-a-eq-memoria-paralelismo
+    label: "(A.3)"
+    latex: |
+      \begin{aligned}
+      M_{\text{estático}} &= \underbrace{2\Psi}_{\text{BF16}} + \underbrace{2\Psi}_{\text{grad.}} + \underbrace{12\Psi}_{\text{AdamW FP32}} = 16\Psi,
+      \qquad f_{\text{bolha}}^{\text{1F1B}} = \frac{p - 1}{m + p - 1}, \\
+      M_{\text{ZeRO-1}} &= 4\Psi + \frac{12\Psi}{N_d}, \qquad
+      M_{\text{ZeRO-2}} = 2\Psi + \frac{14\Psi}{N_d}, \qquad
+      M_{\text{ZeRO-3}} = \frac{16\Psi}{N_d}, \\
+      M_{\text{PPO}} &\approx 36\Psi, \qquad
+      M_{\text{DPO}} = M_{\text{GRPO}} = 18\Psi, \qquad
+      M_{\text{GRPO}\,(\beta=0)} = 16\Psi
+      \end{aligned}
+    intuition: >-
+      ZeRO desloca o gargalo de VRAM para comunicação coletiva, 1F1B exige
+      $m \gg p$ para diluir a bolha e eliminar a rede crítica em DPO ou GRPO
+      corta pela metade a memória estática frente ao PPO.
+    annotations:
+      - symbol: 'N_d'
+        meaning: 'Número de GPUs no grupo de paralelismo de dados (em 3D + ZeRO-1, divide-se ainda por $N_t N_p$, [Cap. 11](cap11#cap11-eq-memoria-3d-zero1)).'
+      - symbol: '36\Psi \text{ vs. } 18\Psi'
+        meaning: 'PPO mantém $\pi_\theta, V_\psi$ treináveis ($32\Psi$) mais $\pi_{\text{ref}}, r_\phi$ congeladas ($4\Psi$); DPO e GRPO mantêm apenas $\pi_\theta$ ($16\Psi$) e $\pi_{\text{ref}}$ ($2\Psi$).'
+
+  - type: paragraph
+    text: >-
+      Conferindo casos-limite imediatos, $N_d = 1$ reduz todos os níveis ZeRO a
+      $16\Psi$, e $m = 4(p - 1)$ limita a bolha do 1F1B a $20\%$; no limite
+      $p = 1$, $f_{\text{bolha}} = 0$. A tabela seguinte traz os valores
+      numéricos prontos em base binária para a família *Lumen-LM*.
+
+  - type: table
+    id: apendice-a-tab-memoria-treino
+    caption: 'Memória estática de pré-treinamento (`BF16`+`FP32`), ZeRO e pós-treinamento (base binária $1\text{ GiB} = 2^{30}\text{ B}$).'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Regime / Estado'
+      - 'Fórmula'
+      - '*Lumen-Nano* (*tied*)'
+      - '*Lumen-7B* (*untied*)'
+      - '*Lumen-70B* (*untied*)'
+    align:
+      - left
+      - left
+      - right
+      - right
+      - right
+    rows:
+      - - 'Pesos `BF16`'
+        - '$2\Psi$'
+        - '$1{,}63\text{ MiB}$'
+        - '$11{,}06\text{ GiB}$'
+        - '$128{,}50\text{ GiB}$'
+      - - 'Estados AdamW `FP32` (mestre, $\mathbf{m}, \mathbf{v}$)'
+        - '$12\Psi$'
+        - '$9{,}76\text{ MiB}$'
+        - '$66{,}38\text{ GiB}$'
+        - '$771{,}01\text{ GiB}$'
+      - - '**Pré-treino / DDP / SFT completo**'
+        - '$16\Psi$'
+        - '**$13{,}02\text{ MiB}$**'
+        - '**$88{,}50\text{ GiB}$**'
+        - '**$1\,028{,}02\text{ GiB}$**'
+      - - 'ZeRO-1 por GPU ($N_d = 8$ / $N_d = 64$)'
+        - '$4\Psi + 12\Psi/N_d$'
+        - '$4{,}47$ / $3{,}41\text{ MiB}$'
+        - '$30{,}42$ / $23{,}16\text{ GiB}$'
+        - '$353{,}38$ / $269{,}05\text{ GiB}$'
+      - - 'ZeRO-2 por GPU ($N_d = 8$ / $N_d = 64$)'
+        - '$2\Psi + 14\Psi/N_d$'
+        - '$3{,}05$ / $1{,}80\text{ MiB}$'
+        - '$20{,}74$ / $12{,}27\text{ GiB}$'
+        - '$240{,}94$ / $142{,}56\text{ GiB}$'
+      - - 'ZeRO-3 / FSDP por GPU ($N_d = 8$ / $N_d = 64$)'
+        - '$16\Psi/N_d$'
+        - '$1{,}63$ / $0{,}20\text{ MiB}$'
+        - '$11{,}06$ / $1{,}38\text{ GiB}$'
+        - '$128{,}50$ / $16{,}06\text{ GiB}$'
+      - - 'DPO / GRPO ($\beta > 0$, $\pi_\theta + \pi_{\text{ref}}$)'
+        - '$18\Psi$'
+        - '$14{,}64\text{ MiB}$'
+        - '$99{,}57\text{ GiB}$'
+        - '$1\,156{,}52\text{ GiB}$'
+      - - 'RLHF com PPO ($\pi_\theta, V_\psi, \pi_{\text{ref}}, r_\phi$)'
+        - '$36\Psi$'
+        - '$29{,}29\text{ MiB}$'
+        - '$199{,}13\text{ GiB}$'
+        - '$2\,313{,}04\text{ GiB}$'
+
+  - type: heading
+    id: apendice-a-inferencia-quantizacao
+    level: 2
+    text: 'Inferência, *KV cache*, especulação e quantização'
+
+  - type: paragraph
+    text: >-
+      Na geração autorregressiva (*decode*), cada *token* novo exige ler todos
+      os pesos do modelo e todo o *KV cache* acumulado da HBM ([Cap. 16](cap16#cap16-eq-memoria-kv)
+      e [Cap. 16](cap16#cap16-eq-roofline-decode)). Comprimir pesos via
+      quantização por grupo [@frantar2022gptq; @lin2023awq] reduz o denominador
+      de $I_{\text{decode}}$ e o piso de latência TPOT ([Cap. 18](cap18#cap18-eq-bits-efetivos)),
+      enquanto a decodificação especulativa [@leviathan2022fast] amortiza a
+      leitura dos pesos verificando $\gamma$ *tokens* em paralelo com
+      distribuição exata ([Cap. 17](cap17#cap17-eq-speedup-especulativa)):
+
+  - type: formula
+    id: apendice-a-eq-inferencia-quant
+    label: "(A.4)"
+    latex: |
+      \begin{aligned}
+      M_{\text{KV}} &= 2\,L\,n_{\text{kv}}\,d_k\,T\,B\,b, \qquad
+      I_{\text{decode}} = \frac{2\Psi B}{b\Psi + M_{\text{KV}}}
+      \;\xrightarrow[\text{BF16}]{}\; \frac{2\Psi B}{2\Psi + M_{\text{KV}}}, \\
+      \text{TPOT}_{\min} &= \frac{b\Psi + M_{\text{KV}}}{\beta_{\text{HBM}}}, \qquad
+      b_{\text{ef}} = k + \frac{16}{g}, \qquad
+      S(\alpha, \gamma, c) = \frac{1 - \alpha^{\gamma+1}}{(1 - \alpha)(\gamma c + 1)}
+      \end{aligned}
+    intuition: >-
+      No *decode* em `BF16` com lote pequeno, $I_{\text{decode}} \le B \ll I^*$,
+      prendendo a GPU à largura de banda HBM; GQA encolhe $M_{\text{KV}}$,
+      quantização encolhe $b\Psi$ e especulação multiplica os *tokens* gerados
+      por leitura de pesos.
+    annotations:
+      - symbol: 'b_{\text{ef}} = k + 16/g'
+        meaning: 'Bits efetivos em quantização simétrica com fator de escala `FP16` por grupo de $g$ pesos (distinto da razão $h/n_{\text{kv}}$ do GQA; em quantização afim com ponto zero `FP16`, soma-se $32/g$, [Cap. 18](cap18#cap18-eq-bits-efetivos)).'
+      - symbol: 'S(\alpha, \gamma, c)'
+        meaning: 'Fator de aceleração (*speedup*) esperado na decodificação especulativa, com taxa de aceitação $\alpha \in (0, 1)$, horizonte $\gamma$ e razão de custo $c = t_{\text{draft}}/t_{\text{alvo}}$.'
+
+  - type: paragraph
+    text: >-
+      Dois testes numéricos fixam a escala: em `W4A16` simétrico com
+      $g = 128$, $b_{\text{ef}} = 4 + 16/128 = 4{,}125\text{ bits/peso}$;
+      e na decodificação especulativa com $\alpha = 0{,}8$, $\gamma = 4$ e
+      $c = 0{,}05$, cada ciclo gera em média
+      $(1 - 0{,}8^5)/(1 - 0{,}8) = 3{,}36$ *tokens* ao custo de $1{,}20$ passe
+      do modelo-alvo, entregando *speedup* de $2{,}80\times$. Na tabela final,
+      os pisos de TPOT referem-se a uma GPU classe H100 SXM5
+      ($\pi_{\text{pico}} = 989\text{ TFLOP/s}$,
+      $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$, $I^* \approx 295{,}2\text{ FLOP/byte}$,
+      [Cap. 10](cap10#cap10-eq-roofline)).
+
+  - type: table
+    id: apendice-a-tab-inferencia-quant
+    caption: 'Contabilidade de *KV cache* (`BF16`), intensidade aritmética, TPOT mínimo (1 H100, $3{,}35\text{ TB/s}$) e `W4A16` ($g = 128$).'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Métrica de inferência / compressão'
+      - 'Condição / Fórmula'
+      - '*Lumen-Nano*'
+      - '*Lumen-7B*'
+      - '*Lumen-70B*'
+    align:
+      - left
+      - left
+      - right
+      - right
+      - right
+    rows:
+      - - '*KV cache* por *token* (GQA congelado, `BF16`)'
+        - '$2\,L\,n_{\text{kv}}\,d_k \cdot 2$'
+        - '**$1\text{ KiB}$**'
+        - '**$128\text{ KiB}$**'
+        - '**$320\text{ KiB}$**'
+      - - '*KV cache* por sequência em $T = 4\,096$ (`BF16`)'
+        - '$4\,096 \cdot M_{\text{KV/tok}}$'
+        - '— ($T_{\max}=256$)'
+        - '$0{,}50\text{ GiB}$'
+        - '$1{,}25\text{ GiB}$'
+      - - '*KV cache* por sequência em $T_{\max}$ (`BF16`)'
+        - '$T_{\max} \cdot M_{\text{KV/tok}}$'
+        - '$256\text{ KiB}$'
+        - '$1{,}00\text{ GiB}$'
+        - '$2{,}50\text{ GiB}$'
+      - - 'Fator de redução GQA vs. MHA no *KV cache*'
+        - '$h / n_{\text{kv}}$'
+        - '$2\times$'
+        - '$4\times$'
+        - '$8\times$'
+      - - '$I_{\text{decode}}$ (`BF16`, $T = 4\,096$, $B = 1$ / $B = 32$)'
+        - '$2\Psi B / (2\Psi + M_{\text{KV}})$'
+        - '—'
+        - '$0{,}96$ / $13{,}08$'
+        - '$0{,}99$ / $24{,}40$'
+      - - '$\text{TPOT}_{\min}$ (`BF16`, $B = 1$, $T \to 0$, $1\times$ H100)'
+        - '$2\Psi / \beta_{\text{HBM}}$'
+        - '$< 0{,}001\text{ ms}$'
+        - '$3{,}55\text{ ms}$'
+        - '$41{,}19\text{ ms}$'
+      - - 'Pesos `W4A16` simétrico ($g = 128$, $4{,}125\text{ bits}$)'
+        - 'Lineares `W4` + emb./norm `BF16`'
+        - '$0{,}51\text{ MiB}$'
+        - '$3{,}22\text{ GiB}$'
+        - '$33{,}87\text{ GiB}$'
+      - - '$\text{TPOT}_{\min}$ (`W4A16` misto, $B = 1$, $T \to 0$)'
+        - '$M_{\text{W4}} / \beta_{\text{HBM}}$'
+        - '$< 0{,}001\text{ ms}$'
+        - '$1{,}03\text{ ms}$'
+        - '$10{,}86\text{ ms}$'
+
+  - type: callout
+    variant: note
+    id: apendice-a-nota-conversao-unidades
+    title: 'Atenção à conversão $\text{GiB} \to \text{GB}$ no cálculo de TPOT'
+    blocks:
+      - type: paragraph
+        text: >-
+          No *Lumen-70B* em `BF16`, $2\Psi = 137{,}978 \times 10^9\text{ bytes} = 128{,}50\text{ GiB}$.
+          Para obter $\text{TPOT}_{\min} = 41{,}19\text{ ms}$ em uma H100 de
+          $3{,}35\text{ TB/s}$, divida o valor em **bytes exatos** (ou `GB`
+          decimais) por $3{,}35 \times 10^{12}\text{ B/s}$ ([Cap. 16](cap16)).
+          Dividir $128{,}50$ diretamente por $3{,}35$ subestima a latência em
+          $7{,}4\%$ (erro $2^{30}/10^9 = 1{,}0737$).
+
+  - type: references
+    title: 'Referências das fórmulas consolidadas'
+    items:
+      - cite: vaswani2017attention
+        context: 'Arquitetura Transformer original e atenção por produto escalar escalado.'
+      - cite: ainslie2023gqa
+        context: 'Formulação de *Grouped-Query Attention* (GQA) e redução $h/n_{\text{kv}}$ do *KV cache*.'
+      - cite: su2021roformer
+        context: 'Codificação posicional rotatória (RoPE) aplicada a $Q$ e $K$.'
+      - cite: zhang2019root
+        context: 'Normalização `RMSNorm` sem recentralização de média.'
+      - cite: shazeer2020glu
+        context: 'Subcamada FFN SwiGLU com três matrizes e razão $d_{\text{ff}} \approx \frac{8}{3}d$.'
+      - cite: kaplan2020scaling
+        context: 'Aproximação $C \approx 6ND$ e leis de escala pioneiras.'
+      - cite: hoffmann2022training
+        context: 'Parametrização Chinchilla $L(N, D)$ e alocação computacionalmente ótima $D_{\text{opt}} \approx 20N$.'
+      - cite: rajbhandari2020zero
+        context: 'Contabilidade de estados $16\Psi$ em precisão mista e particionamento ZeRO-1/2/3.'
+      - cite: narayanan2021efficient
+        context: 'Fração de bolha do *pipeline* 1F1B e composição de paralelismo 3D.'
+      - cite: chen2016training
+        context: 'Rematerialização de ativações (*activation checkpointing*) e custo $8ND$.'
+      - cite: ouyang2022training
+        context: 'Pipeline de RLHF com PPO e orçamento de quatro redes ($36\Psi$).'
+      - cite: rafailov2023direct
+        context: 'Otimização Direta de Preferências (DPO) com duas redes ($18\Psi$).'
+      - cite: shao2024deepseekmath
+        context: 'Otimização de Política Relativa em Grupo (GRPO) sem rede crítica ($18\Psi$ / $16\Psi$).'
+      - cite: leviathan2022fast
+        context: 'Decodificação especulativa exata e fórmula fechada de *speedup* $S(\alpha, \gamma, c)$.'
+      - cite: frantar2022gptq
+        context: 'Quantização pós-treinamento em 4 bits por grupo (`W4A16`).'
+      - cite: lin2023awq
+        context: 'Quantização `W4A16` consciente de ativações com escala por grupo $g = 128$.'

@@ -1,0 +1,402 @@
+id: apendice-b
+kind: appendix
+number: "B"
+title: 'Arquitetura Completa do *Lumen-LM* (Guia Modular)'
+summary: 'Mapa modular integrando todos os componentes do *Lumen-LM* dos Capítulos 02 a 19, tabela oficial de escalonamento (*Lumen-Nano*, *Lumen-7B* e *Lumen-70B*), referência executável completa em PyTorch e bateria de seis *sanity checks* de implementação.'
+status: rascunho
+reading_time_min: 11
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Do [Capítulo 02](cap02) ao [Capítulo 19](cap19), cada peça do ***Lumen-LM*** foi derivada e testada de forma isolada: tokenização subpalavra, fluxo residual, atenção agrupada, rotações posicionais, normalização, otimização estável, paralelismo 3D, pós-treinamento, *KV cache*, quantização e interpretabilidade. Este apêndice reúne todas essas peças em um único mapa de contratos de *shapes*, congela a tabela oficial de escalonamento da família (*Lumen-Nano*, *Lumen-7B* e *Lumen-70B*), consolida o núcleo executável ponta a ponta do *Lumen-Nano* em PyTorch e organiza os seis testes unitários indispensáveis para auditar qualquer implementação do zero.'
+
+  - type: heading
+    id: apendice-b-mapa-modular
+    level: 2
+    text: 'Mapa modular do Lumen-LM'
+
+  - type: paragraph
+    text: 'A longevidade da arquitetura Transformer *decoder-only* [@vaswani2017attention] decorre de um único contrato estrutural: o fluxo residual `(B, T, d)`. Cada camada lê esse barramento, executa sua transformação especializada e soma um incremento de mesmo formato, permitindo substituir atenção densa por FlashAttention, FFN densa por MoE ou projeções congeladas por adaptadores LoRA sem romper os módulos vizinhos.'
+
+  - type: paragraph
+    text: 'A tabela abaixo indexa os catorze módulos construídos ao longo do tratado, ligando cada componente ao seu capítulo de origem, à implementação de referência e ao contrato exato de *shapes* na convenção *batch-first*.'
+
+  - type: table
+    id: apendice-b-tab-mapa-modular
+    variant: data
+    row_headers: true
+    caption: 'Mapa modular do *Lumen-LM*: componentes, capítulos de origem, código de referência e contratos de *shapes*.'
+    columns:
+      - 'Módulo'
+      - 'Capítulo e código'
+      - 'Contrato de *shapes*'
+      - 'Papel arquitetural no *Lumen-LM*'
+    align: [left, left, left, left]
+    rows:
+      - - 'Tokenizador BPE'
+        - '[Cap. 02](cap02#cap02-code-byte-bpe)'
+        - '`str` $\to$ `(B, T)` inteiros em $[0, |V|)$'
+        - 'Segmentação reversível *byte-level* BPE [@sennrich2016neural] sem *tokens* desconhecidos.'
+      - - '*Embeddings* + *weight tying*'
+        - '[Cap. 03](cap03#cap03-code-emb-residual)'
+        - '`(B, T)` $\to$ `(B, T, d)` $\to$ `(B, T, |V|)`'
+        - 'Tabela $W_E \in \mathbb{R}^{|V|\times d}$ e projeção $W_U$ (amarrada no *Nano* [@press2017using], *untied* em 7B/70B).'
+      - - 'SDPA causal e GQA'
+        - '[Cap. 04](cap04#cap04-code-sdpa-causal) · [Cap. 05](cap05#cap05-code-gqa-lumen-nano)'
+        - '`q:(B,h,T,d_k)`, `k,v:(B,n_kv,T,d_k)` $\to$ `(B,T,d)`'
+        - 'Atenção causal escalonada por $1/\sqrt{d_k}$ com $n_{\text{kv}} < h$ cabeças compartilhadas [@ainslie2023gqa].'
+      - - 'RoPE'
+        - '[Cap. 06](cap06#cap06-code-rope-lumen)'
+        - '`(B, h|n_kv, T, d_k)` $\to$ `(B, h|n_kv, T, d_k)`'
+        - 'Rotações ortogonais 2D por índice $m + \text{offset}$ [@su2021roformer], com zero pesos treináveis.'
+      - - 'RMSNorm + SwiGLU + MoE'
+        - '[Cap. 07](cap07#cap07-code-lumen-nano)'
+        - '`(B, T, d)` $\to$ `(B, T, d_ff)` $\to$ `(B, T, d)`'
+        - 'Bloco Pré-RMSNorm [@zhang2019root] com FFN SwiGLU [@shazeer2020glu] ou roteamento esparso *top-$k$* [@fedus2021switch].'
+      - - 'AdamW + *z-loss*'
+        - '[Cap. 08](cap08#cap08-code-treino-lumen-nano)'
+        - 'Gradientes e estados sobre $\Psi$ pesos'
+        - 'Inicialização residual $1/\sqrt{2L}$, decaimento desacoplado [@loshchilov2017decoupled], *clipping* e estabilidade de *logits*.'
+      - - 'FlashAttention *tiling*'
+        - '[Cap. 10](cap10#cap10-code-flash-tiling)'
+        - 'Blocos `(B_r, d_k)` e `(B_c, d_k)` em SRAM'
+        - 'Atenção exata em memória $O(T)$ de HBM via *online softmax* [@dao2022flashattention].'
+      - - 'Megatron TP'
+        - '[Cap. 11](cap11#cap11-code-megatron-tp)'
+        - 'Fatias `(d, d_ff/N_t)` e `(d_ff/N_t, d)`'
+        - 'Particionamento coluna-linha intra-nó [@shoeybi2019megatron] com $2$ *All-Reduce* por bloco no *forward*.'
+      - - 'LoRA (e QLoRA)'
+        - '[Cap. 12](cap12#cap12-code-lora-sft)'
+        - '`A:(d_in, r)`, `B:(r, d_out)` $\to$ `(B, T, d_out)`'
+        - 'Adaptação de baixo posto fundível [@hu2021lora] com máscara *assistant-only* (`ignore_index=-100`).'
+      - - 'PPO, DPO e GRPO'
+        - '[Cap. 13](cap13#cap13-code-rlhf-ppo) · [Cap. 14](cap14#cap14-code-dpo-simpo) · [Cap. 15](cap15#cap15-code-grpo-step)'
+        - 'Log-probs `(B, T)` e vantagens `(B,)` ou `(G,)`'
+        - 'Alinhamento com penalidade KL [@ouyang2022training; @rafailov2023direct] e raciocínio verificável sem crítica [@shao2024deepseekmath].'
+      - - '*KV cache* + amostragem'
+        - '[Cap. 16](cap16#cap16-code-kv-cache-sampling)'
+        - '`kv:(B, n_kv, t, d_k)`; `logits:(B, 1, |V|)`'
+        - 'Decodificação incremental $O(T^2)$ com temperatura $\tau$, *top-$p$* [@holtzman2019curious] e *min-$p$*.'
+      - - 'PagedAttention e especulativa'
+        - '[Cap. 17](cap17#cap17-code-serving-sim)'
+        - 'Blocos físicos `(N_blk, n_kv, B_p, d_k)`'
+        - 'Paginação de *KV cache* sem fragmentação [@kwon2023efficient] e aceleração exata com rascunho [@leviathan2022fast].'
+      - - 'PTQ (`W4A16` / `W8A8`)'
+        - '[Cap. 18](cap18#cap18-code-ptq-outlier)'
+        - 'Pesos inteiros + escalas por grupo `g`'
+        - 'Compressão de pesos e *KV cache* preservando canais *outliers* [@frantar2022gptq; @lin2023awq].'
+      - - '*Logit Lens* e SAE'
+        - '[Cap. 19](cap19#cap19-code-auditoria-sae)'
+        - '`(B, T, d)` $\to$ `(B, T, |V|)` ou `(B, T, m)`'
+        - 'Projeção intermediária via `norm_f` + $W_U$ e decomposição esparsa em atributos monossêmicos [@cunningham2023sparse].'
+
+  - type: paragraph
+    text: 'Observe no [Mapa Modular](#apendice-b-tab-mapa-modular) que apenas dois módulos alteram o formato externo de entrada e saída do modelo: o tokenizador converte texto em inteiros `(B, T)` e a cabeça *unembedding* projeta `(B, T, d)` em `(B, T, |V|)`. Todos os demais operam de forma componível dentro do barramento residual ou sobre o ciclo de treino, pós-treino e inferência.'
+
+  - type: heading
+    id: apendice-b-tabela-escalonamento
+    level: 2
+    text: 'Escalonamento oficial da família Lumen-LM'
+
+  - type: paragraph
+    text: 'A tabela a seguir consolida a especificação oficial congelada no [Capítulo 00](cap00#cap00-tab-lumen-lm), no [Capítulo 07](cap07#cap07-tab-anatomia-parametros), no [Capítulo 09](cap09#cap09-tab-lumen-orcamento), no [Capítulo 11](cap11#cap11-we-lumen70b-3d), no [Capítulo 16](cap16#cap16-tab-kv-cache-lote) e no [Capítulo 18](cap18#cap18-we-outlier-smoothquant-lumen70b). Todas as capacidades em `KiB`, `MiB` e `GiB` usam base binária ($2^{10}, 2^{20}, 2^{30}$ bytes) e projeções lineares sem viés.'
+
+  - type: table
+    id: apendice-b-tab-escalonamento
+    variant: comparison
+    row_headers: true
+    caption: 'Escalonamento oficial de arquitetura, parâmetros exatos, memória de treino $16\Psi$, *KV cache*, treinamento 3D e inferência 4-bit na família *Lumen-LM*.'
+    columns:
+      - 'Especificação'
+      - '*Lumen-Nano* (CPU)'
+      - '*Lumen-7B* (1 nó)'
+      - '*Lumen-70B* (*cluster*)'
+    align: [left, right, right, right]
+    rows:
+      - - 'Camadas $L$ / Largura $d$'
+        - '$4$ / $128$'
+        - '$32$ / $4\,096$'
+        - '$80$ / $8\,192$'
+      - - 'Cabeças $h$ / $n_{\text{kv}}$ / $d_k$'
+        - '$4$ / $2$ / $32$'
+        - '$32$ / $8$ / $128$'
+        - '$64$ / $8$ / $128$'
+      - - 'Razão GQA ($h / n_{\text{kv}}$)'
+        - '$2\times$'
+        - '$4\times$'
+        - '$8\times$'
+      - - 'Largura SwiGLU $d_{\text{ff}}$ ($d_{\text{ff}}/d$)'
+        - '$384$ ($3{,}00\,d$)'
+        - '$11\,008$ ($2{,}69\,d$)'
+        - '$28\,672$ ($3{,}50\,d$)'
+      - - 'Vocabulário $|V|$ / Contexto $T_{\max}$'
+        - '$512$ / $256$'
+        - '$32\,768$ / $8\,192$'
+        - '$32\,768$ / $8\,192$'
+      - - 'RoPE base $\theta$ / *Weight tying*'
+        - '$10\,000$ / Sim (*tied*)'
+        - '$10\,000$ / Não (*untied*)'
+        - '$10\,000$ / Não (*untied*)'
+      - - 'Inicialização residual $\sigma_{\text{res}} = 0{,}02/\sqrt{2L}$'
+        - '$7{,}07 \times 10^{-3}$'
+        - '$2{,}50 \times 10^{-3}$'
+        - '$1{,}58 \times 10^{-3}$'
+      - - 'Parâmetros por bloco (GQA + SwiGLU + $2\times$RMSNorm)'
+        - '$196\,864$'
+        - '$177\,217\,536$'
+        - '$855\,654\,400$'
+      - - 'Parâmetros não-*embedding* ($L$ blocos + RMSNorm final)'
+        - '$787\,584$'
+        - '$5\,670\,965\,248$'
+        - '$68\,452\,360\,192$'
+      - - '**Total oficial de parâmetros $\Psi$**'
+        - '**$853\,120$**'
+        - '**$5\,939\,400\,704$**'
+        - '**$68\,989\,231\,104$**'
+      - - 'Pesos `BF16` ($2\Psi$)'
+        - '$1{,}63\text{ MiB}$'
+        - '$11{,}06\text{ GiB}$'
+        - '$128{,}50\text{ GiB}$'
+      - - 'Memória estática de treino ($16\Psi$, AdamW `FP32`)'
+        - '$13{,}02\text{ MiB}$'
+        - '$88{,}50\text{ GiB}$'
+        - '$1\,028{,}02\text{ GiB}$'
+      - - '*KV cache* por *token* (`BF16`, $2 L n_{\text{kv}} d_k b$)'
+        - '$1{,}00\text{ KiB}$'
+        - '$128\text{ KiB}$'
+        - '$320\text{ KiB}$'
+      - - '*KV cache* em $T_{\max}$ ($B = 1$, `BF16`)'
+        - '$256\text{ KiB}$'
+        - '$1{,}00\text{ GiB}$'
+        - '$2{,}50\text{ GiB}$'
+      - - 'Treinamento distribuído 3D recomendado'
+        - 'Monolítico (CPU ou $1$ GPU)'
+        - '$1$ nó ($8\times 80\text{ GiB}$): $N_t{=}1, N_p{=}1, N_d{=}8$ (ZeRO-2: $20{,}74\text{ GiB}$/GPU)'
+        - '$8$ nós ($64\times 80\text{ GiB}$): $N_t{=}8, N_p{=}4$ (1F1B), $N_d{=}2$ (ZeRO-1: $20{,}08\text{ GiB}$ est./GPU)'
+      - - 'Inferência 4-bit (`W4A16`, $g=128$, *emb*/normas `BF16`)'
+        - '$0{,}51\text{ MiB}$ (CPU `FP32`: $3{,}25\text{ MiB}$)'
+        - '$3{,}22\text{ GiB}$ ($1$ GPU de $8\text{–}16\text{ GiB}$)'
+        - '$33{,}87\text{ GiB}$ ($1$ GPU de $48\text{–}80\text{ GiB}$; TPOT piso $10{,}86\text{ ms}$)'
+    source: 'Cálculo exato sobre a especificação congelada, auditado em `verification/apendice_b_verify.py` [@rajbhandari2020zero; @narayanan2021efficient; @ainslie2023gqa].'
+
+  - type: paragraph
+    text: 'A [Tabela de Escalonamento](#apendice-b-tab-escalonamento) destaca duas transições de engenharia. Primeiro, entre o *Lumen-Nano* e o *Lumen-7B*, os estados estáticos $16\Psi$ ultrapassam o teto de uma GPU de $80\text{ GiB}$ ($88{,}50\text{ GiB}$), tornando o particionamento ZeRO-2 ou FSDP obrigatório [@rajbhandari2020zero]. Segundo, no *Lumen-70B*, a combinação de GQA $8\times$ ($320\text{ KiB/token}$) com quantização `W4A16` ($g = 128$, $4{,}125\text{ bits}$ por peso linear) reduz os pesos de $128{,}50\text{ GiB}$ para $33{,}87\text{ GiB}$, permitindo servir o modelo inteiro em uma única placa de $48\text{–}80\text{ GiB}$ [@lin2023awq].'
+
+  - type: heading
+    id: apendice-b-referencia-executavel
+    level: 2
+    text: 'Referência executável integrada do Lumen-Nano'
+
+  - type: paragraph
+    text: 'O bloco abaixo consolida o núcleo completo do *Lumen-Nano* em PyTorch [@paszke2019pytorch], unificando a montagem do [Capítulo 07](cap07#cap07-code-lumen-nano), a inicialização residual e o otimizador AdamW do [Capítulo 08](cap08#cap08-code-treino-lumen-nano) e a decodificação incremental com *KV cache* e *top-$p$* do [Capítulo 16](cap16#cap16-code-kv-cache-sampling). O mesmo arquivo verifica a contagem exata de $853\,120$ parâmetros, a queda da perda em cinco passos de treino e a paridade numérica entre *prefill*+*decode* com *KV cache* e o *forward* completo.'
+
+  - type: codewalk
+    id: apendice-b-code-lumen-nano-completo
+    title: 'Lumen-Nano integrado em PyTorch: treino AdamW + geração com KV cache e top-p'
+    language: python
+    executable: true
+    code: |
+      import math, torch, torch.nn as nn, torch.nn.functional as F
+      class RMSNorm(nn.Module):
+          def __init__(self, d: int, eps: float = 1e-6) -> None:
+              super().__init__()
+              self.eps, self.gamma = eps, nn.Parameter(torch.ones(d))
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.gamma
+      class SwiGLU(nn.Module):
+          def __init__(self, d: int, d_ff: int) -> None:
+              super().__init__()
+              self.w_gate, self.w_up = nn.Linear(d, d_ff, bias=False), nn.Linear(d, d_ff, bias=False)
+              self.w_down = nn.Linear(d_ff, d, bias=False)
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+      def apply_rope(x: torch.Tensor, offset: int = 0, base: float = 10000.0) -> torch.Tensor:
+          _, _, T, d_k = x.shape
+          freqs = base ** (-torch.arange(0, d_k, 2, device=x.device).float() / d_k)
+          ang = torch.outer(torch.arange(offset, offset + T, device=x.device).float(), freqs)
+          c, s, xe, xo = ang.cos()[None, None], ang.sin()[None, None], x[..., 0::2], x[..., 1::2]
+          return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+      class GQAAttention(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int) -> None:
+              super().__init__()
+              self.h, self.n_kv, self.d_k, self.rep = h, n_kv, d // h, h // n_kv
+              self.w_q, self.w_o = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+              self.w_k, self.w_v = nn.Linear(d, n_kv * self.d_k, bias=False), nn.Linear(d, n_kv * self.d_k, bias=False)
+          def forward(self, x: torch.Tensor, kv=None):
+              B, T, d = x.shape
+              off = 0 if kv is None else kv[0].size(2)
+              q = apply_rope(self.w_q(x).view(B, T, self.h, self.d_k).transpose(1, 2), off)
+              k = apply_rope(self.w_k(x).view(B, T, self.n_kv, self.d_k).transpose(1, 2), off)
+              v = self.w_v(x).view(B, T, self.n_kv, self.d_k).transpose(1, 2)
+              if kv is not None:
+                  k, v = torch.cat([kv[0], k], dim=2), torch.cat([kv[1], v], dim=2)
+              out = F.scaled_dot_product_attention(q, k.repeat_interleave(self.rep, 1), v.repeat_interleave(self.rep, 1), is_causal=(T > 1))
+              return self.w_o(out.transpose(1, 2).contiguous().view(B, T, d)), (k, v)
+      class TransformerBlock(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int, d_ff: int) -> None:
+              super().__init__()
+              self.norm1, self.attn, self.norm2, self.ffn = RMSNorm(d), GQAAttention(d, h, n_kv), RMSNorm(d), SwiGLU(d, d_ff)
+          def forward(self, x: torch.Tensor, kv=None):
+              h, new_kv = self.attn(self.norm1(x), kv); x = x + h
+              return x + self.ffn(self.norm2(x)), new_kv
+      class LumenNano(nn.Module):
+          def __init__(self, V: int = 512, L: int = 4, d: int = 128, h: int = 4, n_kv: int = 2, d_ff: int = 384) -> None:
+              super().__init__()
+              self.w_e, self.norm_f = nn.Embedding(V, d), RMSNorm(d)
+              self.blocks = nn.ModuleList([TransformerBlock(d, h, n_kv, d_ff) for _ in range(L)])
+              for m in self.modules():
+                  if isinstance(m, (nn.Linear, nn.Embedding)): nn.init.normal_(m.weight, std=0.02)
+              for blk in self.blocks:
+                  for w in (blk.attn.w_o.weight, blk.ffn.w_down.weight):
+                      nn.init.normal_(w, std=0.02 / math.sqrt(2 * L))
+          def forward(self, ids: torch.Tensor, cache=None):
+              x, next_cache = self.w_e(ids), []
+              for i, blk in enumerate(self.blocks):
+                  x, kv = blk(x, None if cache is None else cache[i]); next_cache.append(kv)
+              return F.linear(self.norm_f(x), self.w_e.weight), next_cache
+      def sample_top_p(logits: torch.Tensor, tau: float = 0.8, top_p: float = 0.9) -> torch.Tensor:
+          probs = F.softmax(logits / tau, dim=-1)
+          sp, idx = probs.sort(dim=-1, descending=True)
+          keep = (sp.cumsum(dim=-1) - sp) < top_p; keep[..., 0] = True
+          filt = torch.where(keep, sp, 0.0)
+          return torch.multinomial(torch.zeros_like(probs).scatter(-1, idx, filt / filt.sum(-1, keepdim=True)), 1)
+
+      torch.manual_seed(42); model = LumenNano()
+      n_params = sum(p.numel() for p in model.parameters()); assert n_params == 853_120
+      ids, opt, losses = torch.randint(0, 512, (2, 16)), torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=0.1), []
+      for _ in range(5):
+          opt.zero_grad(); logits, _ = model(ids)
+          loss = F.cross_entropy(logits[:, :-1].reshape(-1, 512), ids[:, 1:].reshape(-1))
+          loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step(); losses.append(loss.item())
+      assert losses[-1] < losses[0]
+      model.eval()
+      with torch.no_grad():
+          seq = ids[:1, :6].clone(); logits, cache = model(seq); max_diff = 0.0
+          for _ in range(4):
+              nxt = sample_top_p(logits[:, -1, :], tau=0.8, top_p=0.9); seq = torch.cat([seq, nxt], dim=1)
+              logits, cache = model(nxt, cache); full_logits, _ = model(seq)
+              max_diff = max(max_diff, (logits[:, -1, :] - full_logits[:, -1, :]).abs().max().item())
+      assert max_diff < 1e-5
+      print(f"params={n_params} loss0={losses[0]:.4f} loss4={losses[-1]:.4f} max_diff={max_diff:.2e}")
+    annotations:
+      - lines: "2-14"
+        note: '**RMSNorm e SwiGLU:** normalização sem média e subcamada FFN com portão $\operatorname{SiLU}$ em três matrizes sem viés.'
+        shape: '(B, T, 128) -> (B, T, 384) -> (B, T, 128)'
+        eq_ref: 'cap07#cap07-eq-ln-rmsnorm'
+      - lines: "15-20"
+        note: '**RoPE com `offset`:** aplica rotações 2D nas posições `offset..offset+T-1`, preservando chaves já gravadas no cache.'
+        shape: '(B, h|n_kv, T, 32)'
+        eq_ref: 'cap06#cap06-eq-rope-complexo'
+      - lines: "21-36"
+        note: '**GQA + *KV cache*:** concatena `(k, v)` no eixo temporal `dim=2` e usa `is_causal=(T > 1)` para *prefill* e *decode*.'
+        shape: 'q:(B,4,T,32), kv:(B,2,t,32) -> (B,T,128)'
+        eq_ref: 'cap16#cap16-eq-memoria-kv'
+      - lines: "37-58"
+        note: '**Bloco Pré-Norm e `LumenNano`:** soma residual limpa, escalonamento $0{,}02/\sqrt{2L}$ em `w_o` e `w_down` e cabeça amarrada ($W_U = W_E^\top$).'
+        shape: '(B, T) -> (B, T, 512)'
+        eq_ref: 'cap07#cap07-eq-pre-norm-bloco'
+      - lines: "59-64"
+        note: '**Amostragem *top-$p$*:** escala por temperatura $\tau$, retém o núcleo mínimo de massa $\ge p$ e renormaliza antes de `multinomial`.'
+        shape: '(1, 512) -> (1, 1)'
+        eq_ref: 'cap16#cap16-eq-truncamento'
+      - lines: "66-82"
+        note: '**Ciclo completo verificado:** audita `853.120` pesos, queda de perda em 5 passos de AdamW e paridade de *KV cache* (`< 1e-5`).'
+        shape: 'ids:(2, 16); seq:(1, 10)'
+        eq_ref: 'cap08#cap08-eq-adamw'
+
+  - type: paragraph
+    text: 'Na execução com semente `42` em CPU `float32`, o programa imprime `params=853120`, `loss0=6.3317` (próximo a $\ln 512 \approx 6{,}2383$), `loss4=4.3996` após cinco passos de AdamW e `max_diff=7.15e-07 < 1e-5` entre a geração incremental com *KV cache* e o *forward* completo sobre a sequência acumulada.'
+
+  - type: paragraph
+    text: 'Essa base de $82$ linhas também funciona como ponto de encaixe direto para os demais módulos do tratado: substituir projeções `nn.Linear` por `LoRALinear` do [Capítulo 12](cap12#cap12-code-lora-sft) ativa ajuste fino de baixo posto sem alterar `forward`, e trocar `SwiGLU` por roteamento *top-$k$* do [Capítulo 07](cap07#cap07-mistura-especialistas-moe) converte o bloco em MoE mantendo intacto o contrato `(B, T, d)`.'
+
+  - type: heading
+    id: apendice-b-sanity-checks
+    level: 2
+    text: 'Guia de depuração e sanity checks'
+
+  - type: paragraph
+    text: 'Erros silenciosos em LLMs raramente disparam exceções de formato: um `offset` esquecido no RoPE, um vazamento futuro na máscara ou um rótulo desalinhado produzem curvas de perda que ainda descem, mascarando defeitos estruturais por horas de GPU. Antes de escalar qualquer treino ou servir um *checkpoint*, execute esta bateria mínima de seis testes unitários automatizados (todos implementados e validados em `verification/apendice_b_verify.py` sobre o `LumenNano` acima, com apoio de NumPy [@numpy2020harris]).'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Perda inicial próxima de $\ln |V|$'
+        text: 'Antes do primeiro passo do otimizador, avalie a entropia cruzada em um lote aleatório: sob *logits* iniciais de pequena variância, a perda deve orbitar $\ln |V|$ ($6{,}2383\text{ nats}$ para $|V|=512$; $10{,}3972\text{ nats}$ para $|V|=32\,768$). Desvios acima de $0{,}5\text{ nat}$ indicam escala incorreta dos pesos, erro no *weight tying* ou redução errada da perda.'
+      - title: 'Teste de vazamento causal por gradiente'
+        text: 'Passe um tensor de *embeddings* com `requires_grad=True`, derive apenas a soma dos *logits* de uma posição intermediária $t$ e verifique se $\max_{s > t} \|\nabla_{\mathbf{x}_s} \mathbf{z}_t\|_\infty = 0$ enquanto $\max_{s \le t} \|\nabla_{\mathbf{x}_s} \mathbf{z}_t\|_\infty > 0$. Qualquer gradiente não nulo em $s > t$ denuncia máscara causal ausente, sinal invertido ou permutação errada em `view`/`transpose`.'
+      - title: 'Invariância relativa e norma do RoPE sob translação'
+        text: 'Para vetores aleatórios $\mathbf{q}, \mathbf{k}$, posições $m, n$ e deslocamento inteiro $\Delta$, verifique $\|R_m\mathbf{q}\|_2 = \|\mathbf{q}\|_2$ e $|\langle R_{m+\Delta}\mathbf{q}, R_{n+\Delta}\mathbf{k}\rangle - \langle R_m\mathbf{q}, R_n\mathbf{k}\rangle| < 10^{-5}$ em `float32`. Divergências revelam pareamento errado de coordenadas pares e ímpares ou frequências mal indexadas.'
+      - title: 'Paridade numérica do *KV cache* (*prefill* + *decode* vs. *forward* completo)'
+        text: 'Compare os *logits* da última posição obtidos em *prefill* seguido de múltiplos passos de *decode* com `cache` contra um único *forward* sem cache sobre a mesma sequência inteira (`max_diff < 1e-5` em `float32`). Esse teste captura imediatamente `offset` omitido no RoPE, concatenação no eixo errado ou `is_causal=True` aplicado quando $T = 1$.'
+      - title: 'Sobreajuste de um único minilote (*single-batch overfit*)'
+        text: 'Treine o modelo repetidamente sobre um único lote fixo (ex.: $B = 2, T = 16$) com AdamW por algumas dezenas de iterações sem regularização pesada. A perda deve despencar de $\approx \ln |V|$ para abaixo de $0{,}1\text{ nat}$ em segundos na CPU; estagnação indica deslocamento incorreto entre `logits[:, :-1]` e `ids[:, 1:]`, ausência de `zero_grad()` ou parâmetros fora do otimizador.'
+      - title: 'Norma de gradiente finita e fluxo até $W_E$'
+        text: 'Após `loss.backward()`, confirme que todos os parâmetros treináveis possuem `.grad` finito (zero `NaN` ou `Inf`), que `w_e.weight.grad` é não nulo e que a norma global pós-`clip_grad_norm_` respeita exatamente o limite configurado (como $\le 1{,}0$). Esse teste assegura integridade da retropropagação através das conexões Pré-RMSNorm.'
+
+  - type: callout
+    variant: pitfall
+    id: apendice-b-pitfall-mascara-decode
+    title: 'O bug mais comum ao adicionar *KV cache*: `is_causal=True` com $T = 1$'
+    blocks:
+      - type: paragraph
+        text: 'Em `F.scaled_dot_product_attention`, passar `is_causal=True` durante o *decode* ($T_q = 1$, $T_k > 1$) alinha a máscara triangular ao canto superior esquerdo da matriz $1 \times T_k$, ocultando todas as chaves passadas exceto a posição $0$. O erro não gera exceção de *shape*, mas destrói a coerência da geração e falha instantaneamente no teste unitário de paridade do *KV cache*.'
+
+  - type: paragraph
+    text: 'Com o mapa modular, os números de escalonamento, o código unificado e os seis testes unitários reunidos neste guia, qualquer variante experimental do *Lumen-LM* pode ser validada em segundos antes de consumir tempo real de *cluster*.'
+
+  - type: references
+    title: 'Referências arquiteturais citadas'
+    items:
+      - cite: vaswani2017attention
+        context: 'Arquitetura Transformer original e atenção por produto escalar escalado.'
+      - cite: sennrich2016neural
+        context: 'Algoritmo BPE adotado no tokenizador do *Lumen-LM*.'
+      - cite: press2017using
+        context: 'Amarração de pesos ($W_U = W_E^\top$) aplicada no *Lumen-Nano*.'
+      - cite: ainslie2023gqa
+        context: 'Atenção por consultas agrupadas (GQA) adotada nas três escalas do *Lumen-LM*.'
+      - cite: su2021roformer
+        context: 'Codificação posicional rotatória (RoPE) com invariância relativa exata.'
+      - cite: zhang2019root
+        context: 'Normalização RMSNorm empregada no fluxo Pré-Norm.'
+      - cite: shazeer2020glu
+        context: 'Subcamada FFN SwiGLU utilizada em todos os blocos densos.'
+      - cite: fedus2021switch
+        context: 'Extensão esparsa *Mixture of Experts* (MoE) substituindo a FFN densa.'
+      - cite: loshchilov2017decoupled
+        context: 'Otimizador AdamW com decaimento de peso desacoplado.'
+      - cite: dao2022flashattention
+        context: 'FlashAttention com *tiling* e *online softmax* em memória $O(T)$.'
+      - cite: shoeybi2019megatron
+        context: 'Particionamento coluna-linha (Megatron Tensor Parallelism) intra-nó.'
+      - cite: rajbhandari2020zero
+        context: 'Contabilidade estática $16\Psi$ e particionamento ZeRO-1/2/3.'
+      - cite: narayanan2021efficient
+        context: 'Composição de paralelismo 3D com agenda de *pipeline* 1F1B.'
+      - cite: hu2021lora
+        context: 'Adaptação de baixo posto LoRA fundível às matrizes lineares.'
+      - cite: ouyang2022training
+        context: 'Pipeline SFT + RLHF com penalidade KL sobre a política de referência.'
+      - cite: rafailov2023direct
+        context: 'Otimização direta de preferências (DPO) sem rede de recompensa separada.'
+      - cite: shao2024deepseekmath
+        context: 'Otimização relativa em grupo (GRPO) para raciocínio verificável.'
+      - cite: holtzman2019curious
+        context: 'Amostragem por núcleo (*top-$p$*) implementada no núcleo do *Lumen-Nano*.'
+      - cite: kwon2023efficient
+        context: 'Paginação de blocos de *KV cache* no PagedAttention.'
+      - cite: leviathan2022fast
+        context: 'Decodificação especulativa preservando a distribuição exata do alvo.'
+      - cite: frantar2022gptq
+        context: 'Quantização pós-treinamento `W4A16` com compensação de segunda ordem.'
+      - cite: lin2023awq
+        context: 'Quantização `W4A16` consciente de ativações para canais salientes.'
+      - cite: cunningham2023sparse
+        context: 'Autoencoders esparsos (SAEs) para decomposição de ativações residuais.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca PyTorch usada na referência executável do *Lumen-Nano*.'
+      - cite: numpy2020harris
+        context: 'Biblioteca NumPy empregada na auditoria numérica de verificação.'
