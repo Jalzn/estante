@@ -1,0 +1,903 @@
+id: cap13
+kind: chapter
+number: "13"
+title: 'Aprendizado por Reforço com Feedback Humano (RLHF) e PPO'
+summary: 'Modelagem de preferências via Bradley–Terry, objetivo RL regularizado por KL, estimador GAE, objetivo recortado PPO, custo de quatro modelos no *Lumen-7B* e diagnóstico de *reward hacking*.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Concluímos o ajuste fino supervisionado do *Lumen-LM*: o modelo respeita turnos de diálogo e formata código com clareza. Porém, diante de uma pergunta ambígua ou de uma premissa falsa, gera respostas educadas e fluentes, mas incorretas ou evasivas, com a mesma confiança de uma resposta certa.'
+
+  - type: paragraph
+    text: 'A entropia cruzada premia os *tokens* das demonstrações humanas, mas nunca penaliza continuações plausíveis que erram um detalhe decisivo. Precisamos de um sinal contrastivo sobre respostas completas, ancorado na política inicial para preservar a fluência do pré-treinamento.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Regra da cadeia e assimetria da divergência KL ([Capítulo 01](cap01#cap01-eq-entropia-kl)).'
+      - 'Orçamento estático $16\Psi$ em precisão mista ([Capítulo 09](cap09#cap09-eq-memoria-16psi)).'
+      - 'SFT, LoRA e política inicial $\pi_{\text{SFT}} = \pi_{\text{ref}}$ ([Capítulo 12](cap12)).'
+    objectives:
+      - 'Formular o modelo de recompensas Bradley–Terry e provar sua invariância a translações $c(x)$.'
+      - 'Escrever o objetivo RL regularizado por divergência KL e sua forma por *token*.'
+      - 'Derivar o estimador GAE e analisar os quatro regimes de recorte do PPO.'
+      - 'Contabilizar a memória dos quatro modelos no *Lumen-7B* e diagnosticar *reward hacking* pela Lei de Goodhart.'
+    key_terms:
+      - term: 'RLHF'
+        role: 'Alinhamento via aprendizado por reforço guiado por um modelo de recompensa treinado em preferências.'
+      - term: 'Bradley–Terry'
+        role: 'Modelo logístico que converte a diferença $r_\phi(x, y_w) - r_\phi(x, y_l)$ em probabilidade de preferência.'
+      - term: 'GAE ($\hat{A}_t$)'
+        role: 'Média exponencial de resíduos TD $\delta_t$ que equilibra viés e variância.'
+      - term: 'PPO ($\mathcal{L}^{\text{CLIP}}$)'
+        role: 'Objetivo que recorta a razão $\rho_t(\theta)$ em $[1-\epsilon, 1+\epsilon]$ para estabilizar atualizações.'
+
+  - type: heading
+    id: cap13-limites-sft-preferencias
+    level: 2
+    text: 'Dos limites do SFT às preferências'
+
+  - type: paragraph
+    text: 'No [Capítulo 12](cap12), o SFT converteu o *Lumen-LM* base na política instrucional $\pi_{\text{SFT}}$. Ainda assim, Ouyang et al. [@ouyang2022training] mostraram que imitar demonstrações esbarra em três limites estruturais.'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Sem sinal negativo contrastivo:'
+        text: 'A entropia cruzada eleva a probabilidade da demonstração $y^*$, mas não reprime respostas plausíveis, porém prolixas, inseguras ou incorretas.'
+      - title: 'Exposição a erros próprios:'
+        text: 'No SFT, cada *token* condiciona-se em prefixos humanos; na geração livre, a política condiciona-se nos próprios *tokens* e erros acumulam-se sem correção.'
+      - title: 'Descasamento local vs. global:'
+        text: 'Trocar “sim” por “não” (ou um sinal algébrico) mal altera a perda média por *token*, mas inverte a utilidade da resposta.'
+
+  - type: paragraph
+    text: 'O **aprendizado por reforço com *feedback* humano** (*Reinforcement Learning from Human Feedback*, RLHF) desloca a supervisão para a resposta inteira [@ouyang2022training]. No diagrama abaixo, acompanhe os três caminhos de pós-treinamento que partem de $\pi_{\text{SFT}}$.'
+
+  - type: diagram
+    id: cap13-diag-pipeline-pos-treino
+    title: 'Mapa do pós-treinamento: SFT, RLHF (RM + PPO), DPO e RLVR/GRPO'
+    engine: svg_asset
+    src: assets/diagrams/pipeline-pos-treinamento.svg
+    caption: 'Ramificações do pós-treinamento a partir de $\pi_{\text{SFT}}$: RLHF clássico (RM + PPO), DPO *offline* e RLVR/GRPO.'
+    alt: 'Fluxograma de pós-treinamento de Modelo Base para SFT e três caminhos paralelos: RLHF com modelo de recompensa e PPO, DPO offline sobre pares de preferência e RLVR com verificador automático e GRPO.'
+
+  - type: paragraph
+    text: 'O diagrama situa este capítulo na Parte IV: o ramo superior (RLHF com PPO) estabelece a otimização KL-regularizada exata. O ramo central, **otimização direta de preferências** (*Direct Preference Optimization*, DPO, [Capítulo 14](cap14)), resolve esse problema em forma fechada, e o ramo inferior, **aprendizado por reforço com recompensas verificáveis** (*Reinforcement Learning with Verifiable Rewards*, RLVR) com **otimização de política relativa em grupo** (*Group Relative Policy Optimization*, GRPO, [Capítulo 15](cap15)), dispensa a rede crítica.'
+
+  - type: heading
+    id: cap13-bradley-terry
+    level: 3
+    text: 'Modelagem de preferências via Bradley–Terry'
+
+  - type: paragraph
+    text: 'Para treinar um **modelo de recompensa** (*Reward Model*, RM) $r_\phi(x, y) \in \mathbb{R}$, notas absolutas ($1$ a $7$) sofrem forte deriva de calibração entre anotadores. Comparações pareadas $(x, y_w, y_l)$, indicando apenas que $y_w$ supera $y_l$ no *prompt* $x$, cancelam vieses de escala e elevam a concordância humana [@ouyang2022training].'
+
+  - type: paragraph
+    text: 'Construímos o RM a partir do tronco de $\pi_{\text{SFT}}$, trocando $\mathbf{W}_U \in \mathbb{R}^{d \times |V|}$ por uma cabeça escalar $\mathbf{w}_r \in \mathbb{R}^{d}$ sobre o estado final `<eos>`. O modelo de Bradley e Terry [@bradley1952rank] converte $\Delta r = r_\phi(x, y_w) - r_\phi(x, y_l)$ em probabilidade de preferência:'
+
+  - type: formula
+    id: cap13-eq-bradley-terry
+    label: "(13.1)"
+    latex: |
+      P_\phi(y_w \succ y_l \mid x) = \sigma\!\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big),
+      \qquad
+      \mathcal{L}_{\text{RM}}(\phi) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}_{\text{pref}}}\!\left[\log \sigma\!\big(r_\phi(x, y_w) - r_\phi(x, y_l)\big)\right]
+    intuition: 'Classificação logística sobre margens de recompensa: quanto mais $r_\phi(x, y_w)$ supera $r_\phi(x, y_l)$, menor a perda.'
+    annotations:
+      - symbol: '\sigma(z)'
+        meaning: 'Função logística $(1 + e^{-z})^{-1} \in (0, 1)$.'
+      - symbol: 'r_\phi(x, y)'
+        meaning: 'Pontuação escalar do RM para o par *prompt*–resposta.'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (13.1)](#cap13-eq-bradley-terry), o empate ($\Delta r = 0$) gera $P_\phi = 0{,}5$ e $\mathcal{L}_{\text{RM}} = \ln 2 \approx 0{,}6931$ nats. Para $\Delta r \to +\infty$, a perda zera; para inversão ($\Delta r \ll 0$), cresce linearmente como $|\Delta r|$.'
+
+  - type: callout
+    variant: proposition
+    id: cap13-prop-invariancia-bt
+    title: 'Invariância a translação e gradiente de Bradley–Terry'
+    blocks:
+      - type: paragraph
+        text: 'Sob a [Equação (13.1)](#cap13-eq-bradley-terry), com $\Delta r = r_\phi(x, y_w) - r_\phi(x, y_l)$:'
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para qualquer $c(x)$, trocar $r_\phi(x, y)$ por $\tilde{r}_\phi(x, y) = r_\phi(x, y) + c(x)$ preserva $P_\phi(y_w \succ y_l \mid x)$ e $\mathcal{L}_{\text{RM}}(\phi)$.'
+          - text: 'O gradiente por par pondera o contraste pelo erro probabilístico $\sigma(-\Delta r) = 1 - \sigma(\Delta r)$:'
+      - type: formula
+        id: cap13-eq-grad-bt
+        label: "(13.2)"
+        latex: |
+          \nabla_\phi \mathcal{L}_{\text{RM}}(\phi; x, y_w, y_l) = -\sigma(-\Delta r)\,\Big(\nabla_\phi r_\phi(x, y_w) - \nabla_\phi r_\phi(x, y_l)\Big)
+        intuition: 'Pares invertidos ($\Delta r < 0$) puxam $\phi$ com peso próximo de $1$; pares bem separados quase não geram gradiente.'
+    proof:
+      idea: 'O termo $c(x)$ cancela-se em $\tilde{r}_\phi(x, y_w) - \tilde{r}_\phi(x, y_l)$; o gradiente segue de $\sigma''(z) = \sigma(z)(1 - \sigma(z))$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1)** Como $y_w$ e $y_l$ compartilham $x$, $(r_\phi(x, y_w) + c(x)) - (r_\phi(x, y_l) + c(x)) = \Delta r$, mantendo $P_\phi$ e $\mathcal{L}_{\text{RM}}$ idênticos.'
+        - type: formula
+          latex: |
+            \frac{\partial}{\partial \Delta r}\big(-\log \sigma(\Delta r)\big) = -\frac{\sigma(\Delta r)(1 - \sigma(\Delta r))}{\sigma(\Delta r)} = -\sigma(-\Delta r).
+        - type: paragraph
+          text: '**(2)** Aplicando a regra da cadeia em $\Delta r = r_\phi(x, y_w) - r_\phi(x, y_l)$, segue a [Equação (13.2)](#cap13-eq-grad-bt).'
+
+  - type: paragraph
+    text: 'Como consequência da [Proposição 13.1](#cap13-prop-invariancia-bt), $r_\phi(x, y)$ só é identificável a menos de um deslocamento $c(x)$ por *prompt*. Antes do estágio de reforço, normaliza-se $r_\phi$ para centralizar a escala entre *prompts*.'
+
+  - type: heading
+    id: cap13-rl-regularizado-kl
+    level: 2
+    text: 'Objetivo RL regularizado por divergência KL'
+
+  - type: paragraph
+    text: 'Com $r_\phi$ congelado, tratamos a geração como um **processo de decisão de Markov** (*Markov Decision Process*, MDP) finito e determinístico. No passo $t \in \{1, \dots, T\}$, o estado é $s_t = (x, y_{<t})$, a ação é $a_t = y_t \sim \pi_\theta(\cdot \mid s_t)$ e $s_{t+1} = (s_t, a_t)$ termina em `<eos>` ou $t = T$.'
+
+  - type: paragraph
+    text: 'Maximizar $\mathbb{E}[r_\phi(x, y)]$ sem freio levaria o **aprendizado por reforço** (*Reinforcement Learning*, RL) a explorar falhas do RM fora da língua natural. Ouyang et al. [@ouyang2022training] ancoram $\pi_\theta$ na cópia congelada $\pi_{\text{ref}} = \pi_{\text{SFT}}$ via divergência KL ([Capítulo 01](cap01#cap01-eq-entropia-kl)):'
+
+  - type: formula
+    id: cap13-eq-objetivo-kl
+    label: "(13.3)"
+    latex: |
+      \max_{\pi_\theta}\; J(\theta) = \mathbb{E}_{x \sim \mathcal{D},\; y \sim \pi_\theta(\cdot \mid x)}\!\big[r_\phi(x, y)\big]
+      - \beta\, \mathbb{E}_{x \sim \mathcal{D}}\!\Big[D_{\text{KL}}\!\big(\pi_\theta(\cdot \mid x) \,\|\, \pi_{\text{ref}}(\cdot \mid x)\big)\Big]
+    intuition: 'A política busca alta recompensa segundo $r_\phi$, mas paga um pedágio proporcional a $\beta$ ao se afastar de $\pi_{\text{ref}}$.'
+    annotations:
+      - symbol: '\pi_\theta,\; \pi_{\text{ref}}'
+        meaning: 'Política treinável e política SFT congelada de referência.'
+      - symbol: '\beta > 0'
+        meaning: 'Coeficiente KL que limita o orçamento de desvio da política.'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (13.3)](#cap13-eq-objetivo-kl), $\beta \to \infty$ trava $\pi_\theta^* = \pi_{\text{ref}}$, enquanto $\beta \to 0^+$ concentra toda a massa em $\arg\max_y r_\phi(x, y)$. Como a KL reversa $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ é assimétrica ([Capítulo 01](cap01#cap01-eq-entropia-kl)), ela impede $\pi_\theta$ de atribuir probabilidade onde $\pi_{\text{ref}} \approx 0$.'
+
+  - type: paragraph
+    text: 'Embora $r_\phi(x, y)$ só chegue no *token* final, a razão logarítmica fatora-se pela regra da cadeia: $\log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)} = \sum_{t=1}^{T} \log \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\text{ref}}(a_t \mid s_t)}$. Distribuindo a penalidade KL por *token* e somando $r_\phi$ no passo terminal `<eos>`, obtemos um sinal denso:'
+
+  - type: formula
+    id: cap13-eq-recompensa-token
+    label: "(13.4)"
+    latex: |
+      R_t = -\beta \log \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\text{ref}}(a_t \mid s_t)} + \mathbb{I}[t = T]\, r_\phi(x, y)
+    intuition: 'Cada *token* recebe seu custo KL imediato; a nota global do RM entra apenas no `<eos>`.'
+    annotations:
+      - symbol: 'R_t'
+        meaning: 'Recompensa modelada no passo $t \in \{1, \dots, T\}$.'
+      - symbol: '\mathbb{I}[t = T]'
+        meaning: 'Indicadora igual a $1$ no `<eos>` e $0$ nos passos anteriores.'
+
+  - type: paragraph
+    text: 'Em esperança sob $y \sim \pi_\theta$, $\mathbb{E}[\sum_{t=1}^{T} R_t]$ reproduz exatamente $J(\theta)$ na [Equação (13.3)](#cap13-eq-objetivo-kl). Em um *token* isolado, porém, o sinal de $R_t$ exige cuidado.'
+
+  - type: checkpoint
+    id: cap13-chk-kl-sinal
+    title: 'Sinal da recompensa KL em um *token*'
+    prompt: 'Em $t < T$ com $\beta = 0{,}10$, $\pi_\theta(a_t \mid s_t) = 0{,}10$ e $\pi_{\text{ref}}(a_t \mid s_t) = 0{,}40$. Calcule $R_t$ em nats e explique em uma frase por que $R_t > 0$ apesar de $D_{\text{KL}} \ge 0$.'
+    verified_by: 'verification/cap13_verify.py::verify_checkpoint_kl_token'
+    numeric_check:
+      expected: 0.138629436112
+      tol_abs: 0.001
+      unit: 'nats'
+      placeholder: 'Ex.: -0,05'
+      traps:
+        - value: -0.138629436112
+          tol_abs: 0.001
+          feedback: 'Erro de sinal: como $\pi_\theta / \pi_{\text{ref}} = 0{,}25 < 1$, o logaritmo é negativo e $-\beta \log(\cdot) > 0$.'
+        - value: 1.38629436112
+          tol_abs: 0.005
+          feedback: 'Faltou multiplicar por $\beta = 0{,}10$.'
+        - value: 0.060205999133
+          tol_abs: 0.001
+          feedback: 'Usou $\log_{10}$ em vez de $\ln$ (nats).'
+        - value: 0.2
+          tol_abs: 0.001
+          feedback: 'Usou $\log_2$ (bits) em vez de $\ln$ (nats).'
+    answer:
+      - type: paragraph
+        text: '$R_t = -0{,}10 \ln(0{,}10 / 0{,}40) = 0{,}10 \ln 4 \approx +0{,}1386$ nats. A não negatividade de $D_{\text{KL}}$ vale apenas em esperança sobre $\pi_\theta$: *tokens* menos prováveis sob $\pi_\theta$ geram $R_t > 0$, compensados pelos *tokens* mais prováveis que geram $R_t < 0$, mantendo $\mathbb{E}[R_t] = -\beta D_{\text{KL}} \le 0$. Critério: obteve $+0{,}1386$ nats e distinguiu amostra única de esperança.'
+
+  - type: heading
+    id: cap13-gae-ppo
+    level: 2
+    text: 'Vantagem generalizada (GAE) e otimização PPO'
+
+  - type: paragraph
+    text: 'Para atribuir crédito a cada *token* sem a variância explosiva do retorno bruto $G_t = \sum_{k=0}^{T-t} \gamma^k R_{t+k}$, subtraímos uma linha de base aprendida por uma **rede crítica** $V_\psi(s_t) \approx \mathbb{E}_{\pi_\theta}[G_t \mid s_t]$. Como $V_\psi(s_t)$ não depende da ação $a_t$, o gradiente permanece sem viés.'
+
+  - type: paragraph
+    text: 'Para equilibrar o viés do erro de **diferença temporal** (*Temporal Difference*, TD) de um passo contra a variância de Monte Carlo, Schulman et al. [@schulman2015high] definiram a **estimativa generalizada de vantagem** (*Generalized Advantage Estimation*, GAE), com $V_\psi(s_{T+1}) = 0$ após `<eos>`:'
+
+  - type: formula
+    id: cap13-eq-gae
+    label: "(13.5)"
+    latex: |
+      \delta_t = R_t + \gamma\, V_\psi(s_{t+1}) - V_\psi(s_t),
+      \qquad
+      \hat{A}_t^{\text{GAE}(\gamma, \lambda)} = \sum_{k=0}^{T - t} (\gamma \lambda)^k\, \delta_{t+k}
+    intuition: 'Acumula surpresas TD $\delta_{t+k}$ de trás para frente com decaimento $\gamma\lambda$, interpolando TD(0) e Monte Carlo.'
+    annotations:
+      - symbol: '\delta_t'
+        meaning: 'Resíduo TD no passo $t$: ganho observado menos expectativa $V_\psi(s_t)$.'
+      - symbol: '\gamma,\; \lambda'
+        meaning: 'Desconto ($\gamma = 1$ em episódios finitos de linguagem) e suavização viés–variância ($\lambda \approx 0{,}95$).'
+
+  - type: paragraph
+    text: 'Na [Equação (13.5)](#cap13-eq-gae), $\lambda = 0$ reduz-se a $\hat{A}_t = \delta_t$ (baixa variância, dependente do crítico), enquanto $\lambda = 1$ (com $\gamma = 1$) cancela telescopicamente os $V_\psi$ intermediários e devolve $\hat{A}_t = G_t - V_\psi(s_t)$ (Monte Carlo sem viés). A recorrência reversa $\hat{A}_t = \delta_t + \gamma\lambda \hat{A}_{t+1}$ ($\hat{A}_{T+1} = 0$) computa $\hat{A}$ em $O(T)$, e o crítico ajusta $V_\psi(s_t)$ aos retornos-alvo $\hat{R}_t = \hat{A}_t + V_{\psi_{\text{old}}}(s_t)$.'
+
+  - type: paragraph
+    text: 'Como gerar *rollouts* é caro, reutilizamos cada lote por várias épocas de gradiente. Para evitar que atualizações grandes sobre dados já defasados colapsem a política, Schulman et al. [@schulman2017proximal] propuseram a **otimização de política proximal** (*Proximal Policy Optimization*, PPO), usando a razão de importância $\rho_t(\theta)$ em um objetivo recortado:'
+
+  - type: formula
+    id: cap13-eq-ppo-clip
+    label: "(13.6)"
+    latex: |
+      \rho_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\text{old}}(a_t \mid s_t)},
+      \qquad
+      \mathcal{L}^{\text{CLIP}}(\theta) = \mathbb{E}_t\!\left[\min\!\Big(\rho_t(\theta)\,\hat{A}_t,\; \operatorname{clip}\!\big(\rho_t(\theta),\, 1-\epsilon,\, 1+\epsilon\big)\,\hat{A}_t\Big)\right]
+    intuition: 'O $\min$ cria uma cota pessimista: zera o incentivo além de $[1-\epsilon, 1+\epsilon]$ na direção favorável, mas mantém o gradiente corretivo na direção oposta.'
+    annotations:
+      - symbol: '\rho_t(\theta)'
+        meaning: 'Razão de probabilidade atual vs. coleta ($\rho_t = 1$ na 1.ª atualização).'
+      - symbol: '\epsilon'
+        meaning: 'Raio da região de confiança proximal (usual $\epsilon = 0{,}2$).'
+
+  - type: paragraph
+    text: 'A tabela abaixo resume os quatro regimes fora de $[1-\epsilon, 1+\epsilon]$ na [Equação (13.6)](#cap13-eq-ppo-clip): o recorte bloqueia passos excessivos a favor de $\hat{A}_t$, mas preserva o gradiente sempre que a política precisa recuar de um erro.'
+
+  - type: table
+    id: cap13-tab-ppo-regimes
+    variant: comparison
+    caption: 'Os quatro regimes de recorte da [Equação (13.6)](#cap13-eq-ppo-clip) fora de $[1-\epsilon, 1+\epsilon]$.'
+    columns:
+      - 'Sinal de $\hat{A}_t$'
+      - 'Posição de $\rho_t$'
+      - 'Termo escolhido'
+      - 'Gradiente'
+      - 'Efeito na política'
+    align:
+      - center
+      - center
+      - center
+      - center
+      - left
+    rows:
+      - - '$\hat{A}_t > 0$'
+        - '$\rho_t > 1 + \epsilon$'
+        - '$(1+\epsilon)\hat{A}_t$'
+        - 'Zero'
+        - 'Bloqueia reforço excessivo de ação boa.'
+      - - '$\hat{A}_t > 0$'
+        - '$\rho_t < 1 - \epsilon$'
+        - '$\rho_t \hat{A}_t$'
+        - 'Ativo ($+$)'
+        - 'Recupera ação boa que perdeu massa.'
+      - - '$\hat{A}_t < 0$'
+        - '$\rho_t < 1 - \epsilon$'
+        - '$(1-\epsilon)\hat{A}_t$'
+        - 'Zero'
+        - 'Bloqueia punição excessiva de ação ruim.'
+      - - '$\hat{A}_t < 0$'
+        - '$\rho_t > 1 + \epsilon$'
+        - '$\rho_t \hat{A}_t$'
+        - 'Ativo ($-$)'
+        - 'Corrige ação ruim cuja probabilidade subiu.'
+
+  - type: checkpoint
+    id: cap13-chk-ppo-min
+    title: 'Assimetria do $\min$ com vantagem negativa'
+    prompt: 'Com $\hat{A}_t = -2{,}0$, $\epsilon = 0{,}2$ e $\rho_t = 1{,}5$, qual é o valor de $\mathcal{L}^{\text{CLIP}}$ nesse *token* e o gradiente é zerado ou preservado?'
+    verified_by: 'verification/cap13_verify.py::verify_checkpoint_ppo_asymmetry'
+    numeric_check:
+      expected: -3.0
+      tol_abs: 0.000001
+      placeholder: 'Ex.: -2,4'
+      traps:
+        - value: -2.4
+          tol_abs: 0.000001
+          feedback: 'Usou o termo recortado $(1+\epsilon)\hat{A}_t = -2{,}4$, mas $\min(-3{,}0,\; -2{,}4) = -3{,}0$.'
+        - value: 3.0
+          tol_abs: 0.000001
+          feedback: 'Inverteu o sinal negativo de $\hat{A}_t = -2{,}0$.'
+        - value: -1.6
+          tol_abs: 0.000001
+          feedback: 'Recortou $\rho_t = 1{,}5$ em $0{,}8$ em vez de $1{,}2$.'
+    answer:
+      - type: paragraph
+        text: '$\rho_t \hat{A}_t = 1{,}5(-2{,}0) = -3{,}0$ e $\operatorname{clip}(1{,}5; 0{,}8; 1{,}2)\hat{A}_t = 1{,}2(-2{,}0) = -2{,}4$. Como $\min(-3{,}0, -2{,}4) = -3{,}0$, o termo **não recortado** vence e o gradiente permanece ativo para reduzir $\pi_\theta(a_t \mid s_t)$. Critério: obteve $-3{,}0$ e ligou $-3{,}0 < -2{,}4$ à preservação do gradiente.'
+
+  - type: paragraph
+    text: 'Rastreamos agora um ciclo completo das Equações [(13.1)](#cap13-eq-bradley-terry) a [(13.6)](#cap13-eq-ppo-clip) em um episódio de três *tokens*, usando quatro submetas que espelham o código em PyTorch.'
+
+  - type: worked_example
+    id: cap13-we-rlhf-completo
+    kind: worked_example
+    title: 'Exemplo 13.1: Bradley–Terry, GAE e PPO em 3 *tokens*'
+    setup: 'Para um *prompt* $x$, $r_\phi(x, y_w) = 2{,}4$ e $r_\phi(x, y_l) = 1{,}2$. No PPO ($\beta = 0{,}10, \gamma = 1, \lambda = 0{,}95, \epsilon = 0{,}2$), a resposta $y_w$ tem $T = 3$ *tokens* com $\ell_t = \log(\pi_\theta/\pi_{\text{ref}}) = [0{,}5,\; -0{,}2,\; 0{,}4]$ e $V_\psi = [1{,}80,\; 2{,}00,\; 2{,}10]$ ($V_\psi(s_4) = 0$).'
+    verified_by: 'verification/cap13_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Perda e gradiente Bradley–Terry'
+        subgoal: '1. Ajustar recompensa Bradley–Terry'
+        text: 'Com $\Delta r = 2{,}4 - 1{,}2 = 1{,}2$, a [Equação (13.1)](#cap13-eq-bradley-terry) dá $P_\phi = \sigma(1{,}2) \approx 0{,}7685$, $\mathcal{L}_{\text{RM}} = -\ln\sigma(1{,}2) \approx 0{,}2633$ nats e peso de gradiente $\sigma(-1{,}2) \approx 0{,}2315$. Somar $c(x) = +10$ ($12{,}4$ vs. $11{,}2$) mantém $\Delta r = 1{,}2$ intacta.'
+      - label: 'Passo 2 — Recompensas KL e vantagens GAE'
+        subgoal: '2. Montar recompensas KL e vantagens GAE'
+        text: 'Por [(13.4)](#cap13-eq-recompensa-token), $R = [-0{,}05,\; +0{,}02,\; +2{,}36]$ (retorno $G_1 = 2{,}33$). Os resíduos TD ($\gamma = 1$) valem $\delta_1 = 0{,}15$, $\delta_2 = 0{,}12$ e $\delta_3 = 0{,}26$. Pela recorrência reversa de [(13.5)](#cap13-eq-gae):'
+        formula: |
+          \hat{A}_3 = 0{,}26, \qquad
+          \hat{A}_2 = 0{,}12 + 0{,}95(0{,}26) = 0{,}367, \qquad
+          \hat{A}_1 = 0{,}15 + 0{,}95(0{,}367) = 0{,}49865
+      - label: 'Passo 3 — Objetivo PPO sob $\hat{A}_t > 0$ e $\hat{A}_t < 0$'
+        subgoal: '3. Avaliar objetivo recortado PPO'
+        text: 'Em $\hat{A}_1 = +0{,}49865$ com $\rho_1 = 1{,}35 > 1{,}2$: $\min(0{,}67318,\; 0{,}59838) = 0{,}59838$ (**recorte ativo**, gradiente zero). Em um *token* com $\hat{A}_t = -0{,}40$ e $\rho_t = 0{,}70 < 0{,}8$: $\min(-0{,}28,\; -0{,}32) = -0{,}32$ (**recorte ativo**).'
+      - label: 'Passo 4 — Correção sob vantagem negativa'
+        subgoal: '4. Auditar divergência KL e orçamento'
+        faded: true
+        prompt: 'Mantendo $\hat{A}_t = -0{,}40$ e $\epsilon = 0{,}2$, mas com $\rho_t = 1{,}35$, qual valor o $\min$ seleciona e o gradiente zera?'
+        text: '$\min(1{,}35(-0{,}40),\; 1{,}2(-0{,}40)) = \min(-0{,}54,\; -0{,}48) = -0{,}54$: **recorte inativo**, preservando o gradiente corretivo.'
+    takeaway: 'O fluxo Bradley–Terry → $R_t$ → GAE reverso → $\min$ do PPO encadeia operações simples, onde o sinal de $\hat{A}_t$ decide qual borda de $[1-\epsilon, 1+\epsilon]$ satura.'
+
+  - type: paragraph
+    text: 'O código em PyTorch [@paszke2019pytorch] abaixo (com verificações auxiliares em NumPy [@numpy2020harris]) executa essas quatro submetas em uma política categórica ($T = 4, |V| = 6$, mini-*Lumen*) com $\beta = 0{,}50$ e $\epsilon = 0{,}20$, elevando a recompensa esperada ($0{,}80 \to 4{,}23$) sob $D_{\text{KL}} = 2{,}78$ nats controlado.'
+
+  - type: codewalk
+    id: cap13-code-rlhf-ppo
+    title: 'Perda Bradley–Terry, GAE e passo PPO com penalidade KL em PyTorch'
+    language: python
+    executable: true
+    code: |
+      import torch
+      import torch.nn.functional as F
+
+      torch.manual_seed(13)
+
+      def bradley_terry_loss(r_w, r_l):
+          return -F.logsigmoid(r_w - r_l).mean()
+
+      def compute_gae(rewards, values, gamma=1.0, lam=0.95):
+          B, T = rewards.shape
+          adv = torch.zeros_like(rewards)
+          gae = torch.zeros(B, dtype=rewards.dtype)
+          next_v = torch.zeros(B, dtype=rewards.dtype)
+          for t in range(T - 1, -1, -1):
+              delta = rewards[:, t] + gamma * next_v - values[:, t]
+              gae = delta + gamma * lam * gae
+              adv[:, t] = gae
+              next_v = values[:, t]
+          return adv, adv + values
+
+      T, V = 4, 6
+      ref_logits = torch.zeros(T, V)
+      policy_logits = ref_logits.clone().detach().requires_grad_(True)
+      critic_values = torch.zeros(T, requires_grad=True)
+      token_scores = torch.tensor([-1.0, -0.4, 0.0, 0.4, 0.8, 1.4])
+
+      bt_base = bradley_terry_loss(torch.tensor([2.4]), torch.tensor([1.2]))
+      bt_shift = bradley_terry_loss(torch.tensor([12.4]), torch.tensor([11.2]))
+      assert torch.allclose(bt_base, bt_shift, atol=1e-7)
+
+      opt = torch.optim.Adam([policy_logits, critic_values], lr=0.08)
+      beta, eps, B = 0.50, 0.20, 256
+
+      def expected_metrics(logits):
+          log_p = F.log_softmax(logits, dim=-1)
+          log_ref = F.log_softmax(ref_logits, dim=-1)
+          p = log_p.exp()
+          return (p * token_scores).sum().item(), (p * (log_p - log_ref)).sum().item()
+
+      r0, kl0 = expected_metrics(policy_logits.detach())
+      for _ in range(30):
+          with torch.no_grad():
+              log_old_all = F.log_softmax(policy_logits, dim=-1)
+              log_ref_all = F.log_softmax(ref_logits, dim=-1)
+              actions = torch.distributions.Categorical(logits=policy_logits).sample((B,))
+              log_old = log_old_all.expand(B, -1, -1).gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+              log_ref = log_ref_all.expand(B, -1, -1).gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+              rewards = -beta * (log_old - log_ref)
+              rewards[:, -1] += token_scores[actions].sum(dim=-1)
+              adv, ret = compute_gae(rewards, critic_values.detach().expand(B, -1))
+              adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+
+          for _ in range(4):
+              log_new_all = F.log_softmax(policy_logits, dim=-1)
+              log_new = log_new_all.expand(B, -1, -1).gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+              rho = (log_new - log_old).exp()
+              surr1 = rho * adv
+              surr2 = torch.clamp(rho, 1.0 - eps, 1.0 + eps) * adv
+              loss_pi = -torch.minimum(surr1, surr2).mean()
+              loss_v = 0.5 * F.mse_loss(critic_values.expand(B, -1), ret)
+              opt.zero_grad()
+              (loss_pi + 0.5 * loss_v).backward()
+              opt.step()
+
+      r1, kl1 = expected_metrics(policy_logits.detach())
+      assert r1 > r0 + 2.5 and 0.5 < kl1 < 3.5
+      print(f"R: {r0:.2f} -> {r1:.2f} | KL: {kl0:.2f} -> {kl1:.2f} nats")
+    annotations:
+      - lines: "6-7"
+        note: '**1. Bradley–Terry:** `F.logsigmoid` estável para $-\log\sigma(r_w - r_l)$.'
+        shape: '(B,) -> escalar'
+        eq_ref: '#cap13-eq-bradley-terry'
+      - lines: "9-19"
+        note: '**2. GAE reverso:** retorna $\hat{A}_t$ e retornos-alvo $\hat{R}_t = \hat{A}_t + V_\psi(s_t)$.'
+        shape: '(B, T) -> ((B, T), (B, T))'
+        eq_ref: '#cap13-eq-gae'
+      - lines: "48-51"
+        note: '**2. Recompensa KL por *token*:** aplica $-\beta(\log \pi_{\text{old}} - \log \pi_{\text{ref}})$ e soma $r_\phi$ no fim.'
+        shape: '(B, T)'
+        eq_ref: '#cap13-eq-recompensa-token'
+      - lines: "56-60"
+        note: '**3. Objetivo PPO:** `torch.minimum` sobre $\rho_t \hat{A}_t$ e termo recortado.'
+        shape: '(B, T) -> escalar'
+        eq_ref: '#cap13-eq-ppo-clip'
+      - lines: "65-67"
+        note: '**4. Auditoria:** recompensa sobe ($0{,}80 \to 4{,}23$) com $D_{\text{KL}} = 2{,}78$ nats.'
+
+  - type: heading
+    id: cap13-memoria-goodhart
+    level: 2
+    text: 'Custo de memória e *reward hacking*'
+
+  - type: paragraph
+    text: 'O PPO cobra um custo severo de HBM. Enquanto o SFT mantém um modelo treinável ($16\Psi$, [Equação (9.3)](cap09#cap09-eq-memoria-16psi)), o RLHF–PPO exige **quatro modelos simultâneos**: ator $\pi_\theta$ e crítico $V_\psi$ treináveis ($16\Psi$ cada) mais referência $\pi_{\text{ref}}$ e RM $r_\phi$ congelados em `BF16` ($2\Psi$ cada).'
+
+  - type: formula
+    id: cap13-eq-memoria-ppo
+    label: "(13.7)"
+    latex: |
+      M_{\text{estático}}^{\text{PPO}} \approx
+      \underbrace{16\Psi}_{\pi_\theta} +
+      \underbrace{16\Psi}_{V_\psi} +
+      \underbrace{2\Psi}_{\pi_{\text{ref}}} +
+      \underbrace{2\Psi}_{r_\phi}
+      = 36\Psi \text{ bytes}
+      \qquad (2{,}25\times \text{ SFT})
+    intuition: 'Ator, crítico, referência e RM elevam os estados estáticos para $2{,}25\times$ o custo do SFT, fora *KV cache* e ativações dos *rollouts*.'
+    annotations:
+      - symbol: '36\Psi'
+        meaning: 'Pegada estática em parâmetros completos (`BF16` + AdamW `FP32`).'
+
+  - type: paragraph
+    text: 'No *Lumen-7B* ($\Psi_{\text{LM}} = 5\,939\,400\,704$ *untied*, [Tabela 9.1](cap09#cap09-tab-lumen-orcamento)), $36\Psi$ soma $199{,}13\text{ GiB}$. Trocando $\mathbf{W}_U$ pela cabeça escalar em $V_\psi$ e $r_\phi$ ($\Psi_{\text{RM}} = 5\,805\,187\,072$), o total cai apenas $2{,}25\text{ GiB}$ ($1{,}13\%$), para $196{,}88\text{ GiB}$.'
+
+  - type: table
+    id: cap13-tab-memoria-ppo-lumen7b
+    variant: data
+    row_headers: true
+    caption: 'Memória estática de RLHF–PPO no *Lumen-7B* ($1\text{ GiB} = 2^{30}\text{ B}$).'
+    columns:
+      - 'Modelo'
+      - 'Papel'
+      - 'Estado'
+      - 'Regra $36\Psi$ (`GiB`)'
+      - 'Exato sem $\mathbf{W}_U$ (`GiB`)'
+    align:
+      - left
+      - left
+      - center
+      - right
+      - right
+    rows:
+      - - '$\pi_\theta$'
+        - 'Ator (*rollouts*)'
+        - 'Treinável ($16\Psi_{\text{LM}}$)'
+        - '$88{,}50$'
+        - '$88{,}50$'
+      - - '$V_\psi$'
+        - 'Crítico GAE'
+        - 'Treinável ($16\Psi_{\text{RM}}$)'
+        - '$88{,}50$'
+        - '$86{,}50$'
+      - - '$\pi_{\text{ref}}$'
+        - 'Âncora KL'
+        - 'Congelado ($2\Psi_{\text{LM}}$)'
+        - '$11{,}06$'
+        - '$11{,}06$'
+      - - '$r_\phi$'
+        - 'Recompensa'
+        - 'Congelado ($2\Psi_{\text{RM}}$)'
+        - '$11{,}06$'
+        - '$10{,}81$'
+      - - '**Total**'
+        - '**4 modelos**'
+        - '**$\approx 36\Psi$**'
+        - '**$199{,}13$**'
+        - '**$196{,}88$**'
+
+  - type: paragraph
+    text: 'Mesmo aplicando LoRA ([Capítulo 12](cap12)) no ator para compartilhar pesos com $\pi_{\text{ref}}$, o crítico $V_\psi$ ainda retém quase $80\%$ da memória restante (veja o [Exercício 5](#cap13-ex-05)). Essa sobrecarga motiva diretamente o DPO ([Capítulo 14](cap14)) e o GRPO *critic-free* ([Capítulo 15](cap15)).'
+
+  - type: heading
+    id: cap13-reward-hacking-goodhart
+    level: 3
+    text: '*Reward hacking* e a Lei de Goodhart'
+
+  - type: paragraph
+    text: 'Pela **Lei de Goodhart**, quando uma medida aproximada ($r_\phi$) vira alvo de otimização irrestrita, ela deixa de medir a qualidade real ($R^*$). Com $\beta$ baixo demais, políticas cometem ***reward hacking***: inflam respostas vazias (*viés de comprimento*), concordam com premissas falsas (*bajulação*) ou geram texto degenerado de alta pontuação espúria.'
+
+  - type: paragraph
+    text: 'No gráfico estilizado abaixo, compare a recompensa *proxy* $r_\phi$ com a qualidade real $R^*$ em função de $d = \sqrt{D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})}$ e identifique onde $R^*$ atinge seu pico antes de colapsar.'
+
+  - type: chart
+    id: cap13-chart-goodhart
+    title: 'Curva estilizada de Goodhart: *proxy* $r_\phi$ vs. qualidade real $R^*$'
+    kind: line
+    x_label: 'Distância da referência, d = sqrt(D_KL) [nats^(1/2)]'
+    y_label: 'Ganho sobre pi_ref'
+    y_scale: linear
+    y_min: -0.5
+    y_max: 7.5
+    labels: ['0,0', '0,5', '1,0', '1,5', '2,0', '2,5', '3,0', '3,5', '4,0', '4,5', '5,0', '5,5', '6,0']
+    series:
+      - name: 'Recompensa proxy r_phi(d)'
+        values: [0.0, 0.6, 1.2, 1.8, 2.4, 3.0, 3.6, 4.2, 4.8, 5.4, 6.0, 6.6, 7.2]
+        style: dashed
+      - name: 'Qualidade real R*(d)'
+        values: [0.0, 0.468, 0.749, 0.907, 0.972, 0.964, 0.897, 0.778, 0.615, 0.414, 0.177, -0.092, -0.389]
+        style: solid
+    annotations:
+      - axis: x
+        at: '2,0'
+        label: 'Pico real (d* ≈ 2,19)'
+      - axis: x
+        at: '5,5'
+        label: 'Colapso (R* < 0)'
+    caption: 'Curva estilizada ($r_{\text{proxy}}(d) = 1{,}20\,d$; $R^*(d) = d[1{,}20 - 0{,}65\ln(1+d)]$): $R^*$ atinge pico em $d^* \approx 2{,}19$ e cai abaixo de $\pi_{\text{ref}}$ para $d > 5{,}34$.'
+    alt: 'Gráfico de linhas comparando recompensa proxy crescente até 7,2 contra qualidade real que sobe até pico em d igual a 2,19 e depois cai abaixo de zero acima de d igual a 5,34.'
+
+  - type: paragraph
+    text: 'O gráfico esclarece o papel de $\beta$ em [(13.3)](#cap13-eq-objetivo-kl): ele fixa em qual $d = \sqrt{D_{\text{KL}}}$ o PPO estaciona, impedindo que a política atravesse o pico $d^*$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap13-pit-kl-zero
+    title: 'Armadilha: julgar o RLHF apenas pelo gráfico de $r_\phi$'
+    blocks:
+      - type: paragraph
+        text: 'A recompensa *proxy* $r_\phi$ pode subir suavemente enquanto a qualidade real desaba. Monitore sempre $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$, entropia, comprimento médio das respostas e avaliações independentes fora da amostra.'
+
+  - type: paragraph
+    text: 'Em resumo, o RLHF–PPO entrega alinhamento contrastivo em distribuição própria, mas concentra três limites: *reward hacking* sobre um *proxy* imperfeito, sensibilidade a hiperparâmetros de ator–crítico e memória de $36\Psi$ para quatro modelos.'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap13-exercicios
+    level: 2
+    text: 'Exercícios *Paper-First*'
+
+  - type: exercise
+    id: cap13-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap13
+    title: 'Perda Bradley–Terry e translação'
+    prompt:
+      - type: paragraph
+        text: 'Um RM atribui $r_\phi(x, y_w) = -0{,}5$ e $r_\phi(x, y_l) = 0{,}9$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $P_\phi(y_w \succ y_l \mid x)$ e $\mathcal{L}_{\text{RM}}$ em **nats**.'
+          - title: '(b)'
+            text: 'Calcule $\sigma(-\Delta r)$ em [(13.2)](#cap13-eq-grad-bt) vs. $\Delta r = +1{,}4$.'
+          - title: '(c)'
+            text: 'Qual a perda após somar $c(x) = +5{,}0$ a ambas?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $\Delta r = r_\phi(x, y_w) - r_\phi(x, y_l)$ com sinal.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\ln(1 + e^{-\Delta r})$ ([(13.1)](#cap13-eq-bradley-terry)) e a [Prop. 13.1](#cap13-prop-invariancia-bt).'
+    numeric_check:
+      expected: 1.620417409918
+      tol_abs: 0.005
+      unit: 'nats'
+      placeholder: 'Ex.: 0,69'
+      traps:
+        - value: 0.220417409918
+          tol_abs: 0.005
+          feedback: 'Usou $\Delta r = +1{,}4$ em vez de $-1{,}4$.'
+        - value: 0.197816111441
+          tol_abs: 0.005
+          feedback: 'Informou $\sigma(-1{,}4)$ em vez de $-\ln\sigma(-1{,}4)$.'
+        - value: 2.3377681615
+          tol_abs: 0.01
+          feedback: 'Usou $\log_2$ (bits) em vez de $\ln$ (nats).'
+    solution:
+      strategy: 'Avaliar $\Delta r = -1{,}4$ em $\sigma$, $-\ln\sigma$ e testar a invariância sob $c(x)$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $\Delta r = -1{,}4$, logo $P_\phi = \sigma(-1{,}4) \approx 0{,}1978$ e $\mathcal{L}_{\text{RM}} = \ln(1 + e^{1{,}4}) \approx 1{,}6204$ nats.'
+        - type: paragraph
+          text: '**(b)** $\sigma(-\Delta r) = \sigma(1{,}4) \approx 0{,}8022$, valor $e^{1{,}4} \approx 4{,}06\times$ maior que em $\Delta r = +1{,}4$ ($0{,}1978$).'
+        - type: paragraph
+          text: '**(c)** Com $4{,}5 - 5{,}9 = -1{,}4$, a perda permanece $1{,}6204$ nats.'
+      audit_points:
+        - 'Obteve $P_\phi \approx 0{,}1978$ e $\mathcal{L}_{\text{RM}} \approx 1{,}6204$ nats.'
+        - 'Comparou os pesos $0{,}8022$ vs. $0{,}1978$ e confirmou invariância sob $c(x)$.'
+      common_pitfall: 'Aplicar $|\Delta r|$ antes da sigmoide, perdendo o sinal da preferência.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap13-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap13
+    title: 'Sensibilidade do GAE sob $\lambda = 0$, $0{,}8$ e $1$'
+    prompt:
+      - type: paragraph
+        text: 'Em $T = 4$ *tokens* ($\gamma = 1, V_\psi(s_5) = 0$), tome $R = [-0{,}04,\; -0{,}06,\; +0{,}02,\; +1{,}68]$ e $V_\psi = [1{,}50,\; 1{,}40,\; 1{,}55,\; 1{,}60]$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $\delta_1, \dots, \delta_4$.'
+          - title: '(b)'
+            text: 'Calcule $\hat{A}_1$ para $\lambda = 0$, $\lambda = 0{,}8$ (conferido no oráculo) e $\lambda = 1$.'
+          - title: '(c)'
+            text: 'Verifique $\hat{A}_1(1) = G_1 - V_\psi(s_1)$ e explique a troca de sinal entre $\lambda = 0$ e $0{,}8$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compute $\delta_t = R_t + V_\psi(s_{t+1}) - V_\psi(s_t)$ com $V_\psi(s_5) = 0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\hat{A}_t = \delta_t + \lambda \hat{A}_{t+1}$ de trás para frente ([(13.5)](#cap13-eq-gae)).'
+    numeric_check:
+      expected: 0.01776
+      tol_abs: 0.0001
+      placeholder: 'Ex.: 0,08'
+      traps:
+        - value: -0.14
+          tol_abs: 0.0001
+          feedback: 'Valor de $\lambda = 0$; informe $\hat{A}_1$ em $\lambda = 0{,}8$.'
+        - value: 0.10
+          tol_abs: 0.0001
+          feedback: 'Valor de $\lambda = 1$; informe $\hat{A}_1$ em $\lambda = 0{,}8$.'
+        - value: 1.60
+          tol_abs: 0.001
+          feedback: 'Retorno bruto $G_1$ sem linha de base nem $\lambda = 0{,}8$.'
+        - value: 0.014208
+          tol_abs: 0.0001
+          feedback: 'Multiplicou $\delta_1$ por $\lambda$ em vez de $\lambda^0 = 1$.'
+    solution:
+      strategy: 'Calcular $\delta_t$ e propagar a recorrência reversa nos três valores de $\lambda$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $\delta = [-0{,}14,\; +0{,}09,\; +0{,}07,\; +0{,}08]$.'
+        - type: paragraph
+          text: '**(b)** $\hat{A}_1(0) = -0{,}14$; $\hat{A}_1(1) = \sum \delta_t = +0{,}10$. Para $\lambda = 0{,}8$: $\hat{A}_4 = 0{,}08$, $\hat{A}_3 = 0{,}134$, $\hat{A}_2 = 0{,}1972$ e $\hat{A}_1 = -0{,}14 + 0{,}8(0{,}1972) = +0{,}01776$.'
+        - type: paragraph
+          text: '**(c)** $G_1 = 1{,}60$, logo $G_1 - V_\psi(s_1) = 0{,}10 = \hat{A}_1(1)$. A subestimação em $V_\psi(s_2) = 1{,}40$ enviesa $\delta_1 < 0$; elevar $\lambda$ traz o ganho terminal até $t = 1$.'
+      audit_points:
+        - 'Obteve $\delta = [-0{,}14,\; +0{,}09,\; +0{,}07,\; +0{,}08]$ e $\hat{A}_1(0{,}8) = +0{,}01776$.'
+        - 'Confirmou $\hat{A}_1(1) = G_1 - V_\psi(s_1) = 0{,}10$ e o viés de $V_\psi(s_2)$.'
+      common_pitfall: 'Usar $\lambda^{k+1}$ em vez de $\lambda^k$ ou esquecer $V_\psi(s_5) = 0$.'
+      sanity_check: '$-0{,}14 + 0{,}8(0{,}09) + 0{,}64(0{,}07) + 0{,}512(0{,}08) = +0{,}01776$.'
+      insight: 'Com recompensa no `<eos>`, $\lambda \approx 0{,}95$ evita inversão de crédito.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap13-ex-03
+    number: 3
+    level: application
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap13
+    title: 'Cadeia de variação: derivada e cota pessimista do PPO'
+    prompt:
+      - type: paragraph
+        text: 'Fixe $\epsilon = 0{,}2$ e $f(\rho) = \min(\rho \hat{A},\; \operatorname{clip}(\rho, 0{,}8, 1{,}2)\hat{A})$ para $\rho > 0$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Escreva $f(\rho)$ e $f''(\rho)$ em $\rho < 0{,}8$, $0{,}8 < \rho < 1{,}2$ e $\rho > 1{,}2$ para $\hat{A} > 0$ e $\hat{A} < 0$.'
+          - title: '(b)'
+            text: 'Avalie $f(1{,}4)$ e $f''(1{,}4)$ em $\hat{A} = +1{,}5$ e $\hat{A} = -1{,}5$.'
+          - title: '(c)'
+            text: 'Por que remover $\min$ e usar $g(\rho) = \operatorname{clip}(\rho, 0{,}8, 1{,}2)\hat{A}$ quebra a estabilidade?'
+          - title: '(d)'
+            text: 'Prove $f(\rho) \le \rho \hat{A}$ para todo $\rho > 0, \hat{A} \in \mathbb{R}$, com igualdade em $\rho = 1$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Esboce $\rho\hat{A}$ e o termo recortado para cada sinal de $\hat{A}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Multiplicar $a < b$ por $\hat{A} < 0$ inverte a desigualdade.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Teste $g''(1{,}4)$ quando $\hat{A} < 0$.'
+    solution:
+      strategy: 'Abrir $f(\rho)$ por intervalos conforme o sinal de $\hat{A}$ e aplicar a definição de mínimo.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Para $\hat{A} > 0$, o termo recortado só fica menor que $\rho\hat{A}$ acima da borda superior: assim $f(\rho) = \rho\hat{A}$ ($f'' = \hat{A}$) em $\rho < 1{,}2$ e $f(\rho) = 1{,}2\hat{A}$ ($f'' = 0$) em $\rho > 1{,}2$. Para $\hat{A} < 0$, o sinal negativo inverte a ordem: $f(\rho) = 0{,}8\hat{A}$ ($f'' = 0$) em $\rho < 0{,}8$ e $f(\rho) = \rho\hat{A}$ ($f'' = \hat{A}$) em $\rho > 0{,}8$.'
+        - type: paragraph
+          text: '**(b)** Em $\rho = 1{,}4$: com $\hat{A} = +1{,}5$ obtemos $f = 1{,}8$ e $f'' = 0$; com $\hat{A} = -1{,}5$ obtemos $f = -2{,}1$ e $f'' = -1{,}5$.'
+        - type: paragraph
+          text: '**(c)** Sem o operador $\min$, $g''(\rho) = 0$ para todo $\rho \notin [0{,}8, 1{,}2]$, zerando o gradiente corretivo quando uma ação ruim ($\hat{A} < 0$) deriva para $\rho = 1{,}4$.'
+        - type: paragraph
+          text: '**(d)** Pela definição de mínimo, $\min(a, b) \le a$, logo $f(\rho) \le \rho\hat{A}$. Em $\rho = 1$, $\operatorname{clip}(1) = 1$ garante $f(1) = \hat{A}$.'
+      audit_points:
+        - 'Separou corretamente as bordas ativas para $\hat{A} > 0$ ($\rho > 1{,}2$) e $\hat{A} < 0$ ($\rho < 0{,}8$).'
+        - 'Obteve $(1{,}8;\; 0)$ vs. $(-2{,}1;\; -1{,}5)$ e explicou o travamento de $g(\rho)$ sem $\min$.'
+        - 'Provou $f(\rho) \le \rho\hat{A}$ com igualdade em $\rho = 1$.'
+      common_pitfall: 'Supor que o PPO zera o gradiente nas duas bordas ao mesmo tempo.'
+      sanity_check: 'Os limites laterais coincidem em $\rho = 0{,}8$ e $\rho = 1{,}2$, garantindo continuidade.'
+      insight: 'Por ser cota inferior pessimista exata em $\rho = 1$, $\mathcal{L}^{\text{CLIP}}$ nunca superestima o ganho do passo.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap13-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap01
+      - cap13
+    title: 'Avaliação de tese: $c(x)$ e KL reversa vs. direta'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute: *“Em [(13.3)](#cap13-eq-objetivo-kl): (i) somar $c(x)$ a $r_\phi$ preserva $\pi_\theta^*$; (ii) trocar $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ por $D_{\text{KL}}(\pi_{\text{ref}} \| \pi_\theta)$ preserva o ranqueamento de políticas.”*'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Analise **(i)** em $J(\theta)$.'
+          - title: '(b)'
+            text: 'Teste **(ii)** em $V = \{a, b\}$, $\pi_{\text{ref}} = (0{,}99,\; 0{,}01)$, $r = (0,\; 10)$, $\beta = 1$ para $\pi_{\text{modo}} = (0{,}001,\; 0{,}999)$ vs. $\pi_{\text{cobertura}} = (0{,}50,\; 0{,}50)$.'
+          - title: '(c)'
+            text: 'Ligue a assimetria da KL ([Cap. 01](cap01#cap01-eq-entropia-kl)) à estimação *online*.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), retire $c(x)$ da esperança sobre $y \sim \pi_\theta$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Avalie $D_{\text{KL}}(P \| Q) = \sum P\ln(P/Q)$ nos dois sentidos.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Observe $-0{,}99\ln(\pi(a))$ sob KL direta quando $\pi(a) = 0{,}001$.'
+    solution:
+      verdict: 'Parcialmente verdadeira: (i) é verdadeira pois $c(x)$ não depende de $\theta$; (ii) é falsa pois a assimetria da KL inverte a política preferida.'
+      strategy: 'Isolar $\mathbb{E}_x[c(x)]$ em (a) e calcular $J_{\text{rev}}$ vs. $J_{\text{dir}}$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a)** $\tilde{J}(\theta) = J(\theta) + \mathbb{E}_x[c(x)]$. Como a segunda parcela independe de $\theta$, $\arg\max_\theta$ não muda **(verdadeira)**.'
+        - type: paragraph
+          text: '**(b)** Em $\pi_{\text{modo}}$: $\mathbb{E}[r] = 9{,}99$, $D_{\text{KL}}^{\text{rev}} \approx 4{,}593$ ($J_{\text{rev}} \approx 5{,}397$) e $D_{\text{KL}}^{\text{dir}} \approx 6{,}783$ ($J_{\text{dir}} \approx 3{,}207$). Em $\pi_{\text{cobertura}}$: $\mathbb{E}[r] = 5{,}00$, $D_{\text{KL}}^{\text{rev}} \approx 1{,}614$ ($J_{\text{rev}} \approx 3{,}386$) e $D_{\text{KL}}^{\text{dir}} \approx 0{,}637$ ($J_{\text{dir}} \approx 4{,}363$). O placar inverte ($5{,}40 > 3{,}39$ vs. $3{,}21 < 4{,}36$) **(falsa)**.'
+        - type: paragraph
+          text: '**(c)** A KL reversa usa amostras $y \sim \pi_\theta$ já coletadas no PPO e concentra massa no modo bom; a KL direta exige amostras de $\pi_{\text{ref}}$ e força cobertura de modos ruins.'
+      audit_points:
+        - 'Provou (i) fatorando $\mathbb{E}_x[c(x)]$ fora de $\arg\max_\theta$.'
+        - 'Mostrou a inversão numérica entre $\pi_{\text{modo}}$ e $\pi_{\text{cobertura}}$ nos dois sentidos.'
+        - 'Conectou KL reversa à amostragem *on-policy* de $\pi_\theta$.'
+      common_pitfall: 'Testar apenas permutações simétricas de $\pi_{\text{ref}}$, onde os dois sentidos coincidem por acidente.'
+      sanity_check: 'Para $\pi(a) \to 0^+$, $D_{\text{KL}}^{\text{rev}} \to \ln 100 \approx 4{,}605$ é finito, mas $D_{\text{KL}}^{\text{dir}} \to +\infty$.'
+      insight: 'A invariância em $c(x)$ junto à KL reversa permitirá cancelar $Z(x)$ na derivação do DPO ([Capítulo 14](cap14)).'
+      verified_by: 'verification/cap13_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap13-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap09
+      - cap12
+      - cap13
+    title: 'Síntese: memória de RLHF–PPO no *Lumen-7B* com LoRA'
+    prompt:
+      - type: paragraph
+        text: 'Integre $16\Psi$ ([Capítulo 09](cap09#cap09-eq-memoria-16psi)) e LoRA ([Capítulo 12](cap12)) no *Lumen-7B* ($\Psi_{\text{LM}} = 5\,939\,400\,704$, $\Psi_{\text{RM}} = 5\,805\,187\,072$; $1\text{ GiB} = 2^{30}\text{ B}$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Confirme a memória estática exata (em `GiB`) do PPO completo.'
+          - title: '(b)'
+            text: 'Aplique LoRA ($\Psi_{\text{LoRA}} = 0{,}01\,\Psi_{\text{LM}}$) ao ator compartilhando a base `BF16` de $\pi_{\text{ref}}$, com $V_\psi$ em $16\Psi_{\text{RM}}$ e $r_\phi$ em $2\Psi_{\text{RM}}$. Calcule o total em **GiB** e a redução percentual.'
+          - title: '(c)'
+            text: 'Com $60\text{ GiB}$ úteis por GPU, ache o mínimo de GPUs em (a) e (b).'
+          - title: '(d)'
+            text: 'Qual fração de (b) cabe a $V_\psi$, e que mudança algorítmica a elimina?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Some base $2\Psi_{\text{LM}}$, LoRA $16\Psi_{\text{LoRA}}$, crítico $16\Psi_{\text{RM}}$ e RM $2\Psi_{\text{RM}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte os valores da [Tabela 13.2](#cap13-tab-memoria-ppo-lumen7b).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Que linha de base empírica substitui $V_\psi$ ao amostrar várias respostas?'
+    numeric_check:
+      expected: 109.2650674438
+      tol_abs: 0.1
+      unit: 'GiB'
+      placeholder: 'Ex.: 140,0'
+      traps:
+        - value: 120.3280633545
+          tol_abs: 0.1
+          feedback: 'Duplicou $\pi_{\text{ref}}$ ($+11{,}06\text{ GiB}$) sem compartilhar a base.'
+        - value: 111.5149987793
+          tol_abs: 0.1
+          feedback: 'Usou $\Psi_{\text{LM}}$ em vez de $\Psi_{\text{RM}}$ para $V_\psi$ e $r_\phi$.'
+        - value: 108.3800277710
+          tol_abs: 0.1
+          feedback: 'Omitiu $16\Psi_{\text{LoRA}} \approx 0{,}89\text{ GiB}$.'
+        - value: 196.8839950562
+          tol_abs: 0.1
+          feedback: 'Informou o total completo de (a) em vez de (b).'
+    solution:
+      strategy: 'Somar as quatro parcelas em `GiB` sem duplicar $\pi_{\text{ref}}$ e aplicar teto sobre $60\text{ GiB}$/GPU.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Somando ator, referência, crítico e RM em parâmetros completos, obtemos $88{,}5040 + 11{,}0630 + 86{,}5040 + 10{,}8130 = 196{,}8840\text{ GiB}$.'
+        - type: paragraph
+          text: '**(b)** Com LoRA de $1\%$ no ator compartilhando a base `BF16` com $\pi_{\text{ref}}$, somamos base compartilhada ($11{,}0630$), adaptadores ($0{,}8850$), crítico ($86{,}5040$) e RM ($10{,}8130$), totalizando $109{,}2651\text{ GiB}$ (redução de $44{,}50\%$).'
+        - type: paragraph
+          text: '**(c)** Dividindo por $60\text{ GiB}$ úteis por GPU, precisamos de $\lceil 196{,}88 / 60 \rceil = 4$ GPUs em (a) contra $\lceil 109{,}27 / 60 \rceil = 2$ GPUs em (b).'
+        - type: paragraph
+          text: '**(d)** O crítico $V_\psi$ retém $86{,}5040 / 109{,}2651 = 79{,}17\%$ da memória restante. Trocar $V_\psi$ por vantagens relativas em grupo (GRPO) ou alinhar *offline* (DPO) elimina essa parcela.'
+      audit_points:
+        - 'Obteve $196{,}88\text{ GiB}$ em (a) e $109{,}27\text{ GiB}$ ($-44{,}50\%$) em (b) sem duplicar $\pi_{\text{ref}}$.'
+        - 'Encontrou $4$ vs. $2$ GPUs e a fatia de $79{,}17\%$ de $V_\psi$.'
+      common_pitfall: 'Duplicar $\pi_{\text{ref}}$ em HBM quando basta desativar os adaptadores LoRA para avaliá-la.'
+      sanity_check: 'Economia exata: $0{,}99 \times 88{,}5040 = 87{,}6189\text{ GiB}$, conferindo $196{,}8840 - 87{,}6189 = 109{,}2651\text{ GiB}$.'
+      insight: 'Com LoRA só no ator, quase quatro quintos da memória permanecem no crítico $V_\psi$, motivando métodos *critic-free*.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos o ciclo completo de RLHF clássico: Bradley–Terry, objetivo KL-regularizado [(13.3)](#cap13-eq-objetivo-kl), GAE e PPO. Diante do custo de quatro modelos e da fragilidade do laço *online*, surge a pergunta que abre o [Capítulo 14](cap14): podemos resolver [(13.3)](#cap13-eq-objetivo-kl) em forma fechada e alinhar $\pi_\theta$ direto sobre os pares $(x, y_w, y_l)$, eliminando RM e crítico?'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: ouyang2022training
+        context: 'Pipeline de três etapas do InstructGPT: SFT, modelo de recompensa Bradley–Terry e RLHF com PPO regularizado por KL.'
+      - cite: bradley1952rank
+        context: 'Modelo probabilístico de comparações pareadas usado na perda do modelo de recompensa.'
+      - cite: schulman2015high
+        context: 'Estimador GAE ($\hat{A}_t^{\text{GAE}}$) para equilibrar viés e variância na atribuição de crédito.'
+      - cite: schulman2017proximal
+        context: 'Algoritmo PPO e objetivo substituto recortado $\mathcal{L}^{\text{CLIP}}$ com razão de importância.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca usada na implementação executável de Bradley–Terry, GAE e PPO com penalidade KL.'
+      - cite: numpy2020harris
+        context: 'Biblioteca utilizada na verificação numérica da divergência KL e dos exercícios.'

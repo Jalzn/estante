@@ -1,0 +1,834 @@
+id: cap15
+kind: chapter
+number: "15"
+title: 'Raciocínio, RL com Recompensas Verificáveis (RLVR/GRPO) e Computação em Tempo de Teste'
+summary: 'Cadeia de Pensamento como profundidade serial $\Theta(L \cdot M)$, aprendizado por reforço com recompensas verificáveis (RLVR), derivação completa do GRPO sem rede crítica com estimador KL $k_3$ e escalonamento em tempo de teste.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Peça a um modelo de linguagem de $32$ camadas que responda no próximo *token* o produto $847 \times 936$ ou a validade de uma prova algébrica de cinco etapas. Mesmo com bilhões de parâmetros, a rede erra em uma passagem direta. Permita que ela escreva passos intermediários antes da resposta final, sem mudar um único peso, e o acerto salta de quase zero para perto de $100\%$.'
+
+  - type: paragraph
+    text: 'O segundo choque vem do treinamento dessas cadeias. No [Capítulo 13](cap13) e no [Capítulo 14](cap14), alinhar exigia um modelo de recompensa neural sujeito a *reward hacking* ou pares estáticos sem exploração *online*. Onde um compilador ou avaliador simbólico checa o resultado, um sinal binário de acerto basta para o reforço fazer emergir verificação e correção de rota.'
+
+  - type: chapter_contract
+    context: 'Encerrando a Parte IV após RLHF/PPO ([Capítulo 13](cap13)) e DPO *offline* ([Capítulo 14](cap14)), passamos a domínios verificáveis e abrimos a ponte para a física de inferência da Parte V ([Capítulo 16](cap16)).'
+    prerequisites:
+      - 'Entropia e divergência KL ([Capítulo 01](cap01#cap01-def-entropia-kl)); orçamento $16\Psi$ no *Lumen-7B* ([Capítulo 09](cap09)).'
+      - 'PPO e *reward hacking* ([Capítulo 13](cap13)); limites *offline* do DPO ([Capítulo 14](cap14)).'
+    objectives:
+      - 'Explicar a Cadeia de Pensamento (CoT) como expansão de profundidade serial de $O(L)$ para $\Theta(L \cdot M)$.'
+      - 'Derivar o GRPO sem rede crítica, provar a não negatividade do estimador KL $k_3$ e contabilizar sua memória no *Lumen-7B*.'
+      - 'Implementar em PyTorch um passo executável de GRPO com vantagens em grupo, recorte PPO e penalidade KL $k_3$.'
+      - 'Quantificar `pass@k`, autoconsistência, *best-of-$N$* com ORM/PRM e a alocação ótima em tempo de teste.'
+    key_terms:
+      - term: 'CoT (*Chain-of-Thought*)'
+        role: 'Sequência de *tokens* intermediários usada como memória externa de profundidade $\Theta(L \cdot M)$.'
+      - term: 'RLVR'
+        role: 'Reforço guiado por verificadores determinísticos ($r \in \{0, 1\}$) em matemática, provas e código.'
+      - term: 'GRPO'
+        role: 'Otimização de política sem rede crítica, normalizando recompensas dentro de um grupo de $G$ respostas.'
+      - term: 'PRM / ORM'
+        role: 'Verificadores de processo (passo a passo) ou de resultado final.'
+
+  - type: heading
+    id: cap15-cot-rlvr
+    level: 2
+    text: 'Cadeia de Pensamento e RLVR'
+
+  - type: paragraph
+    text: 'Um Transformer *decoder-only* de $L$ blocos executa exatamente $L$ camadas sequenciais de atenção e FFN por *token* gerado. Em teoria de circuitos, com largura polinomial e profundidade fixa $L$, um único passe direto fica confinado a circuitos paralelos de profundidade constante (como $\mathsf{TC}^0$ sob precisão limitada).'
+
+  - type: paragraph
+    text: 'Tarefas compostas, como multiplicação longa, expressões aninhadas ou busca em grafos, exigem profundidade crescente com a entrada. Emitir $M$ *tokens* de **Cadeia de Pensamento** (*Chain-of-Thought*, CoT) [@wei2022chain] antes da resposta transforma o contexto em memória de trabalho externa, lida a cada passo pela autoatenção causal.'
+
+  - type: formula
+    id: cap15-eq-profundidade-cot
+    label: "(15.1)"
+    latex: |
+      D_{\text{serial}}(L, M) = L \cdot (M + 1) = \Theta(L \cdot M)
+    intuition: 'Cada *token* de rascunho realimentado no contexto acrescenta $L$ novas camadas seriais ao cálculo efetivo.'
+    annotations:
+      - symbol: 'L'
+        meaning: 'Número fixo de blocos Transformer do modelo.'
+      - symbol: 'M'
+        meaning: 'Quantidade de *tokens* intermediários gerados antes da resposta final.'
+
+  - type: paragraph
+    text: 'No *Lumen-7B* ($L = 32$), responder direto ($M = 0$) limita o cálculo a $32$ camadas seriais; um rascunho de $M = 255$ *tokens* expande a profundidade para $32 \times 256 = 8\,192$ camadas, ao custo de $256\times$ mais passos autorregressivos. Ainda assim, SFT puro frequentemente gera rascunhos fluentes mas logicamente falsos.'
+
+  - type: heading
+    id: cap15-rlvr-verificavel
+    level: 3
+    text: 'Recompensas verificáveis contra o *reward hacking*'
+
+  - type: paragraph
+    text: 'No RLHF ([Capítulo 13](cap13)), o modelo de recompensa neural $r_\phi(x, y)$ aproxima preferências subjetivas e sofre *reward hacking*. No DPO ([Capítulo 14](cap14)), elimina-se $r_\phi$, mas o treino *offline* impede a política de explorar trajetórias novas por tentativa e erro.'
+
+  - type: paragraph
+    text: 'Em matemática simbólica, provas formais e código com testes unitários, o **Aprendizado por Reforço com Recompensas Verificáveis** (*Reinforcement Learning with Verifiable Rewards*, RLVR) [@deepseek2025r1] troca $r_\phi$ por um verificador determinístico (compilador ou solucionador simbólico), opcionalmente combinado a uma checagem de formato:'
+
+  - type: formula
+    id: cap15-eq-recompensa-rlvr
+    label: "(15.2)"
+    latex: |
+      r(x, y) = r_{\text{acc}}(x, y) + \lambda_{\text{fmt}}\, r_{\text{fmt}}(y), \qquad r_{\text{acc}}(x, y) \in \{0, 1\}
+    intuition: 'A recompensa vem de uma verificação objetiva do resultado, bloqueando atalhos espúrios contra juízes neurais.'
+    annotations:
+      - symbol: 'r_{\text{acc}}(x, y)'
+        meaning: 'Indicador binário ($1$ se a resposta extraída passa no verificador; $0$ caso contrário).'
+      - symbol: 'r_{\text{fmt}}(y)'
+        meaning: 'Indicador opcional separando bloco de rascunho e resposta final.'
+
+  - type: paragraph
+    text: 'Aplicando RL puro com a [Equação (15.2)](#cap15-eq-recompensa-rlvr) sobre um modelo base sem cadeias humanas (`DeepSeek-R1-Zero`), DeepSeek-AI [@deepseek2025r1] observou emergência de rascunhos mais longos em problemas difíceis, autoverificação (*self-verification*) e retrocesso (*backtracking*). Sem antropomorfização: o otimizador apenas eleva a probabilidade de padrões de checagem que aumentam a aprovação esperada no verificador. Em tarefas abertas sem oráculo barato, esse mecanismo não se aplica diretamente.'
+
+  - type: heading
+    id: cap15-derivacao-grpo
+    level: 2
+    text: 'Derivação do GRPO sem Crítica'
+
+  - type: paragraph
+    text: 'Aplicar o PPO ([Capítulo 13](cap13)) ao RLVR enfrenta dois gargalos: manter quatro redes na GPU ($\pi_\theta, V_\psi, \pi_{\text{ref}}, r_\phi$) dobra os estados treináveis, e estimar $V_\psi(s_t)$ *token* a *token* com recompensa apenas no último *token* sofre alta variância.'
+
+  - type: paragraph
+    text: 'Shao et al. [@shao2024deepseekmath] eliminaram a rede crítica $V_\psi$ com a **Otimização de Política Relativa em Grupo** (*Group Relative Policy Optimization*, GRPO). Para cada *prompt* $x$, amostramos um grupo de $G$ respostas completas $\{o_1, \dots, o_G\} \sim \pi_{\text{old}}(\cdot \mid x)$, avaliamos $\{r_1, \dots, r_G\}$ no verificador e padronizamos dentro do grupo:'
+
+  - type: formula
+    id: cap15-eq-vantagem-grpo
+    label: "(15.3)"
+    latex: |
+      \hat{A}_i = \frac{r_i - \bar{r}}{\sigma_r + \varepsilon},
+      \qquad \bar{r} = \frac{1}{G}\sum_{j=1}^{G} r_j,
+      \qquad \sigma_r = \sqrt{\frac{1}{G}\sum_{j=1}^{G}(r_j - \bar{r})^2}
+    intuition: 'O próprio grupo de $G$ amostras fornece a linha de base empírica e a escala, dispensando a rede crítica.'
+    annotations:
+      - symbol: 'G'
+        meaning: 'Tamanho do grupo de respostas amostradas para o mesmo *prompt* $x$.'
+      - symbol: '\hat{A}_i'
+        meaning: 'Vantagem constante atribuída a todos os *tokens* $t = 1, \dots, |o_i|$ da resposta $o_i$.'
+      - symbol: '\varepsilon'
+        meaning: 'Constante pequena (ex.: $10^{-8}$) que evita divisão por zero quando $\sigma_r = 0$.'
+
+  - type: paragraph
+    text: 'Dois invariantes seguem imediatamente da [Equação (15.3)](#cap15-eq-vantagem-grpo): $\sum_{i=1}^G \hat{A}_i = 0$ sempre, e quando todas as $G$ amostras acertam ou erram ($\sigma_r = 0$), $\hat{A}_i = 0$ para todo $i$. Com $\hat{A}_i$ fixado, o GRPO aplica o recorte PPO [@schulman2017proximal] e subtrai a penalidade KL diretamente no objetivo, fora da normalização das vantagens:'
+
+  - type: formula
+    id: cap15-eq-objetivo-grpo
+    label: "(15.4)"
+    latex: |
+      \mathcal{J}_{\text{GRPO}}(\theta)
+      = \mathbb{E}_{\substack{x \sim \mathcal{D} \\ \{o_i\}_{i=1}^G \sim \pi_{\text{old}}}}\!\left[
+        \frac{1}{G}\sum_{i=1}^{G}\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}
+        \left(
+          \min\!\Big(\rho_{i,t}\hat{A}_i,\, \operatorname{clip}(\rho_{i,t}, 1-\epsilon, 1+\epsilon)\hat{A}_i\Big)
+          - \beta\,\widehat{\mathbb{D}}_{\text{KL}}^{(k_3)}(u_{i,t})
+        \right)
+      \right]
+    intuition: 'Maximiza a razão recortada ponderada pela vantagem relativa enquanto ancora cada *token* a $\pi_{\text{ref}}$ por uma penalidade KL sempre não negativa.'
+    annotations:
+      - symbol: '\rho_{i,t}'
+        meaning: 'Razão $\pi_\theta(o_{i,t} \mid x, o_{i,<t}) / \pi_{\text{old}}(o_{i,t} \mid x, o_{i,<t})$.'
+      - symbol: 'u_{i,t}'
+        meaning: 'Razão inversa $\pi_{\text{ref}}(o_{i,t} \mid x, o_{i,<t}) / \pi_\theta(o_{i,t} \mid x, o_{i,<t}) > 0$.'
+      - symbol: '\epsilon, \beta'
+        meaning: 'Margem de recorte do passo e coeficiente de regularização KL.'
+
+  - type: paragraph
+    text: 'No início de uma atualização ($\pi_\theta = \pi_{\text{old}} = \pi_{\text{ref}}$), temos $\rho_{i,t} = u_{i,t} = 1$ e o recorte fica inativo. Já o estimador ingênuo $-\ln u_{i,t}$ pode ser negativo em amostras isoladas e exibe alta variância. A proposição abaixo prova as garantias do estimador $k_3$ de Schulman adotado no GRPO [@shao2024deepseekmath].'
+
+  - type: callout
+    variant: proposition
+    id: cap15-prop-kl-k3
+    title: 'Não negatividade e não-viés do estimador KL $k_3$'
+    blocks:
+      - type: paragraph
+        text: 'Para toda distribuição discreta $\pi_\theta$ com suporte contido no de $\pi_{\text{ref}}$ e razão $u(o) = \pi_{\text{ref}}(o)/\pi_\theta(o) > 0$, o estimador'
+      - type: formula
+        id: cap15-eq-kl-k3
+        label: "(15.5)"
+        latex: |
+          \widehat{\mathbb{D}}_{\text{KL}}^{(k_3)}(u) = u - \ln u - 1
+        intuition: 'Soma a variável de controle $u - 1$ (esperança zero) a $-\ln u$, tornando toda estimativa pontual não negativa.'
+      - type: paragraph
+        text: 'satisfaz: **(1)** $\widehat{\mathbb{D}}_{\text{KL}}^{(k_3)}(u) \ge 0$ para todo $u > 0$, com igualdade sse $u = 1$; e **(2)** $\mathbb{E}_{o \sim \pi_\theta}\!\big[\widehat{\mathbb{D}}_{\text{KL}}^{(k_3)}(u(o))\big] = D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$.'
+    proof:
+      idea: 'A convexidade estrita de $f(u) = u - \ln u - 1$ em $(0, \infty)$ fixa o mínimo global único em $u = 1$ ($f(1) = 0$); a esperança sob $\pi_\theta$ zera $u - 1$ e recupera $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1)** Seja $f(u) = u - \ln u - 1$ ($u > 0$). Temos $f''(u) = 1 - 1/u$ e $f''''(u) = 1/u^2 > 0$. Como $f$ é estritamente convexa e $f''(u) = 0 \iff u = 1$, $u = 1$ é o mínimo global único, com $f(1) = 0$. Logo $f(u) \ge 0$, com igualdade sse $u = 1$.'
+        - type: paragraph
+          text: '**(2)** Tomando a esperança sob $o \sim \pi_\theta$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \mathbb{E}_{\pi_\theta}[u(o) - 1]
+            &= \sum_{o} \pi_\theta(o)\frac{\pi_{\text{ref}}(o)}{\pi_\theta(o)} - 1 = 1 - 1 = 0, \\
+            \mathbb{E}_{\pi_\theta}[u(o) - \ln u(o) - 1]
+            &= \mathbb{E}_{\pi_\theta}\!\left[\ln\frac{\pi_\theta(o)}{\pi_{\text{ref}}(o)}\right]
+             = D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}}).
+            \end{aligned}
+
+  - type: paragraph
+    text: 'No *Lumen-7B* ($\Psi = 5\,939\,400\,704$ parâmetros não amarrados, [Capítulo 09](cap09)), pesos congelados em `BF16` ocupam $2\Psi \approx 11{,}06\text{ GiB}$ e uma rede treinável com AdamW em precisão mista ocupa $16\Psi \approx 88{,}50\text{ GiB}$. A tabela a seguir compara a memória estática em GPU entre PPO, DPO e GRPO.'
+
+  - type: table
+    id: cap15-tab-memoria-ppo-grpo
+    variant: comparison
+    row_headers: true
+    caption: 'Memória estática em GPU no *Lumen-7B* ($\Psi = 5\,939\,400\,704$, `BF16`/`FP32`) e exploração em PPO, DPO e GRPO.'
+    columns:
+      - 'Método'
+      - 'Redes em GPU'
+      - 'Fórmula'
+      - 'Memória (*Lumen-7B*)'
+      - 'Exploração *online*'
+    align:
+      - left
+      - left
+      - center
+      - right
+      - center
+    rows:
+      - - 'PPO (RLHF)'
+        - '$\pi_\theta, V_\psi$ (treino) + $\pi_{\text{ref}}, r_\phi$ (`BF16`)'
+        - '$36\Psi$'
+        - '$199{,}13\text{ GiB}$'
+        - 'Sim'
+      - - 'DPO (*offline*)'
+        - '$\pi_\theta$ (treino) + $\pi_{\text{ref}}$ (`BF16`)'
+        - '$18\Psi$'
+        - '$99{,}57\text{ GiB}$'
+        - 'Não'
+      - - 'GRPO (RLVR)'
+        - '$\pi_\theta$ (treino) + $\pi_{\text{ref}}$ (`BF16`) + verificador CPU'
+        - '$18\Psi$'
+        - '$99{,}57\text{ GiB}$'
+        - 'Sim'
+      - - 'GRPO ($\beta = 0$)'
+        - 'Apenas $\pi_\theta$ (treino) + verificador CPU'
+        - '$16\Psi$'
+        - '$88{,}50\text{ GiB}$'
+        - 'Sim'
+    source: 'Verificado em `verification/cap15_verify.py` sobre o *Lumen-7B* ([Capítulo 09](cap09)).'
+
+  - type: paragraph
+    text: 'O GRPO reduz exatamente em $50\%$ a memória estática de GPU frente ao PPO ($199{,}13 \to 99{,}57\text{ GiB}$), igualando o piso do DPO sem perder exploração *online*. O custo migra para a geração dos $G$ *rollouts* longos por *prompt*.'
+
+  - type: callout
+    variant: pitfall
+    id: cap15-pitfall-grupo-homogeneo
+    title: 'Grupos homogêneos e viés de comprimento'
+    blocks:
+      - type: paragraph
+        text: 'Se todas as $G$ amostras de um *prompt* acertam ($r_i = 1$) ou erram ($r_i = 0$), $\sigma_r = 0$, $\hat{A}_i = 0$ e o gradiente de política anula-se, desperdiçando os $G$ *rollouts*. Além disso, dividir por $|o_i|$ na [Equação (15.4)](#cap15-eq-objetivo-grpo) dilui a penalidade por *token* em respostas erradas muito longas ($\hat{A}_i < 0$), estimulando prolixidade quando não se normaliza pelo total de *tokens* do grupo.'
+
+  - type: paragraph
+    text: 'Teste a sensibilidade da vantagem em grupo quando apenas uma resposta acerta.'
+
+  - type: checkpoint
+    id: cap15-chk-grpo-vantagem
+    title: 'Vantagem de um acerto solitário'
+    prompt: 'Em um grupo GRPO com $G = 4$, recompensas binárias $\{1, 0, 0, 0\}$ e $\varepsilon = 0$, qual é a vantagem $\hat{A}_1$ da única resposta correta pela [Equação (15.3)](#cap15-eq-vantagem-grpo)?'
+    verified_by: 'verification/cap15_verify.py::verify_section_2_grpo_kl_and_memory'
+    numeric_check:
+      expected: 1.732050807569
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.25'
+      traps:
+        - value: 1.5
+          tol_abs: 0.001
+          feedback: 'Usou desvio-padrão amostral ($G - 1 = 3$, $s = 0{,}5$) em vez do populacional $\sigma_r$ da [Equação (15.3)](#cap15-eq-vantagem-grpo).'
+        - value: 0.75
+          tol_abs: 0.001
+          feedback: 'Calculou $r_1 - \bar{r} = 0{,}75$ sem dividir por $\sigma_r$.'
+        - value: 4.0
+          tol_abs: 0.001
+          feedback: 'Dividiu pela variância $\sigma_r^2 = 3/16$ em vez de $\sigma_r = \sqrt{3}/4$.'
+        - value: -0.5773502692
+          tol_abs: 0.001
+          feedback: 'Esse valor é a vantagem das respostas erradas ($-1/\sqrt{3}$); pede-se a da resposta correta.'
+    answer:
+      - type: paragraph
+        text: 'Com $\bar{r} = 0{,}25$ e $\sigma_r = \sqrt{3/16} = \sqrt{3}/4$, temos $\hat{A}_1 = (3/4)/(\sqrt{3}/4) = \sqrt{3} \approx 1{,}7321$. Critério: acertou se usou o divisor populacional $G = 4$ e obteve $\sqrt{3}$.'
+
+  - type: heading
+    id: cap15-worked-codewalk-grpo
+    level: 2
+    text: 'Rastreando e Implementando o GRPO'
+
+  - type: paragraph
+    text: 'Cada atualização GRPO segue quatro submetas fixas: **(1)** normalizar recompensas no grupo, **(2)** calcular razão e recorte PPO, **(3)** avaliar penalidade KL $k_3$ e **(4)** consolidar objetivo e orçamento. Vamos rastreá-las em um grupo $G = 4$ antes de codificá-las em PyTorch.'
+
+  - type: worked_example
+    id: cap15-we-grpo-ttc
+    kind: worked_example
+    title: 'Exemplo 15.1: Passo GRPO ($G = 4$) e orçamento *best-of-$N$*'
+    setup: 'No *Lumen-Nano*, tome $G = 4$ com recompensas $\{1, 1, 0, 0\}$, $\varepsilon = 0$, $\epsilon = 0{,}2$ e $\beta = 0{,}04$. Acompanhe um *token* de $o_1$ ($\pi_{\text{old}} = 0{,}20$, $\pi_\theta = 0{,}28$, $\pi_{\text{ref}} = 0{,}21$) e um *token* de $o_3$ ($\pi_{\text{old}} = 0{,}25$, $\pi_\theta = 0{,}20$).'
+    verified_by: 'verification/cap15_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Vantagens do grupo'
+        subgoal: '1. Normalizar recompensas no grupo'
+        text: 'Temos $\bar{r} = 0{,}5$ e $\sigma_r = 0{,}5$, gerando vantagens simétricas:'
+        formula: |
+          \hat{A} = [+1,\; +1,\; -1,\; -1]
+      - label: 'Passo 2 — Razão e recorte PPO'
+        subgoal: '2. Calcular razão e recorte PPO'
+        text: 'Em $o_1$ ($\hat{A}_1 = +1$), $\rho_1 = 0{,}28/0{,}20 = 1{,}40 > 1{,}20$ é recortado para $1{,}20$, zerando o gradiente de política. Em $o_3$ ($\hat{A}_3 = -1$), $\rho_3 = 0{,}20/0{,}25 = 0{,}80$ toca $1 - \epsilon = 0{,}80$, dando $\min(-0{,}80, -0{,}80) = -0{,}80$.'
+      - label: 'Passo 3 — Penalidade KL $k_3$'
+        subgoal: '3. Avaliar penalidade KL k3'
+        text: 'Em $o_1$, $u_1 = 0{,}21/0{,}28 = 0{,}75$. Pela [Equação (15.5)](#cap15-eq-kl-k3) com $\beta = 0{,}04$:'
+        formula: |
+          k_3(0{,}75) = 0{,}75 - \ln(0{,}75) - 1 \approx 0{,}03768,
+          \qquad \text{contribuição} = 1{,}20 - 0{,}04 \cdot 0{,}03768 \approx 1{,}19849
+      - label: 'Passo 4 — Orçamento *best-of-$N$*'
+        subgoal: '4. Consolidar objetivo e orçamento'
+        faded: true
+        prompt: 'Se a política acerta cada tentativa independente com $p = 0{,}25$, qual é o menor inteiro $N$ em *best-of-$N$* (verificador perfeito) para superar $90\%$ de sucesso?'
+        text: 'De $1 - 0{,}75^N \ge 0{,}90$ segue $N \ge \ln(0{,}10)/\ln(0{,}75) \approx 8{,}004$. Com $N = 8$ obtemos $89{,}99\%$; logo precisamos de **$N = 9$ amostras** ($92{,}49\%$), multiplicando por $9\times$ os *tokens* gerados.'
+    takeaway: 'O recorte trava passos excessivos fora de $[1-\epsilon, 1+\epsilon]$ enquanto $k_3 \ge 0$ ancora $\pi_\theta$ sem penalidades negativas espúrias.'
+
+  - type: paragraph
+    text: 'Implementamos essas quatro submetas em PyTorch [@paszke2019pytorch], validando $k_3 \ge 0$, o aumento de probabilidade das respostas verificadas e o gradiente nulo em grupos homogêneos.'
+
+  - type: codewalk
+    id: cap15-code-grpo-step
+    title: 'Passo completo de GRPO com vantagens em grupo, recorte PPO e KL $k_3$'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      def grpo_loss(
+          logits_theta: torch.Tensor,
+          logp_old: torch.Tensor,
+          logp_ref: torch.Tensor,
+          tokens: torch.Tensor,
+          mask: torch.Tensor,
+          rewards: torch.Tensor,
+          eps_clip: float = 0.2,
+          beta: float = 0.04,
+      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+
+          log_probs = F.log_softmax(logits_theta, dim=-1)
+          logp_theta = log_probs.gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+          ratio = torch.exp(logp_theta - logp_old)
+          clipped = torch.clamp(ratio, 1.0 - eps_clip, 1.0 + eps_clip)
+          surr = torch.minimum(ratio * adv.unsqueeze(1), clipped * adv.unsqueeze(1))
+
+          log_u = logp_ref - logp_theta
+          kl_k3 = torch.exp(log_u) - log_u - 1.0
+
+          lengths = mask.sum(dim=1).clamp(min=1.0)
+          per_seq = ((surr - beta * kl_k3) * mask).sum(dim=1) / lengths
+          return -per_seq.mean(), kl_k3, adv
+
+      if __name__ == "__main__":
+          torch.manual_seed(15)
+          G, T, V = 4, 5, 12
+          logits_ref = torch.randn(G, T, V)
+          tokens = torch.randint(0, V, (G, T))
+          mask = torch.tensor(
+              [[1, 1, 1, 1, 0], [1, 1, 1, 1, 1], [1, 1, 1, 0, 0], [1, 1, 1, 1, 0]],
+              dtype=torch.float32,
+          )
+          rewards = torch.tensor([1.0, 1.0, 0.0, 0.0])
+
+          with torch.no_grad():
+              logp_ref = F.log_softmax(logits_ref, dim=-1).gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+              logp_old = logp_ref.clone()
+
+          logits_theta = nn.Parameter(logits_ref.clone())
+          opt = torch.optim.SGD([logits_theta], lr=0.4)
+
+          def seq_logp(logits: torch.Tensor) -> torch.Tensor:
+              lp = F.log_softmax(logits, dim=-1).gather(-1, tokens.unsqueeze(-1)).squeeze(-1)
+              return (lp * mask).sum(dim=1) / mask.sum(dim=1)
+
+          before = seq_logp(logits_theta).detach()
+          for _ in range(5):
+              opt.zero_grad()
+              loss, kl_k3, _ = grpo_loss(logits_theta, logp_old, logp_ref, tokens, mask, rewards)
+              assert float(kl_k3.min().item()) >= -1e-6
+              loss.backward()
+              opt.step()
+
+          after = seq_logp(logits_theta).detach()
+          assert float(after[:2].mean()) > float(before[:2].mean())
+          assert float(after[2:].mean()) < float(before[2:].mean())
+
+          hom = nn.Parameter(logits_ref.clone())
+          loss_hom, _, adv_hom = grpo_loss(hom, logp_old, logp_ref, tokens, mask, torch.ones(G), beta=0.0)
+          loss_hom.backward()
+          assert float(adv_hom.abs().max()) == 0.0 and float(hom.grad.abs().max()) == 0.0
+          print(f"OK | logp+ {before[:2].mean():.3f}->{after[:2].mean():.3f} | kl_min={kl_k3.min():.6f}")
+    annotations:
+      - lines: "16"
+        note: '**1. Normalizar recompensas no grupo:** desvio populacional (`unbiased=False`) com $\varepsilon = 10^{-8}$.'
+        shape: '(G,) -> (G,)'
+        eq_ref: '#cap15-eq-vantagem-grpo'
+      - lines: "18-22"
+        note: '**2. Calcular razão e recorte PPO:** extrai log-probabilidades e limita $\rho_{i,t}$ em $[1-\epsilon, 1+\epsilon]$.'
+        shape: '(G, T, V) -> (G, T)'
+        eq_ref: '#cap15-eq-objetivo-grpo'
+      - lines: "24-25"
+        note: '**3. Avaliar penalidade KL $k_3$:** $\exp(\ln u) - \ln u - 1 \ge 0$ em espaço logarítmico estável.'
+        shape: '(G, T) -> (G, T)'
+        eq_ref: '#cap15-eq-kl-k3'
+      - lines: "27-29"
+        note: '**4. Consolidar objetivo:** mascara *padding*, divide por $|o_i|$ e inverte o sinal para minimização.'
+        shape: '(G, T) -> ()'
+        eq_ref: '#cap15-eq-objetivo-grpo'
+      - lines: "65-68"
+        note: 'Confirma que `rewards = ones(G)` com `beta = 0` zera tanto `adv` quanto `hom.grad`.'
+
+  - type: paragraph
+    text: 'O passo de atualização ocupa menos de vinte linhas de álgebra vetorial; o custo dominante do treinamento passa a ser gerar os $G$ *rollouts* que alimentam `tokens`. A mesma troca entre *tokens* extras e acurácia governa a inferência.'
+
+  - type: heading
+    id: cap15-tempo-de-teste
+    level: 2
+    text: 'Computação em Tempo de Teste'
+
+  - type: paragraph
+    text: 'Até a Parte III ([Capítulo 09](cap09)), escalar significava elevar parâmetros $N$ ou *tokens* de treino $D$. Com CoT e verificadores, abre-se um segundo eixo: alocar FLOPs extras durante a inferência (**computação em tempo de teste**, *test-time compute*) [@snell2024scaling].'
+
+  - type: paragraph
+    text: 'Para medir o ganho de gerar múltiplas soluções candidatas, usamos a probabilidade de ao menos um acerto entre $N$ tentativas i.i.d. (taxa $p$) e o estimador empírico não viesado **`pass@k`** sem reposição sobre $n$ amostras com $c$ acertos:'
+
+  - type: formula
+    id: cap15-eq-pass-at-k
+    label: "(15.6)"
+    latex: |
+      \operatorname{pass@}k = 1 - \frac{\binom{n - c}{k}}{\binom{n}{k}},
+      \qquad P(\text{sucesso em } N) = 1 - (1 - p)^N
+    intuition: 'Quantifica a chance de achar ao menos uma resposta válida em $k$ escolhas sem reposição (ou $N$ amostras i.i.d.).'
+    annotations:
+      - symbol: 'n, c'
+        meaning: 'Total de amostras geradas ($n \ge k$) e aprovadas no verificador ($0 \le c \le n$).'
+      - symbol: 'p'
+        meaning: 'Probabilidade de acerto de uma única geração independente.'
+
+  - type: paragraph
+    text: 'Nos limites da [Equação (15.6)](#cap15-eq-pass-at-k), $c = 0$ dá $0$, $n - c < k$ dá $1$ e $k = 1$ reduz-se a $c/n$. Sem um compilador em produção, precisamos escolher qual trajetória retornar; a tabela abaixo compara as quatro estratégias centrais.'
+
+  - type: table
+    id: cap15-tab-estrategias-ttc
+    variant: comparison
+    row_headers: true
+    caption: 'Estratégias de computação em tempo de teste: mecanismo de seleção, verificador exigido e ponto de falha.'
+    columns:
+      - 'Estratégia'
+      - 'Mecanismo'
+      - 'Verificador'
+      - 'Ponto de falha'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - 'Autoconsistência'
+        - 'Gera $N$ cadeias CoT e escolhe a resposta por voto majoritário.'
+        - 'Nenhum'
+        - 'Erros sistemáticos ($> 50\%$) vencem o voto.'
+      - - '*Best-of-$N$* com ORM'
+        - 'Pontua $N$ saídas completas via **Modelo de Recompensa de Resultado** (*Outcome Reward Model*, ORM).'
+        - 'ORM (só o final)'
+        - 'Premia “sorte acidental” e não poda ramos ruins cedo.'
+      - - 'Busca com PRM'
+        - '**Modelo de Recompensa de Processo** (*Process Reward Model*, PRM) [@lightman2023lets] pontua cada passo em feixe.'
+        - 'PRM (passo a passo)'
+        - 'Custo de rotular etapas e *reward hacking* se o PRM for fraco.'
+      - - 'Revisão iterativa'
+        - 'Refina sequencialmente a tentativa anterior no mesmo contexto.'
+        - 'Opcional'
+        - 'Erro inicial pode ancorar revisões no mesmo viés.'
+    source: 'Baseado em Lightman et al. [@lightman2023lets] e Snell et al. [@snell2024scaling].'
+
+  - type: paragraph
+    text: 'Lightman et al. [@lightman2023lets] mostraram que PRMs superam ORMs em matemática justamente por isolar o primeiro passo inválido. Observe no gráfico abaixo como $1 - (1 - p)^N$ reage ao orçamento $N \in [1, 64]$ em três regimes de dificuldade ($p = 0{,}50$, $0{,}20$ e $0{,}05$): repare na saturação precoce da curva fácil frente ao ganho contínuo da curva difícil.'
+
+  - type: chart
+    id: cap15-chart-ttc-scaling
+    title: 'Taxa de sucesso $1 - (1 - p)^N$ vs. orçamento de amostras $N$'
+    kind: line
+    x_label: 'Orçamento de amostras (N)'
+    y_label: 'Probabilidade de acerto'
+    y_unit: '%'
+    y_min: 0
+    y_max: 100
+    y_scale: linear
+    labels: ['1', '2', '4', '8', '16', '32', '64']
+    series:
+      - name: 'Fácil (p = 0,50)'
+        values: [50.0, 75.0, 93.75, 99.61, 100.0, 100.0, 100.0]
+        style: solid
+      - name: 'Médio (p = 0,20)'
+        values: [20.0, 36.0, 59.04, 83.22, 97.19, 99.92, 100.0]
+        style: dashed
+      - name: 'Difícil (p = 0,05)'
+        values: [5.0, 9.75, 18.55, 33.66, 55.99, 80.63, 96.25]
+        style: dotted
+    annotations:
+      - axis: y
+        at: 90
+        label: 'Limiar de 90%'
+      - axis: x
+        at: '8'
+        label: 'Fácil saturado (99,6%)'
+    caption: 'Curvas analíticas $100 \cdot [1 - (1 - p)^N]$ verificadas com NumPy [@numpy2020harris] em `verification/cap15_verify.py`.'
+    alt: 'Gráfico de linhas de 0 a 100 por cento para N de 1 a 64: fácil (p=0,50) atinge 99,61 por cento em N=8; médio (p=0,20) atinge 97,19 por cento em N=16; difícil (p=0,05) sobe de 5 para 96,25 por cento em N=64.'
+    source: 'Verificado em `verification/cap15_verify.py`.'
+
+  - type: paragraph
+    text: 'O gráfico ilustra a **alocação adaptativa** de Snell et al. [@snell2024scaling]: problemas fáceis saturam em $N = 4$ e lucram mais com modelos menores e revisões curtas, enquanto problemas difíceis ($p \le 0{,}05$) justificam busca estruturada com PRM.'
+
+  - type: checkpoint
+    id: cap15-chk-pass-at-k
+    title: 'Estimador não viesado $\operatorname{pass@}2$'
+    prompt: 'O *Lumen-7B* gera $n = 10$ programas candidatos e $c = 2$ passam nos testes unitários. Calcule $\operatorname{pass@}2$ pela [Equação (15.6)](#cap15-eq-pass-at-k).'
+    verified_by: 'verification/cap15_verify.py::verify_section_4_chart_and_checkpoint'
+    numeric_check:
+      expected: 0.377777777778
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.30'
+      traps:
+        - value: 0.36
+          tol_abs: 0.001
+          feedback: 'Usou $1 - 0{,}8^2 = 0{,}36$ (com reposição) em vez do estimador sem reposição via coeficientes binomiais.'
+        - value: 0.4
+          tol_abs: 0.001
+          feedback: 'Multiplicou linearmente $k \cdot (c/n) = 0{,}40$, ignorando a interseção de dois acertos.'
+        - value: 0.6222222222
+          tol_abs: 0.001
+          feedback: 'Informou a probabilidade de falha $\binom{8}{2}/\binom{10}{2} = 28/45$; faltou subtrair de $1$.'
+    answer:
+      - type: paragraph
+        text: '$\operatorname{pass@}2 = 1 - \binom{8}{2}/\binom{10}{2} = 1 - 28/45 = 17/45 \approx 0{,}3778$. Critério: acertou se usou a razão sem reposição (ligeiramente maior que $0{,}36$).'
+
+  - type: paragraph
+    text: 'Esse ganho encontra limites claros: fora de domínios verificáveis, PRMs voltam a sofrer *reward hacking*; cadeias excessivas geram *overthinking*; e decodificar milhares de *tokens* em dezenas de trajetórias paralelas pressiona severamente o *KV cache* e a largura de banda da HBM.'
+
+  - type: heading
+    id: cap15-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap15-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap15
+    title: 'Vantagens no GRPO em grupo desbalanceado'
+    prompt:
+      - type: paragraph
+        text: 'Com $G = 5$, recompensas $\{1, 1, 0, 0, 0\}$ e $\varepsilon = 0$, calcule $\bar{r}$, $\sigma_r$ (populacional), $\hat{A}_+$ e $\hat{A}_-$, verificando $\sum \hat{A}_i = 0$ e $\frac{1}{5}\sum \hat{A}_i^2 = 1$. Informe $\hat{A}_+$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $\sigma_r^2 = \hat{p}(1 - \hat{p})$ com $\hat{p} = 2/5$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Substitua na [Equação (15.3)](#cap15-eq-vantagem-grpo) com divisor $G = 5$.'
+    numeric_check:
+      expected: 1.224744871392
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.00'
+      traps:
+        - value: 0.6
+          tol_abs: 0.001
+          feedback: 'Faltou dividir $r_i - \bar{r} = 0{,}6$ por $\sigma_r$.'
+        - value: 1.095445115
+          tol_abs: 0.001
+          feedback: 'Usou desvio amostral ($G - 1$) em vez do populacional.'
+        - value: 2.5
+          tol_abs: 0.001
+          feedback: 'Dividiu pela variância $0{,}24$ em vez de $\sqrt{0{,}24}$.'
+        - value: -0.8164965809
+          tol_abs: 0.001
+          feedback: 'Retornou $\hat{A}_-$ em vez de $\hat{A}_+$.'
+    solution:
+      strategy: 'Normalizar $\hat{p} = 2/5$ pela submeta 1.'
+      steps:
+        - type: paragraph
+          text: 'A média é $\bar{r} = 0{,}4$ e a variância populacional é $\sigma_r^2 = \frac{1}{5}[2(0{,}6)^2 + 3(-0{,}4)^2] = 0{,}24$, dando $\sigma_r = \sqrt{0{,}24} \approx 0{,}4899$.'
+        - type: paragraph
+          text: 'Logo $\hat{A}_+ = \frac{0{,}6}{\sqrt{0{,}24}} = \sqrt{3/2} \approx 1{,}2247$ e $\hat{A}_- = \frac{-0{,}4}{\sqrt{0{,}24}} = -\sqrt{2/3} \approx -0{,}8165$.'
+        - type: paragraph
+          text: 'Soma: $2\sqrt{3/2} - 3\sqrt{2/3} = 0$; média quadrática: $\frac{1}{5}[2(3/2) + 3(2/3)] = 1$.'
+      audit_points:
+        - 'Obteve $\sigma_r^2 = 0{,}24$ com divisor $G = 5$.'
+        - 'Chegou a $\hat{A}_+ = \sqrt{3/2}$ e $\hat{A}_- = -\sqrt{2/3}$.'
+        - 'Verificou soma zero e variância $1$.'
+      common_pitfall: 'Usar denominador amostral $G - 1 = 4$.'
+      sanity_check: '$|\hat{A}_+/\hat{A}_-| = 3/2$ compensa a razão $2:3$ do grupo.'
+      insight: 'A padronização equilibra reforço positivo e negativo em cada *prompt*.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap15-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap15
+    title: 'Assimetria de $k_3$, Taylor e recorte PPO'
+    prompt:
+      - type: paragraph
+        text: 'Analise na [Equação (15.4)](#cap15-eq-objetivo-grpo): **(a)** avalie $k_3(0{,}5)$ e $k_3(2{,}0)$ ([Equação (15.5)](#cap15-eq-kl-k3)); **(b)** mostre que $k_3(1 + \delta) = \frac{1}{2}\delta^2 + O(\delta^3)$; **(c)** com $\rho_{i,t} = 1{,}35$ e $\epsilon = 0{,}2$, compare o gradiente de política para $\hat{A}_i = +1{,}5$ e $\hat{A}_i = -1{,}5$. Informe $k_3(2{,}0)$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $\ln(0{,}5) = -\ln 2$ e a série de $\ln(1 + \delta)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Avalie $\min(\rho\hat{A}, \operatorname{clip}(\rho)\hat{A})$ para ambos os sinais de $\hat{A}$.'
+    numeric_check:
+      expected: 0.30685281944
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.50'
+      traps:
+        - value: 0.1931471806
+          tol_abs: 0.001
+          feedback: 'Esse valor é $k_3(0{,}5)$; pede-se $k_3(2{,}0)$.'
+        - value: -0.6931471806
+          tol_abs: 0.001
+          feedback: 'Calculou $-\ln 2 < 0$, omitindo $u - 1$.'
+        - value: 0.6931471806
+          tol_abs: 0.001
+          feedback: 'Calculou $\ln 2$ em vez de $1 - \ln 2$.'
+    solution:
+      strategy: 'Aplicar as submetas 2 e 3 sobre $k_3(u)$ e o recorte PPO.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $k_3(0{,}5) = \ln 2 - 0{,}5 \approx 0{,}1931$ e $k_3(2{,}0) = 1 - \ln 2 \approx 0{,}3069$: cortar $\pi_\theta$ pela metade ($u = 2$) é mais penalizado que dobrá-la ($u = 0{,}5$).'
+        - type: paragraph
+          text: '**(b)** De $\ln(1 + \delta) = \delta - \frac{1}{2}\delta^2 + O(\delta^3)$, segue $k_3(1 + \delta) = (1 + \delta) - (\delta - \frac{1}{2}\delta^2 + O(\delta^3)) - 1 = \frac{1}{2}\delta^2 + O(\delta^3)$.'
+        - type: paragraph
+          text: '**(c)** Com $\rho = 1{,}35$ e recorte $1{,}2$: para $\hat{A} = +1{,}5$, $\min(2{,}025, 1{,}80) = 1{,}80$ zera o gradiente; para $\hat{A} = -1{,}5$, $\min(-2{,}025, -1{,}80) = -2{,}025$ mantém $\rho\hat{A}$ ativo com gradiente corretivo.'
+      audit_points:
+        - 'Obteve $k_3(0{,}5) \approx 0{,}1931$ e $k_3(2{,}0) \approx 0{,}3069$.'
+        - 'Cancelou o termo linear $\delta$ na expansão.'
+        - 'Mostrou gradiente nulo para $\hat{A} > 0$ e ativo para $\hat{A} < 0$.'
+      common_pitfall: 'Achar que $\rho > 1 + \epsilon$ sempre zera o gradiente mesmo com $\hat{A} < 0$.'
+      sanity_check: 'Para $\delta = 0{,}01$, $k_3(1{,}01) \approx 4{,}97 \times 10^{-5} \approx \frac{1}{2}\delta^2$.'
+      insight: 'A forma quadrática local reduz a variância de $k_3$ perto de $\pi_{\text{ref}}$.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap15-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap15
+    title: 'Orçamento de inferência: ORM vs. PRM'
+    prompt:
+      - type: paragraph
+        text: 'Uma tarefa tem $4$ etapas independentes, cada uma com acerto $q = 0{,}8$ ($p = q^4 = 0{,}4096$). **(a)** Qual o menor inteiro $N$ em *best-of-$N$* (ORM perfeito) para sucesso $\ge 99\%$ e quantas etapas ($4N$) gera? **(b)** Com PRM perfeito testando $B \in \{2, 3, 4\}$ ramos por etapa, calcule o sucesso total e compare $4B$ com $4N$ em $99\%$. Informe $N$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), isole $N$ em $1 - (1 - 0{,}4096)^N \ge 0{,}99$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (b), cada etapa passa com $1 - (1 - q)^B$ nas $4$ etapas.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare podar erros por etapa contra refazer cadeias inteiras.'
+    numeric_check:
+      expected: 9
+      tol_abs: 0.000001
+      unit: 'amostras'
+      placeholder: 'Ex.: 6'
+      traps:
+        - value: 8
+          tol_abs: 0.000001
+          feedback: '$N = 8$ atinge apenas $98{,}52\% < 99\%$.'
+        - value: 36
+          tol_abs: 0.000001
+          feedback: 'Informou o total de etapas ($4N$) em vez de $N$.'
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'Usou $q = 0{,}8$ em vez de $p = 0{,}8^4 = 0{,}4096$.'
+    solution:
+      strategy: 'Aplicar a [Equação (15.6)](#cap15-eq-pass-at-k) por trajetória (ORM) e por etapa (PRM).'
+      steps:
+        - type: paragraph
+          text: '**(a) ORM:** de $0{,}5904^N \le 0{,}01$ vem $N \ge \ln(0{,}01)/\ln(0{,}5904) \approx 8{,}7392$. Logo **$N = 9$ amostras** ($99{,}13\%$), consumindo $9 \times 4 = 36$ etapas.'
+        - type: paragraph
+          text: '**(b) PRM:** o sucesso total é $[1 - 0{,}2^B]^4$: para $B = 2$ ($8$ etapas), $84{,}93\%$; para $B = 3$ ($12$ etapas), $96{,}84\%$; para $B = 4$ ($16$ etapas), $99{,}36\% > 99\%$.'
+        - type: paragraph
+          text: 'Para superar $99\%$, o PRM gasta $16$ etapas contra $36$ do ORM (economia de $55{,}6\%$).'
+      audit_points:
+        - 'Aplicou teto em $8{,}7392 \to N = 9$ (e testou $N = 8$).'
+        - 'Formulou o PRM como $[1 - (1 - q)^B]^4$.'
+        - 'Comparou em etapas totais ($16$ vs. $36$).'
+      common_pitfall: 'Inverter o sinal da desigualdade ao dividir por $\ln(0{,}5904) < 0$.'
+      sanity_check: 'Para $B = 1$, $(1 - 0{,}2)^4 = 0{,}4096$, igual a $N = 1$ no ORM.'
+      insight: 'Supervisão de processo combate a queda $q^k$ etapa a etapa [@lightman2023lets].'
+      verified_by: 'verification/cap15_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap15-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap15
+    title: 'Não-viés de $k_2$ e forma fechada binária do GRPO'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute com contraexemplo: **(a)** “$k_2(u) = \frac{1}{2}(\ln u)^2$ é não viesado para $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ em toda distribuição discreta.” **(b)** “Em grupo GRPO binário com $1 \le m \le G - 1$ acertos ($\hat{p} = m/G$) e $\varepsilon = 0$, $\hat{A}_+ = \sqrt{(1 - \hat{p})/\hat{p}}$ e decresce estritamente em $\hat{p}$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), teste uma Bernoulli com $\pi_\theta \ne \pi_{\text{ref}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (b), escreva $\bar{r}$ e $\sigma_r^2$ via $\hat{p}$ na [Equação (15.3)](#cap15-eq-vantagem-grpo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Termos de ordem $\ge 3$ de $k_2$ e $k_3$ coincidem? Racionalize $\hat{A}_+$.'
+    solution:
+      verdict: 'Mista: **(a) é falsa** ($k_2$ é enviesado fora de $u = 1$) e **(b) é verdadeira**.'
+      strategy: 'Exibir contraexemplo Bernoulli em (a) e deduzir $\hat{A}_+(\hat{p})$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa:** tome $\pi_\theta = (0{,}8,\; 0{,}2)$ e $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$, logo $u = (0{,}625,\; 2{,}5)$. A divergência exata vale $D_{\text{KL}} = 0{,}8\ln(1{,}6) + 0{,}2\ln(0{,}4) \approx 0{,}192745$ (igual a $\mathbb{E}[k_3]$).'
+        - type: paragraph
+          text: 'Já $\mathbb{E}_{\pi_\theta}[k_2] = 0{,}5[0{,}8(\ln 0{,}625)^2 + 0{,}2(\ln 2{,}5)^2] \approx 0{,}172320 \ne 0{,}192745$, refutando o não-viés.'
+        - type: paragraph
+          text: '**(b) Verdadeira:** com $\bar{r} = \hat{p}$, temos $\sigma_r^2 = \hat{p}(1 - \hat{p})^2 + (1 - \hat{p})\hat{p}^2 = \hat{p}(1 - \hat{p})$, donde:'
+        - type: formula
+          latex: |
+            \hat{A}_+ = \frac{1 - \hat{p}}{\sqrt{\hat{p}(1 - \hat{p})}} = \sqrt{\frac{1 - \hat{p}}{\hat{p}}} = \sqrt{\frac{1}{\hat{p}} - 1}
+        - type: paragraph
+          text: 'Como $1/\hat{p} - 1$ decresce estritamente em $(0, 1)$ e $\sqrt{\cdot}$ é crescente, $\hat{A}_+$ decresce estritamente em $\hat{p}$.'
+      audit_points:
+        - 'Exibiu contraexemplo válido com $\mathbb{E}[k_2] \ne D_{\text{KL}}$.'
+        - 'Derivou $\sigma_r = \sqrt{\hat{p}(1 - \hat{p})}$ e simplificou $\hat{A}_+$.'
+        - 'Provou monotonicidade estrita em $(0, 1)$.'
+      common_pitfall: 'Concluir não-viés de $k_2$ apenas pela coincidência de 2.ª ordem com $k_3$.'
+      sanity_check: 'Para $\hat{p} = 2/5$ ([Exercício 1](#cap15-ex-01)), $\sqrt{(3/5)/(2/5)} = \sqrt{3/2}$.'
+      insight: 'Acertos raros ($\hat{p} \ll 1$) recebem gradientes automaticamente amplificados no GRPO.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap15-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap09
+      - cap13
+      - cap14
+      - cap15
+    title: 'Síntese de sistemas: PPO, DPO e GRPO no *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ($\Psi = 5\,939\,400\,704$, `BF16`/`FP32`, [Capítulo 09](cap09)): **(a)** calcule a memória estática ($\text{GiB}$, base $2^{30}$) de PPO ($36\Psi$, [Capítulo 13](cap13)) vs. GRPO ($18\Psi$) e a economia absoluta; **(b)** explique por que o GRPO evita *distribution shift* do DPO ([Capítulo 14](cap14)) e por que $D_{\text{KL}}$ ([Capítulo 01](cap01#cap01-def-entropia-kl)) segue útil sob verificador exato; **(c)** com $G = 16$ *rollouts* de $2\,048$ *tokens*/*prompt*, calcule os *tokens* decodificados por atualização. Informe a economia em $\text{GiB}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Remova $V_\psi$ ($16\Psi$) e $r_\phi$ ($2\Psi$) e converta por $1\,024^3$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Contraste *offline* vs. *on-policy* e a âncora KL ([Capítulo 01](cap01#cap01-def-entropia-kl)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O que ocorre com entropia e legibilidade do rascunho se $\beta = 0$?'
+    numeric_check:
+      expected: 99.566963195801
+      tol_abs: 0.05
+      unit: 'GiB'
+      placeholder: 'Ex.: 80.0'
+      traps:
+        - value: 199.1339263916
+          tol_abs: 0.1
+          feedback: 'Informou o total do PPO ($36\Psi$) em vez da economia ($18\Psi$).'
+        - value: 88.5039672852
+          tol_abs: 0.1
+          feedback: 'Subtraiu só $V_\psi$ ($16\Psi$), omitindo $r_\phi$ ($2\Psi$).'
+        - value: 106.909212672
+          tol_abs: 0.1
+          feedback: 'Usou $\text{GB}$ decimal ($10^9$) em vez de $\text{GiB}$ ($2^{30}$).'
+        - value: 117.3466444016
+          tol_abs: 0.1
+          feedback: 'Usou $\Psi = 7 \times 10^9$ aproximado em vez do *Lumen-7B* exato.'
+    solution:
+      strategy: 'Cruzar memória $16\Psi$/$2\Psi$ ([Capítulo 09](cap09)), KL ([Capítulo 01](cap01)) e custo de *rollout*.'
+      steps:
+        - type: paragraph
+          text: '**(a)** PPO exige $36\Psi/2^{30} \approx 199{,}13\text{ GiB}$ e GRPO exige $18\Psi/2^{30} \approx 99{,}57\text{ GiB}$, economizando **$99{,}57\text{ GiB}$** ($50\%$).'
+        - type: paragraph
+          text: '**(b)** O GRPO amostra *on-policy* da política atual, evitando o desvio de pares congelados do DPO; mesmo com $r_{\text{acc}}$ exato, $\beta D_{\text{KL}}$ previne colapso de entropia e mistura de idiomas no rascunho [@deepseek2025r1].'
+        - type: paragraph
+          text: '**(c)** Cada *prompt* decodifica $16 \times 2\,048 = 32\,768$ *tokens* autorregressivos por atualização, tornando a geração limitada por banda de memória o gargalo dominante.'
+      audit_points:
+        - 'Obteve $36\Psi - 18\Psi = 18\Psi \approx 99{,}57\text{ GiB}$ em base $2^{30}$.'
+        - 'Conectou *on-policy* e papel da KL sob verificador exato.'
+        - 'Calculou $32\,768$ *tokens*/*prompt* e o gargalo de geração.'
+      common_pitfall: 'Supor que verificador perfeito torna $\beta = 0$ isento de degradação de estilo ou exploração.'
+      sanity_check: 'Em GPUs de $80\text{ GiB}$, estados do PPO exigem $3$ placas; os do GRPO cabem em $2$.'
+      insight: 'No RLVR, a velocidade de treino passa a ser governada pelo motor de inferência.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Encerramos a Parte IV com uma inversão estrutural: expandir a profundidade via CoT, eliminar a rede crítica com GRPO e escalar amostras em tempo de teste deslocam o gargalo do passo *backward* para a decodificação autorregressiva de milhares de *tokens*. No [Capítulo 16](cap16), abrimos a Parte V examinando as regras de amostragem e a física de banda de memória do *KV cache*.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: wei2022chain
+        context: 'Introduz *Chain-of-Thought* (CoT) para ampliar o desempenho em raciocínio aritmético e simbólico.'
+      - cite: shao2024deepseekmath
+        context: 'Propõe o GRPO sem rede crítica, vantagem relativa em grupo e o estimador KL $k_3$.'
+      - cite: deepseek2025r1
+        context: 'Demonstra emergência de autoverificação e retrocesso via RLVR puro em `DeepSeek-R1-Zero` e `DeepSeek-R1`.'
+      - cite: lightman2023lets
+        context: 'Compara PRM e ORM, evidenciando a vantagem da verificação passo a passo.'
+      - cite: snell2024scaling
+        context: 'Analisa a alocação adaptativa ótima de computação em tempo de teste conforme a dificuldade.'
+      - cite: schulman2017proximal
+        context: 'Formula o objetivo substituto recortado adaptado no GRPO.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca de diferenciação automática usada no `codewalk` executável do GRPO.'
+      - cite: numpy2020harris
+        context: 'Biblioteca numérica usada na suíte de verificação e nos cálculos analíticos do capítulo.'

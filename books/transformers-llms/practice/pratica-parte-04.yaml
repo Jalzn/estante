@@ -1,0 +1,1164 @@
+id: pratica-parte-04
+kind: practice
+number: "P4"
+title: 'Caderno de Problemas — Parte IV: Pós-Treinamento, Alinhamento e Raciocínio'
+summary: 'Quatorze problemas *Paper-First* intercalando SFT, *chat templates*, máscara *assistant-only*, LoRA e QLoRA (`NF4` com dupla quantização), Bradley–Terry, objetivo RL KL-regularizado, GAE, PPO recortado, orçamento de quatro modelos ($36\Psi$), *reward hacking* pela Lei de Goodhart, derivação fechada do DPO, recompensa implícita, *likelihood displacement*, IPO, SimPO, *Chain-of-Thought*, RLVR, GRPO *critic-free* com estimador KL $k_3$, `pass@k`, ORM vs. PRM e alocação em tempo de teste.'
+status: rascunho
+practice_time_min: 220
+covers_chapters:
+  - cap12
+  - cap13
+  - cap14
+  - cap15
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este caderno reúne quatorze problemas para resolver integralmente no papel, com lápis e borracha, articulando ajuste fino supervisionado, adaptação de baixo posto, aprendizado por reforço com *feedback* humano, otimização direta de preferências e raciocínio verificável do [Capítulo 12](cap12), do [Capítulo 13](cap13), do [Capítulo 14](cap14) e do [Capítulo 15](cap15). O orçamento estimado de $220$ minutos (cerca de três horas e quarenta minutos) foi calibrado para três ou quatro sessões independentes, e não para uma sentada única: abra cada camada de dica apenas quando travar de fato, utilize o verificador numérico silencioso onde houver resposta escalar única e audite sua folha item por item contra o gabarito.'
+
+  - type: heading
+    id: pratica-parte-04-aquecimento-mascara-grupos
+    level: 2
+    text: 'Aquecimento: máscara, preferências e grupos'
+
+  - type: exercise
+    id: pratica-parte-04-ex-01
+    number: 1
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 9
+    source_chapters:
+      - cap12
+      - cap14
+    title: 'Máscara *assistant-only* no DPO versus distorção no SimPO'
+    prompt:
+      - type: paragraph
+        text: 'Considere um par de preferências $(x, y_w, y_l)$ construído a partir de um *chat template* com *prompt* de comprimento $|x| = 20$ *tokens*, onde $\log \pi_\theta(x) = -40{,}0$ e $\log \pi_{\text{ref}}(x) = -44{,}0$. As duas respostas candidatas têm comprimentos $|y_w| = 20$ e $|y_l| = 60$ *tokens* (incluindo `<|eot|>`), com log-probabilidades condicionais:'
+      - type: list
+        style: bullet
+        items:
+          - text: 'Para $y_w$: $\log \pi_\theta(y_w \mid x) = -16{,}0$ e $\log \pi_{\text{ref}}(y_w \mid x) = -18{,}0$.'
+          - text: 'Para $y_l$: $\log \pi_\theta(y_l \mid x) = -54{,}0$ e $\log \pi_{\text{ref}}(y_l \mid x) = -55{,}0$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Aplicando a máscara *assistant-only* do SFT ([Equação (12.1)](cap12#cap12-eq-sft-loss)), calcule as recompensas implícitas $\hat{r}_w$ e $\hat{r}_l$, a margem $\Delta_{\text{DPO}}$ e o peso de gradiente $w_\theta$ no DPO com $\beta_{\text{DPO}} = 0{,}5$. Mostre numericamente que omitir a máscara de *prompt* (usando $\log \pi(x, y)$) preserva exatamente $\Delta_{\text{DPO}}$.'
+          - title: '(b)'
+            text: 'Para o mesmo par no SimPO ($\beta_{\text{SimPO}} = 2{,}0$, $\gamma = 0{,}5$, [Equação (14.6)](cap14#cap14-eq-simpo)), calcule a margem mascarada $\Delta_{\text{SimPO}}^{\text{masc}}$ usando apenas os *tokens* da resposta ($m_t = 1$).'
+          - title: '(c)'
+            text: 'Calcule a margem distorcida $\Delta_{\text{SimPO}}^{\text{sem}}$ quando a máscara de *prompt* é omitida (dividindo $\log \pi_\theta(x, y)$ pelo comprimento total $|x| + |y|$), compare o ranqueamento relativo das médias por *token* e informe a distorção com sinal $\Delta_{\text{SimPO}}^{\text{sem}} - \Delta_{\text{SimPO}}^{\text{masc}}$ (em nats) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use a regra da cadeia $\log \pi(x, y) = \log \pi(x) + \log \pi(y \mid x)$ para comparar o que ocorre com a contribuição do *prompt* em uma diferença de somas (DPO) versus uma diferença de médias (SimPO).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a máscara binária $m_t$ da [Equação (12.1)](cap12#cap12-eq-sft-loss) com as margens do DPO na [Equação (14.3)](cap14#cap14-eq-dpo-loss) e do SimPO na [Equação (14.6)](cap14#cap14-eq-simpo).'
+    numeric_check:
+      expected: -0.65
+      tol_abs: 0.001
+      unit: 'nats'
+      placeholder: 'Ex.: -0.40'
+      traps:
+        - value: -0.95
+          tol_abs: 0.001
+          feedback: 'Esse valor corresponde à margem distorcida sem máscara; o item pede a diferença entre a margem sem máscara e a margem mascarada.'
+        - value: 0.65
+          tol_abs: 0.001
+          feedback: 'Sinal invertido: avalie a margem sem máscara menos a margem mascarada.'
+        - value: -0.325
+          tol_abs: 0.001
+          feedback: 'Faltou multiplicar a variação das médias por *token* pelo coeficiente $\beta_{\text{SimPO}}$.'
+        - value: -0.30
+          tol_abs: 0.001
+          feedback: 'Esse valor corresponde apenas à margem mascarada do SimPO, sem compará-la com o caso sem máscara.'
+    solution:
+      strategy: 'Calcular as recompensas implícitas com e sem o termo comum $\log(\pi_\theta(x)/\pi_{\text{ref}}(x))$ no DPO e contrastar as log-probabilidades médias mascaradas e não mascaradas no SimPO.'
+      steps:
+        - type: paragraph
+          text: '**(a) DPO com e sem máscara:** usando apenas os *tokens* da resposta ($m_t = 1$) com $\beta_{\text{DPO}} = 0{,}5$, obtemos $\hat{r}_w = 0{,}5(-16{,}0 + 18{,}0) = +1{,}0$ e $\hat{r}_l = 0{,}5(-54{,}0 + 55{,}0) = +0{,}5$, logo $\Delta_{\text{DPO}} = +0{,}5$ e $w_\theta = \sigma(-0{,}5) \approx 0{,}3775$. Sem a máscara, $\log \pi_\theta(x) - \log \pi_{\text{ref}}(x) = -40{,}0 - (-44{,}0) = +4{,}0$ soma $+2{,}0$ a ambas as recompensas implícitas ($\hat{r}_w^{\text{sem}} = 3{,}0$ e $\hat{r}_l^{\text{sem}} = 2{,}5$), preservando $\Delta_{\text{DPO}} = 3{,}0 - 2{,}5 = +0{,}5$.'
+        - type: paragraph
+          text: '**(b) SimPO mascarado:** dividindo apenas pelo comprimento da resposta, $\bar{\ell}_w = -16{,}0/20 = -0{,}80$ e $\bar{\ell}_l = -54{,}0/60 = -0{,}90$. Pela [Equação (14.6)](cap14#cap14-eq-simpo):'
+        - type: formula
+          latex: |
+            \Delta_{\text{SimPO}}^{\text{masc}} = 2{,}0\bigl(-0{,}80 - (-0{,}90)\bigr) - 0{,}5 = +0{,}20 - 0{,}50 = -0{,}30\text{ nats}.
+        - type: paragraph
+          text: '**(c) SimPO sem máscara e inversão de ranqueamento:** incluindo o *prompt* ($|x| = 20$, $\log \pi_\theta(x) = -40{,}0$), obtemos médias diluídas de forma assimétrica:'
+        - type: formula
+          latex: |
+            \bar{\ell}_w^{\text{sem}} = \frac{-40{,}0 - 16{,}0}{20 + 20} = -1{,}40,
+            \qquad
+            \bar{\ell}_l^{\text{sem}} = \frac{-40{,}0 - 54{,}0}{20 + 60} = -1{,}175.
+        - type: paragraph
+          text: 'A nova margem cai para $\Delta_{\text{SimPO}}^{\text{sem}} = 2{,}0(-1{,}40 + 1{,}175) - 0{,}5 = -0{,}95\text{ nats}$. A distorção vale $\Delta_{\text{SimPO}}^{\text{sem}} - \Delta_{\text{SimPO}}^{\text{masc}} = -0{,}95 - (-0{,}30) = \mathbf{-0{,}65\text{ nats}}$ (elevando a perda SimPO de $0{,}8544$ para $1{,}2770$ nats). Mesmo com $y_w$ tendo maior confiança média na resposta ($-0{,}80 > -0{,}90$), omitir a máscara inverte a ordem para $-1{,}40 < -1{,}175$ porque o *prompt* caro ($-2{,}0\text{ nats/token}$) dilui muito mais sobre a resposta longa $y_l$.'
+      audit_points:
+        - 'Obteve $\hat{r}_w = 1{,}0$, $\hat{r}_l = 0{,}5$, $\Delta_{\text{DPO}} = 0{,}5$, $w_\theta \approx 0{,}3775$ e comprovou cancelamento exato do *prompt* no DPO.'
+        - 'Calculou $\bar{\ell}_w = -0{,}80$, $\bar{\ell}_l = -0{,}90$ e $\Delta_{\text{SimPO}}^{\text{masc}} = -0{,}30\text{ nats}$.'
+        - 'Obteve $\bar{\ell}_w^{\text{sem}} = -1{,}40$, $\bar{\ell}_l^{\text{sem}} = -1{,}175$, $\Delta_{\text{SimPO}}^{\text{sem}} = -0{,}95\text{ nats}$ e distorção $-0{,}65\text{ nats}$.'
+        - 'Explicou a inversão do ranqueamento pela diluição desigual de $\log \pi_\theta(x)$ quando $|y_w| \neq |y_l|$.'
+      common_pitfall: 'Assumir que a invariância da subtração no DPO se transfere automaticamente para variantes normalizadas por comprimento como o SimPO.'
+      sanity_check: 'A margem alvo $\gamma = 0{,}5$ cancela-se na diferença $\Delta_{\text{SimPO}}^{\text{sem}} - \Delta_{\text{SimPO}}^{\text{masc}} = 2{,}0[(-1{,}40 + 1{,}175) - (-0{,}80 + 0{,}90)] = 2{,}0(-0{,}325) = -0{,}65$.'
+      insight: 'A máscara *assistant-only* herdada do SFT deixa de ser apenas economia de grafo no SimPO: ela é indispensável para evitar que o comprimento da resposta mascare o custo do *prompt*.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: pratica-parte-04-ex-02
+    number: 2
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 9
+    source_chapters:
+      - cap13
+      - cap15
+    title: 'Penalidade KL do PPO versus vantagem em grupo e $k_3$ no GRPO'
+    prompt:
+      - type: paragraph
+        text: 'Em uma questão de matemática verificável, uma política gera um grupo de $G = 8$ soluções independentes avaliadas por um verificador binário, resultando em recompensas $\{1, 1, 1, 0, 0, 0, 0, 0\}$ (use $\varepsilon = 0$, $\beta = 0{,}05$ e $\epsilon = 0{,}2$). Em um *token* da primeira solução correta ($o_1$), as probabilidades valem $\pi_{\text{old}} = 0{,}25$, $\pi_\theta = 0{,}50$ e $\pi_{\text{ref}} = 0{,}20$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule as vantagens populacionais $\hat{A}_+$ (soluções corretas) e $\hat{A}_-$ (soluções incorretas) pela [Equação (15.3)](cap15#cap15-eq-vantagem-grpo), verificando $\sum_{i=1}^8 \hat{A}_i = 0$.'
+          - title: '(b)'
+            text: 'Nesse *token*, compare o termo KL imediato do PPO $R_t^{\text{KL}} = -\beta \ln(\pi_\theta/\pi_{\text{ref}})$ ([Equação (13.4)](cap13#cap13-eq-recompensa-token)) com a penalidade negativa do GRPO $-\beta k_3(u)$ ([Equação (15.5)](cap15#cap15-eq-kl-k3), onde $u = \pi_{\text{ref}}/\pi_\theta$).'
+          - title: '(c)'
+            text: 'Calcule a contribuição exata desse *token* para o objetivo $\mathcal{J}_{\text{GRPO}}$ ([Equação (15.4)](cap15#cap15-eq-objetivo-grpo)), levando em conta o recorte proximal do PPO ([Equação (13.6)](cap13#cap13-eq-ppo-clip)). Informe o resultado (com $4$ casas decimais) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Determine primeiro a fração empírica de acertos $\hat{p} = m/G$ para obter $\hat{A}_+$ e verifique se a razão $\rho = \pi_\theta / \pi_{\text{old}}$ cai dentro ou fora do intervalo de recorte.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique o desvio-padrão populacional da [Equação (15.3)](cap15#cap15-eq-vantagem-grpo), a regra do mínimo na [Equação (13.6)](cap13#cap13-eq-ppo-clip) e $k_3(u) = u - \ln u - 1$ na [Equação (15.5)](cap15#cap15-eq-kl-k3) com $u = \pi_{\text{ref}} / \pi_\theta$.'
+    numeric_check:
+      expected: 1.5334
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.2500'
+      traps:
+        - value: 2.5662
+          tol_abs: 0.002
+          feedback: 'Você utilizou a razão $\rho$ sem aplicar o recorte proximal em $[1 - \epsilon, 1 + \epsilon]$.'
+        - value: 1.4333
+          tol_abs: 0.002
+          feedback: 'Você empregou o desvio-padrão amostral com denominador $G - 1$ em vez do desvio populacional do GRPO.'
+        - value: 1.5034
+          tol_abs: 0.002
+          feedback: 'Você subtraiu a penalidade logarítmica do PPO em vez do estimador $k_3(u)$ adotado no GRPO.'
+        - value: 1.5200
+          tol_abs: 0.002
+          feedback: 'Você inverteu a razão $u$, avaliando $k_3$ em $\pi_\theta / \pi_{\text{ref}}$ em vez de $\pi_{\text{ref}} / \pi_\theta$.'
+    solution:
+      strategy: 'Calcular $\hat{A}_+$ via fração binária $\hat{p} = 3/8$, aplicar o recorte PPO sobre $\rho = 2{,}0$ e subtrair $\beta k_3(0{,}40)$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Vantagens do grupo:** com $m = 3$ acertos em $G = 8$, temos $\bar{r} = \hat{p} = 3/8 = 0{,}375$ e variância populacional $\sigma_r^2 = \hat{p}(1 - \hat{p}) = 15/64$, logo $\sigma_r = \sqrt{15}/8 \approx 0{,}4841$. Assim:'
+        - type: formula
+          latex: |
+            \hat{A}_+ = \frac{5/8}{\sqrt{15}/8} = \sqrt{\frac{5}{3}} \approx +1{,}2910,
+            \qquad
+            \hat{A}_- = \frac{-3/8}{\sqrt{15}/8} = -\sqrt{\frac{3}{5}} \approx -0{,}7746.
+        - type: paragraph
+          text: 'Verificação da soma nula: $3\sqrt{5/3} - 5\sqrt{3/5} = \sqrt{15} - \sqrt{15} = 0$.'
+        - type: paragraph
+          text: '**(b) KL do PPO vs. $k_3$ do GRPO:** com $\pi_\theta = 0{,}50$ e $\pi_{\text{ref}} = 0{,}20$, temos $\pi_\theta/\pi_{\text{ref}} = 2{,}5$ e $u = \pi_{\text{ref}}/\pi_\theta = 0{,}40$. No PPO, $R_t^{\text{KL}} = -0{,}05 \ln(2{,}5) \approx -0{,}045815\text{ nat}$. No GRPO, $k_3(0{,}40) = 0{,}40 - \ln(0{,}40) - 1 = \ln(2{,}5) - 0{,}60 \approx 0{,}316291$, gerando penalidade $-\beta k_3(0{,}40) \approx -0{,}015815\text{ nat}$ (a diferença exata de $+0{,}03 = -\beta(u - 1)$ vem da variável de controle de esperança zero).'
+        - type: paragraph
+          text: '**(c) Objetivo do *token* no GRPO:** a razão de importância vale $\rho = 0{,}50 / 0{,}25 = 2{,}0 > 1 + \epsilon = 1{,}2$. Como $\hat{A}_+ > 0$, o mínimo recorta $\rho$ em $1{,}2$:'
+        - type: formula
+          latex: |
+            \min(2{,}0\,\hat{A}_+,\; 1{,}2\,\hat{A}_+) - \beta k_3(0{,}40)
+            = 1{,}2\sqrt{\frac{5}{3}} - 0{,}05\bigl(\ln(2{,}5) - 0{,}60\bigr)
+            \approx 1{,}549193 - 0{,}015815 = \mathbf{1{,}5334}.
+      audit_points:
+        - 'Obteve $\hat{A}_+ = \sqrt{5/3} \approx 1{,}2910$, $\hat{A}_- = -\sqrt{3/5} \approx -0{,}7746$ e conferiu soma zero.'
+        - 'Calculou $R_t^{\text{KL}} \approx -0{,}0458$ (PPO) versus $-\beta k_3(0{,}40) \approx -0{,}0158$ (GRPO) usando $u = \pi_{\text{ref}}/\pi_\theta = 0{,}40$.'
+        - 'Recortou $\rho = 2{,}0$ para $1{,}2$ (pois $\hat{A}_+ > 0$) e chegou a $1{,}5334$.'
+      common_pitfall: 'Inverter $u$ para $\pi_\theta/\pi_{\text{ref}}$ ou esquecer que $\rho = 2{,}0$ é bloqueado em $1{,}2$ antes de multiplicar por $\hat{A}_+$.'
+      sanity_check: 'Como $k_3(0{,}40) > 0$, a contribuição final ($1{,}5334$) fica estritamente abaixo do termo substituto recortado ($1{,}5492$), e $3\hat{A}_+^2 + 5\hat{A}_-^2 = 5 + 3 = 8 = G$.'
+      insight: 'O GRPO herda integralmente o recorte proximal do PPO, mas substitui o sinal KL ruidoso $-\beta\ln(\pi_\theta/\pi_{\text{ref}})$ por $-\beta k_3(u)$, mantendo a mesma esperança e reduzindo flutuações pontuais.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_02'
+
+  - type: heading
+    id: pratica-parte-04-acoplamentos-memoria-margens
+    level: 2
+    text: 'Acoplamentos de memória, margens e invariâncias'
+
+  - type: exercise
+    id: pratica-parte-04-ex-03
+    number: 3
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+    title: 'Cadeia de variação: memória do *Lumen-70B* sob LoRA e QLoRA nos quatro algoritmos'
+    prompt:
+      - type: paragraph
+        text: 'Considere o pós-treinamento do ***Lumen-70B*** ($L = 80$, $d = 8\,192$, $h = 64$, $n_{\text{kv}} = 8$, $d_{\text{kv}} = 1\,024$, $d_{\text{ff}} = 28\,672$, $\Psi = 68\,989\,231\,104$, $\Psi_{\text{lin}} = 68\,451\,041\,280$ e $\Psi_{\text{emb+norm}} = 538\,189\,824$; use $1\text{ GiB} = 2^{30}\text{ B}$ e despreze a troca da cabeça $\mathbf{W}_U$ em $V_\psi$ e $r_\phi$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Em treino de parâmetros completos (`BF16` + estados `FP32` do AdamW), calcule a memória estática total (em $\text{GiB}$) de **PPO** ($36\Psi$), **DPO / GRPO** ($18\Psi$) e **SimPO / GRPO ($\beta = 0$)** ($16\Psi$).'
+          - title: '(b)'
+            text: 'Aplique **LoRA em `BF16`** com posto **$r = 32$** às $7$ matrizes lineares por bloco. Mostre que $\Psi_{\text{LoRA}}(32) = 414\,187\,520$ e calcule a memória estática de **DPO + LoRA** (igual a **GRPO + LoRA** com verificador em CPU, desligando adaptadores para avaliar $\pi_{\text{ref}}$ na mesma base) e de **PPO + LoRA** (uma base `BF16` compartilhada por $\pi_\theta/\pi_{\text{ref}}$ com adaptadores $r = 32$, mais uma segunda base `BF16` compartilhada por $V_\psi/r_\phi$ com adaptadores $r = 32$ no crítico).'
+          - title: '(c)'
+            text: 'Substitua as matrizes lineares congeladas de (b) por **QLoRA (`NF4` + dupla quantização, $B_1 = 64, B_2 = 256$)**, mantendo *embeddings*/normas em `BF16` e adaptadores em $16\Psi_{\text{LoRA}}$. Calcule a memória estática em $\text{GiB}$ ($2$ casas decimais) para **GRPO + QLoRA** e para **PPO + QLoRA**, verificando o mínimo de GPUs de `80 GiB` (ignorando ativações) em cada caso. Informe a memória estática do **PPO + QLoRA ($r = 32$)** (em $\text{GiB}$) no verificador abaixo.'
+          - title: '(d)'
+            text: 'Mesmo quando **DPO + QLoRA** e **GRPO + QLoRA** empatam em memória estática, explique qual fator operacional exige mais folga dinâmica e maior tempo por passo no GRPO.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule uma única vez o tamanho de $1\Psi$ em $\text{GiB}$, a base `BF16`, a base `NF4` com dupla quantização e a parcela $16\Psi_{\text{LoRA}}(32)$; em seguida, conte quantas bases congeladas e quantos conjuntos de adaptadores coexistem em cada algoritmo.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule as Equações [(12.3)](cap12#cap12-eq-lora-params), [(12.4)](cap12#cap12-eq-qlora-memoria) e [(13.7)](cap13#cap13-eq-memoria-ppo) com as Tabelas [14.1](cap14#cap14-tab-comparacao-alinhamento) e [15.1](cap15#cap15-tab-memoria-ppo-grpo).'
+    numeric_check:
+      expected: 80.12
+      tol_abs: 0.05
+      unit: 'GiB'
+      placeholder: 'Ex.: 64.50'
+      traps:
+        - value: 40.06
+          tol_abs: 0.05
+          feedback: 'Esse valor corresponde apenas a uma base QLoRA e um conjunto de adaptadores (DPO ou GRPO); o verificador pede o PPO completo com base de política e base de crítico/recompensa.'
+        - value: 147.90
+          tol_abs: 0.1
+          feedback: 'Você duplicou as bases congeladas de $\pi_{\text{ref}}$ e $r_\phi$ sem reaproveitá-las via desligamento de adaptadores.'
+        - value: 86.07
+          tol_abs: 0.08
+          feedback: 'Você utilizou a taxa de bits por peso sem dupla quantização na fórmula do QLoRA.'
+        - value: 73.95
+          tol_abs: 0.08
+          feedback: 'Você incluiu as duas bases congeladas, mas omitiu os estados treináveis dos adaptadores do crítico.'
+    solution:
+      strategy: 'Dimensionar a base congelada (`BF16` vs. `NF4+DQ`) e a fatia $16\Psi_{\text{LoRA}}(32)$ no *Lumen-70B*, multiplicando por $1$ par (DPO/GRPO) ou $2$ pares (PPO).'
+      steps:
+        - type: paragraph
+          text: '**(a) Treino completo:** como $\Psi / 2^{30} \approx 64{,}2512\text{ GiB}$, temos **PPO** ($36\Psi$) $= 2\,313{,}04\text{ GiB}$, **DPO / GRPO** ($18\Psi$) $= 1\,156{,}52\text{ GiB}$ e **SimPO / GRPO ($\beta = 0$)** ($16\Psi$) $= 1\,028{,}02\text{ GiB}$.'
+        - type: paragraph
+          text: '**(b) LoRA `BF16` ($r = 32$):** por bloco, as $7$ lineares somam $[2(16\,384) + 2(9\,216) + 3(36\,864)] \times 32 = 161\,792 \times 32 = 5\,177\,344$ parâmetros; em $L = 80$ blocos, $\Psi_{\text{LoRA}}(32) = 414\,187\,520$. A parcela de adaptadores + otimizador ocupa $16\Psi_{\text{LoRA}} / 2^{30} \approx 6{,}1719\text{ GiB}$, e uma base congelada `BF16` ocupa $2\Psi / 2^{30} \approx 128{,}5025\text{ GiB}$. Logo:'
+        - type: formula
+          latex: |
+            M_{\text{DPO/GRPO+LoRA}} = 128{,}50 + 6{,}17 = 134{,}67\text{ GiB},
+            \qquad
+            M_{\text{PPO+LoRA}} = 2 \times 134{,}67 = 269{,}35\text{ GiB}.
+        - type: paragraph
+          text: '**(c) QLoRA `NF4` + DQ ($r = 32$):** com $b_{\text{DQ}} = 4 + \frac{8}{64} + \frac{32}{64 \times 256} = 4{,}126953125\text{ bits/peso}$, uma base congelada ocupa $\frac{b_{\text{DQ}}}{8}\Psi_{\text{lin}} + 2\Psi_{\text{emb+norm}} \approx 32{,}8867 + 1{,}0025 = 33{,}8891\text{ GiB}$. Somando $6{,}1719\text{ GiB}$ dos adaptadores:'
+        - type: formula
+          latex: |
+            M_{\text{GRPO+QLoRA}} = 33{,}8891 + 6{,}1719 \approx 40{,}06\text{ GiB}\;\;(1\text{ GPU}),
+            \qquad
+            M_{\text{PPO+QLoRA}} = 2 \times 40{,}0610 \approx \mathbf{80{,}12\text{ GiB}}\;\;(2\text{ GPUs}).
+        - type: paragraph
+          text: '**(d) Gargalo dinâmico do GRPO:** enquanto o DPO consome pares fixos em passes *forward* paralelos sobre respostas já gravadas, o GRPO precisa gerar *online* $G$ cadeias longas autorregressivas por *prompt* antes de cada atualização, pressionando memória dinâmica e dominando o tempo de parede (ainda mais lento sob desquantização `NF4` $\to$ `BF16` em cada camada).'
+      audit_points:
+        - 'Obteve $2\,313{,}04\text{ GiB}$ (PPO), $1\,156{,}52\text{ GiB}$ (DPO/GRPO) e $1\,028{,}02\text{ GiB}$ (SimPO) em treino completo.'
+        - 'Verificou $\Psi_{\text{LoRA}}(32) = 414\,187\,520$ ($6{,}17\text{ GiB}$) e obteve $134{,}67\text{ GiB}$ (DPO/GRPO+LoRA) versus $269{,}35\text{ GiB}$ (PPO+LoRA).'
+        - 'Calculou a base QLoRA em $33{,}89\text{ GiB}$, chegando a $40{,}06\text{ GiB}$ ($1$ GPU) no GRPO+QLoRA e $80{,}12\text{ GiB}$ ($2$ GPUs, acima de `80 GiB` por $0{,}12\text{ GiB}$) no PPO+QLoRA.'
+        - 'Contrastou pares *offline* do DPO com a geração *online* de $G$ *rollouts* e a desquantização por camada no GRPO.'
+      common_pitfall: 'Esquecer que no PPO o modelo de recompensa $r_\phi$ (e crítico $V_\psi$) parte de pesos distintos do ator, exigindo duas bases congeladas mesmo com compartilhamento de adaptadores.'
+      sanity_check: 'Em $r = 32$, QLoRA encolhe o PPO de $2\,313{,}04\text{ GiB}$ para $80{,}12\text{ GiB}$ (fator $28{,}87\times$), enquanto $40{,}06\text{ GiB}$ confere com $36{,}98 + 3{,}09\text{ GiB}$ ao dobrar $r = 16 \to 32$ ([Capítulo 12](cap12#cap12-tab-sft-lora-qlora)).'
+      insight: 'O cruzamento em $80{,}12\text{ GiB}$ ilustra uma barreira prática real: remover a rede crítica no GRPO reduz exatamente à metade até a configuração mais comprimida em QLoRA, fazendo o *Lumen-70B* caber confortavelmente em uma única placa de `80 GiB`.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: pratica-parte-04-ex-04
+    number: 4
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap13
+      - cap14
+    title: 'Calibração de $\beta$, divergência KL e limiar de Goodhart em $\pi_\beta^*$'
+    prompt:
+      - type: paragraph
+        text: 'Para um *prompt* fixo $x$ com quatro respostas candidatas $\{y_1, y_2, y_3, y_4\}$, a política de referência é uniforme, $\pi_{\text{ref}} = [0{,}25,\; 0{,}25,\; 0{,}25,\; 0{,}25]$, e o modelo de recompensa *proxy* atribui $r_\phi = [0{,}0,\; 1{,}0,\; 2{,}0,\; 4{,}0]$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $\beta = 1{,}0$ e $\beta = 2{,}0$, calcule a função de partição $Z(x)$, a política ótima fechada $\pi_\beta^*(y \mid x)$ ([Equação (14.1)](cap14#cap14-eq-politica-otima)), a recompensa esperada $\mathbb{E}_{\pi_\beta^*}[r_\phi]$ e a divergência $D_{\text{KL}}(\pi_\beta^* \| \pi_{\text{ref}})$ em nats.'
+          - title: '(b)'
+            text: 'Verifique numericamente em ambos os valores de $\beta$ que o objetivo RLHF máximo ([Equação (13.3)](cap13#cap13-eq-objetivo-kl)) satisfaz $J(\pi_\beta^*) = \mathbb{E}_{\pi_\beta^*}[r_\phi] - \beta D_{\text{KL}}(\pi_\beta^* \| \pi_{\text{ref}}) = \beta \ln Z(x)$.'
+          - title: '(c)'
+            text: 'Suponha que a qualidade humana real atinja seu pico de Goodhart em $d^* = \sqrt{D_{\text{KL}}^*} = 0{,}75\text{ nats}^{1/2}$ ([Capítulo 13](cap13#cap13-reward-hacking-goodhart)). Determine qual dos dois regimes ($\beta = 1{,}0$ ou $\beta = 2{,}0$) opera abaixo de $d^*$ e qual ultrapassa o pico. Informe $D_{\text{KL}}(\pi_{1{,}0}^* \| \pi_{\text{ref}})$ (em nats, $4$ casas decimais) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro os pesos não normalizados $\pi_{\text{ref}}(y_k)\exp(r_k/\beta)$ e sua soma $Z(x)$ para cada $\beta$; a partir de $\pi_\beta^*$, avalie $\mathbb{E}[r_\phi]$ e a divergência KL.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a política ótima fechada do [Teorema 14.1](cap14#cap14-thm-politica-otima) e relacione $D_{\text{KL}}$ à distância $d = \sqrt{D_{\text{KL}}}$ da curva de Goodhart no [Capítulo 13](cap13#cap13-chart-goodhart).'
+    numeric_check:
+      expected: 0.7912
+      tol_abs: 0.002
+      unit: 'nats'
+      placeholder: 'Ex.: 0.5000'
+      traps:
+        - value: 0.8895
+          tol_abs: 0.002
+          feedback: 'Esse valor é a raiz quadrada $d = \sqrt{D_{\text{KL}}}$; o verificador pede a própria divergência $D_{\text{KL}}$ em nats.'
+        - value: 0.2765
+          tol_abs: 0.002
+          feedback: 'Esse valor corresponde ao caso com penalidade $\beta = 2{,}0$; pede-se o caso $\beta = 1{,}0$.'
+        - value: 1.0489
+          tol_abs: 0.003
+          feedback: 'Você calculou a divergência KL direta $D_{\text{KL}}(\pi_{\text{ref}} \| \pi^*)$ em vez da KL reversa usada no objetivo RLHF.'
+        - value: 1.1415
+          tol_abs: 0.003
+          feedback: 'Você expressou a divergência em bits ($\log_2$) em vez de nats ($\ln$).'
+    solution:
+      strategy: 'Normalizar $\pi_{\text{ref}}\exp(r_\phi/\beta)$ em $\beta = 1{,}0$ e $\beta = 2{,}0$, confirmar $J(\pi^*) = \beta \ln Z(x)$ e comparar $d = \sqrt{D_{\text{KL}}}$ com o limiar $d^* = 0{,}75$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Caso $\beta = 1{,}0$:** os termos $\exp(r_k)$ valem $[1,\; e,\; e^2,\; e^4] \approx [1{,}0000,\; 2{,}7183,\; 7{,}3891,\; 54{,}5982]$, somando $65{,}7055$. Multiplicando por $0{,}25$, temos $Z(x) \approx 16{,}4264$ e $\pi_{1{,}0}^* \approx [0{,}0152,\; 0{,}0414,\; 0{,}1125,\; 0{,}8310]$. A recompensa esperada é $\mathbb{E}[r_\phi] \approx 3{,}5901$, e a divergência KL vale:'
+        - type: formula
+          latex: |
+            D_{\text{KL}}(\pi_{1{,}0}^* \| \pi_{\text{ref}})
+            = \sum_{k=1}^{4} \pi_{1{,}0}^*(y_k)\ln\!\frac{\pi_{1{,}0}^*(y_k)}{0{,}25}
+            \approx \mathbf{0{,}7912\text{ nats}}.
+        - type: paragraph
+          text: '**Caso $\beta = 2{,}0$:** os termos $\exp(r_k/2)$ valem $[1,\; e^{0{,}5},\; e,\; e^2] \approx [1{,}0000,\; 1{,}6487,\; 2{,}7183,\; 7{,}3891]$, dando $Z(x) \approx 3{,}1890$ e $\pi_{2{,}0}^* \approx [0{,}0784,\; 0{,}1293,\; 0{,}2131,\; 0{,}5793]$. Obtemos $\mathbb{E}[r_\phi] \approx 2{,}8725$ e $D_{\text{KL}}(\pi_{2{,}0}^* \| \pi_{\text{ref}}) \approx 0{,}2765\text{ nats}$.'
+        - type: paragraph
+          text: '**(b) Conferência de $J(\pi^*)$:** para $\beta = 1{,}0$, $3{,}5901 - 1{,}0(0{,}7912) = 2{,}7989 \approx 1{,}0\ln(16{,}4264)$. Para $\beta = 2{,}0$, $2{,}8725 - 2{,}0(0{,}2765) = 2{,}3195 \approx 2{,}3194 = 2{,}0\ln(3{,}1890)$.'
+        - type: paragraph
+          text: '**(c) Posição frente ao pico de Goodhart ($d^* = 0{,}75$):** em $\beta = 2{,}0$, $d = \sqrt{0{,}2765} \approx 0{,}5259 < 0{,}75$ (regime seguro, antes do pico). Em $\beta = 1{,}0$, $d = \sqrt{0{,}7912} \approx 0{,}8895 > 0{,}75$ (ultrapassou o pico de qualidade real apesar de elevar o *proxy* de $2{,}87$ para $3{,}59$).'
+      audit_points:
+        - 'Obteve $Z(x) \approx 16{,}4264$, $\mathbb{E}[r_\phi] \approx 3{,}5901$ e $D_{\text{KL}} \approx 0{,}7912\text{ nats}$ para $\beta = 1{,}0$.'
+        - 'Obteve $Z(x) \approx 3{,}1890$, $\mathbb{E}[r_\phi] \approx 2{,}8725$ e $D_{\text{KL}} \approx 0{,}2765\text{ nats}$ para $\beta = 2{,}0$.'
+        - 'Confirmou $J(\pi_\beta^*) = \beta\ln Z(x)$ em ambos os regimes.'
+        - 'Concluiu que $\beta = 2{,}0$ ($d \approx 0{,}5259$) permanece abaixo de $d^* = 0{,}75$, enquanto $\beta = 1{,}0$ ($d \approx 0{,}8895$) ultrapassa o pico.'
+      common_pitfall: 'Avaliar $D_{\text{KL}}(\pi_{\text{ref}} \| \pi^*)$ com pesos $0{,}25$ em vez de ponderar por $\pi^*$, ou comparar $D_{\text{KL}}$ diretamente com $d^* = 0{,}75$ sem extrair a raiz quadrada.'
+      alternative_approach:
+        title: 'Cálculo direto da KL sem somar logaritmos termo a termo'
+        steps:
+          - type: paragraph
+            text: 'Da identidade do [Teorema 14.1](cap14#cap14-thm-politica-otima), $J(\pi_\beta^*) = \mathbb{E}_{\pi_\beta^*}[r_\phi] - \beta D_{\text{KL}} = \beta \ln Z(x)$, isolamos imediatamente $D_{\text{KL}}(\pi_\beta^* \| \pi_{\text{ref}}) = \frac{1}{\beta}\mathbb{E}_{\pi_\beta^*}[r_\phi] - \ln Z(x)$.'
+          - type: paragraph
+            text: 'Substituindo: em $\beta = 1{,}0$, $3{,}5901 - 2{,}7989 = 0{,}7912\text{ nats}$; em $\beta = 2{,}0$, $2{,}8725/2 - 1{,}1597 = 0{,}2765\text{ nats}$, economizando quatro avaliações de $\ln$ em cada caso.'
+      sanity_check: 'Como $\pi_{\text{ref}}$ é uniforme em $4$ pontos, o máximo possível de $D_{\text{KL}}(\pi \| \pi_{\text{ref}})$ é $\ln 4 \approx 1{,}3863\text{ nats}$; ambos os valores ($0{,}2765 < 0{,}7912 < 1{,}3863$) crescem monotonicamente quando $\beta$ diminui.'
+      insight: 'A solução fechada do [Capítulo 14](cap14) mostra algebricamente o papel do parâmetro $\beta$ no [Capítulo 13](cap13): calibrar $\beta$ equivale a escolher a coordenada $d = \sqrt{D_{\text{KL}}}$ onde a política estaciona na curva de Goodhart.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: pratica-parte-04-ex-05
+    number: 5
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+    title: 'Avaliação de teses sobre fusão LoRA, deslocamento $c(x)$ e SimPO com $\gamma = 0$'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada uma das três afirmações a seguir como verdadeira, falsa ou condicional, apresentando prova rigorosa ou contraexemplo mínimo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Em um adaptador LoRA $\mathbf{y} = \mathbf{x}(W_0 + \frac{\alpha}{r}AB)$ aplicado a uma camada linear, dobrar o posto de $r$ para $2r$ mantendo $\alpha$ fixo e representando exatamente a mesma matriz efetiva $\Delta W$ preserva a saída após fusão e mantém inalterado o número de parâmetros treináveis $\Psi_{\text{LoRA}}$.”'
+          - title: '(II)'
+            text: '“Somar uma função arbitrária do *prompt*, $c(x)$, às recompensas $r(x, y)$ deixa inalterados: (1) a probabilidade e a perda de Bradley–Terry, (2) a política ótima $\pi^*(y \mid x)$ do objetivo RL regularizado por KL e (3) as vantagens normalizadas $\hat{A}_i$ de um grupo GRPO para o mesmo *prompt* $x$.”'
+          - title: '(III)'
+            text: '“Quando fixamos $\gamma = 0$, minimizar a perda SimPO sobre pares gerados por Bradley–Terry com recompensa $r(x, y)$ converge para a mesma política ótima $\pi^*(y \mid x)$ do objetivo RLHF regularizado por $D_{\text{KL}}(\pi \| \pi_{\text{ref}})$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Examine cada afirmação separando o comportamento de inferência ou estacionariedade da definição exata das fórmulas de parâmetros, recompensa e gradiente.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (12.3)](cap12#cap12-eq-lora-params), a [Proposição 13.1](cap13#cap13-prop-invariancia-bt), o [Teorema 14.1](cap14#cap14-thm-politica-otima), a [Equação (14.6)](cap14#cap14-eq-simpo) e a [Equação (15.3)](cap15#cap15-eq-vantagem-grpo); em (III), teste tanto referências uniformes quanto não uniformes.'
+    solution:
+      verdict: '(I) Falsa na segunda parte (a saída fundida coincide, mas $\Psi_{\text{LoRA}}$ dobra); (II) Verdadeira nos três itens; (III) Falsa (sem $\pi_{\text{ref}}$, SimPO com $\gamma = 0$ não recupera $\pi^*$ em geral).'
+      strategy: 'Conferir a contagem $\Psi_{\text{LoRA}} = r(d_{\text{in}} + d_{\text{out}})$ em (I), rastrear o cancelamento algébrico de $c(x)$ nos três operadores em (II) e testar o ponto estacionário do SimPO sob $\pi_{\text{ref}}$ não uniforme em (III).'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa na segunda cláusula:** se duas fatorações produzem exatamente a mesma matriz $\Delta W$, então $W_{\text{merged}} = W_0 + \Delta W$ é idêntica e a saída na inferência após fusão é preservada (por exemplo, completando $A_2 = [2A \mid 0]$ e $B_2 = [B^\top \mid 0]^\top$ sob escala $\alpha/(2r)$). Contudo, pela [Equação (12.3)](cap12#cap12-eq-lora-params), os parâmetros treináveis sobem de $r(d_{\text{in}} + d_{\text{out}})$ para $2r(d_{\text{in}} + d_{\text{out}})$, exatamente o dobro.'
+        - type: paragraph
+          text: '**(II) Verdadeira nos três itens:** sejam $\tilde{r}(x, y) = r(x, y) + c(x)$. **(1)** Em Bradley–Terry ([Proposição 13.1](cap13#cap13-prop-invariancia-bt)), $\tilde{r}(x, y_w) - \tilde{r}(x, y_l) = r(x, y_w) - r(x, y_l)$. **(2)** No [Teorema 14.1](cap14#cap14-thm-politica-otima), $\exp(\tilde{r}/\beta) = \exp(c(x)/\beta)\exp(r/\beta)$ multiplica numerador e $Z(x)$ pelo mesmo fator positivo, preservando $\pi^*$. **(3)** No GRPO ([Equação (15.3)](cap15#cap15-eq-vantagem-grpo)) para um mesmo *prompt* $x$, somar $c(x)$ a cada $r_j$ desloca a média para $\bar{r} + c(x)$, deixando invariantes tanto os desvios $(r_i + c(x)) - (\bar{r} + c(x)) = r_i - \bar{r}$ quanto o desvio-padrão $\sigma_r$, e portanto todo $\hat{A}_i$.'
+        - type: paragraph
+          text: '**(III) Falsa:** tome duas respostas $\{y_1, y_2\}$ de mesmo comprimento $|y_1| = |y_2| = 1$, recompensa constante $r(x, y_1) = r(x, y_2) = 0$ (preferências $P(y_1 \succ y_2) = 0{,}5$) e referência não uniforme $\pi_{\text{ref}} = [0{,}9,\; 0{,}1]$. A política ótima do objetivo RLHF é $\pi^* = \pi_{\text{ref}} = [0{,}9,\; 0{,}1]$. No SimPO com $\gamma = 0$ e $\beta = 1$, o gradiente esperado anula-se apenas quando $\sigma(\ln(\pi_\theta(y_2)/\pi_\theta(y_1))) = \sigma(\ln(\pi_\theta(y_1)/\pi_\theta(y_2)))$, isto é, $\pi_\theta = [0{,}5,\; 0{,}5] \neq \pi^*$. Em $\pi^*$, o saldo de gradiente vale $0{,}5\sigma(\ln\frac{1}{9}) - 0{,}5\sigma(\ln 9) = -0{,}40 \neq 0$.'
+      audit_points:
+        - 'Mostrou em (I) que a fusão preserva $W_{\text{merged}}$, mas $\Psi_{\text{LoRA}}$ escala linearmente com $r$ (dobrando).'
+        - 'Provou os três cancelamentos de $c(x)$ em (II): diferença em Bradley–Terry, razão em $\pi^*$ e centralização $r_i - \bar{r}$ no GRPO.'
+        - 'Exibiu contraexemplo explícito em (III) mostrando que a ausência de $\pi_{\text{ref}}$ no SimPO muda o ponto estacionário mesmo com $\gamma = 0$ e $|y_1| = |y_2|$.'
+      common_pitfall: 'Achar que, por $\gamma = 0$ remover a margem explícita do SimPO, o objetivo voltaria a coincidir com o DPO; a diferença estrutural está na eliminação da âncora $\pi_{\text{ref}}$ e na divisão por $|y|$.'
+      sanity_check: 'Em (III), o SimPO só coincidiria com o DPO com $\gamma = 0$ no caso degenerado em que $|y_w| = |y_l|$ e $\pi_{\text{ref}}$ atribui a mesma probabilidade a todas as respostas.'
+      insight: 'A invariância a deslocamentos por *prompt* $c(x)$ é o fio matemático comum que conecta Bradley–Terry, cancelamento de $Z(x)$ no DPO e centralização em grupo do GRPO.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_05'
+
+  - type: heading
+    id: pratica-parte-04-variacao-construcao-auditoria
+    level: 2
+    text: 'Variação, construção e auditoria crítica'
+
+  - type: exercise
+    id: pratica-parte-04-ex-06
+    number: 6
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap13
+      - cap14
+    title: 'Construção fechada de $\beta^*$ para inversão de referência e estacionariedade DPO'
+    prompt:
+      - type: paragraph
+        text: 'Para um *prompt* fixo $x$ com duas respostas $\{y_1, y_2\}$, a política SFT inicial prefere fortemente a resposta indesejada: $\pi_{\text{ref}} = [0{,}80,\; 0{,}20]$. O modelo de recompensa atribui $r(x, y_1) = 0{,}0$ e $r(x, y_2) = 2{,}0$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Partindo do [Teorema 14.1](cap14#cap14-thm-politica-otima), derive a expressão fechada de $\pi_\beta^*(y_2 \mid x)$ em função de $\beta > 0$ e reescreva-a na forma logística $\sigma(\frac{2}{\beta} - \ln 4)$.'
+          - title: '(b)'
+            text: 'Construa o valor exato $\beta^*$ para o qual a política ótima inverte exatamente a distribuição da referência, atingindo $\pi_{\beta^*}^*(y_2 \mid x) = 0{,}80$ e $\pi_{\beta^*}^*(y_1 \mid x) = 0{,}20$. Informe $\beta^*$ (com $4$ casas decimais) no verificador abaixo.'
+          - title: '(c)'
+            text: 'Calcule $Z(x)$ e $D_{\text{KL}}(\pi_{\beta^*}^* \| \pi_{\text{ref}})$ em $\beta^*$, verifique a diferença de recompensas implícitas $\hat{r}_{\beta^*}(y_2) - \hat{r}_{\beta^*}(y_1)$ e demonstre que o gradiente esperado do DPO ([Equação (14.4)](cap14#cap14-eq-dpo-grad)) sob preferências verdadeiras de Bradley–Terry ([Equação (13.1)](cap13#cap13-eq-bradley-terry)) se anula exatamente em $\pi_{\beta^*}^*$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Divida numerador e denominador da expressão de $\pi_\beta^*(y_2 \mid x)$ pelo numerador para reduzi-la à forma $(1 + e^{-z})^{-1}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (14.1)](cap14#cap14-eq-politica-otima) com os dois ordenamentos ponderados na [Equação (14.4)](cap14#cap14-eq-dpo-grad).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare o deslocamento logarítmico da referência ao alvo desejado para determinar quanto $2/\beta^*$ precisa compensar.'
+    numeric_check:
+      expected: 0.7213
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.0000'
+      traps:
+        - value: 1.4427
+          tol_abs: 0.002
+          feedback: 'Você descontou a razão da referência apenas uma vez, levando a política ao empate em vez de espelhá-la.'
+        - value: 1.6610
+          tol_abs: 0.002
+          feedback: 'Você usou logaritmo na base $10$ em vez de logaritmo natural.'
+        - value: 0.5000
+          tol_abs: 0.002
+          feedback: 'Você usou logaritmo na base $2$ em vez de logaritmo natural.'
+        - value: 1.3863
+          tol_abs: 0.002
+          feedback: 'Você inverteu a fração final ao isolar $\beta^*$.'
+    solution:
+      strategy: 'Escrever $\pi_\beta^*(y_2 \mid x)$ como sigmoide da razão de chances, impor igualdade com $0{,}80 = \sigma(\ln 4)$ para isolar $\beta^*$ e verificar o equilíbrio detalhado do gradiente DPO.'
+      steps:
+        - type: paragraph
+          text: '**(a) Forma logística:** aplicando diretamente a política ótima fechada da [Equação (14.1)](cap14#cap14-eq-politica-otima) às recompensas $r_1 = 0$ e $r_2 = 2$, dividimos numerador e denominador por $0{,}20\,e^{2/\beta}$ e escrevemos o fator $4$ como $e^{\ln 4}$:'
+        - type: formula
+          latex: |
+            \pi_\beta^*(y_2 \mid x)
+            = \frac{0{,}20\,e^{2/\beta}}{0{,}80 + 0{,}20\,e^{2/\beta}}
+            = \frac{1}{1 + 4\,e^{-2/\beta}}
+            = \frac{1}{1 + e^{-(2/\beta - \ln 4)}}
+            = \sigma\!\left(\frac{2}{\beta} - \ln 4\right).
+        - type: paragraph
+          text: '**(b) Construção de $\beta^*$:** observamos que o alvo $0{,}80 = \frac{4}{5} = \frac{1}{1 + 1/4}$ corresponde exatamente a $\sigma(\ln 4)$. Como a função sigmoide é estritamente crescente e injetiva em $\mathbb{R}$, igualamos diretamente os dois argumentos e isolamos $\beta^*$:'
+        - type: formula
+          latex: |
+            \frac{2}{\beta^*} - \ln 4 = \ln 4
+            \implies \frac{2}{\beta^*} = 2\ln 4
+            \implies \beta^* = \frac{1}{\ln 4} = \frac{1}{2\ln 2} \approx \mathbf{0{,}7213}.
+        - type: paragraph
+          text: '**(c) $Z(x)$, KL e estacionariedade do DPO:** substituindo $\beta^* = 1/\ln 4$, o fator exponencial vale $e^{2/\beta^*} = e^{2\ln 4} = 16$, resultando em $Z(x) = 0{,}80(1) + 0{,}20(16) = 4{,}0$ exatos e em uma divergência $D_{\text{KL}}(\pi_{\beta^*}^* \| \pi_{\text{ref}}) = 0{,}20\ln(1/4) + 0{,}80\ln(4) = 0{,}60\ln 4 \approx 0{,}8318\text{ nats}$. A diferença entre as recompensas implícitas recupera exatamente a diferença de recompensa verdadeira:'
+        - type: formula
+          latex: |
+            \hat{r}_{\beta^*}(y_2) - \hat{r}_{\beta^*}(y_1)
+            = \frac{1}{\ln 4}\ln\!\frac{0{,}80/0{,}20}{0{,}20/0{,}80}
+            = \frac{\ln 16}{\ln 4} = 2{,}0 = r(x, y_2) - r(x, y_1).
+        - type: paragraph
+          text: 'Sob Bradley–Terry, $P(y_2 \succ y_1) = p = \sigma(2)$ e $P(y_1 \succ y_2) = 1 - p = \sigma(-2)$. Na [Equação (14.4)](cap14#cap14-eq-dpo-grad), o gradiente esperado sobre os dois sentidos do par carrega o fator escalar $p\,\sigma(-2) - (1 - p)\,\sigma(+2) = \sigma(2)\sigma(-2) - \sigma(-2)\sigma(2) = 0$, provando estacionariedade exata em $\pi_{\beta^*}^*$.'
+      audit_points:
+        - 'Derivou $\pi_\beta^*(y_2 \mid x) = \sigma(2/\beta - \ln 4)$ fatorando $0{,}20 e^{2/\beta}$.'
+        - 'Resolveu $2/\beta^* - \ln 4 = \ln 4$ obtendo $\beta^* = 1/\ln 4 \approx 0{,}7213$.'
+        - 'Encontrou $Z(x) = 4{,}0$, $D_{\text{KL}} = 0{,}6\ln 4 \approx 0{,}8318\text{ nats}$ e margem implícita exata $+2{,}0$.'
+        - 'Mostrou o cancelamento $p\sigma(-\Delta) - (1 - p)\sigma(+\Delta) = 0$ em $\pi_{\beta^*}^*$.'
+      common_pitfall: 'Igualar $2/\beta$ a $\ln 4$ (esquecendo o viés inicial $-\ln 4$ da referência), o que estaciona a política em $[0{,}50,\; 0{,}50]$ em vez de $[0{,}20,\; 0{,}80]$.'
+      alternative_approach:
+        title: 'Via razão de chances (*odds ratio*) direta'
+        steps:
+          - type: paragraph
+            text: 'Da [Equação (14.1)](cap14#cap14-eq-politica-otima), a razão entre as probabilidades de $y_2$ e $y_1$ independe de $Z(x)$: $\frac{\pi^*(y_2)}{\pi^*(y_1)} = \frac{\pi_{\text{ref}}(y_2)}{\pi_{\text{ref}}(y_1)}\exp\!\left(\frac{r_2 - r_1}{\beta}\right)$.'
+          - type: paragraph
+            text: 'Impondo $\frac{0{,}80}{0{,}20} = \frac{0{,}20}{0{,}80}e^{2/\beta^*}$, segue $e^{2/\beta^*} = 16 = 4^2$, donde imediatamente $\beta^* = 2/\ln 16 = 1/\ln 4 \approx 0{,}7213$.'
+      sanity_check: 'Verificando $J(\pi_{\beta^*}^*) = \mathbb{E}[r] - \beta^* D_{\text{KL}} = 1{,}60 - \frac{1}{\ln 4}(0{,}60\ln 4) = 1{,}00$, igual a $\beta^* \ln Z(x) = \frac{1}{\ln 4}\ln 4 = 1{,}00$ exato.'
+      insight: 'Quanto mais desfavorável for a política SFT inicial $\pi_{\text{ref}}$, menor precisará ser $\beta$ (e maior o pedágio KL) para que o alinhamento inverta o comportamento do modelo.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: pratica-parte-04-ex-07
+    number: 7
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap13
+      - cap15
+    title: 'Cadeia de variação: viés de comprimento no GRPO versus normalização global por *token*'
+    prompt:
+      - type: paragraph
+        text: 'Em um grupo GRPO ($G = 4$, $\varepsilon = 0$, $\beta = 0$, $\epsilon = 0{,}2$) com recompensas verificadas $r = [1, 1, 0, 0]$, as quatro respostas têm comprimentos desiguais: $|o_1| = 100$, $|o_2| = 100$, $|o_3| = 100$ e $|o_4| = 500$ *tokens* (uma resposta incorreta cinco vezes mais longa).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule as vantagens $\hat{A}_1, \dots, \hat{A}_4$ e, na primeira atualização ($\rho_{i,t} = 1$), determine o peso escalar absoluto atribuído a **cada *token*** de $o_1, o_2, o_3$ e $o_4$ pela normalização por sequência da [Equação (15.4)](cap15#cap15-eq-objetivo-grpo) ($\frac{1}{G|o_i|}$). Qual é a razão entre a penalidade por *token* de $o_3$ e a de $o_4$?'
+          - title: '(b)'
+            text: 'Compare o peso total acumulado sobre todos os $500$ *tokens* de $o_4$ sob: (i) normalização por sequência ($\frac{1}{G|o_i|}$) e (ii) normalização global por *token* ($\frac{1}{\sum_{j=1}^G |o_j|}$). Explique por que a primeira estimula prolixidade em respostas erradas ([Armadilha do Capítulo 15](cap15#cap15-pitfall-grupo-homogeneo)).'
+          - title: '(c)'
+            text: 'Na segunda época de gradiente sobre o mesmo lote, suponha razões constantes por sequência $\rho_1 = 1{,}30$, $\rho_2 = 1{,}10$, $\rho_3 = 0{,}70$ e $\rho_4 = 1{,}25$. Identifique em quais respostas o recorte proximal do PPO ([Tabela 13.1](cap13#cap13-tab-ppo-regimes)) zera o gradiente e calcule $\mathcal{J}_{\text{GRPO}}^{\text{seq}}$ (normalização por sequência) e $\mathcal{J}_{\text{GRPO}}^{\text{tok}}$ (normalização global por *token*). Informe $\mathcal{J}_{\text{GRPO}}^{\text{tok}}$ no verificador abaixo.'
+          - title: '(d)'
+            text: 'Se na segunda época $\rho_3$ e $\rho_4$ trocarem de posição ($\rho_3 = 1{,}25$ e $\rho_4 = 0{,}75$), o que acontece com o gradiente em $o_4$ e com o valor de $\mathcal{J}_{\text{GRPO}}^{\text{tok}}$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Comece determinando o vetor simétrico $\hat{A}$ e o total de *tokens* do grupo; na segunda época, avalie cuidadosamente $\min(\rho_i\hat{A}_i, \operatorname{clip}(\rho_i)\hat{A}_i)$ separando os sinais de $\hat{A}_i$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a regra dos quatro regimes da [Tabela 13.1](cap13#cap13-tab-ppo-regimes) com os dois esquemas de média da [Equação (15.4)](cap15#cap15-eq-objetivo-grpo) e da [Armadilha do Capítulo 15](cap15#cap15-pitfall-grupo-homogeneo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quando $\hat{A}_i < 0$ e $\rho_i > 1 + \epsilon$, o operador $\min$ escolhe o termo mais negativo: confira se a resposta longa $o_4$ está em regime recortado ou ativo em (c) e em (d).'
+    numeric_check:
+      expected: -0.59375
+      tol_abs: 0.0005
+      placeholder: 'Ex.: -0.3500'
+      traps:
+        - value: -0.5625
+          tol_abs: 0.0005
+          feedback: 'Você recortou a resposta longa incorreta na borda superior, esquecendo que com vantagem negativa o mínimo preserva o termo não recortado acima de $1 + \epsilon$.'
+        - value: 0.0625
+          tol_abs: 0.0005
+          feedback: 'Esse é o valor sob normalização por sequência; o verificador pede a normalização global por *token*.'
+        - value: -0.56875
+          tol_abs: 0.0005
+          feedback: 'Você somou os termos $\rho_i \hat{A}_i$ sem aplicar o recorte proximal do PPO.'
+        - value: -0.58125
+          tol_abs: 0.0005
+          feedback: 'Você deixou de recortar a resposta incorreta que caiu abaixo da borda inferior $1 - \epsilon$.'
+    solution:
+      strategy: 'Comparar pesos por *token* e por sequência em $\rho = 1$, aplicar o mínimo assimétrico do PPO em cada resposta na 2.ª época e ponderar pelas contagens $[100, 100, 100, 500]$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Vantagens e diluição por *token*:** com $r = [1, 1, 0, 0]$, $\bar{r} = 0{,}5$ e $\sigma_r = 0{,}5$, logo $\hat{A} = [+1, +1, -1, -1]$. Na normalização por sequência $\frac{1}{G|o_i|}$, cada *token* de $o_1, o_2, o_3$ recebe peso absoluto $\frac{1}{4 \times 100} = 0{,}0025$, enquanto cada *token* de $o_4$ recebe $\frac{1}{4 \times 500} = 0{,}0005$. Assim, cada *token* errado de $o_3$ sofre penalidade **$5\times$ maior** que um *token* errado de $o_4$.'
+        - type: paragraph
+          text: '**(b) Peso total da resposta $o_4$:** somando $500$ *tokens*, a normalização por sequência dá a $o_4$ peso total $500 \times (-0{,}0005) = -0{,}25$ (idêntico a $o_3$), de modo que alongar uma resposta incorreta dilui a punição por *token* sem agravar a punição total. Na normalização global ($\sum |o_j| = 800$), todo *token* pesa $1/800 = 0{,}00125$: o peso total de $o_4$ sobe para $-500/800 = -0{,}625$ ($5\times$ o de $o_3$, que vale $-0{,}125$), eliminando o incentivo à prolixidade.'
+        - type: paragraph
+          text: '**(c) Segunda época PPO ($\epsilon = 0{,}2$, intervalo $[0{,}8, 1{,}2]$):** avaliamos cada termo substituto:'
+        - type: list
+          style: bullet
+          items:
+            - text: '$o_1$ ($\hat{A}_1 = +1, \rho_1 = 1{,}30$): $\min(1{,}30, 1{,}20) = +1{,}20$ (**recortado**, gradiente zero).'
+            - text: '$o_2$ ($\hat{A}_2 = +1, \rho_2 = 1{,}10$): $+1{,}10$ (**ativo**).'
+            - text: '$o_3$ ($\hat{A}_3 = -1, \rho_3 = 0{,}70$): $\min(-0{,}70, -0{,}80) = -0{,}80$ (**recortado**, gradiente zero).'
+            - text: '$o_4$ ($\hat{A}_4 = -1, \rho_4 = 1{,}25$): $\min(-1{,}25, -1{,}20) = -1{,}25$ (**ativo**, gradiente corretivo preservado).'
+        - type: formula
+          latex: |
+            \mathcal{J}_{\text{GRPO}}^{\text{seq}} = \frac{1{,}20 + 1{,}10 - 0{,}80 - 1{,}25}{4} = +0{,}0625,
+            \qquad
+            \mathcal{J}_{\text{GRPO}}^{\text{tok}} = \frac{100(1{,}20 + 1{,}10 - 0{,}80) + 500(-1{,}25)}{800} = \frac{-475}{800} = \mathbf{-0{,}59375}.
+        - type: paragraph
+          text: '**(d) Troca entre $o_3$ e $o_4$:** com $\rho_3 = 1{,}25$ e $\rho_4 = 0{,}75$, $o_3$ passa a ficar ativa em $-1{,}25$, enquanto $o_4$ ($\hat{A}_4 = -1, \rho_4 < 0{,}8$) entra em recorte na borda inferior ($\min(-0{,}75, -0{,}80) = -0{,}80$, gradiente zero para frear punição excessiva). O objetivo global sobe para $\frac{100(1{,}20 + 1{,}10 - 1{,}25) + 500(-0{,}80)}{800} = \frac{-295}{800} = -0{,}36875$.'
+      audit_points:
+        - 'Obteve $\hat{A} = [+1, +1, -1, -1]$ e a razão $5\times$ de diluição por *token* entre $o_3$ e $o_4$.'
+        - 'Contrastou o peso total de $o_4$ em sequência ($-0{,}25$) versus global ($-0{,}625$).'
+        - 'Classificou corretamente o recorte em $o_1, o_3$ (gradiente zero) e a preservação corretiva em $o_4$ ($\rho_4 = 1{,}25, \hat{A}_4 < 0$), obtendo $\mathcal{J}^{\text{seq}} = +0{,}0625$ e $\mathcal{J}^{\text{tok}} = -0{,}59375$.'
+        - 'Mostrou em (d) que $o_4$ passa a ser recortada em $-0{,}80$, elevando $\mathcal{J}^{\text{tok}}$ para $-0{,}36875$.'
+      common_pitfall: 'Recortar $o_4$ em $-1{,}20$ quando $\rho_4 = 1{,}25$ e $\hat{A}_4 = -1$, invertendo o papel do operador $\min$ na [Tabela 13.1](cap13#cap13-tab-ppo-regimes).'
+      sanity_check: 'Os numeradores em (c) e (d) diferem por $100(-1{,}25 - (-0{,}80)) + 500(-0{,}80 - (-1{,}25)) = -45 + 225 = +180$, conferindo $(-475 + 180)/800 = -295/800 = -0{,}36875$.'
+      insight: 'O contraste de sinal entre $\mathcal{J}^{\text{seq}} = +0{,}0625$ e $\mathcal{J}^{\text{tok}} = -0{,}59375$ mostra como a escolha do denominador no GRPO muda drasticamente a força de correção sobre cadeias longas incorretas.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: pratica-parte-04-ex-08
+    number: 8
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+    title: 'Auditoria técnica: quatro defeitos silenciosos em um *pipeline* SFT + LoRA + DPO'
+    prompt:
+      - type: paragraph
+        text: 'Uma equipe implementou o pós-treinamento do *Lumen-7B* ($\Psi = 5\,939\,400\,704$) em uma única GPU de `24 GiB` com SFT + LoRA seguido de DPO + LoRA. O engenheiro responsável apresentou o resumo de decisões abaixo e concluiu que “o treino convergiu bem porque a perda DPO caiu de $0{,}69$ para $0{,}015$ e a margem implícita chegou a $+4{,}2$”. Audite os cinco pontos do relatório, distinguindo o que está **correto** dos **quatro defeitos técnicos** e propondo a correção exata para cada defeito:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Pré-processamento SFT:'
+            text: '“Aplicamos o *chat template* com `<|system|>`, `<|user|>`, `<|assistant|>` e `<|eot|>`. Na máscara `ignore_index=-100`, mascaramos o *prompt* do usuário e também o delimitador `<|eot|>`, pois ele é apenas um *token* estrutural de controle sem conteúdo semântico.”'
+          - title: 'Transição para DPO com LoRA:'
+            text: '“Após fundir o adaptador SFT em $W_{\text{SFT}}$, acoplamos novos adaptadores LoRA ($r = 16$) nas $7$ matrizes lineares por bloco. Para quebrar a simetria já no primeiro passo, inicializamos $A \sim \mathcal{N}(0, 0{,}05^2)$ e $B \sim \mathcal{N}(0, 0{,}05^2)$, e carregamos em paralelo uma segunda cópia completa de $W_{\text{SFT}}$ em `BF16` na GPU para servir como $\pi_{\text{ref}}$.”'
+          - title: 'Simplificação da perda DPO:'
+            text: '“Como $\pi_{\text{ref}}$ está congelada ($\nabla_\theta \log \pi_{\text{ref}} = 0$), removemos os termos $\log \pi_{\text{ref}}(y_w \mid x)$ e $\log \pi_{\text{ref}}(y_l \mid x)$ da função de perda e otimizamos diretamente $-\log \sigma\bigl(\beta(\log \pi_\theta(y_w \mid x) - \log \pi_\theta(y_l \mid x))\bigr)$ usando `F.logsigmoid`.”'
+          - title: 'Estabilidade numérica e alvo de adaptação:'
+            text: '“Mantivemos `F.logsigmoid` em vez de `torch.log(torch.sigmoid(...))` e adaptamos todas as $7$ projeções lineares (atenção + SwiGLU) em vez de apenas $W_Q, W_V$.”'
+          - title: 'Critério de parada e avaliação:'
+            text: '“Encerramos o DPO quando a margem atingiu $+4{,}2$ e a perda caiu para $0{,}015$ nats, apesar de $\log \pi_\theta(y_w \mid x)$ nos exemplos de validação ter caído de $-24$ para $-41$, pois apenas a diferença relativa entre $y_w$ e $y_l$ importa para a qualidade das respostas.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite cada um dos cinco pontos testando se as decisões preservam o comportamento de geração, o orçamento de memória em `24 GiB`, o gradiente exato da perda e as métricas de estabilidade do modelo.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte cada decisão com as regras de SFT e LoRA (incluindo escolha de matrizes adaptadas, inicialização e fusão no [Capítulo 12](cap12)) e com a formulação e dinâmica do DPO no [Capítulo 14](cap14).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Ao simplificar uma função composta $f(g(\theta) + c)$, avalie em que condições uma constante $c$ com derivada nula pode ser descartada sem alterar $\nabla_\theta f$.'
+    solution:
+      strategy: 'Validar o item 4 como prática correta e autopsiar os quatro defeitos nos itens 1, 2, 3 e 5 com base nas equações de SFT, LoRA, DPO e monitoramento de alinhamento.'
+      steps:
+        - type: paragraph
+          text: '**Item 4 (Correto):** usar `F.logsigmoid` evita *underflow* em margens muito negativas, e estender o LoRA às $7$ matrizes lineares aproxima o desempenho do ajuste completo com apenas $0{,}62\%$ dos parâmetros no *Lumen-7B* ([Capítulo 12](cap12#cap12-lora-baixo-posto)).'
+        - type: paragraph
+          text: '**Defeito 1 (Item 1 — mascarar `<|eot|>`):** na [Equação (12.1)](cap12#cap12-eq-sft-loss), o *token* `<|eot|>` deve ter $m_t = 1$. Mascará-lo com `-100` remove todo gradiente que ensina o assistente a encerrar o turno; na geração, o modelo continua simulando falas fictícias do usuário até estourar o limite de contexto. *Correção:* manter $m_t = 1$ nos *tokens* do assistente **incluindo** `<|eot|>`.'
+        - type: paragraph
+          text: '**Defeito 2 (Item 2 — inicialização $A, B \neq 0$ e duplicação de $\pi_{\text{ref}}$):** inicializar tanto $A$ quanto $B$ com ruído gaussiano gera $\Delta W_0 \neq 0$ já em $t = 0$, violando a identidade $\pi_\theta = \pi_{\text{ref}}$ na partida ([Proposição 12.1](cap12#cap12-prop-lora-init-merge)). Além disso, carregar uma segunda cópia `BF16` de $W_{\text{SFT}}$ consome $2 \times 11{,}06 = 22{,}13\text{ GiB}$ apenas em pesos congelados, inviabilizando ativações e estados LoRA em `24 GiB`. *Correção:* inicializar $B = 0$ (mantendo $A \sim \mathcal{N}$) e manter uma única base $W_{\text{SFT}}$ (`11,06 GiB`), desligando os adaptadores em `no_grad` para avaliar $\pi_{\text{ref}}$.'
+        - type: paragraph
+          text: '**Defeito 3 (Item 3 — remoção de $\pi_{\text{ref}}$ da perda DPO):** embora $\nabla_\theta \log \pi_{\text{ref}} = 0$, o termo $\log \pi_{\text{ref}}$ aparece **dentro** do peso não linear $w_\theta = \sigma(\hat{r}_l - \hat{r}_w)$ na [Equação (14.4)](cap14#cap14-eq-dpo-grad). Por exemplo, com $\beta = 0{,}2$, $(\log\pi_\theta(y_w), \log\pi_\theta(y_l)) = (-10, -12)$ e $(\log\pi_{\text{ref}}(y_w), \log\pi_{\text{ref}}(y_l)) = (-14, -11)$, o peso verdadeiro é $\sigma(-1{,}0) \approx 0{,}2689$, enquanto remover $\pi_{\text{ref}}$ altera-o para $\sigma(-0{,}4) \approx 0{,}4013$, destruindo a âncora KL e o ponto estacionário $\pi^*$. *Correção:* manter $\log \pi_{\text{ref}}(y_w \mid x)$ e $\log \pi_{\text{ref}}(y_l \mid x)$ na margem.'
+        - type: paragraph
+          text: '**Defeito 4 (Item 5 — ignorar queda severa de $\log \pi_\theta(y_w \mid x)$):** uma queda de $-24$ para $-41$ na log-verossimilhança da resposta preferida enquanto a margem sobe para $+4{,}2$ ($\mathcal{L}_{\text{DPO}} \approx 0{,}0149$ nats) caracteriza **deslocamento de verossimilhança** (*likelihood displacement*, [Capítulo 14](cap14#cap14-likelihood-displacement)) e sobreajuste a pares determinísticos: o modelo empurra massa para fora da distribuição de linguagem natural, degradando qualidade exatamente como no *reward hacking* ([Capítulo 13](cap13#cap13-pit-kl-zero)). *Correção:* monitorar $\log \pi_\theta(y_w \mid x)$, $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ e gerações em validação, aplicando parada antecipada, $\beta$ maior ou IPO.'
+      audit_points:
+        - 'Confirmou o item 4 como correto (`F.logsigmoid` + $7$ lineares).'
+        - 'Diagnosticou a perda de parada de turno ao mascarar `<|eot|>` no item 1.'
+        - 'Identificou no item 2 tanto $\Delta W_0 \neq 0$ (erro de inicialização) quanto o estouro de VRAM ($22{,}13\text{ GiB}$ em bases duplicadas em placa de `24 GiB`).'
+        - 'Provou no item 3 que $\pi_{\text{ref}}$ modula $w_\theta = \sigma(\hat{r}_l - \hat{r}_w)$ mesmo tendo gradiente nulo, e diagnosticou *likelihood displacement* no item 5.'
+      common_pitfall: 'Acreditar na falácia do item 3 (“constante dentro de uma perda tem gradiente zero, logo pode ser apagada”), esquecendo que constantes só são irrelevantes quando somadas *fora* de funções não lineares como $-\log\sigma(\cdot)$.'
+      sanity_check: 'Com uma única base `BF16` ($11{,}06\text{ GiB}$) + LoRA nas $7$ lineares em $r = 16$ ($0{,}55\text{ GiB}$), o DPO ocupa apenas $11{,}61\text{ GiB}$ estáticos, deixando mais de $12\text{ GiB}$ livres na GPU de `24 GiB`.'
+      insight: 'Os quatro bugs são silenciosos: nenhum dispara `NaN` nem exceção de *shape*, mas cada um corrompe uma propriedade estrutural distinta — terminação, ponto de partida, âncora KL e calibração generativa.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_08'
+
+  - type: exercise
+    id: pratica-parte-04-ex-09
+    number: 9
+    archetype: synthesis
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap13
+      - cap15
+    title: 'Alocação em tempo de teste: CoT, ORM versus PRM e modelo menor contra modelo $10\times$ maior'
+    prompt:
+      - type: paragraph
+        text: 'Uma classe de problemas matemáticos exige $5$ etapas independentes de raciocínio, cada uma consumindo $64$ *tokens* de *Chain-of-Thought* ($M = 320$ *tokens* intermediários por solução completa). Compare dois modelos da família *Lumen-LM*:'
+      - type: list
+        style: bullet
+        items:
+          - text: '**Lumen-7B** ($L = 32$): acerta cada etapa individual com probabilidade $q_7 = 0{,}65$.'
+          - text: '**Lumen-70B** ($L = 80$): acerta cada etapa individual com probabilidade $q_{70} = 0{,}90$, mas consome $10\times$ mais FLOPs por *token* gerado do que o *Lumen-7B*.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a profundidade serial efetiva $D_{\text{serial}} = L(M + 1)$ ([Equação (15.1)](cap15#cap15-eq-profundidade-cot)) e a taxa de sucesso em passe único ($p = q^5$) de ambos os modelos.'
+          - title: '(b)'
+            text: 'Para que o *Lumen-7B* iguale ou supere o passe único do *Lumen-70B* ($p_{70}$), determine o menor inteiro $N_{\text{ORM}}$ em *best-of-$N$* sob **ORM perfeito** ([Equação (15.6)](cap15#cap15-eq-pass-at-k)) e o menor inteiro $B_{\text{PRM}}$ sob **PRM perfeito** (gerando $B$ ramos candidatos por etapa e avançando apenas o ramo válido).'
+          - title: '(c)'
+            text: 'Expressando custos computacionais em unidades equivalentes de “*tokens* do *Lumen-7B*” ($1$ *token* do *70B* $= 10$ unidades; despreze o custo do verificador), compare os custos de: (i) $1$ passe do *Lumen-70B*, (ii) *Lumen-7B* com $N_{\text{ORM}}$ e (iii) *Lumen-7B* com $B_{\text{PRM}}$. Informe a razão `custo(Lumen-70B passe único) / custo(Lumen-7B com PRM)` ($2$ casas decimais) no verificador abaixo.'
+          - title: '(d)'
+            text: 'Suponha agora que o ORM seja um modelo de recompensa neural Bradley–Terry ([Equação (13.1)](cap13#cap13-eq-bradley-terry)) com margem $\Delta r = 1{,}2$ entre uma trajetória correta e uma incorreta. Em um par com uma solução correta e uma incorreta, qual a probabilidade de o ORM acertar a seleção? Explique como a Lei de Goodhart ([Capítulo 13](cap13#cap13-reward-hacking-goodhart)) degrada o ganho de *best-of-$N$* para $N$ muito grande.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $p_7 = q_7^5$ e $p_{70} = q_{70}^5$; depois imponha $1 - (1 - p_7)^N \ge p_{70}$ para o ORM e $[1 - (1 - q_7)^B]^5 \ge p_{70}$ testando pequenos inteiros $B$ para o PRM.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule a [Equação (15.1)](cap15#cap15-eq-profundidade-cot), a [Equação (15.6)](cap15#cap15-eq-pass-at-k), a [Tabela 15.2](cap15#cap15-tab-estrategias-ttc) e a [Equação (13.1)](cap13#cap13-eq-bradley-terry).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Verifique se o menor inteiro candidato em cada estratégia realmente atinge ou supera $p_{70}$ antes de computar o custo, e lembre-se de converter ambos os modelos para a mesma unidade de FLOPs.'
+    numeric_check:
+      expected: 3.33
+      tol_abs: 0.02
+      placeholder: 'Ex.: 2.00'
+      traps:
+        - value: 5.00
+          tol_abs: 0.02
+          feedback: 'Você escolheu um número de ramos por etapa insuficiente para superar a taxa de acerto do modelo maior.'
+        - value: 1.25
+          tol_abs: 0.02
+          feedback: 'Essa razão compara o modelo maior contra a busca por resultado final (ORM), não contra o verificador de processo (PRM).'
+        - value: 0.30
+          tol_abs: 0.02
+          feedback: 'Razão invertida: calcule o custo do modelo maior dividido pelo custo do modelo menor com PRM.'
+        - value: 0.33
+          tol_abs: 0.02
+          feedback: 'Você omitiu o fator $10\times$ de FLOPs por *token* do modelo maior frente ao menor.'
+    solution:
+      strategy: 'Calcular $p_7$ e $p_{70}$, achar os menores inteiros $N_{\text{ORM}}$ e $B_{\text{PRM}}$ que igualam $p_{70}$, converter *tokens* em FLOPs relativos e quantificar a falha de um ORM Bradley–Terry imperfeito.'
+      steps:
+        - type: paragraph
+          text: '**(a) Profundidade serial e passe único:** com $M = 320$, $D_{\text{serial}}^{(7\text{B})} = 32 \times 321 = 10\,272$ camadas e $D_{\text{serial}}^{(70\text{B})} = 80 \times 321 = 25\,680$ camadas. Em passe único: $p_7 = 0{,}65^5 \approx 11{,}60\%$ e $p_{70} = 0{,}90^5 = 59{,}049\% \approx 59{,}05\%$.'
+        - type: paragraph
+          text: '**(b) Orçamentos $N_{\text{ORM}}$ e $B_{\text{PRM}}$:** para o ORM perfeito, $1 - (1 - 0{,}116029)^N \ge 0{,}59049 \implies 0{,}883971^N \le 0{,}40951$, donde $N \ge \ln(0{,}40951)/\ln(0{,}883971) \approx 7{,}2390$. Como $N = 7$ atinge $57{,}82\% < 59{,}05\%$ e $N = 8$ atinge $62{,}72\%$, temos **$N_{\text{ORM}} = 8$**. Para o PRM perfeito, a taxa total é $[1 - (1 - 0{,}65)^B]^5 = (1 - 0{,}35^B)^5$:'
+        - type: formula
+          latex: |
+            B = 2:\; (1 - 0{,}1225)^5 \approx 52{,}03\% < 59{,}05\%,
+            \qquad
+            B = 3:\; (1 - 0{,}042875)^5 \approx 80{,}32\% \ge 59{,}05\%.
+        - type: paragraph
+          text: 'Logo **$B_{\text{PRM}} = 3$** ramos por etapa.'
+        - type: paragraph
+          text: '**(c) Comparação de custos em unidades de *tokens* do *7B*:** (i) *Lumen-70B* passe único $= 10 \times 320 = 3\,200$ unidades; (ii) *Lumen-7B* com ORM ($N = 8$) $= 8 \times 320 = 2\,560$ unidades ($1{,}25\times$ mais barato que *70B*); (iii) *Lumen-7B* com PRM ($B = 3$) $= 3 \times 5 \times 64 = 960$ unidades. A razão de economia do PRM frente ao modelo $10\times$ maior é $3\,200 / 960 = 10/3 \approx \mathbf{3{,}33\times}$ (entregando ainda $80{,}32\%$ contra $59{,}05\%$).'
+        - type: paragraph
+          text: '**(d) Limite de ORM imperfeito e Goodhart:** pela [Equação (13.1)](cap13#cap13-eq-bradley-terry), em um par correto versus incorreto o ORM escolhe a resposta certa com probabilidade $\sigma(1{,}2) \approx 76{,}85\%$ (errando $23{,}15\%$ das comparações). Ao escalar $N \to 64$, o máximo sobre $N$ amostras sob um *proxy* neural imperfeito seleciona cada vez mais anomalias que exploram vieses do ORM (*reward hacking* em tempo de teste), fazendo a qualidade real cair após um $N^*$ ótimo exatamente como na curva de Goodhart.'
+      audit_points:
+        - 'Obteve $D_{\text{serial}} = 10\,272$ vs. $25\,680$ e $p_7 \approx 11{,}60\%$ vs. $p_{70} \approx 59{,}05\%$.'
+        - 'Aplicou teto em $7{,}24 \to N_{\text{ORM}} = 8$ e descartou $B = 2$ ($52{,}03\%$) para concluir $B_{\text{PRM}} = 3$ ($80{,}32\%$).'
+        - 'Calculou $3\,200$, $2\,560$ e $960$ unidades, obtendo a razão $3{,}33\times$.'
+        - 'Obteve $\sigma(1{,}2) \approx 76{,}85\%$ e conectou o máximo em *best-of-$N$* ao efeito Goodhart sobre verificadores neurais.'
+      common_pitfall: 'Aceitar $B = 2$ sem conferir $(1 - 0{,}35^2)^5 = 52{,}03\% < 59{,}05\%$, ou supor que aumentar $N$ sempre melhora a acurácia sob um ORM neural imperfeito.'
+      sanity_check: 'Como cada ramo de PRM gera $64$ *tokens* em $5$ etapas, o custo de $B = 3$ equivale exatamente a $3$ trajetórias completas ($960$ unidades), $2{,}67\times$ menor que $N_{\text{ORM}} = 8$ ($2\,560$ unidades).'
+      insight: 'Substituir um modelo $10\times$ maior por um modelo menor guiado por PRM reduz o custo de inferência em mais de $3\times$ neste regime intermediário, mas a vantagem depende criticamente da calibração do verificador contra *reward hacking*.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_09'
+
+  - type: heading
+    id: pratica-parte-04-provas-fronteira
+    level: 2
+    text: 'Provas, diagnósticos e fronteira de sistemas'
+
+  - type: exercise
+    id: pratica-parte-04-ex-10
+    number: 10
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+    title: 'Auditoria formal: fusão em QLoRA, GAE telescópico, ângulo do DPO e $k_3$ *off-policy*'
+    prompt:
+      - type: paragraph
+        text: 'Avalie rigorosamente as quatro proposições abaixo (verdadeira, falsa ou condicional), fornecendo demonstração completa ou contraexemplo numérico explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“No QLoRA, desquantizar $W_{0,\text{NF4}}$ para `BF16`, somar $\Delta W = \frac{\alpha}{r}AB$ e re-quantizar o resultado de volta para `NF4` preserva exatamente a saída do modelo treinado com erro nulo, tal como a fusão em `BF16` do LoRA padrão.”'
+          - title: '(II)'
+            text: '“Em um episódio finito de $T$ *tokens* com $\gamma = 1$, $V_\psi(s_{T+1}) = 0$ e $\lambda = 1$, a vantagem $\hat{A}_t^{\text{GAE}(1, 1)}$ depende apenas de $V_\psi(s_t)$ e das recompensas $R_t, \dots, R_T$, sendo estritamente invariante a qualquer perturbação nos valores do crítico nos estados futuros $s_{t+1}, \dots, s_T$.”'
+          - title: '(III)'
+            text: '“Em um passo infinitesimal de descida do DPO sobre um par $(x, y_w, y_l)$ com gradientes não nulos $\mathbf{g}_w = \nabla_\theta \log \pi_\theta(y_w \mid x)$ e $\mathbf{g}_l = \nabla_\theta \log \pi_\theta(y_l \mid x)$, a condição necessária e suficiente para que $\log \pi_\theta(y_w \mid x)$ cresça estritamente é que o ângulo entre $\mathbf{g}_w$ e $\mathbf{g}_l$ seja obtuso ($\mathbf{g}_w^\top \mathbf{g}_l < 0$).”'
+          - title: '(IV)'
+            text: '“Se avaliarmos o estimador KL $k_3(u) = u - \ln u - 1$ (com $u = \pi_{\text{ref}}/\pi_\theta$) sobre trajetórias amostradas de uma política antiga $\pi_{\text{old}} \neq \pi_\theta$ sem correção de importância, sua esperança sob $\pi_{\text{old}}$ continua exatamente igual a $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Analise cada afirmação verificando a linearidade ou não linearidade do operador envolvido: projeção discreta em (I), soma de diferenças em (II), produto escalar direcional em (III) e mudança de medida na esperança em (IV).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Proposição 12.1](cap12#cap12-prop-lora-init-merge), a [Equação (13.5)](cap13#cap13-eq-gae), a análise de *likelihood displacement* no [Capítulo 14](cap14#cap14-likelihood-displacement) e a [Proposição 15.1](cap15#cap15-prop-kl-k3).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (III), escreva a variação de primeira ordem de $\log \pi_\theta(y_w \mid x)$ na direção do passo DPO e teste vetores paralelos de normas distintas; em (IV), escreva a soma explícita da esperança sob $\pi_{\text{old}}$ em um espaço de dois eventos.'
+    solution:
+      verdict: '(I) Falsa; (II) Verdadeira; (III) Falsa (a condição é suficiente, mas não necessária); (IV) Falsa.'
+      strategy: 'Usar a não linearidade da quantização `NF4` em (I), expansão telescópica exata em (II), desigualdade $\mathbf{g}_w^\top \mathbf{g}_l < \|\mathbf{g}_w\|_2^2$ em (III) e contraexemplo discreto *off-policy* em (IV).'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa:** a fusão sem erro da [Proposição 12.1](cap12#cap12-prop-lora-init-merge) usa apenas distributividade matricial em precisão contínua (`BF16`/`FP32`). O formato `NF4` dispõe de apenas $16$ níveis discretos de quantis gaussianos ([Capítulo 12](cap12#cap12-qlora-4bits)); somar $\Delta W$ em `BF16` e projetar de volta para o conjunto discreto de $16$ níveis gera erro de arredondamento não nulo ($\operatorname{quant}_{\text{NF4}}(\operatorname{dequant}(W_{0,\text{NF4}}) + \Delta W) \neq \operatorname{dequant}(W_{0,\text{NF4}}) + \Delta W$). Por exemplo, somar $\Delta w = +0{,}035$ ao nível `NF4` $0{,}07958$ produz $0{,}11458$, que ao ser re-quantizado colapsa de volta em $0{,}07958$ (erro $> 0{,}03$). Para fusão exata, deve-se fundir e servir em `BF16` ou manter o ramo LoRA separado.'
+        - type: paragraph
+          text: '**(II) Verdadeira:** substituindo $\gamma = \lambda = 1$ na [Equação (13.5)](cap13#cap13-eq-gae) e expandindo a soma:'
+        - type: formula
+          latex: |
+            \hat{A}_t^{\text{GAE}(1, 1)}
+            = \sum_{k=0}^{T - t} \bigl(R_{t+k} + V_\psi(s_{t+k+1}) - V_\psi(s_{t+k})\bigr)
+            = \sum_{k=0}^{T - t} R_{t+k} + \underbrace{V_\psi(s_{T+1})}_{=\,0} - V_\psi(s_t)
+            = G_t - V_\psi(s_t).
+        - type: paragraph
+          text: 'Todos os termos intermediários $V_\psi(s_{t+1}), \dots, V_\psi(s_T)$ aparecem uma vez com sinal positivo e uma vez com sinal negativo, cancelando-se exatamente independentemente de quaisquer perturbações.'
+        - type: paragraph
+          text: '**(III) Falsa:** para um passo infinitesimal $\Delta\theta = \alpha(\mathbf{g}_w - \mathbf{g}_l)$ ($\alpha > 0$), a variação de primeira ordem é $\Delta \log \pi_\theta(y_w \mid x) = \alpha(\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top \mathbf{g}_l) + O(\alpha^2)$. Assim, $\mathbf{g}_w^\top \mathbf{g}_l < 0$ é **suficiente** (pois implica $\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2 > 0$), mas **não necessária**: a condição exata é $\mathbf{g}_w^\top \mathbf{g}_l < \|\mathbf{g}_w\|_2^2$. Contraexemplo: $\mathbf{g}_w = [2, 0]^\top$ e $\mathbf{g}_l = [1, 0]^\top$ formam ângulo $0^\circ$ ($\mathbf{g}_w^\top \mathbf{g}_l = +2 > 0$), mas $\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top \mathbf{g}_l = 4 - 2 = +2 > 0$, elevando estritamente $\log \pi_\theta(y_w \mid x)$.'
+        - type: paragraph
+          text: '**(IV) Falsa:** a demonstração de não-viés da [Proposição 15.1](cap15#cap15-prop-kl-k3) exige o cancelamento $\pi_\theta(o)\frac{\pi_{\text{ref}}(o)}{\pi_\theta(o)} = \pi_{\text{ref}}(o)$, que só ocorre quando a esperança é tomada sob $\pi_\theta$. Sob $\pi_{\text{old}} \neq \pi_\theta$, esse cancelamento falha. Contraexemplo: $\pi_\theta = (0{,}8,\; 0{,}2)$, $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$ e $\pi_{\text{old}} = (0{,}4,\; 0{,}6)$ produzem $u = (0{,}625,\; 2{,}5)$, $k_3(u) \approx (0{,}0950,\; 0{,}5837)$ e $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}}) \approx 0{,}1927\text{ nats}$, mas $\mathbb{E}_{\pi_{\text{old}}}[k_3(u)] = 0{,}4(0{,}0950) + 0{,}6(0{,}5837) \approx 0{,}3882\text{ nats} \neq 0{,}1927\text{ nats}$ (mais que o dobro).'
+      audit_points:
+        - 'Refutou (I) distinguindo distributividade em `BF16` de re-quantização não linear para a grade de $16$ níveis `NF4`.'
+        - 'Provou (II) exibindo o cancelamento telescópico explícito de $V_\psi(s_{t+1}), \dots, V_\psi(s_T)$ em $\hat{A}_t^{\text{GAE}(1, 1)} = G_t - V_\psi(s_t)$.'
+        - 'Refutou a necessidade em (III) com a condição exata $\mathbf{g}_w^\top \mathbf{g}_l < \|\mathbf{g}_w\|_2^2$ e um contraexemplo de ângulo agudo.'
+        - 'Refutou (IV) mostrando a quebra do cancelamento $\pi_{\text{old}}/\pi_\theta \neq 1$ e um contraexemplo numérico explícito.'
+      common_pitfall: 'Em (III), confundir a condição de *likelihood displacement* ($\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2$) com qualquer correlação positiva ($\mathbf{g}_w^\top \mathbf{g}_l > 0$); e em (IV), esquecer que o não-viés de $k_3$ é estritamente *on-policy* (a menos que ponderado por $\rho = \pi_\theta/\pi_{\text{old}}$).'
+      sanity_check: 'Em (IV), multiplicando cada termo $k_3(u_i)$ pela razão de importância $\rho_i = \pi_\theta(i)/\pi_{\text{old}}(i)$ restaura-se exatamente $\mathbb{E}_{\pi_{\text{old}}}[\rho\,k_3(u)] = 0{,}192745 = D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$.'
+      insight: 'Os quatro resultados demarcam hipóteses ocultas críticas em produção: fusão em `NF4` degrada precisão, $\lambda = 1$ elimina o viés do crítico ao custo de variância Monte Carlo, similaridade de gradientes só derruba $y_w$ quando supera $\|\mathbf{g}_w\|_2^2$, e $k_3$ sem $\rho$ só é exato perto de $\pi_{\text{old}} \approx \pi_\theta$.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_10'
+
+  - type: exercise
+    id: pratica-parte-04-ex-11
+    number: 11
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap13
+      - cap14
+      - cap15
+    title: 'Variância exata de $k_1$ versus $k_3$ e dinâmica sob grupos homogêneos'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma variável binária com distribuição treinável $\pi_\theta = (0{,}6,\; 0{,}4)$ próxima da referência uniforme $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$, e defina a razão inversa $u(o) = \pi_{\text{ref}}(o)/\pi_\theta(o)$. Compare dois estimadores pontuais não viesados da divergência KL: o estimador logarítmico $k_1(u) = -\ln u$ (usado por *token* em [(13.4)](cap13#cap13-eq-recompensa-token)) e o estimador $k_3(u) = u - \ln u - 1$ (usado no GRPO em [(15.5)](cap15#cap15-eq-kl-k3)).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule o valor exato de $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ e confirme diretamente que $\mathbb{E}_{\pi_\theta}[k_1(u)] = \mathbb{E}_{\pi_\theta}[k_3(u)] = D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$.'
+          - title: '(b)'
+            text: 'Calcule as variâncias populacionais exatas $\operatorname{Var}_{\pi_\theta}(k_1)$ e $\operatorname{Var}_{\pi_\theta}(k_3)$, bem como a razão de redução de variância $\operatorname{Var}_{\pi_\theta}(k_1) / \operatorname{Var}_{\pi_\theta}(k_3)$. Informe essa razão ($2$ casas decimais) no verificador abaixo.'
+          - title: '(c)'
+            text: 'Escrevendo $u = 1 + \delta$ com $|\delta| \ll 1$ (política próxima de $\pi_{\text{ref}}$), use séries de Taylor para mostrar que, no regime genérico em que $\delta^2$ varia entre eventos na ordem líder, $\operatorname{Var}_{\pi_\theta}(k_1) = \Theta(\delta^2)$ enquanto $\operatorname{Var}_{\pi_\theta}(k_3) = \Theta(\delta^4)$ (ganho $\Theta(\delta^{-2})$), e analise o cancelamento simétrico adicional que ocorre no caso particular $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$ com $\pi_\theta = (0{,}5 + \varepsilon,\; 0{,}5 - \varepsilon)$.'
+          - title: '(d)'
+            text: 'Contraste o ponto estacionário do DPO ([Equação (14.4)](cap14#cap14-eq-dpo-grad)) com a dinâmica do GRPO ([Equação (15.4)](cap15#cap15-eq-objetivo-grpo)) em um grupo homogêneo ($r_1 = \dots = r_G = 1$, $\sigma_r = 0$) quando $\beta > 0$: qual força continua atuando sobre $\theta$ mesmo com $\hat{A}_i = 0$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em uma distribuição de dois pontos $(p, 1-p)$ assumindo valores $x_1, x_2$, use a identidade compacta $\operatorname{Var}(X) = p(1 - p)(x_1 - x_2)^2$ para evitar perda de algarismos significativos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a definição de $k_3$ na [Proposição 15.1](cap15#cap15-prop-kl-k3) com a expansão $\ln(1 + \delta) = \delta - \frac{1}{2}\delta^2 + O(\delta^3)$, e avalie o sinal de $-\nabla_\theta k_3(u)$ na [Equação (15.4)](cap15#cap15-eq-objetivo-grpo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare qual é o primeiro termo não nulo na expansão em potências de $\delta$ de $k_1(1 + \delta)$ versus $k_3(1 + \delta)$, e observe como esse grau entra ao quadrado na variância.'
+    numeric_check:
+      expected: 1310.24
+      tol_abs: 2.0
+      placeholder: 'Ex.: 250.00'
+      traps:
+        - value: 36.20
+          tol_abs: 0.5
+          feedback: 'Você calculou a razão entre os desvios-padrão em vez da razão entre as variâncias.'
+        - value: 91.52
+          tol_abs: 0.5
+          feedback: 'Você tomou a razão dos segundos momentos $\mathbb{E}[k^2]$ sem subtrair $(\mathbb{E}[k])^2$ na variância.'
+        - value: 2400.33
+          tol_abs: 5.0
+          feedback: 'Você substituiu $k_3(u)$ pelo estimador quadrático enviesado $k_2(u) = \frac{1}{2}(\ln u)^2$.'
+    solution:
+      strategy: 'Aplicar a fórmula de variância de Bernoulli $p(1-p)(x_1 - x_2)^2$ a $k_1$ e $k_3$, expandir ambos em Taylor em torno de $u = 1$ e diferenciar o termo $-\beta k_3(u)$ sob $\hat{A}_i = 0$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Valor exato e não-viés:** temos $u_1 = 0{,}5/0{,}6 = 5/6$ (prob. $0{,}6$) e $u_2 = 0{,}5/0{,}4 = 5/4$ (prob. $0{,}4$). Logo:'
+        - type: formula
+          latex: |
+            D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})
+            = 0{,}6\ln(1{,}2) + 0{,}4\ln(0{,}8)
+            \approx 0{,}109393 - 0{,}089257 = 0{,}020136\text{ nats}.
+        - type: paragraph
+          text: 'Para $k_1$: $k_1(5/6) = \ln(1{,}2) \approx +0{,}182322$ e $k_1(5/4) = \ln(0{,}8) \approx -0{,}223144$, dando $\mathbb{E}[k_1] = 0{,}020136$. Para $k_3$: $k_3(5/6) = \ln(1{,}2) - \frac{1}{6} \approx 0{,}015655$ e $k_3(5/4) = 0{,}25 - \ln(1{,}25) \approx 0{,}026856$, dando $\mathbb{E}[k_3] = 0{,}6(0{,}015655) + 0{,}4(0{,}026856) = 0{,}020136 = D_{\text{KL}}$.'
+        - type: paragraph
+          text: '**(b) Variâncias exatas e razão:** usando $\operatorname{Var}(X) = 0{,}6 \cdot 0{,}4 \cdot (x_1 - x_2)^2 = 0{,}24\,(x_1 - x_2)^2$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \operatorname{Var}_{\pi_\theta}(k_1) &= 0{,}24\,\bigl(\ln(1{,}2) - \ln(0{,}8)\bigr)^2 = 0{,}24\,(\ln 1{,}5)^2 \approx 3{,}9456 \times 10^{-2}, \\
+              \operatorname{Var}_{\pi_\theta}(k_3) &= 0{,}24\,(0{,}026856 - 0{,}015655)^2 \approx 3{,}0114 \times 10^{-5}, \\
+              \frac{\operatorname{Var}_{\pi_\theta}(k_1)}{\operatorname{Var}_{\pi_\theta}(k_3)} &\approx \mathbf{1\,310{,}24}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(c) Escala assintótica em Taylor e cancelamento simétrico:** para $u = 1 + \delta$, $k_1(1 + \delta) = -\ln(1 + \delta) = -\delta + \frac{1}{2}\delta^2 + O(\delta^3)$, cuja variação de primeira ordem é $-\delta$, levando a $\operatorname{Var}(k_1) = \Theta(\delta^2)$. Já $k_3(1 + \delta) = (1 + \delta) - (\delta - \frac{1}{2}\delta^2 + \frac{1}{3}\delta^3 + O(\delta^4)) - 1 = \frac{1}{2}\delta^2 - \frac{1}{3}\delta^3 + O(\delta^4)$ cancela integralmente o termo linear, derrubando a variância genérica (quando $\delta^2$ difere entre eventos) para $\operatorname{Var}(k_3) = \Theta(\delta^4)$ e fazendo o ganho escalar como $\Theta(\delta^{-2})$. No caso particular simétrico $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$ com $\pi_\theta = (0{,}5 + \varepsilon,\; 0{,}5 - \varepsilon)$, temos $\delta_1 = -2\varepsilon + 4\varepsilon^2 + O(\varepsilon^3)$ e $\delta_2 = +2\varepsilon + 4\varepsilon^2 + O(\varepsilon^3)$: o termo quadrático $\frac{1}{2}\delta^2 = 2\varepsilon^2$ é idêntico nos dois pontos e cancela-se na diferença $k_3(u_2) - k_3(u_1) = \frac{32}{3}\varepsilon^3 + O(\varepsilon^4)$, reduzindo ainda mais a variância para $\operatorname{Var}(k_3) = \Theta(\varepsilon^6)$ e elevando o ganho para $\Theta(\varepsilon^{-4})$.'
+        - type: paragraph
+          text: '**(d) Grupos homogêneos sob $\beta > 0$:** no DPO, $\nabla_\theta \mathcal{L}_{\text{DPO}} = 0$ ocorre apenas no equilíbrio entre recompensa e âncora KL ($\pi_\theta = \pi^*$). No GRPO, quando todas as $G$ amostras de um *prompt* acertam ($r_i = 1$), temos $\sigma_r = 0 \implies \hat{A}_i = 0$, anulando o gradiente do termo de recompensa; porém, se $\beta > 0$, o termo $-\beta \widehat{\mathbb{D}}_{\text{KL}}^{(k_3)}$ na [Equação (15.4)](cap15#cap15-eq-objetivo-grpo) permanece ativo e puxa $\pi_\theta$ de volta para $\pi_{\text{ref}}$ (revertendo parcialmente ganhos em *prompts* já dominados), razão pela qual implementações práticas filtram grupos homogêneos ou adotam $\beta$ muito pequeno.'
+      audit_points:
+        - 'Obteve $D_{\text{KL}} \approx 0{,}020136\text{ nats}$ e conferiu $\mathbb{E}[k_1] = \mathbb{E}[k_3] = D_{\text{KL}}$.'
+        - 'Calculou $\operatorname{Var}(k_1) \approx 3{,}9456 \times 10^{-2}$, $\operatorname{Var}(k_3) \approx 3{,}0114 \times 10^{-5}$ e a razão $1\,310{,}24$.'
+        - 'Derivou $\Theta(\delta^2)$ versus $\Theta(\delta^4)$ no regime genérico e identificou o cancelamento simétrico $\Theta(\varepsilon^6)$ ($\Theta(\varepsilon^{-4})$ na razão) em $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$.'
+        - 'Mostrou que, sob $\hat{A}_i = 0$ e $\beta > 0$, o termo $-\beta k_3$ puxa $\pi_\theta$ de volta na direção de $\pi_{\text{ref}}$.'
+      common_pitfall: 'Calcular $\mathbb{E}[k^2]$ esquecendo de subtrair $(\mathbb{E}[k])^2$, o que subestima a redução de variância de $1\,310\times$ para $91{,}5\times$, pois para $k_3$ o termo médio ao quadrado $(0{,}0201)^2 \approx 4{,}05 \times 10^{-4}$ já domina a variância.'
+      alternative_approach:
+        title: 'Estimativa rápida de ordem de grandeza via Taylor'
+        steps:
+          - type: paragraph
+            text: 'Com $\delta_1 = -1/6$ e $\delta_2 = +1/4$, a amplitude de $k_1$ vale $|\delta_2 - \delta_1| \approx 0{,}417$, enquanto a amplitude de $k_3 \approx \frac{1}{2}\delta^2$ vale $|\frac{1}{2}(1/4)^2 - \frac{1}{2}(-1/6)^2| = \frac{1}{2}(0{,}0625 - 0{,}0278) \approx 0{,}0174$.'
+          - type: paragraph
+            text: 'Como a razão das variâncias é o quadrado da razão das amplitudes, obtemos $(0{,}417 / 0{,}0174)^2 \approx 575$ (e incluindo o termo cúbico $-\frac{1}{3}\delta^3$ que reduz a assimetria de $k_3$, chega-se à ordem exata de $\approx 1\,310\times$), confirmando no papel o ganho de três ordens de grandeza.'
+      sanity_check: 'Em uma referência assimétrica $\pi_{\text{ref}} = (0{,}7,\; 0{,}3)$, reduzir o desvio $\varepsilon$ de $0{,}01$ para $0{,}001$ faz a razão $\operatorname{Var}(k_1)/\operatorname{Var}(k_3)$ saltar $109{,}3\times \approx 100\times$ (confirmando a lei genérica $\Theta(\delta^{-2})$); já na referência simétrica $\pi_{\text{ref}} = (0{,}5,\; 0{,}5)$, passar de $(0{,}6,\; 0{,}4)$ para $(0{,}51,\; 0{,}49)$ eleva a razão por $\approx 10\,725\times \approx 10^4\times$ (confirmando o regime simétrico $\Theta(\varepsilon^{-4})$).'
+      insight: 'Uma única linha de variável de controle ($u - 1$) derruba a variância do sinal KL em mais de mil vezes perto da política SFT, explicando a estabilidade numérica do GRPO sem rede crítica.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_11'
+
+  - type: exercise
+    id: pratica-parte-04-ex-12
+    number: 12
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+    title: 'Autópsia de código: quatro bugs silenciosos em um módulo unificado de PPO, DPO e GRPO'
+    prompt:
+      - type: paragraph
+        text: 'O módulo PyTorch abaixo reúne utilitários de pós-treinamento para o *Lumen-Nano* (log-probabilidades mascaradas para SFT/DPO, cálculo de GAE, objetivo recortado do PPO e perda GRPO com penalidade KL). Todos os testes de *shape* e finitude (`torch.isfinite`, `kl_k3.min() >= 0`) passam sem exceções, mas há **quatro bugs matemáticos silenciosos** distribuídos pelas quatro funções. Localize a linha exata de cada bug, demonstre a falha com um contraexemplo ou consequência analítica e apresente a correção mínima:'
+      - type: codewalk
+        id: pratica-parte-04-code-bugs
+        title: 'Módulo de pós-treinamento para auditoria (contém quatro bugs silenciosos)'
+        language: python
+        executable: false
+        code: |
+          import torch
+          import torch.nn.functional as F
+
+          def sequence_logprobs(logits, labels, response_mask):
+              log_probs = F.log_softmax(logits, dim=-1)
+              token_lp = log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+              masked_lp = token_lp * response_mask.float()
+              return masked_lp.sum(dim=-1)
+
+          def compute_gae(rewards, values, gamma=1.0, lam=0.95):
+              B, T = rewards.shape
+              adv = torch.zeros_like(rewards)
+              gae = torch.zeros(B, dtype=rewards.dtype)
+              for t in range(T):
+                  next_v = values[:, t + 1] if t + 1 < T else torch.zeros(B)
+                  delta = rewards[:, t] + gamma * next_v - values[:, t]
+                  gae = delta + gamma * lam * gae
+                  adv[:, t] = gae
+              return adv, adv + values
+
+          def ppo_policy_loss(logp_new, logp_old, adv, eps=0.2):
+              rho = torch.exp(logp_new - logp_old)
+              surr1 = rho * adv
+              surr2 = torch.clamp(rho, 1.0 - eps, 1.0 + eps) * adv
+              return -torch.maximum(surr1, surr2).mean()
+
+          def grpo_step_loss(logp_theta, logp_old, logp_ref, mask, rewards, eps=0.2, beta=0.04):
+              adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+              rho = torch.exp(logp_theta - logp_old)
+              surr = torch.minimum(rho * adv[:, None], torch.clamp(rho, 1 - eps, 1 + eps) * adv[:, None])
+              log_u = logp_theta - logp_ref
+              kl_k3 = torch.exp(log_u) - log_u - 1.0
+              per_seq = ((surr - beta * kl_k3) * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+              return -per_seq.mean()
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste cada função à mão em um caso mínimo ($T = 3$, um par de probabilidades) e compare a saída numérica do código com a definição matemática correspondente.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte a implementação com as definições formais da [Equação (12.1)](cap12#cap12-eq-sft-loss), da [Equação (13.5)](cap13#cap13-eq-gae), da [Equação (13.6)](cap13#cap13-eq-ppo-clip) e da [Equação (15.5)](cap15#cap15-eq-kl-k3).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Lembre-se de que $e^x - x - 1 \ge 0$ vale para todo $x \in \mathbb{R}$: um teste de não negatividade garante que o argumento $x$ esteja definido com a razão correta?'
+    solution:
+      strategy: 'Diagnosticar um bug cirúrgico em cada uma das quatro funções (`sequence_logprobs`, `compute_gae`, `ppo_policy_loss` e `grpo_step_loss`) e quantificar o efeito de cada um.'
+      steps:
+        - type: paragraph
+          text: '**Bug 1 (`sequence_logprobs`, linhas 5–7 — ausência de deslocamento causal):** o código extrai `logits` na mesma posição $t$ de `labels` e `response_mask`, em vez de alinhar `logits[:, :-1, :]` com `labels[:, 1:]` e `response_mask[:, 1:]` ([Capítulo 14](cap14#cap14-code-dpo-simpo)). Como em um Transformer causal `logits[:, t]` já enxergou o *token* `labels[:, t]`, o modelo mede $p_\theta(z_t \mid z_{\le t})$ em vez de $p_\theta(z_t \mid z_{<t})$, vazando o alvo no SFT e corrompendo todas as margens de DPO/SimPO. *Correção:* aplicar o fatiamento causal `shift_logits = logits[:, :-1, :]`, `shift_labels = labels[:, 1:]` e `shift_mask = response_mask[:, 1:]`.'
+        - type: paragraph
+          text: '**Bug 2 (`compute_gae`, linhas 14–18 — laço crescente em vez de reverso):** a [Equação (13.5)](cap13#cap13-eq-gae) acumula resíduos TD **futuros** ($\hat{A}_t = \delta_t + \gamma\lambda \hat{A}_{t+1}$). O laço `for t in range(T)` acumula resíduos **passados** em `gae`. Contraexemplo: para $R = [0, 0, 1]$, $V = [0, 0, 0]$ e $\gamma = 1, \lambda = 0{,}9$, a vantagem correta é $[0{,}81,\; 0{,}90,\; 1{,}00]$, mas o código devolve $[0{,}00,\; 0{,}00,\; 1{,}00]$, negando crédito terminal a todos os *tokens* anteriores a `<eos>`. *Correção:* iterar em ordem reversa `for t in range(T - 1, -1, -1):`.'
+        - type: paragraph
+          text: '**Bug 3 (`ppo_policy_loss`, linha 25 — `torch.maximum` em vez de `torch.minimum`):** a [Equação (13.6)](cap13#cap13-eq-ppo-clip) usa `torch.minimum` (cota pessimista) e nega o resultado para minimização. Usar `torch.maximum` produz uma cota **otimista**: para $\hat{A} = +1$ e $\rho = 1{,}5 > 1{,}2$, escolhe $1{,}5$ (deixando o gradiente explodir fora da região de confiança); para $\hat{A} = -1$ e $\rho = 1{,}5$, escolhe $-1{,}2$ (zerando exatamente o gradiente corretivo). *Correção:* trocar `torch.maximum` por `torch.minimum`.'
+        - type: paragraph
+          text: '**Bug 4 (`grpo_step_loss`, linha 31 — sinal invertido em `log_u`):** o código escreve `log_u = logp_theta - logp_ref`, definindo $u'' = \pi_\theta / \pi_{\text{ref}}$ em vez de $u = \pi_{\text{ref}} / \pi_\theta$ ([Equação (15.5)](cap15#cap15-eq-kl-k3)). Como $e^x - x - 1 \ge 0$ para todo $x \in \mathbb{R}$, o teste `kl_k3.min() >= 0` passa silenciosamente. Contudo, sua esperança sob $\pi_\theta$ deixa de ser $D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})$ e passa a ser:'
+        - type: formula
+          latex: |
+            \mathbb{E}_{\pi_\theta}\!\left[\frac{\pi_\theta}{\pi_{\text{ref}}} - \ln\frac{\pi_\theta}{\pi_{\text{ref}}} - 1\right]
+            = \chi^2(\pi_\theta \| \pi_{\text{ref}}) - D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})
+            \neq D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}}).
+        - type: paragraph
+          text: 'Por exemplo, com $\pi_\theta = (0{,}8,\; 0{,}2)$ e $\pi_{\text{ref}} = (0{,}2,\; 0{,}8)$, $D_{\text{KL}} \approx 0{,}8318\text{ nats}$, mas o bug entrega esperança $1{,}4182\text{ nats}$ ($+70{,}5\%$ de viés). *Correção:* `log_u = logp_ref - logp_theta`.'
+      audit_points:
+        - 'Localizou a falta de deslocamento causal `[:-1]` / `[1:]` em `sequence_logprobs` e explicou o vazamento do *token* atual.'
+        - 'Localizou `range(T)` em `compute_gae`, exibindo o zeramento do crédito terminal em $t < T$ e corrigindo para `range(T - 1, -1, -1)`.'
+        - 'Localizou `torch.maximum` em `ppo_policy_loss` e demonstrou a inversão das duas bordas ativas.'
+        - 'Localizou `logp_theta - logp_ref` em `grpo_step_loss`, explicou por que `kl_k3 >= 0` ainda passa e provou o viés $\chi^2 - D_{\text{KL}}$ (corrigindo para `logp_ref - logp_theta`).'
+      common_pitfall: 'Confiar em asserções de sinal (`kl_k3 >= 0`) ou em `unbiased=False` correto em `grpo_step_loss` sem verificar o sentido da razão $\pi_{\text{ref}} / \pi_\theta$ dentro de $k_3$.'
+      sanity_check: 'Nos demais trechos, `unbiased=False` no desvio-padrão do GRPO, `mask.sum(dim=1).clamp(min=1.0)` e o recorte `torch.minimum` dentro de `grpo_step_loss` estão corretos e não devem ser alterados.'
+      insight: 'Em algoritmos de RL para LLMs, erros de sinal ou de indexação quase nunca geram `NaN`: eles produzem curvas de perda aparentemente suaves enquanto otimizam um objetivo matematicamente incorreto.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_12'
+
+  - type: exercise
+    id: pratica-parte-04-ex-13
+    number: 13
+    archetype: claim_eval
+    difficulty: 5
+    paper_time_min: 20
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+    title: 'Fronteira teórica: expressividade do LoRA em DPO, IPO determinístico, RLVR com $\beta = 0$ e profundidade do CoT'
+    prompt:
+      - type: paragraph
+        text: 'Avalie rigorosamente as quatro afirmações de fronteira abaixo como verdadeira, falsa ou condicional, justificando cada veredito com demonstração algébrica ou contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Se aplicarmos DPO com adaptadores LoRA de posto $r = 1$ sobre todas as matrizes lineares de um modelo, a política $\pi_\theta$ permanece capaz de representar exatamente a política ótima $\pi^*(y \mid x) = \frac{1}{Z(x)}\pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$ para qualquer função de recompensa limitada $r(x, y)$.”'
+          - title: '(II)'
+            text: '“No espaço irrestrito de políticas com suporte positivo sobre um *dataset* com preferências estritamente determinísticas ($P(y_w \succ y_l \mid x) = 1$ em todo par), minimizar a perda DPO empurra a separação logarítmica para $+\infty$ para qualquer $\beta > 0$ finito, enquanto minimizar a perda IPO estaciona em um alvo finito igual a $(2\beta)^{-1}$.”'
+          - title: '(III)'
+            text: '“Em RLVR guiado por um verificador binário exato ($r_{\text{acc}} \in \{0, 1\}$, sem modelo de recompensa neural), a ausência de *proxy* neural garante que treinar GRPO com $\beta = 0$ nunca perde sinal de aprendizado nem sofre degradação de comportamento enquanto restarem questões incorretas no conjunto de treino.”'
+          - title: '(IV)'
+            text: '“Para tarefas de raciocínio cujo comprimento de entrada $n$ cresce arbitrariamente, dobrar o número de camadas de um Transformer ($L \to 2L$) mantendo resposta direta ($M = 0$) produz o mesmo crescimento assintótico de profundidade serial que manter $L$ fixo e permitir $M = \Theta(n)$ *tokens* de *Chain-of-Thought*.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em cada item, confronte a hipótese estrutural exata do teorema correspondente com a restrição concreta imposta: restrição paramétrica de posto em (I), convexidade e ínfimo de perdas em (II), dinâmica de variância/entropia em (III) e crescimento assintótico em $n$ em (IV).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (12.2)](cap12#cap12-eq-lora-forward), as Equações [(14.3)](cap14#cap14-eq-dpo-loss) e [(14.5)](cap14#cap14-eq-ipo), a [Equação (15.1)](cap15#cap15-eq-profundidade-cot) e a [Armadilha do Capítulo 15](cap15#cap15-pitfall-grupo-homogeneo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (I), conte graus de liberdade matriciais sobre múltiplos *prompts*; em (III), teste regimes extremos de taxa de acerto no grupo e o papel da regularização KL ao longo de muitas atualizações.'
+    solution:
+      verdict: '(I) Falsa; (II) Verdadeira; (III) Falsa; (IV) Falsa.'
+      strategy: 'Exibir obstrução de posto em (I), analisar as derivadas das perdas DPO e IPO em (II), enumerar as três falhas residuais do GRPO com $\beta = 0$ em (III) e comparar $O(1)$ com $\Theta(L \cdot n)$ em (IV).'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa:** a equivalência exata do [Teorema 14.1](cap14#cap14-thm-politica-otima) vale no espaço não paramétrico de todas as distribuições $\pi(\cdot \mid x)$. Sob LoRA de posto $r = 1$, cada matriz linear sofre um incremento de posto no máximo $1$ ($\Delta W = \alpha A B$, com $A \in \mathbb{R}^{d_{\text{in}} \times 1}, B \in \mathbb{R}^{1 \times d_{\text{out}}}$). Como contraexemplo mínimo, considere um modelo linear de uma camada de saída $\mathbf{z}(x) = \mathbf{h}(x)(W_0 + \alpha A B)$ sobre dois *prompts* com representações linearmente independentes $\mathbf{h}_1, \mathbf{h}_2 \in \mathbb{R}^d$ e $|V| = 3$: a matriz $2 \times 3$ de deslocamentos nos *logits* $\Delta Z = ([\mathbf{h}_1; \mathbf{h}_2] A) B$ tem **posto no máximo $1$**, portanto suas duas linhas são necessariamente colineares e não podem realizar recompensas independentes $r_1 = [0, 1, 0]$ e $r_2 = [0, 0, 1]$ (matriz de posto $2$, mesmo módulo constantes por linha).'
+        - type: paragraph
+          text: '**(II) Verdadeira:** seja $u_\theta = \log\frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \log\frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}$. Sob preferências determinísticas ($P = 1$), a perda DPO por par é $-\log\sigma(\beta u_\theta) > 0$, estritamente decrescente em $u_\theta$ com derivada $-\beta \sigma(-\beta u_\theta) < 0$ para todo $u_\theta \in \mathbb{R}$: o ínfimo $0$ só é atingido no limite $u_\theta \to +\infty$, independentemente de quão grande seja $\beta > 0$. Já a perda IPO ([Equação (14.5)](cap14#cap14-eq-ipo)) é $\bigl(u_\theta - (2\beta)^{-1}\bigr)^2$, estritamente convexa em $u_\theta$ com único mínimo global finito em $u_\theta^* = (2\beta)^{-1}$, onde a derivada zera e inverte de sinal se $u_\theta > (2\beta)^{-1}$.'
+        - type: paragraph
+          text: '**(III) Falsa:** mesmo com $r_{\text{acc}} \in \{0, 1\}$ exato, três patologias persistem no GRPO com $\beta = 0$: **(1) grupos homogêneos** — em questões muito difíceis ($p \ll 1/G$), todas as $G$ amostras erram ($r_i = 0 \implies \sigma_r = 0 \implies \hat{A}_i = 0$), zerando completamente o gradiente de política; **(2) degradação sem âncora KL** — sem $\beta D_{\text{KL}}$, a política pode colapsar entropia, misturar idiomas no rascunho CoT (observado em `DeepSeek-R1-Zero`, [Capítulo 15](cap15#cap15-rlvr-verificavel)) ou explorar falhas do *parser* de resposta; **(3) viés de comprimento** — a normalização $1/|o_i|$ dilui a punição de cadeias erradas longas.'
+        - type: paragraph
+          text: '**(IV) Falsa:** pela [Equação (15.1)](cap15#cap15-eq-profundidade-cot), dobrar o número de camadas com $M = 0$ eleva $D_{\text{serial}}$ de $L$ para $2L$, que permanece **constante** ($O(1)$) quando o tamanho da entrada $n$ cresce — mantendo a rede confinada à mesma classe de circuitos paralelos de profundidade constante (como $\mathsf{TC}^0$). Com $M = \Theta(n)$ *tokens* de *Chain-of-Thought*, $D_{\text{serial}} = L(M + 1) = \Theta(L \cdot n)$ cresce linearmente com $n$, mudando a classe assintótica de computação serial.'
+      audit_points:
+        - 'Refutou (I) exibindo obstrução algébrica de posto ($\operatorname{posto}(\Delta Z) \le 1$ vs. recompensas de posto $2$).'
+        - 'Provou (II) comparando $-\beta\sigma(-\beta u) < 0$ (sem mínimo finito no DPO) com o mínimo único $u^* = (2\beta)^{-1}$ no IPO.'
+        - 'Refutou (III) citando grupos homogêneos ($\sigma_r = 0$), perda de legibilidade/colapso de entropia com $\beta = 0$ e viés de comprimento.'
+        - 'Refutou (IV) contrastando profundidade constante $2L = O(1)$ contra crescimento $\Theta(L \cdot n)$ com CoT.'
+      common_pitfall: 'Em (I), confundir a existência teórica de $\pi^*$ no espaço de distribuições com realizabilidade sob restrição de posto $r = 1$; em (IV), confundir um ganho multiplicativo constante ($2\times$) com mudança de classe de complexidade em $n$.'
+      sanity_check: 'Em (II), para $\beta = 0{,}25$ e $u = 100$, $-\beta\sigma(-\beta u) \approx -3{,}47 \times 10^{-12} < 0$ no DPO, enquanto no IPO a derivada em $u = 2{,}5 > 2{,}0$ já é positiva ($+1{,}0$), puxando $u$ de volta para $2{,}0$.'
+      insight: 'As quatro fronteiras fecham o arco teórico da Parte IV: capacidade paramétrica (LoRA), geometria de perda (DPO vs. IPO), acoplamento exploração–âncora (RLVR/GRPO) e profundidade computacional (CoT) são eixos independentes que não se substituem mutuamente.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: pratica-parte-04-ex-14
+    number: 14
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 24
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+      - cap15
+    title: 'Projeto ponta a ponta da Parte IV: *pipeline* completo de pós-treinamento do *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'Projete e audite o *pipeline* completo de pós-treinamento do ***Lumen-7B*** ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_{\text{kv}} = 1\,024$, $d_{\text{ff}} = 11\,008$, $\Psi = 5\,939\,400\,704$, $\Psi_{\text{lin}} = 5\,670\,699\,008$, $\Psi_{\text{emb+norm}} = 268\,701\,696$ e $\Psi_{\text{RM}} = 5\,805\,187\,072$; $1\text{ GiB} = 2^{30}\text{ B}$) em um servidor com **$2$ GPUs de `80 GiB`**, reservando `20 GiB` por GPU para ativações e *workspace* (teto agregado de **`120 GiB`** para estados estáticos):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '**Estágio 1 — SFT e QLoRA ([Capítulo 12](cap12)):** em um diálogo de $T = 1\,024$ *tokens* com $768$ *tokens* de *prompt* (NLL média $3{,}6\text{ nats}$) e $256$ *tokens* de resposta incluindo `<|eot|>` (NLL média $1{,}2\text{ nats}$), calcule $\mathcal{L}_{\text{SFT}}$ ([Equação (12.1)](cap12#cap12-eq-sft-loss)), a perda sem máscara e a perda ilusória obtida ao dividir a soma mascarada por $T$. Calcule também a memória estática (em $\text{GiB}$) de **QLoRA (`NF4` + DQ, $B_1 = 64, B_2 = 256$)** nas $7$ matrizes lineares com posto **$r = 32$** ($\Psi_{\text{LoRA}}(32) = 73\,662\,464$).'
+          - title: '(b)'
+            text: '**Estágio 2 — Orçamento PPO vs. DPO/SimPO ([Capítulo 13](cap13) e [Capítulo 14](cap14)):** verifique que o RLHF–PPO completo exato (usando $\Psi$ para $\pi_\theta, \pi_{\text{ref}}$ e $\Psi_{\text{RM}}$ para $V_\psi, r_\phi$) ultrapassa o teto agregado de `120 GiB`, informando o excedente em $\text{GiB}$. Compare com **DPO completo** ($18\Psi$) e **SimPO completo** ($16\Psi$), identificando quais cabem nos `120 GiB`.'
+          - title: '(c)'
+            text: '**Estágio 3 — RLVR com GRPO completo ([Capítulo 15](cap15)):** no GRPO completo ($18\Psi$, $\beta = 0{,}04$, $\epsilon = 0{,}2$, $G = 8$) em matemática verificável, um *prompt* produz $2$ soluções corretas e $6$ incorretas ($\varepsilon = 0$). Calcule $\hat{A}_+$ e $\hat{A}_-$. Para um *token* de uma solução correta com $\pi_{\text{old}} = 0{,}40$, $\pi_\theta = 0{,}44$ e $\pi_{\text{ref}} = 0{,}22$, calcule $\rho_{i,t}$, $u_{i,t}$, $k_3(u_{i,t})$ e a contribuição desse *token* ao objetivo $\mathcal{J}_{\text{GRPO}}$ ([Equação (15.4)](cap15#cap15-eq-objetivo-grpo)).'
+          - title: '(d)'
+            text: '**Estágio 4 — Profundidade CoT e `pass@4` ([Capítulo 15](cap15)):** na validação final, o modelo gera $n = 16$ candidatos por questão com $M = 511$ *tokens* de *Chain-of-Thought* cada, e $c = 4$ soluções passam no verificador em uma questão difícil. Calcule a profundidade serial $D_{\text{serial}}$ e o estimador não viesado $\operatorname{pass@}4$ ([Equação (15.6)](cap15#cap15-eq-pass-at-k)). Informe $\operatorname{pass@}4$ (como fração decimal em $[0, 1]$, $4$ casas decimais) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Execute os quatro módulos em sequência independente: cada estágio aplica diretamente as fórmulas centrais de um capítulo sobre os mesmos parâmetros congelados do *Lumen-7B*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule as Equações [(12.1)](cap12#cap12-eq-sft-loss), [(12.4)](cap12#cap12-eq-qlora-memoria), [(13.7)](cap13#cap13-eq-memoria-ppo), [(15.1)](cap15#cap15-eq-profundidade-cot), [(15.3)](cap15#cap15-eq-vantagem-grpo), [(15.4)](cap15#cap15-eq-objetivo-grpo), [(15.5)](cap15#cap15-eq-kl-k3) e [(15.6)](cap15#cap15-eq-pass-at-k).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'No item (d), lembre-se de usar amostragem **sem reposição** via coeficientes binomiais em vez da aproximação i.i.d. $1 - (1 - c/n)^k$.'
+    numeric_check:
+      expected: 0.7280
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.6500'
+      traps:
+        - value: 0.6836
+          tol_abs: 0.001
+          feedback: 'Você utilizou a aproximação com reposição $1 - (1 - c/n)^k$ em vez do estimador não viesado sem reposição.'
+        - value: 0.2720
+          tol_abs: 0.001
+          feedback: 'Você informou a probabilidade de nenhuma solução passar; faltou subtrair de $1$.'
+        - value: 1.0000
+          tol_abs: 0.001
+          feedback: 'Você multiplicou linearmente $k \cdot (c/n)$, ignorando a sobreposição de múltiplos acertos.'
+        - value: 0.2500
+          tol_abs: 0.001
+          feedback: 'Esse valor corresponde a $\operatorname{pass@}1$; o item pede $\operatorname{pass@}4$.'
+    solution:
+      strategy: 'Encadear SFT/QLoRA, contabilidade de VRAM em 2 GPUs de `80 GiB`, atualização GRPO com $k_3$ e avaliação combinatória de `pass@4` sobre o *Lumen-7B*.'
+      steps:
+        - type: paragraph
+          text: '**(a) SFT e QLoRA ($r = 32$):** pela [Equação (12.1)](cap12#cap12-eq-sft-loss), $\mathcal{L}_{\text{SFT}} = 1{,}2\text{ nats}$. Sem máscara, $\mathcal{L}_{\text{sem}} = 0{,}75(3{,}6) + 0{,}25(1{,}2) = 3{,}0\text{ nats}$. Dividir a soma mascarada ($256 \times 1{,}2$) por $T = 1\,024$ produz a perda ilusória $0{,}30\text{ nat}$ ($4\times$ atenuada). No QLoRA com $r = 32$, a base congelada ocupa $2{,}7244 + 0{,}5005 = 3{,}2249\text{ GiB}$ e os adaptadores ocupam $16 \times 73\,662\,464 / 2^{30} \approx 1{,}0976\text{ GiB}$, totalizando **$4{,}32\text{ GiB}$** (cabe folgadamente em $1$ GPU).'
+        - type: paragraph
+          text: '**(b) Orçamento de memória nos `120 GiB`:** o PPO completo exato exige $(18\Psi + 18\Psi_{\text{RM}})/2^{30} = 99{,}5670 + 97{,}3170 = 196{,}88\text{ GiB}$, **excedendo o teto de `120 GiB` em $76{,}88\text{ GiB}$**. Já o **DPO completo** (e o **GRPO completo**) ocupa $18\Psi/2^{30} \approx 99{,}57\text{ GiB} \le 120\text{ GiB}$ (folga de $20{,}43\text{ GiB}$ sobre o teto estático), e o **SimPO completo** ocupa $16\Psi/2^{30} \approx 88{,}50\text{ GiB} \le 120\text{ GiB}$.'
+        - type: paragraph
+          text: '**(c) GRPO ($G = 8$, $m = 2$, $\hat{p} = 0{,}25$):** temos $\hat{A}_+ = \sqrt{0{,}75/0{,}25} = \sqrt{3} \approx +1{,}7321$ e $\hat{A}_- = -1/\sqrt{3} \approx -0{,}5774$. No *token* inspecionado, $\rho_{i,t} = 0{,}44 / 0{,}40 = 1{,}10 \in [0{,}8, 1{,}2]$ (recorte inativo) e $u_{i,t} = 0{,}22 / 0{,}44 = 0{,}50$, dando $k_3(0{,}50) = \ln 2 - 0{,}5 \approx 0{,}193147$. A contribuição ao objetivo vale:'
+        - type: formula
+          latex: |
+            1{,}10\sqrt{3} - 0{,}04(\ln 2 - 0{,}5) \approx 1{,}905256 - 0{,}007726 = 1{,}8975.
+        - type: paragraph
+          text: '**(d) Profundidade CoT e $\operatorname{pass@}4$:** com $L = 32$ e $M = 511$, a profundidade serial expande-se para $D_{\text{serial}} = 32 \times 512 = 16\,384$ camadas ($512\times$ a do passe direto). Para $n = 16, c = 4, k = 4$, a [Equação (15.6)](cap15#cap15-eq-pass-at-k) fornece:'
+        - type: formula
+          latex: |
+            \operatorname{pass@}4
+            = 1 - \frac{\binom{12}{4}}{\binom{16}{4}}
+            = 1 - \frac{495}{1\,820}
+            = \frac{1\,325}{1\,820}
+            = \frac{265}{364}
+            \approx \mathbf{0{,}7280}\;\;(72{,}80\%).
+      audit_points:
+        - 'Obteve $\mathcal{L}_{\text{SFT}} = 1{,}2$, sem máscara $3{,}0$, ilusória $0{,}30\text{ nat}$ e QLoRA ($r=32$) em $4{,}32\text{ GiB}$.'
+        - 'Mostrou excedente de $76{,}88\text{ GiB}$ no PPO ($196{,}88\text{ GiB}$) frente ao teto de `120 GiB`, aprovando DPO/GRPO ($99{,}57\text{ GiB}$) e SimPO ($88{,}50\text{ GiB}$).'
+        - 'Calculou $\hat{A}_+ = \sqrt{3}$, $\rho = 1{,}10$ (não recortado), $k_3(0{,}5) \approx 0{,}1931$ e contribuição $1{,}8975$.'
+        - 'Obteve $D_{\text{serial}} = 16\,384$ camadas e $\operatorname{pass@}4 = 265/364 \approx 0{,}7280$.'
+      common_pitfall: 'Calcular $\operatorname{pass@}4$ como $1 - (1 - 4/16)^4 = 0{,}6836$ (que subestima o valor sem reposição em $4{,}44$ pontos percentuais), ou usar $\Psi$ em vez de $\Psi_{\text{RM}}$ no cálculo exato do PPO.'
+      alternative_approach:
+        title: 'Cálculo de $\operatorname{pass@}4$ por probabilidade condicional sequencial'
+        steps:
+          - type: paragraph
+            text: 'Sem montar fatoriais completos, a probabilidade de sortear $4$ falhas consecutivas sem reposição dentre $12$ falhas e $4$ acertos é $\frac{12}{16} \cdot \frac{11}{15} \cdot \frac{10}{14} \cdot \frac{9}{13} = \frac{3}{4} \cdot \frac{11}{15} \cdot \frac{5}{7} \cdot \frac{9}{13} = \frac{99}{364} \approx 0{,}2720$.'
+          - type: paragraph
+            text: 'Subtraindo de $1$, obtemos imediatamente $\operatorname{pass@}4 = 1 - \frac{99}{364} = \frac{265}{364} \approx 0{,}7280$.'
+      sanity_check: 'Para $n = 16, c = 4$: $\operatorname{pass@}1 = 0{,}2500 < 1 - 0{,}75^4 = 0{,}6836 < \operatorname{pass@}4 = 0{,}7280 < 1$, confirmando que o estimador sem reposição supera a aproximação com reposição quando $c \ge 1$ e $k \ge 2$.'
+      insight: 'O projeto completo no *Lumen-7B* encerra a Parte IV mostrando como QLoRA ($4{,}32\text{ GiB}$), DPO/GRPO ($99{,}57\text{ GiB}$ em $2$ placas de `80 GiB`), estimador $k_3$ e cadeias CoT verificáveis viabilizam alinhamento e raciocínio de ponta sem o orçamento proibitivo do PPO de quatro redes.'
+      verified_by: 'verification/pratica_parte_04_verify.py::verify_ex_14'

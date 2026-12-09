@@ -1,0 +1,757 @@
+id: cap12
+kind: chapter
+number: "12"
+title: 'Ajuste Fino Supervisionado (SFT), Dados de Instrução e LoRA'
+summary: 'Transição de completador para assistente, *chat templates* e máscara na resposta, adaptação de baixo posto com LoRA ($W_0 + \frac{\alpha}{r}AB$) e ajuste fino em 4 bits com QLoRA.'
+status: rascunho
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'O *Lumen-7B* concluiu o pré-treinamento sobre trilhões de *tokens* da web. Você envia o pedido: “Explique em três linhas por que o céu é azul.” Em vez de responder, o modelo completa: “Explique em três linhas por que o mar é salgado. Explique em três linhas por que as nuvens flutuam.” Nada está quebrado: para um completador da web, uma lista de questões é uma continuação provável. Como convertê-lo em assistente sem pagar novamente os $88{,}5\text{ GiB}$ de memória do pré-treinamento?'
+
+  - type: chapter_contract
+    context: 'Abre a Parte IV convertendo o modelo base ([Capítulo 07](cap07), [Capítulo 08](cap08) e [Capítulo 09](cap09)) em assistente instrucional, preparando a política inicial para o [Capítulo 13](cap13).'
+    prerequisites:
+      - 'Entropia cruzada autorregressiva e perplexidade ([Capítulo 01](cap01)).'
+      - 'Bloco Transformer moderno com GQA e SwiGLU ([Capítulo 07](cap07)).'
+      - 'AdamW ([Capítulo 08](cap08)) e memória estática $16\Psi$ ([Capítulo 09](cap09)).'
+    objectives:
+      - 'Contrastar a distribuição de documentos $P(\mathbf{z})$ com a condicional de instrução $P(\mathbf{y}\mid \mathbf{x})$.'
+      - 'Formular a perda SFT com *chat templates* e máscara somente na resposta (`ignore_index=-100`).'
+      - 'Derivar o LoRA, provar o papel da inicialização assimétrica e verificar a fusão sem latência extra.'
+      - 'Dimensionar memória estática de SFT completo, LoRA e QLoRA (`NF4` + dupla quantização) no *Lumen-7B* e *Lumen-70B*.'
+    key_terms:
+      - term: 'SFT (*Supervised Fine-Tuning*)'
+        role: 'Ajuste fino autorregressivo sobre demonstrações curadas de instrução e resposta.'
+      - term: '*Chat template* e máscara $m_t$'
+        role: 'Delimitadores de papel e máscara binária que aplica gradiente apenas na resposta.'
+      - term: 'LoRA (*Low-Rank Adaptation*)'
+        role: 'Fatoração $\Delta W = \frac{\alpha}{r}AB$ sobre $W_0$ congelada, fundível sem latência.'
+      - term: 'QLoRA e NF4 (*NormalFloat 4*)'
+        role: 'Base congelada em quantis gaussianos de 4 bits com dupla quantização e adaptadores BF16.'
+
+  - type: heading
+    id: cap12-base-vs-assistente
+    level: 2
+    text: 'Do completador de documentos ao assistente'
+
+  - type: paragraph
+    text: 'A recusa aparente da abertura decorre do objetivo de pré-treinamento. Pela [Equação (1.2)](cap01#cap01-eq-nll), o modelo base minimiza a log-verossimilhança negativa sobre documentos $\mathbf{z} \sim P_{\text{web}}(\mathbf{z})$. Como páginas da internet contêm listas de perguntas e trechos sem resposta, prever o próximo *token* provável não coincide com seguir instruções [@ouyang2022training].'
+
+  - type: paragraph
+    text: 'Um assistente precisa amostrar de outra condicional, $P_{\text{inst}}(\mathbf{y}\mid \mathbf{x})$, onde $\mathbf{x}$ traz diretrizes de sistema e o pedido do usuário, e $\mathbf{y}$ entrega a resposta. O **ajuste fino supervisionado** (*Supervised Fine-Tuning*, SFT) continua o treino autorregressivo a partir do *checkpoint* base sobre pares curados $(\mathbf{x}, \mathbf{y})$.'
+
+  - type: heading
+    id: cap12-templates-mascara
+    level: 3
+    text: 'Chat templates e máscara de resposta'
+
+  - type: paragraph
+    text: 'Como o Transformer lê uma única sequência linear de *tokens*, concatenar pergunta e resposta sem marcadores gera confusão de papéis. Um ***chat template*** resolve isso inserindo *tokens* especiais reservados no vocabulário:'
+
+  - type: list
+    style: definition
+    items:
+      - title: '`<|system|>` e `<|user|>`'
+        text: 'Delimitam as regras globais de conduta e a mensagem enviada pelo usuário.'
+      - title: '`<|assistant|>`'
+        text: 'Marca a fronteira exata em que o modelo assume a geração da resposta.'
+      - title: '`<|eot|>` (*end of turn*)'
+        text: 'Sinaliza o fim do turno; sem prevê-lo, o modelo continuaria simulando falas fictícias do usuário.'
+
+  - type: paragraph
+    text: 'Serializado o diálogo em $\mathbf{z} = (z_1, \dots, z_T)$, aplicamos uma máscara binária $m_t \in \{0, 1\}$ que zera os *tokens* do *prompt* e mantém $m_t = 1$ apenas nos *tokens* do assistente (incluindo `<|eot|>`):'
+
+  - type: formula
+    id: cap12-eq-sft-loss
+    label: "(12.1)"
+    latex: |
+      \mathcal{L}_{\text{SFT}}(\theta)
+      = -\frac{\sum_{t=1}^{T} m_t \log p_\theta(z_t \mid z_{<t})}{\sum_{t=1}^{T} m_t},
+      \qquad
+      m_t =
+      \begin{cases}
+      1, & \text{se } z_t \text{ é } \text{do assistente (incl. } \texttt{<|eot|>}\text{)}, \\
+      0, & \text{caso contrário.}
+      \end{cases}
+    intuition: 'Foca todo o gradiente na resposta condicionada ao *prompt*, sem desperdiçar capacidade modelando perguntas.'
+    annotations:
+      - symbol: 'm_t \in \{0, 1\}'
+        meaning: 'Máscara *assistant-only* (em PyTorch, rótulos com `ignore_index=-100`).'
+      - symbol: '\sum_{t=1}^{T} m_t'
+        meaning: 'Total de *tokens* ativos na resposta, normalizando a perda corretamente.'
+
+  - type: paragraph
+    text: 'Se $m_t = 1$ em toda a sequência, a [Equação (12.1)](#cap12-eq-sft-loss) recai na perda de pré-treinamento ([Equação (1.2)](cap01#cap01-eq-nll)): *prompts* longos passam a dominar o gradiente e incentivam repetição de perguntas. Em diálogos multiturno, $m_t$ alterna entre $0$ (usuário) e $1$ (assistente), implementado em PyTorch [@paszke2019pytorch] marcando o *prompt* com `-100` em `F.cross_entropy(..., ignore_index=-100)`.'
+
+  - type: paragraph
+    text: 'Ouyang et al. [@ouyang2022training] demonstraram que **qualidade e diversidade** superam volume bruto no SFT: dezenas de milhares de demonstrações limpas vencem milhões de pares ruidosos. Como o objetivo é expor formatos e habilidades já presentes na rede base, treinamos poucas épocas ($1$–$3$) com taxa de aprendizado baixa para evitar **esquecimento catastrófico** (*catastrophic forgetting*).'
+
+  - type: checkpoint
+    id: cap12-chk-mascara-sft
+    title: 'Efeito numérico da máscara assistant-only'
+    prompt: 'Em $T = 10$ *tokens* previstos, $7$ pertencem ao *prompt* (NLL média $4{,}0\text{ nats}$) e $3$ à resposta do assistente (NLL média $1{,}0\text{ nat}$). Calcule $\mathcal{L}_{\text{SFT}}$ pela [Equação (12.1)](#cap12-eq-sft-loss) e a perda sem máscara; informe a diferença $\mathcal{L}_{\text{sem máscara}} - \mathcal{L}_{\text{SFT}}$ em nats.'
+    numeric_check:
+      expected: 2.1
+      tol_abs: 0.01
+      unit: 'nats'
+      placeholder: 'Ex.: 1.5'
+      traps:
+        - value: 3.1
+          tol_abs: 0.01
+          feedback: 'Valor de $\mathcal{L}_{\text{sem máscara}}$; faltou subtrair $\mathcal{L}_{\text{SFT}}$.'
+        - value: 3.0
+          tol_abs: 0.01
+          feedback: 'Subtraiu $4{,}0 - 1{,}0$ ignorando as frações $7/10$ e $3/10$.'
+        - value: 1.0
+          tol_abs: 0.01
+          feedback: 'Valor de $\mathcal{L}_{\text{SFT}}$; pede-se $\mathcal{L}_{\text{sem máscara}} - \mathcal{L}_{\text{SFT}}$.'
+        - value: 2.8
+          tol_abs: 0.01
+          feedback: 'Dividiu a soma da resposta ($3{,}0$) por $T = 10$ em vez de $\sum m_t = 3$.'
+    verified_by: 'verification/cap12_verify.py::verify_section_1_sft_mask_and_checkpoint'
+    answer:
+      - type: paragraph
+        text: 'Pela [Equação (12.1)](#cap12-eq-sft-loss), $\mathcal{L}_{\text{SFT}} = \frac{3 \times 1{,}0}{3} = 1{,}0\text{ nat}$, enquanto $\mathcal{L}_{\text{sem máscara}} = \frac{7 \times 4{,}0 + 3 \times 1{,}0}{10} = 3{,}1\text{ nats}$. Logo a diferença é $3{,}1 - 1{,}0 = \mathbf{2{,}1\text{ nats}}$. Critério: acertou se dividiu $\mathcal{L}_{\text{SFT}}$ por $\sum m_t = 3$ e chegou a $2{,}1\text{ nats}$.'
+
+  - type: heading
+    id: cap12-lora-baixo-posto
+    level: 2
+    text: 'Adaptação de baixo posto (LoRA)'
+
+  - type: paragraph
+    text: 'Mesmo com poucos dados, o SFT completo atualiza todos os $\Psi$ pesos com AdamW [@loshchilov2017decoupled], cobrando $16\Psi = 88{,}50\text{ GiB}$ no *Lumen-7B* ($66{,}38\text{ GiB}$ só no otimizador, [Capítulo 09](cap09)) e exigindo uma cópia inteira de `11,06 GiB` por tarefa.'
+
+  - type: paragraph
+    text: 'Hu et al. [@hu2021lora] mostraram que o incremento $\Delta W = W^{\prime} - W_0$ do ajuste fino vive em um subespaço de **dimensão intrínseca baixa**. Na **adaptação de baixo posto** (*Low-Rank Adaptation*, LoRA), congelamos $W_0 \in \mathbb{R}^{d_{\text{in}} \times d_{\text{out}}}$ e fatoramos $\Delta W$ em posto $r \ll \min(d_{\text{in}}, d_{\text{out}})$. Na convenção de vetores linha ($\mathbf{y} = \mathbf{x} W$) do livro:'
+
+  - type: formula
+    id: cap12-eq-lora-forward
+    label: "(12.2)"
+    latex: |
+      \mathbf{y}
+      = \mathbf{x} W^{\prime}
+      = \mathbf{x}\!\left(W_0 + \frac{\alpha}{r}\, A B\right)
+      = \mathbf{x} W_0 + \frac{\alpha}{r}\,(\mathbf{x} A) B,
+      \qquad
+      A \in \mathbb{R}^{d_{\text{in}} \times r},\; B \in \mathbb{R}^{r \times d_{\text{out}}}
+    intuition: 'Comprime $\mathbf{x}$ para posto $r$ via $A$, expande de volta via $B$ e soma a $\mathbf{x}W_0$ escalado por $\alpha/r$.'
+    annotations:
+      - symbol: 'W_0'
+        meaning: 'Matriz pré-treinada congelada ($\nabla_{W_0}$ não é calculado nem armazenado).'
+      - symbol: 'r, \alpha'
+        meaning: 'Posto do adaptador e escala; $\alpha/r$ estabiliza a norma da atualização ao variar $r$.'
+
+  - type: paragraph
+    text: 'Na notação coluna original [@hu2021lora] ($\mathbf{y} = W_0\mathbf{x} + \frac{\alpha}{r}BA\mathbf{x}$), $A$ e $B$ são as transpostas exatas das nossas matrizes, com o mesmo papel. Avaliar $(\mathbf{x}A)B$ evita materializar $AB \in \mathbb{R}^{d_{\text{in}}\times d_{\text{out}}}$ no treino: para $r = 16$ em $4\,096 \times 4\,096$, o ramo paralelo executa $128\times$ menos operações.'
+
+  - type: paragraph
+    text: 'A utilidade prática do LoRA repousa na inicialização assimétrica (que preserva o modelo base em $t = 0$ sem anular gradientes) e na fusão linear exata após o treino.'
+
+  - type: callout
+    variant: proposition
+    id: cap12-prop-lora-init-merge
+    title: 'Inicialização assimétrica, gradientes e fusão sem latência'
+    blocks:
+      - type: paragraph
+        text: 'Em $\mathbf{y} = \mathbf{x} W_0 + \frac{\alpha}{r}(\mathbf{x} A) B$ com $W_0$ congelada e gradiente $\mathbf{g}_y = \nabla_{\mathbf{y}} \mathcal{L}$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Inicialização padrão ($A \sim \mathcal{N}(0, \sigma^2)$, $B = 0$):** em $t = 0$, $\Delta W = 0$ preserva o modelo base; $\nabla_A \mathcal{L} = 0$, mas $\nabla_B \mathcal{L} = \frac{\alpha}{r}(\mathbf{x} A)^\top \mathbf{g}_y \neq 0$, atualizando $B$ no passo $1$ e liberando $\nabla_A \mathcal{L} \neq 0$ no passo $2$.'
+          - text: '**Colapso simétrico ($A = 0, B = 0$):** $\nabla_A \mathcal{L} = \nabla_B \mathcal{L} = 0$ para todo $t \ge 0$, travando o adaptador.'
+          - text: '**Fusão sem latência:** substituir $W_0$ por $W_{\text{merged}} = W_0 + \frac{\alpha}{r} A B$ gera saída idêntica sem custo extra na inferência.'
+    proof:
+      idea: 'Derivamos $\nabla_A \mathcal{L}$ e $\nabla_B \mathcal{L}$ pela regra da cadeia matricial, avaliamos em $t = 0$ e $t = 1$, e aplicamos distributividade na fusão.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Gradientes:** escrevendo $\mathbf{h} = \mathbf{x}A$, a variação de primeira ordem é $\delta \mathcal{L} = \langle \mathbf{g}_y, \frac{\alpha}{r}\mathbf{x}(\delta A)B + \frac{\alpha}{r}\mathbf{h}(\delta B)\rangle$, fornecendo:'
+        - type: formula
+          id: cap12-eq-lora-grads
+          numbered: false
+          latex: |
+            \nabla_A \mathcal{L} = \frac{\alpha}{r}\,\mathbf{x}^\top \mathbf{g}_y B^\top,
+            \qquad
+            \nabla_B \mathcal{L} = \frac{\alpha}{r}\,(\mathbf{x} A)^\top \mathbf{g}_y
+        - type: paragraph
+          text: '**2. Dinâmica:** com $A \neq 0, B = 0$, temos $\Delta W_0 = 0$, $\nabla_A \mathcal{L} = 0$ e $\nabla_B \mathcal{L} \neq 0$. Após um passo, $B_1 \neq 0$ torna $\nabla_A \mathcal{L} \neq 0$. Com $A = B = 0$, ambos zeram em $t = 0$ e, por indução, permanecem nulos em todo $t \ge 0$ (inclusive no AdamW, pois $m_t = v_t = 0$).'
+        - type: paragraph
+          text: '**3. Fusão:** pela distributividade, $\mathbf{x}W_0 + \frac{\alpha}{r}(\mathbf{x}A)B = \mathbf{x}(W_0 + \frac{\alpha}{r}AB) = \mathbf{x}W_{\text{merged}}$.'
+
+  - type: paragraph
+    text: 'A fusão também permite alternar adaptadores $(A, B)$ de poucos megabytes sobre uma única cópia residente de $W_0$ [@hu2021lora]. Como $W_0$ fica congelada em BF16 ($2\Psi$), apenas os $\Psi_{\text{LoRA}}$ parâmetros treináveis pagam os $16$ bytes completos de pesos, gradientes e AdamW FP32:'
+
+  - type: formula
+    id: cap12-eq-lora-params
+    label: "(12.3)"
+    latex: |
+      \Psi_{\text{LoRA}} = \sum_{k \in \mathcal{S}} r\,(d_{\text{in}, k} + d_{\text{out}, k}),
+      \qquad
+      M_{\text{LoRA}} = 2\Psi + 16\,\Psi_{\text{LoRA}}
+    intuition: 'Remove a base congelada do fator $16\times$, pagando gradientes e otimizador apenas nos adaptadores.'
+    annotations:
+      - symbol: '\mathcal{S}'
+        meaning: 'Conjunto de matrizes lineares adaptadas (ex.: $W_Q, W_V$ ou todas as $7$ por bloco).'
+      - symbol: '16\,\Psi_{\text{LoRA}}'
+        meaning: 'Pesos BF16 ($2$), gradientes ($2$) e estados FP32 do AdamW ($12$) dos adaptadores.'
+
+  - type: paragraph
+    text: 'No *Lumen-7B* ($r = 16$), adaptar apenas $W_Q, W_V$ [@hu2021lora] treina $6\,815\,744$ parâmetros ($0{,}115\%$ de $\Psi$). Estender o LoRA às **todas as $7$ lineares** por bloco ($W_Q, W_K, W_V, W_O, W_{\text{gate}}, W_{\text{up}}, W_{\text{down}}$) soma $36\,831\,232$ parâmetros ($0{,}620\%$), reduzindo os estados do AdamW ($12\Psi_{\text{LoRA}}$) de $66{,}38\text{ GiB}$ para $0{,}41\text{ GiB}$ e igualando o SFT completo [@dettmers2023qlora].'
+
+  - type: checkpoint
+    id: cap12-chk-lora-init
+    title: 'Diagnóstico de inicializações alternativas no LoRA'
+    prompt: 'Em $\mathbf{y} = \mathbf{x}W_0 + \frac{\alpha}{r}(\mathbf{x}A)B$, um engenheiro testa: **(i)** $A = 0, B = 0$; **(ii)** $A \sim \mathcal{N}(0, \sigma^2), B \sim \mathcal{N}(0, \sigma^2)$. Qual propriedade do LoRA quebra em cada caso?'
+    answer:
+      - type: paragraph
+        text: 'Em **(i)**, $\Delta W = 0$, mas ambos os gradientes $\nabla_A \mathcal{L}$ e $\nabla_B \mathcal{L}$ ficam travados em zero. Em **(ii)**, os gradientes fluem, mas $\Delta W \neq 0$ já em $t = 0$, corrompendo o modelo base na partida. Critério: acertou se apontou travamento de gradiente em (i) e violação de $\Delta W = 0$ em (ii).'
+
+  - type: heading
+    id: cap12-qlora-4bits
+    level: 2
+    text: 'QLoRA: ajuste fino em 4 bits'
+
+  - type: paragraph
+    text: 'No LoRA em BF16, a parcela fixa $2\Psi$ ainda pesa $11{,}06\text{ GiB}$ no *Lumen-7B* e $128{,}50\text{ GiB}$ no *Lumen-70B*. Como $W_0$ nunca é atualizada por gradiente, o **QLoRA** (*Quantized Low-Rank Adaptation*, Dettmers et al. [@dettmers2023qlora]) armazena $W_0$ em 4 bits, desquantizando-a sob demanda para BF16 apenas durante a multiplicação matricial, via três mecanismos:'
+
+  - type: list
+    style: definition
+    items:
+      - title: '***NormalFloat 4* (NF4)**'
+        text: 'Distribui $16$ níveis nos quantis da normal padrão $\mathcal{N}(0, 1)$ ($7$ negativos, $0$ exato e $8$ positivos), concentrando resolução perto de zero onde vivem os pesos pré-treinados.'
+      - title: '**Dupla quantização (DQ)**'
+        text: 'Quantiza as constantes de escala FP32 de cada bloco de $B_1 = 64$ pesos para FP8 em blocos de $B_2 = 256$, mantendo apenas $1$ escala FP32 a cada $16\,384$ pesos.'
+      - title: '**Otimizadores paginados**'
+        text: 'Paginam estados do otimizador para a RAM da CPU via memória unificada durante picos de ativações em sequências longas, evitando erros *out-of-memory* (OOM).'
+
+  - type: paragraph
+    text: 'Combinando os $4$ bits dos pesos lineares às escalas de dois níveis e mantendo *embeddings* ($W_E, W_U$) e RMSNorm em BF16, a memória estática do QLoRA segue:'
+
+  - type: formula
+    id: cap12-eq-qlora-memoria
+    label: "(12.4)"
+    latex: |
+      b_{\text{DQ}} = 4 + \frac{8}{B_1} + \frac{32}{B_1 B_2},
+      \qquad
+      M_{\text{QLoRA}} = \frac{b_{\text{DQ}}}{8}\,\Psi_{\text{lin}} + 2\,\Psi_{\text{emb+norm}} + 16\,\Psi_{\text{LoRA}}
+    intuition: 'Reduz as matrizes lineares congeladas para pouco mais de meio byte por peso, preservando adaptadores e camadas sensíveis em BF16.'
+    annotations:
+      - symbol: 'b_{\text{DQ}}'
+        meaning: 'Bits efetivos por peso linear ($4{,}127\text{ bits}$ para $B_1 = 64, B_2 = 256$).'
+      - symbol: '\Psi_{\text{lin}}, \Psi_{\text{emb+norm}}'
+        meaning: 'Parâmetros das $7L$ lineares (NF4) versus *embeddings* e RMSNorm (BF16).'
+
+  - type: paragraph
+    text: 'Com $B_1 = 64$ e $B_2 = 256$, $b_{\text{DQ}} = 4{,}127\text{ bits/peso}$ ($0{,}5159\text{ B/peso}$), poupando $0{,}373\text{ bit/peso}$ frente aos $4{,}5\text{ bits}$ sem DQ ($0{,}25\text{ GiB}$ no *Lumen-7B* e $2{,}97\text{ GiB}$ no *Lumen-70B*). No gráfico abaixo, observe em escala logarítmica como a memória estática do *Lumen-7B* cai de quase `90 GiB` para menos de `4 GiB` em $r = 16$ e permanece abaixo de `8 GiB` mesmo em $r = 128$.'
+
+  - type: chart
+    id: cap12-chart-memoria-regimes
+    title: 'Memória estática no Lumen-7B em função do posto r (SFT vs. LoRA vs. QLoRA)'
+    kind: line
+    x_label: 'Posto do adaptador LoRA (7 matrizes lineares)'
+    y_label: 'Memória estática'
+    y_unit: 'GiB'
+    y_min: 2
+    y_max: 120
+    y_scale: log
+    labels: ['r=4', 'r=8', 'r=16', 'r=32', 'r=64', 'r=128']
+    series:
+      - name: 'SFT completo (16Ψ)'
+        values: [88.5, 88.5, 88.5, 88.5, 88.5, 88.5]
+        style: dashed
+      - name: 'LoRA BF16 (7 lineares)'
+        values: [11.2, 11.34, 11.61, 12.16, 13.26, 15.45]
+        style: solid
+      - name: 'QLoRA NF4 + DQ (7 lineares)'
+        values: [3.36, 3.5, 3.77, 4.32, 5.42, 7.62]
+        style: solid
+    annotations:
+      - axis: y
+        at: 80
+        label: 'Teto GPU 80 GiB'
+      - axis: y
+        at: 16
+        label: 'Teto GPU 16 GiB'
+    caption: 'Memória estática (base $1024^3$) para o *Lumen-7B* em três regimes de ajuste fino conforme o posto $r$ varia de $4$ a $128$, verificada por `verification/cap12_verify.py`.'
+    alt: 'Gráfico em escala logarítmica comparando memória estática do Lumen-7B de r=4 a r=128: SFT completo constante em 88,5 GiB acima do teto de 80 GiB; LoRA BF16 entre 11,2 e 15,45 GiB; QLoRA NF4+DQ entre 3,36 e 7,62 GiB, bem abaixo do teto de 16 GiB.'
+    source: 'Cálculo exato sobre o *Lumen-7B* pelas Equações (12.3) e (12.4) [@hu2021lora; @dettmers2023qlora].'
+
+  - type: paragraph
+    text: 'O gráfico evidencia que elevar $r$ de $4$ para $64$ acrescenta menos de $2{,}1\text{ GiB}$ no QLoRA, mantendo toda a faixa prática abaixo de `6 GiB`. A tabela a seguir consolida os números exatos em $r = 16$ no *Lumen-7B* e no *Lumen-70B*.'
+
+  - type: table
+    id: cap12-tab-sft-lora-qlora
+    variant: comparison
+    caption: 'Parâmetros treináveis e memória estática (base $1024^3$) em $r = 16$ ($B_1 = 64, B_2 = 256$) no *Lumen-7B* e *Lumen-70B* [@hu2021lora; @dettmers2023qlora].'
+    columns:
+      - 'Regime ($r = 16$)'
+      - 'Treináveis (*7B*)'
+      - 'Estática (*7B*)'
+      - 'Treináveis (*70B*)'
+      - 'Estática (*70B*)'
+      - 'GPU mínima'
+    align: [left, right, right, right, right, left]
+    rows:
+      - ['SFT completo (BF16)', '$5{,}939\text{ B}$ ($100\%$)', '$88{,}50\text{ GiB}$', '$68{,}989\text{ B}$ ($100\%$)', '$1\,028{,}02\text{ GiB}$', 'Multi-GPU']
+      - ['LoRA ($W_Q, W_V$)', '$6{,}82\text{ M}$ ($0{,}115\%$)', '$11{,}16\text{ GiB}$', '$32{,}77\text{ M}$ ($0{,}047\%$)', '$128{,}99\text{ GiB}$', '`24 GiB` / $2\times$`80 GiB`']
+      - ['LoRA ($7$ lineares)', '$36{,}83\text{ M}$ ($0{,}620\%$)', '$11{,}61\text{ GiB}$', '$207{,}09\text{ M}$ ($0{,}300\%$)', '$131{,}59\text{ GiB}$', '`24 GiB` / $2\times$`80 GiB`']
+      - ['QLoRA ($7$ lineares)', '$36{,}83\text{ M}$ ($0{,}620\%$)', '$3{,}77\text{ GiB}$', '$207{,}09\text{ M}$ ($0{,}300\%$)', '$36{,}98\text{ GiB}$', '`16 GiB` / `48 GiB`']
+
+  - type: paragraph
+    text: 'Com QLoRA, o *Lumen-7B* cai $23{,}5\times$ para $3{,}77\text{ GiB}$ (cabendo em 1 placa de `16–24 GiB`) e o *Lumen-70B* sai de $1\,028\text{ GiB}$ para $36{,}98\text{ GiB}$ (cabendo em 1 placa de `48 GiB`).'
+
+  - type: heading
+    id: cap12-pratica-verificacao
+    level: 2
+    text: 'Dimensionamento e implementação no Lumen-LM'
+
+  - type: paragraph
+    text: 'Aplicamos agora as quatro submetas de contabilidade no *Lumen-7B* para derivar cada entrada da tabela anterior.'
+
+  - type: worked_example
+    id: cap12-we-orcamento-lora-qlora
+    kind: worked_example
+    title: 'Exemplo 12.1: Orçamento de SFT, LoRA e QLoRA no *Lumen-7B*'
+    setup: '*Lumen-7B* ($L = 32, d = 4\,096, h = 32, n_{\text{kv}} = 8, d_{\text{kv}} = 1\,024, d_{\text{ff}} = 11\,008$, $\Psi = 5\,939\,400\,704$, $\Psi_{\text{lin}} = 5\,670\,699\,008$, $\Psi_{\text{emb+norm}} = 268\,701\,696$). LoRA nas $7$ lineares ($r = 16$) e QLoRA ($B_1 = 64, B_2 = 256$).'
+    verified_by: 'verification/cap12_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Parâmetros LoRA'
+        subgoal: '1. Contar parâmetros LoRA'
+        text: 'Por bloco, atenção soma $[2(8\,192) + 2(5\,120)]r = 26\,624 r$ e SwiGLU soma $3(15\,104)r = 45\,312 r$. Pela [Equação (12.3)](#cap12-eq-lora-params) em $L = 32$ e $r = 16$:'
+        formula: |
+          \Psi_{\text{LoRA}} = 32 \times 71\,936 \times 16 = 36\,831\,232 \quad (0{,}620\%\text{ de }\Psi)
+      - label: 'Passo 2 — Estados estáticos do LoRA'
+        subgoal: '2. Dimensionar LoRA em BF16'
+        text: 'Base BF16 $= 2\Psi / 1024^3 = 11{,}063\text{ GiB}$; adaptadores + AdamW $= 16\Psi_{\text{LoRA}} / 1024^3 = 0{,}549\text{ GiB}$. Total $= 11{,}612\text{ GiB}$ ($7{,}62\times$ menor que $88{,}504\text{ GiB}$ do SFT completo).'
+      - label: 'Passo 3 — Compressão NF4 + DQ'
+        subgoal: '3. Comprimir base no QLoRA'
+        text: 'Com $b_{\text{DQ}}/8 = 0{,}515869\text{ B/peso}$, lineares caem para $2{,}724\text{ GiB}$ e *embeddings*/normas em BF16 somam $0{,}500\text{ GiB}$. Pela [Equação (12.4)](#cap12-eq-qlora-memoria):'
+        formula: |
+          M_{\text{QLoRA}} = 2{,}724 + 0{,}500 + 0{,}549 = 3{,}774\text{ GiB} \quad (23{,}45\times\text{ menor que SFT})
+      - label: 'Passo 4 — Escalonar para r = 64'
+        subgoal: '4. Checar teto de GPU'
+        faded: true
+        prompt: 'Ao quadruplicar o posto para $r = 64$ no QLoRA do *Lumen-7B*, qual é o novo total estático? Permanece abaixo de `6 GiB` em uma placa de `16 GiB`?'
+        text: 'Apenas $16\Psi_{\text{LoRA}}$ quadruplica ($0{,}549 \times 4 = 2{,}195\text{ GiB}$), elevando o total para $2{,}724 + 0{,}500 + 2{,}195 = \mathbf{5{,}420\text{ GiB} < 6\text{ GiB}}$ ($> 10\text{ GiB}$ livres em `16 GiB`).'
+    takeaway: 'LoRA elimina $99{,}4\%$ do otimizador; QLoRA corta também $75\%$ da base congelada, encolhendo o *Lumen-7B* de $88{,}5\text{ GiB}$ para $3{,}77\text{ GiB}$.'
+
+  - type: paragraph
+    text: 'Essa compressão estática costuma gerar expectativas equivocadas sobre ativações e velocidade de passo.'
+
+  - type: callout
+    variant: pitfall
+    id: cap12-pit-lora-vs-full
+    title: 'Armadilha: achar que QLoRA reduz ativações ou acelera o treino'
+    blocks:
+      - type: paragraph
+        text: 'O QLoRA reduz apenas **estados estáticos** ($W_0$ e otimizador). Ativações em BF16 continuam escalando com $B \cdot T \cdot L \cdot d$, e desquantizar NF4 $\to$ BF16 em cada camada deixa o passo $20\%$–$40\%$ mais lento que BF16. Em contextos longos, combine QLoRA com *activation checkpointing* ([Capítulo 11](cap11)).'
+
+  - type: paragraph
+    text: 'Implementamos `LoRALinear` (com $B = 0$ e `merge_weights()`) e a perda SFT mascarada (`ignore_index=-100`) nas dimensões do *Lumen-Nano* ($d = 128, d_{\text{ff}} = 384, |V| = 512$) em PyTorch [@paszke2019pytorch], provando equivalência pré- versus pós-fusão abaixo de $10^{-6}$.'
+
+  - type: codewalk
+    id: cap12-code-lora-sft
+    title: 'LoRALinear, perda SFT mascarada (ignore_index=-100) e fusão no Lumen-Nano'
+    language: python
+    executable: true
+    code: |
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      class LoRALinear(nn.Module):
+          def __init__(self, base: nn.Linear, r: int = 8, alpha: float = 16.0) -> None:
+              super().__init__()
+              self.base = base
+              self.base.weight.requires_grad_(False)            # congela W0
+              d_out, d_in = base.weight.shape
+              self.scale = alpha / r
+              self.A = nn.Parameter(torch.randn(d_in, r) * 0.02)
+              self.B = nn.Parameter(torch.zeros(r, d_out))      # Delta W = 0 em t=0
+              self.merged = False
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              out = self.base(x)                                # x W0
+              if not self.merged:
+                  out = out + self.scale * ((x @ self.A) @ self.B)
+              return out
+
+          @torch.no_grad()
+          def merge_weights(self) -> None:
+              if not self.merged:
+                  delta_w = self.scale * (self.A @ self.B)      # (d_in, d_out)
+                  self.base.weight.add_(delta_w.T)              # nn.Linear guarda W0^T
+                  self.merged = True
+
+      torch.manual_seed(12)
+      B_sz, T, d, d_ff, V = 2, 12, 128, 384, 512                # dimensões do Lumen-Nano
+      up = LoRALinear(nn.Linear(d, d_ff, bias=False), r=8, alpha=16.0)
+      down = LoRALinear(nn.Linear(d_ff, d, bias=False), r=8, alpha=16.0)
+      head = nn.Linear(d, V, bias=False)
+      for layer in (up.base, down.base, head):
+          nn.init.normal_(layer.weight, std=0.02)
+      head.weight.requires_grad_(False)
+
+      x = torch.randn(B_sz, T, d)
+      y_base = head(down.base(F.silu(up.base(x))))
+      y_t0 = head(down(F.silu(up(x))))
+      assert (y_base - y_t0).abs().max().item() == 0.0          # t=0 idêntico ao base
+
+      # Máscara assistant-only: 7 tokens de prompt (-100) + 5 tokens do assistente
+      labels = torch.randint(0, V, (B_sz, T))
+      labels[:, :7] = -100
+
+      params = [p for p in (*up.parameters(), *down.parameters()) if p.requires_grad]
+      opt = torch.optim.AdamW(params, lr=1e-2, weight_decay=0.0)
+      for step in range(4):
+          opt.zero_grad()
+          logits = head(down(F.silu(up(x))))
+          loss = F.cross_entropy(logits.view(-1, V), labels.view(-1), ignore_index=-100)
+          loss.backward()
+          if step == 0:
+              assert up.A.grad.abs().max().item() == 0.0 and up.B.grad.abs().max().item() > 0.0
+          opt.step()
+
+      with torch.no_grad():
+          logits_pre = head(down(F.silu(up(x))))
+      up.merge_weights()
+      down.merge_weights()
+      with torch.no_grad():
+          logits_post = head(down(F.silu(up(x))))
+      max_diff = (logits_pre - logits_post).abs().max().item()
+      assert max_diff < 1e-6, f"diff={max_diff}"
+      print(f"LoRA merge OK | loss_final={loss.item():.4f} | max_diff={max_diff:.2e}")
+    annotations:
+      - lines: "9-14"
+        note: '**Inicialização assimétrica:** congela $W_0$, sorteia $A$ gaussiana e zera $B$ para $\Delta W = 0$ na partida.'
+        shape: 'A: (d_in, r); B: (r, d_out)'
+        eq_ref: '#cap12-prop-lora-init-merge'
+      - lines: "16-20"
+        note: '**Ramo paralelo:** calcula `(x @ A) @ B` em vetores linha sem materializar $AB$.'
+        shape: '(2, 12, 128) -> (2, 12, 8) -> (2, 12, 384)'
+        eq_ref: '#cap12-eq-lora-forward'
+      - lines: "22-27"
+        note: '**Fusão sem latência:** transpõe `delta_w` pois `nn.Linear` guarda $W_0^\top$ `(d_out, d_in)`.'
+        shape: 'delta_w.T: (d_out, d_in)'
+        eq_ref: '#cap12-prop-lora-init-merge'
+      - lines: "43-56"
+        note: '**Máscara SFT e gradientes:** `-100` ignora o *prompt*; no passo $0$, $\nabla_A = 0$ e $\nabla_B \neq 0$.'
+        shape: 'logits: (24, 512); labels: (24,)'
+        eq_ref: '#cap12-eq-sft-loss'
+
+  - type: paragraph
+    text: 'Em `float32`, a diferença máxima pré- versus pós-fusão fica em $1{,}5 \times 10^{-7}$ e a perda mascarada cai de $6{,}24$ para $6{,}07$ em quatro passos atualizando $8\,192$ parâmetros. As verificações quantitativas apoiam-se ainda em NumPy [@numpy2020harris].'
+
+  - type: paragraph
+    text: 'O limite estrutural do SFT está no próprio objetivo da [Equação (12.1)](#cap12-eq-sft-loss): ele apenas imita demonstrações *token* a *token*, sem sinal negativo comparativo para erros factuais ou respostas inseguras.'
+
+  - type: heading
+    id: cap12-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap12-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap12
+    title: 'Parâmetros LoRA no *Lumen-Nano*'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-Nano* ($L = 4, d = 128, h = 4, n_{\text{kv}} = 2, d_{\text{ff}} = 384$, $\Psi = 853\,120$) com $r = 8$: **(a)** calcule $\Psi_{\text{LoRA}}$ só em $W_Q, W_V$; **(b)** calcule $\Psi_{\text{LoRA}}$ nas $7$ matrizes lineares/bloco; **(c)** informe a porcentagem de $\Psi$ no caso (b).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $d_{\text{kv}} = n_{\text{kv}} d_k = 64$ em $W_K, W_V$ (GQA).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(12.3)](#cap12-eq-lora-params) em $1$ bloco e multiplique por $L = 4$.'
+    numeric_check:
+      expected: 9.1222805701
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 2.50'
+      traps:
+        - value: 1.680420105
+          tol_abs: 0.05
+          feedback: 'Fração só de $W_Q, W_V$; pede-se as $7$ lineares.'
+        - value: 2.2805701425
+          tol_abs: 0.05
+          feedback: 'Faltou multiplicar por $L = 4$ camadas.'
+        - value: 9.6024006002
+          tol_abs: 0.05
+          feedback: 'Usou MHA ($d_{\text{kv}} = 128$) em vez de GQA ($64$).'
+        - value: 9.8958333333
+          tol_abs: 0.05
+          feedback: 'Dividiu por $\Psi_{\text{lin}}$ em vez de $\Psi = 853\,120$.'
+    solution:
+      strategy: 'Somar $r(d_{\text{in}} + d_{\text{out}})$ por bloco respeitando GQA e multiplicar por $L = 4$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Na GQA do *Lumen-Nano*, cada cabeça tem dimensão $d_k = 32$ e o bloco usa $d_{\text{kv}} = 64$. Aplicando a fórmula apenas a $W_Q$ e $W_V$ nos quatro blocos, obtemos $4 \times 8(256 + 192) = \mathbf{14\,336}$ parâmetros ($1{,}68\%$).'
+        - type: paragraph
+          text: '**(b)** Incluindo as quatro projeções da atenção ($8[2(256)+2(192)] = 7\,168$) e as três projeções da SwiGLU ($8 \times 3(512) = 12\,288$), cada bloco soma $19\,456$ parâmetros; nos $L = 4$ blocos, resultam $\mathbf{77\,824}$ parâmetros.'
+        - type: paragraph
+          text: '**(c)** Dividindo pelo total do modelo base ($\Psi = 853\,120$), chegamos à fração treinável de $77\,824 / 853\,120 \times 100\% \approx \mathbf{9{,}12\%}$.'
+      audit_points:
+        - 'Aplicou $d_{\text{kv}} = 64$ em $W_K, W_V$ obtendo $14\,336$.'
+        - 'Somou atenção + SwiGLU e multiplicou por $4$ ($77\,824$).'
+        - 'Dividiu por $\Psi = 853\,120$ ($9{,}12\%$).'
+      common_pitfall: 'Tratar $W_K, W_V$ como $128 \times 128$ ou esquecer $L = 4$.'
+      sanity_check: 'Como $r/d = 8/128 = 6{,}25\%$ é alto no *Nano*, a fração ($9{,}12\%$) supera a do *7B* ($0{,}62\%$).'
+      insight: 'A fração LoRA decresce como $\Theta(r/d)$ conforme a largura $d$ cresce.'
+      verified_by: 'verification/cap12_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap12-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap09
+      - cap12
+    title: 'QLoRA e posto máximo do *Lumen-70B* em 48 GiB'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-70B* ($L = 80, d = 8\,192, h = 64, n_{\text{kv}} = 8, d_{\text{ff}} = 28\,672$, $\Psi_{\text{lin}} = 68\,451\,041\,280$, $\Psi_{\text{emb+norm}} = 538\,189\,824$, [Capítulo 09](cap09)) com QLoRA ($7$ lineares, $B_1 = 64, B_2 = 256$): **(a)** ache a memória da base congelada; **(b)** calcule a memória estática total (GiB) em $r = 16$ (informe no verificador); **(c)** com teto estático de `40 GiB` em GPU de `48 GiB`, ache o maior posto inteiro $r$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe na [Equação (12.4)](#cap12-eq-qlora-memoria) a base fixa da parcela linear em $r$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $b_{\text{DQ}}/8 \approx 0{,}515869\text{ B}$ em $\Psi_{\text{lin}}$, $2\text{ B}$ em $\Psi_{\text{emb+norm}}$ e $16\text{ B}$ em $\Psi_{\text{LoRA}}$.'
+    numeric_check:
+      expected: 36.9750518799
+      tol_abs: 0.05
+      unit: 'GiB'
+      placeholder: 'Ex.: 42.50'
+      traps:
+        - value: 39.947769165
+          tol_abs: 0.05
+          feedback: 'Usou $4{,}5\text{ bits/peso}$ sem dupla quantização.'
+        - value: 36.231163444
+          tol_abs: 0.05
+          feedback: 'Quantizou *embeddings* e RMSNorm em NF4 em vez de BF16.'
+        - value: 34.2748565674
+          tol_abs: 0.05
+          feedback: 'Omitiu $14\Psi_{\text{LoRA}}$ de gradientes e AdamW FP32.'
+        - value: 35.963394165
+          tol_abs: 0.05
+          feedback: 'Usou $4{,}0\text{ bits}$ puros sem as escalas $c_2, c_1$.'
+    solution:
+      strategy: 'Aplicar a [Equação (12.4)](#cap12-eq-qlora-memoria) e resolver o teto linear em $r$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Lineares NF4+DQ: $32{,}887\text{ GiB}$; *embeddings*/normas BF16: $1{,}002\text{ GiB}$; base fixa $= \mathbf{33{,}889\text{ GiB}}$.'
+        - type: paragraph
+          text: '**(b)** Por bloco: $[2(16\,384)+2(9\,216)+3(36\,864)]r = 161\,792 r$; em $L = 80$, $\Psi_{\text{LoRA}} = 12\,943\,360\,r$. Em $r = 16$: $16\Psi_{\text{LoRA}} = 3{,}086\text{ GiB}$; total $= \mathbf{36{,}98\text{ GiB}}$.'
+        - type: paragraph
+          text: '**(c)** Folga $= 6{,}111\text{ GiB}$; custo por posto $= 0{,}192865\text{ GiB}$; $r_{\max} = \lfloor 6{,}111 / 0{,}192865 \rfloor = \mathbf{31}$.'
+      audit_points:
+        - 'Obteve base fixa de $33{,}889\text{ GiB}$ ($32{,}887 + 1{,}002$).'
+        - 'Calculou $12\,943\,360\,r$ e chegou a $36{,}98\text{ GiB}$ em $r = 16$.'
+        - 'Concluiu $r_{\max} = 31$ ($r = 32$ passa a $40{,}06\text{ GiB}$).'
+      common_pitfall: 'Omitir $12\Psi_{\text{LoRA}}$ do AdamW ou usar $10^9$ em vez de $1024^3$.'
+      sanity_check: '$r = 31 \implies 39{,}87\text{ GiB} \le 40$; $r = 32 \implies 40{,}06\text{ GiB} > 40$.'
+      insight: 'QLoRA reduz o *Lumen-70B* em $27{,}8\times$ frente aos $1\,028\text{ GiB}$ do SFT completo.'
+      verified_by: 'verification/cap12_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap12-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap08
+      - cap12
+    title: 'Avaliação de inicializações LoRA sob AdamW'
+    prompt:
+      - type: paragraph
+        text: 'Avalie duas afirmações sobre $\mathbf{y} = \mathbf{x}W_0 + \frac{\alpha}{r}(\mathbf{x}A)B$ com AdamW ([Capítulo 08](cap08)): **(I)** *“$A = B = 0$ garante $\Delta W = 0$ e o AdamW quebra a simetria no 1.º passo.”* **(II)** *“$A = 0$ com $B \sim \mathcal{N}(0, \sigma^2)$ trava os gradientes igual ao caso (I).”* Prove ou refute ambas.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie $\Delta W$, $\nabla_A \mathcal{L}$ e $\nabla_B \mathcal{L}$ em $t = 0$ e $t = 1$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(8.2)](cap08#cap08-eq-adamw) e a [Proposição 12.1](#cap12-prop-lora-init-merge).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Veja se os gradientes dependem de qual das duas matrizes inicia nula.'
+    solution:
+      verdict: 'Ambas são falsas: $A = B = 0$ trava o adaptador em zero para sempre (mesmo sob AdamW), mas $A = 0$ com $B \sim \mathcal{N}(0, \sigma^2)$ preserva $\Delta W = 0$ na partida e aprende normalmente.'
+      strategy: 'Substituir cada inicialização nas fórmulas exatas de $\nabla_A \mathcal{L}$, $\nabla_B \mathcal{L}$ e do AdamW nos passos $t = 0$ e $t = 1$.'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa:** pela [Proposição 12.1](#cap12-prop-lora-init-merge), $\nabla_A \mathcal{L} = \frac{\alpha}{r}\mathbf{x}^\top \mathbf{g}_y B^\top$ e $\nabla_B \mathcal{L} = \frac{\alpha}{r}(\mathbf{x}A)^\top \mathbf{g}_y$. Com $A_0 = B_0 = 0$, ambos zeram em $t = 0$; na [Equação (8.2)](cap08#cap08-eq-adamw), $m_1 = v_1 = 0$ e o decaimento $(1 - \eta\lambda)\cdot 0 = 0$ mantém $A_t = B_t = 0$ para todo $t \ge 0$.'
+        - type: paragraph
+          text: '**(II) Falsa:** com $A_0 = 0$ e $B_0 \sim \mathcal{N}(0, \sigma^2)$, ainda vale $\Delta W_0 = \frac{\alpha}{r}A_0 B_0 = 0$. Em $t = 0$, $\nabla_B \mathcal{L} = 0$, porém $\nabla_A \mathcal{L} = \frac{\alpha}{r}\mathbf{x}^\top \mathbf{g}_y B_0^\top \neq 0$, produzindo $A_1 \neq 0$. Já em $t = 1$, $\nabla_B \mathcal{L} = \frac{\alpha}{r}(\mathbf{x}A_1)^\top \mathbf{g}_y \neq 0$ e ambas as matrizes treinam normalmente.'
+      audit_points:
+        - 'Mostrou que $A = B = 0$ anula $\nabla_A, \nabla_B$ e os momentos $m_t, v_t$ do AdamW em todo $t$.'
+        - 'Provou que $A = 0, B \neq 0$ satisfaz $\Delta W_0 = 0$ e gera $\nabla_A \mathcal{L} \neq 0$ em $t = 0$.'
+        - 'Mostrou que $A_1 \neq 0$ desbloqueia $\nabla_B \mathcal{L} \neq 0$ no passo $1$.'
+      common_pitfall: 'Decorar “$B = 0$” sem perceber que basta **exatamente uma** matriz nula e a outra não nula.'
+      sanity_check: 'No caso escalar $\Delta w = ab$, $\nabla(ab) = (b, a)$ só zera em $(0, 0)$.'
+      insight: 'A convenção $A \sim \mathcal{N}(0, \sigma^2), B = 0$ é simétrica à inversa na quebra de estacionariedade.'
+      verified_by: 'verification/cap12_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap12-ex-04
+    number: 4
+    level: application
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap01
+      - cap12
+    title: 'Bug silencioso: normalizar perda mascarada por T'
+    prompt:
+      - type: paragraph
+        text: 'Em vez de `ignore_index=-100`, um engenheiro usa $\hat{\mathcal{L}} = \frac{1}{T}\sum_{t=1}^T m_t \ell_t$. Considere dois exemplos com $T = 100$ e NLL média real de $2{,}0\text{ nats}$ na resposta: A ($80$ *prompt*, $20$ resposta) e B ($20$ *prompt*, $80$ resposta). **(a)** Compare a atenuação de gradiente entre A e B frente a [(12.1)](#cap12-eq-sft-loss); **(b)** ache $\hat{\mathcal{L}}_A$ e a perplexidade ilusória $\exp(\hat{\mathcal{L}}_A)$ ([Capítulo 01](cap01)) (informe no verificador).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Reescreva $\hat{\mathcal{L}}$ como produto de $\mathcal{L}_{\text{SFT}}$ por $(\sum m_t)/T$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(1.6)](cap01#cap01-eq-ppl) à NLL real e a $\hat{\mathcal{L}}_A$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare os fatores quando a resposta ocupa $20\%$ versus $80\%$ de $T$.'
+    numeric_check:
+      expected: 1.4918246976
+      tol_abs: 0.01
+      placeholder: 'Ex.: 4.95'
+      traps:
+        - value: 0.4
+          tol_abs: 0.01
+          feedback: 'Perda falsa $\hat{\mathcal{L}}_A$ em nats; aplique $\exp(\hat{\mathcal{L}}_A)$.'
+        - value: 4.9530324244
+          tol_abs: 0.02
+          feedback: 'Perplexidade ilusória de B ($\exp(1{,}6)$); pede-se A.'
+        - value: 7.3890560989
+          tol_abs: 0.02
+          feedback: 'Perplexidade verdadeira ($\exp(2{,}0)$), não a ilusória.'
+    solution:
+      strategy: 'Escrever $\hat{\mathcal{L}} = \frac{\sum m_t}{T}\mathcal{L}_{\text{SFT}}$ para medir o viés de peso e a distorção de perplexidade.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Fatorando o denominador incorreto, temos $\hat{\mathcal{L}} = \frac{\sum m_t}{T}\mathcal{L}_{\text{SFT}}$. No Exemplo A, apenas $20\%$ dos *tokens* pertencem à resposta, atenuando a perda e o gradiente em $5\times$; no Exemplo B ($80\%$), a atenuação é de $1{,}25\times$. Assim, respostas curtas recebem peso relativo **$4\times$ menor** do que respostas longas.'
+        - type: paragraph
+          text: '**(b)** Pela [Equação (1.6)](cap01#cap01-eq-ppl), a perplexidade verdadeira na resposta é $\exp(2{,}0) \approx 7{,}39$. O bug dilui a perda de A para $\hat{\mathcal{L}}_A = 0{,}20 \times 2{,}0 = 0{,}40\text{ nat}$, produzindo a perplexidade ilusória $\exp(0{,}40) \approx \mathbf{1{,}49}$.'
+      audit_points:
+        - 'Derivou $\hat{\mathcal{L}} = (\frac{\sum m_t}{T})\mathcal{L}_{\text{SFT}}$ e a razão $4\times$.'
+        - 'Calculou $\hat{\mathcal{L}}_A = 0{,}40\text{ nat}$ e $\exp(0{,}40) \approx 1{,}49$.'
+        - 'Contrastou $1{,}49$ com a perplexidade real $7{,}39$.'
+      common_pitfall: 'Achar que `.mean()` apenas reescala a taxa de aprendizado: ele distorce pesos entre exemplos.'
+      sanity_check: 'Em B, $\hat{\mathcal{L}}_B = 1{,}60$ dá $\exp(1{,}60) \approx 4{,}95 < 7{,}39$.'
+      insight: 'O bug mascara subajuste exibindo curvas de perda artificialmente baixas em *prompts* longos.'
+      verified_by: 'verification/cap12_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap12-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap07
+      - cap09
+      - cap12
+    title: 'Síntese: posto crítico, economia DQ e FLOPs do LoRA'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ([Capítulo 07](cap07), [Capítulo 09](cap09)), com $\Psi_{\text{lin}} = 5\,670\,699\,008$ e $\Psi_{\text{LoRA}}(r) = 2\,301\,952\,r$: **(a)** ache o posto crítico $r^*$ onde $\Psi_{\text{LoRA}} = \Psi_{\text{lin}}$; **(b)** calcule em **MiB** ($1024^2\text{ B}$) a economia da dupla quantização ($B_1 = 64, B_2 = 256$) sobre quantização em bloco simples em $\Psi_{\text{lin}}$ (informe no verificador); **(c)** em $D_{\text{SFT}} = 10^8$ *tokens*, compare $6\Psi_{\text{lin}}D_{\text{SFT}}$ ao pré-treino Chinchilla ($D_{\text{pre}} = 20\Psi_{\text{lin}}$) e explique por que LoRA poupa $\approx 1/3$ dos FLOPs.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (b), subtraia $b_{\text{DQ}}$ da [Equação (12.4)](#cap12-eq-qlora-memoria) de $4 + 32/64$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Converta bits economizados em bytes ($\div 8$), multiplique por $\Psi_{\text{lin}}$ e divida por $1024^2$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Decomponha $6ND$ em *forward* ($2ND$), $\nabla_{\mathbf{x}}$ ($2ND$) e $\nabla_{W_0}$ ($2ND$).'
+    numeric_check:
+      expected: 252.1796875
+      tol_abs: 0.1
+      unit: 'MiB'
+      placeholder: 'Ex.: 128.0'
+      traps:
+        - value: 264.1290273666
+          tol_abs: 0.1
+          feedback: 'Usou $\Psi$ inteiro em vez de $\Psi_{\text{lin}}$.'
+        - value: 264.429568
+          tol_abs: 0.1
+          feedback: 'Usou MB decimal ($10^6$) em vez de MiB ($1024^2$).'
+        - value: 253.5
+          tol_abs: 0.1
+          feedback: 'Esqueceu de descontar $32/(64 \times 256)\text{ bit/peso}$ de $c_1$.'
+        - value: 0.2462692261
+          tol_abs: 0.01
+          feedback: 'Valor em GiB; pede-se MiB ($\times 1\,024$).'
+    solution:
+      strategy: 'Calcular $r^*$, converter a diferença de bits da DQ em MiB e decompor $6ND$ nas três parcelas de *forward* e *backward*.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $r^* = 5\,670\,699\,008 / 2\,301\,952 \approx \mathbf{2\,463{,}4}$ ($> 150\times$ acima de $r = 16$).'
+        - type: paragraph
+          text: '**(b)** Economia $= 0{,}5 - 0{,}126953125 = 0{,}373046875\text{ bit/peso} = 0{,}046630859\text{ B/peso}$. Sobre $\Psi_{\text{lin}}$: $5\,670\,699\,008 \times 0{,}046630859 / 1024^2 = \mathbf{252{,}18\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(c)** Com $D_{\text{pre}} = 1{,}134 \times 10^{11}$, o SFT gasta apenas $\mathbf{0{,}088\%}$ dos FLOPs de pré-treino. Congelar $W_0$ elimina $\nabla_{W_0}\mathcal{L}$ ($2ND$) mantendo *forward* ($2ND$) e $\nabla_{\mathbf{x}}\mathcal{L}$ ($2ND$), reduzindo o custo para $4ND + 6\Psi_{\text{LoRA}}D$ ($\approx 32{,}7\%$ de economia em $r = 16$).'
+      audit_points:
+        - 'Obteve $r^* \approx 2\,463{,}4$.'
+        - 'Calculou $0{,}373046875\text{ bit/peso}$ sobre $\Psi_{\text{lin}}$ dando $252{,}18\text{ MiB}$.'
+        - 'Chegou a $0{,}088\%$ de Chinchilla e identificou a remoção de $\nabla_{W_0}\mathcal{L}$ (mantendo $\nabla_{\mathbf{x}}\mathcal{L}$).'
+      common_pitfall: 'Achar que congelar $W_0$ elimina os $4ND$ inteiros do *backward*.'
+      sanity_check: '$33{,}33\% - 0{,}65\% \approx 32{,}68\%$ de redução líquida em $r = 16$.'
+      insight: 'O gargalo do pós-treinamento não é computação bruta, mas qualidade de supervisão.'
+      verified_by: 'verification/cap12_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com *chat templates*, máscara de resposta, LoRA e QLoRA, transformamos o *Lumen-7B* e o *Lumen-70B* em assistentes em GPU única. Porém, imitar demonstrações *token* a *token* não otimiza preferências humanas comparativas nem penaliza respostas inseguras; no [Capítulo 13](cap13), superamos esse teto com aprendizado por reforço a partir de *feedback* humano.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: ouyang2022training
+        context: 'Transição de modelo base para assistente via SFT e superioridade de qualidade sobre volume.'
+      - cite: hu2021lora
+        context: 'Adaptação de baixo posto LoRA ($W_0 + \frac{\alpha}{r}BA$), inicialização com zero e fusão sem latência.'
+      - cite: dettmers2023qlora
+        context: 'QLoRA com formato NF4, dupla quantização de escalas e otimizadores paginados.'
+      - cite: loshchilov2017decoupled
+        context: 'AdamW cujos $12\Psi$ bytes de estado motivam a compressão de parâmetros treináveis no LoRA.'
+      - cite: paszke2019pytorch
+        context: 'Implementação executável de `LoRALinear` e `F.cross_entropy(..., ignore_index=-100)`.'
+      - cite: numpy2020harris
+        context: 'Verificação numérica dos quantis NF4 e dos orçamentos de memória.'

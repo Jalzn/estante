@@ -1,0 +1,844 @@
+id: cap14
+kind: chapter
+number: "14"
+title: 'Otimização Direta de Preferências (DPO) e Alinhamento *Offline*'
+summary: 'Derivação fechada da política ótima no objetivo KL-regularizado, recompensa implícita com cancelamento de $Z(x)$, gradiente ponderado do DPO, laboratório interativo e variantes *offline* (IPO e SimPO).'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Para alinhar um modelo de seis bilhões de parâmetros com PPO, o engenheiro precisa carregar quatro redes na memória ao mesmo tempo, gerar respostas durante o treino e domar uma cascata de hiperparâmetros sob risco de exploração do avaliador. Todo esse aparato busca um objetivo simples: elevar a preferência sem se afastar demais da política inicial.'
+
+  - type: paragraph
+    text: 'E se esse problema admitisse uma solução fechada que dispensasse a rede de recompensa separada e a amostragem interativa? Uma mudança de variáveis de três passos mostra que a própria política de linguagem parametriza a recompensa que maximiza.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Entropia, divergência KL e Desigualdade de Gibbs ([Capítulo 01](cap01#cap01-thm-gibbs)).'
+      - 'Orçamento estático $16\Psi$ do *Lumen-7B* ([Capítulo 09](cap09#cap09-eq-memoria-16psi)).'
+      - 'Máscara de resposta em SFT e LoRA ([Capítulo 12](cap12)).'
+      - 'Bradley–Terry, objetivo RLHF com KL e quatro modelos do PPO ([Capítulo 13](cap13)).'
+    objectives:
+      - 'Derivar a política ótima fechada $\pi^*(y \mid x)$ do objetivo RLHF regularizado por KL.'
+      - 'Inverter $\pi^*$ para obter a recompensa implícita $\hat{r}_\theta(x, y)$ e a perda DPO sem $Z(x)$.'
+      - 'Analisar o gradiente ponderado por $\sigma(\hat{r}_l - \hat{r}_w)$ e o deslocamento de verossimilhança.'
+      - 'Comparar limites *offline*, IPO e SimPO em estabilidade, comprimento e memória no *Lumen-7B*.'
+    key_terms:
+      - term: 'Recompensa implícita'
+        role: 'Escalar $\hat{r}_\theta(x, y) = \beta \log(\pi_\theta / \pi_{\text{ref}})$ definido pela política.'
+      - term: 'Função de partição $Z(x)$'
+        role: 'Constante normalizadora intratável cancelada em Bradley–Terry.'
+      - term: 'Deslocamento de verossimilhança'
+        role: 'Queda simultânea de $\log\pi_\theta(y_w)$ e $\log\pi_\theta(y_l)$ enquanto a margem cresce.'
+      - term: 'Alinhamento *offline*'
+        role: 'Treino sobre pares fixos sem gerar novas amostras da política corrente.'
+
+  - type: heading
+    id: cap14-politica-otima-fechada
+    level: 2
+    text: 'A solução fechada do objetivo KL'
+
+  - type: paragraph
+    text: 'No [Capítulo 13](cap13), formulamos o alinhamento para um *prompt* fixo $x$ como a maximização de $J(\pi) = \mathbb{E}_{y \sim \pi}[r(x, y)] - \beta D_{\text{KL}}(\pi(\cdot \mid x) \| \pi_{\text{ref}}(\cdot \mid x))$. Elevar $\pi(y \mid x)$ onde $r(x, y)$ é alta gera ganho linear, enquanto afastar-se de $\pi_{\text{ref}}$ impõe penalidade convexa via $\log(\pi / \pi_{\text{ref}})$.'
+
+  - type: paragraph
+    text: 'Antes de recorrer a algoritmos de gradiente de política, esse equilíbrio admite solução única em forma fechada, conforme derivaram Rafailov et al. [@rafailov2023direct].'
+
+  - type: callout
+    variant: theorem
+    id: cap14-thm-politica-otima
+    title: 'Política ótima fechada do objetivo RLHF regularizado por KL'
+    blocks:
+      - type: paragraph
+        text: 'Para um *prompt* fixo $x$, recompensa limitada $r(x, y)$, política de referência $\pi_{\text{ref}}(\cdot \mid x)$ e $\beta > 0$, a única distribuição que maximiza $J(\pi)$ no suporte de $\pi_{\text{ref}}$ é:'
+      - type: formula
+        id: cap14-eq-politica-otima
+        label: "(14.1)"
+        latex: |
+          \pi^*(y \mid x) = \frac{1}{Z(x)}\,\pi_{\text{ref}}(y \mid x)\exp\!\left(\frac{1}{\beta}\,r(x, y)\right),
+          \qquad
+          Z(x) = \sum_{y} \pi_{\text{ref}}(y \mid x)\exp\!\left(\frac{1}{\beta}\,r(x, y)\right)
+        intuition: 'A política ótima repondera exponencialmente $\pi_{\text{ref}}$ pela recompensa dividida por $\beta$ e renormaliza por $Z(x)$.'
+        annotations:
+          - symbol: '\beta > 0'
+            meaning: 'Força da âncora KL contra desvios em relação a $\pi_{\text{ref}}$.'
+          - symbol: 'Z(x)'
+            meaning: 'Função de partição dependente apenas de $x$, garantindo $\sum_y \pi^*(y \mid x) = 1$.'
+    proof:
+      idea: 'Fatoramos $-\beta$ para fora de $J(\pi)$, incorporamos $\exp(r/\beta)$ junto de $\pi_{\text{ref}}$ e inserimos $Z(x)$ para obter $-\beta D_{\text{KL}}(\pi \| \pi^*) + \beta \log Z(x)$. A Desigualdade de Gibbs garante máximo único em $\pi = \pi^*$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Agrupar no logaritmo.** Expandindo $D_{\text{KL}}(\pi \| \pi_{\text{ref}})$ e fatorando $-\beta$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            J(\pi)
+            &= \mathbb{E}_{y \sim \pi}\!\left[r(x, y) - \beta \log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)}\right] \\
+            &= -\beta\,\mathbb{E}_{y \sim \pi}\!\left[\log \frac{\pi(y \mid x)}{\pi_{\text{ref}}(y \mid x)\exp\!\left(\frac{1}{\beta}r(x, y)\right)}\right].
+            \end{aligned}
+        - type: paragraph
+          text: '**Passo 2 — Normalizar com $Z(x)$.** Inserindo $Z(x) = \sum_y \pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$ e definindo $\pi^*(y \mid x) = \frac{1}{Z(x)}\pi_{\text{ref}}(y \mid x)\exp(r(x, y)/\beta)$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            J(\pi)
+            &= -\beta\,\mathbb{E}_{y \sim \pi}\!\left[\log \frac{\pi(y \mid x)}{Z(x)\,\pi^*(y \mid x)}\right] \\
+            &= -\beta\,D_{\text{KL}}\!\left(\pi(\cdot \mid x) \,\|\, \pi^*(\cdot \mid x)\right) + \beta \log Z(x).
+            \end{aligned}
+        - type: paragraph
+          text: '**Passo 3 — Desigualdade de Gibbs.** Como $\beta \log Z(x)$ independe de $\pi$ e $D_{\text{KL}}(\pi \| \pi^*) \ge 0$ com igualdade se e somente se $\pi = \pi^*$ ([Capítulo 01](cap01#cap01-thm-gibbs)), o máximo global único $\beta \log Z(x)$ ocorre em $\pi = \pi^*$.'
+
+  - type: paragraph
+    text: 'Dois limites verificam a Equação [(14.1)](#cap14-eq-politica-otima). Quando $\beta \to +\infty$, $r(x, y)/\beta \to 0$ e $\pi^* \to \pi_{\text{ref}}$ (âncora rígida). Quando $\beta \to 0^+$, a exponencial concentra toda a massa em $\arg\max_y r(x, y)$, colapsando a diversidade.'
+
+  - type: paragraph
+    text: 'Não conseguimos, porém, avaliar $\pi^*$ diretamente: $Z(x)$ soma sobre todas as sequências possíveis $y \in V^*$, um espaço intratável de ordem $|V|^T$. O passo decisivo é inverter a relação para que $Z(x)$ se cancele exatamente.'
+
+  - type: heading
+    id: cap14-recompensa-implicita-dpo
+    level: 2
+    text: 'Recompensa implícita e perda DPO'
+
+  - type: paragraph
+    text: 'Como $\pi^*(y \mid x) > 0$ no suporte de $\pi_{\text{ref}}$, isolamos $r(x, y)$ na Equação [(14.1)](#cap14-eq-politica-otima) aplicando o logaritmo e multiplicando por $\beta$ [@rafailov2023direct]:'
+
+  - type: formula
+    id: cap14-eq-recompensa-inversa
+    label: "(14.2)"
+    latex: |
+      r(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)
+    intuition: 'A recompensa verdadeira equivale à razão logarítmica escalada entre $\pi^*$ e $\pi_{\text{ref}}$, deslocada por uma constante do *prompt* $x$.'
+    annotations:
+      - symbol: '\beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)}'
+        meaning: 'Parcela dependente da resposta $y$ (recompensa implícita).'
+      - symbol: '\beta \log Z(x)'
+        meaning: 'Deslocamento aditivo idêntico para toda resposta de um mesmo *prompt* $x$.'
+
+  - type: paragraph
+    text: 'Recompensas que diferem apenas por uma função do *prompt*, $r''(x, y) = r(x, y) + f(x)$, induzem a mesma política ótima $\pi^*$ e as mesmas preferências em Bradley–Terry [@bradley1952rank]. Substituindo a Equação [(14.2)](#cap14-eq-recompensa-inversa) em $P^*(y_w \succ y_l \mid x) = \sigma(r(x, y_w) - r(x, y_l))$ ([Capítulo 13](cap13)), o termo $\beta \log Z(x)$ desaparece sem aproximações:'
+
+  - type: formula
+    latex: |
+      P^*(y_w \succ y_l \mid x)
+      = \sigma\!\left(
+        \beta \log \frac{\pi^*(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+        - \beta \log \frac{\pi^*(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+      \right).
+
+  - type: paragraph
+    text: 'Parametrizando a política $\pi_\theta$, definimos sua **recompensa implícita** $\hat{r}_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$. Minimizar a log-verossimilhança negativa sobre pares estáticos $\mathcal{D} = \{(x, y_w, y_l)\}$ produz a perda da **Otimização Direta de Preferências** (*Direct Preference Optimization*, DPO) [@rafailov2023direct]:'
+
+  - type: formula
+    id: cap14-eq-dpo-loss
+    label: "(14.3)"
+    latex: |
+      \mathcal{L}_{\text{DPO}}(\theta; \pi_{\text{ref}})
+      = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+        \log \sigma\!\left(
+          \beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+          - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+        \right)
+      \right]
+    intuition: 'Treina o modelo de linguagem como classificador logístico usando a margem entre as recompensas implícitas de $y_w$ e $y_l$.'
+    annotations:
+      - symbol: '\hat{r}_\theta(x, y)'
+        meaning: 'Recompensa implícita $\beta \log(\pi_\theta(y \mid x) / \pi_{\text{ref}}(y \mid x))$, sem $Z(x)$.'
+      - symbol: '\sigma(u)'
+        meaning: 'Função logística $(1 + e^{-u})^{-1}$ aplicada à margem $\hat{r}_w - \hat{r}_l$.'
+
+  - type: paragraph
+    text: 'Na inicialização $\pi_\theta = \pi_{\text{ref}}$, ambas as razões logarítmicas valem $0$, a margem $\Delta_\theta = \hat{r}_\theta(x, y_w) - \hat{r}_\theta(x, y_l)$ é nula, $\sigma(0) = 0{,}5$ e $\mathcal{L}_{\text{DPO}} = \log 2 \approx 0{,}6931$ nats.'
+
+  - type: callout
+    variant: pitfall
+    id: cap14-pitfall-sem-recompensa
+    title: 'DPO não elimina o modelo de recompensa em sentido matemático'
+    blocks:
+      - type: paragraph
+        text: 'Dizer que o DPO alinha “sem modelo de recompensa” é incorreto. Ele dispensa a rede de recompensa *separada* do PPO [@ouyang2022training], mas otimiza a recompensa implícita $\hat{r}_\theta(x, y) = \beta \log \frac{\pi_\theta(y \mid x)}{\pi_{\text{ref}}(y \mid x)}$ (a menos de $\beta \log Z(x)$), herdando todas as hipóteses de Bradley–Terry.'
+
+  - type: paragraph
+    text: 'Antes de diferenciar a Equação [(14.3)](#cap14-eq-dpo-loss), teste rapidamente o cálculo da margem implícita e o papel de $Z(x)$.'
+
+  - type: checkpoint
+    id: cap14-chk-invariancia-zx
+    title: 'Margem implícita a partir das razões logarítmicas'
+    prompt: 'Com $\beta = 0{,}2$, a política apresenta $\log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} = 1{,}5$ e $\log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)} = -1{,}0$. Qual é a margem implícita $\Delta_\theta = \hat{r}_\theta(x, y_w) - \hat{r}_\theta(x, y_l)$? O valor de $Z(x)$ altera o resultado?'
+    verified_by: 'verification/cap14_verify.py::verify_checkpoint_implicit_margin'
+    numeric_check:
+      expected: 0.5
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 0.8'
+      traps:
+        - value: 2.5
+          tol_abs: 0.000001
+          feedback: 'Faltou multiplicar a diferença das razões logarítmicas por $\beta = 0{,}2$.'
+        - value: 0.1
+          tol_abs: 0.000001
+          feedback: 'Somou $1{,}5 + (-1{,}0)$ em vez de subtrair $1{,}5 - (-1{,}0)$.'
+        - value: -0.5
+          tol_abs: 0.000001
+          feedback: 'Sinal invertido: a margem é $\hat{r}_w - \hat{r}_l$.'
+    answer:
+      - type: paragraph
+        text: '$\hat{r}_w = 0{,}3$ e $\hat{r}_l = -0{,}2$, logo $\Delta_\theta = 0{,}5$. Como $\beta \log Z(x)$ é idêntico para $y_w$ e $y_l$, cancela-se na diferença. Critério: obteve $+0{,}5$ sem depender de $Z(x)$.'
+
+  - type: heading
+    id: cap14-gradiente-ponderado-dpo
+    level: 2
+    text: 'Análise do gradiente ponderado do DPO'
+
+  - type: paragraph
+    text: 'Usando $\frac{d}{du}(-\log \sigma(u)) = -\sigma(-u)$ e $\nabla_\theta \log \pi_{\text{ref}} = 0$, diferenciamos a Equação [(14.3)](#cap14-eq-dpo-loss) para revelar a dinâmica exata do DPO [@rafailov2023direct]:'
+
+  - type: formula
+    id: cap14-eq-dpo-grad
+    label: "(14.4)"
+    latex: |
+      \nabla_\theta \mathcal{L}_{\text{DPO}}(\theta)
+      = -\beta\,\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+        \underbrace{\sigma\!\bigl(\hat{r}_\theta(x, y_l) - \hat{r}_\theta(x, y_w)\bigr)}_{\text{peso de erro de ranqueamento } w_\theta}
+        \Bigl(\nabla_\theta \log \pi_\theta(y_w \mid x) - \nabla_\theta \log \pi_\theta(y_l \mid x)\Bigr)
+      \right]
+    intuition: 'Sobe $\log \pi_\theta(y_w \mid x)$ e desce $\log \pi_\theta(y_l \mid x)$, escalando o passo pela gravidade do erro de ranqueamento.'
+    annotations:
+      - symbol: 'w_\theta'
+        meaning: 'Peso $\sigma(\hat{r}_l - \hat{r}_w) \in (0, 1)$, próximo de $1$ em inversões e de $0$ em pares resolvidos.'
+      - symbol: '\nabla_\theta \log \pi_\theta(y_w) - \nabla_\theta \log \pi_\theta(y_l)'
+        meaning: 'Direção contrastiva que separa $y_w$ de $y_l$.'
+
+  - type: paragraph
+    text: 'Quando o modelo já separa o par com folga ($\hat{r}_w \gg \hat{r}_l$), $w_\theta \to 0$ e o gradiente silencia. Em inversões severas ($\hat{r}_l \gg \hat{r}_w$), $w_\theta \to 1$ e a correção atua com força máxima. Sem esse peso, o contraste ingênuo continuaria rebaixando $y_l$ indefinidamente mesmo na política ótima $\pi^*$, degradando a fluência do modelo [@rafailov2023direct].'
+
+  - type: heading
+    id: cap14-likelihood-displacement
+    level: 3
+    text: 'Queda simultânea de verossimilhança'
+
+  - type: paragraph
+    text: 'No treino DPO, é frequente observar tanto $\log \pi_\theta(y_w \mid x)$ quanto $\log \pi_\theta(y_l \mid x)$ caírem juntas enquanto a margem cresce. Sejam $\mathbf{g}_w = \nabla_\theta \log \pi_\theta(y_w \mid x)$ e $\mathbf{g}_l = \nabla_\theta \log \pi_\theta(y_l \mid x)$. Para um passo $\Delta\theta = \alpha (\mathbf{g}_w - \mathbf{g}_l)$ com $\alpha = \eta \beta w_\theta > 0$, a margem sempre cresce ($\alpha \|\mathbf{g}_w - \mathbf{g}_l\|_2^2 \ge 0$), mas $\Delta \log\pi_\theta(y_w) \approx \alpha (\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top \mathbf{g}_l)$.'
+
+  - type: paragraph
+    text: 'Quando $y_w$ e $y_l$ compartilham prefixos e estilo, seus gradientes alinham-se fortemente. Sempre que $\mathbf{g}_w^\top \mathbf{g}_l > \|\mathbf{g}_w\|_2^2$, subtrair $\mathbf{g}_l$ empurra os pesos contra a própria $y_w$: a margem sobe apenas porque $y_l$ cai mais rápido que $y_w$, deslocando massa de probabilidade para fora da distribuição do *dataset* (*likelihood displacement*).'
+
+  - type: paragraph
+    text: 'No laboratório abaixo, alterne entre `margem-correta`, `inversao-severa` e `beta-alto` para observar como $\beta$ e as razões logarítmicas modulam a margem, a perda e o peso $w_\theta$.'
+
+  - type: interactive_lab
+    id: cap14-lab-dpo
+    title: 'Margem implícita e peso de gradiente no DPO'
+    widget: preference-alignment-lab
+    props:
+      beta: 0.1
+      logRatioW: 1.2
+      logRatioL: -0.4
+      preset: 'margem-correta'
+    predict_prompt: 'Com $\beta = 0{,}1$, inverter as razões logarítmicas de $(+1{,}2,\,-0{,}4)$ para $(-1{,}2,\,+0{,}4)$ sobe ou reduz $w_\theta$? E elevar $\beta$ para $0{,}5$ no regime correto reduz $\mathcal{L}_{\text{DPO}}$?'
+    instructions: 'Alterne os três *presets* observando a margem $\hat{r}_w - \hat{r}_l$, $w_\theta$ e a perda.'
+    fallback_summary: 'Em `margem-correta` ($\beta = 0{,}1$, $+1{,}2$ e $-0{,}4$), $\Delta = +0{,}16$, $w_\theta \approx 0{,}4601$ e perda $0{,}6163$ nats. Invertendo sinais, $\Delta = -0{,}16$, $w_\theta \approx 0{,}5399$ e perda $0{,}7763$ nats. Em `beta-alto` ($\beta = 0{,}5$), $\Delta = +0{,}80$, $w_\theta \approx 0{,}3100$ e perda $0{,}3711$ nats.'
+
+  - type: paragraph
+    text: 'O experimento revela o duplo papel de $\beta$: além de escalar o gradiente fora dos colchetes, ele amplifica a margem dentro de $\sigma(\hat{r}_l - \hat{r}_w)$. Valores baixos mantêm $w_\theta \approx 0{,}5$ por mais passos; valores altos saturam rapidamente pares corretos perto de $\pi_{\text{ref}}$.'
+
+  - type: paragraph
+    text: 'Rastreemos agora um caso discreto de três respostas onde todas as somas são exatas, usando três submetas que se repetem no código e nos exercícios: **(1) calcular $\pi^*$ analítica**, **(2) avaliar recompensas implícitas** e **(3) medir perda, peso e convergência**.'
+
+  - type: worked_example
+    id: cap14-we-dpo-discreto
+    kind: worked_example
+    title: 'Exemplo 14.1: Equivalência exata de $\pi^*$ e peso do gradiente em três respostas'
+    setup: 'Para um *prompt* $x$ com respostas $\{y_1, y_2, y_3\}$, sejam $\pi_{\text{ref}} = [0{,}50,\; 0{,}30,\; 0{,}20]$, recompensas $r = [1{,}0,\; 2{,}0,\; 0{,}0]$ e $\beta = 0{,}5$.'
+    verified_by: 'verification/cap14_verify.py::verify_worked_example_dpo'
+    steps:
+      - label: 'Passo 1 — Política ótima fechada e $J(\pi^*)$'
+        subgoal: '1. Calcular a política ótima analítica'
+        text: 'Avaliamos $r/\beta = [2{,}0,\; 4{,}0,\; 0{,}0]$, ponderamos por $\pi_{\text{ref}}$ e normalizamos:'
+        formula: |
+          \tilde{\pi} = [0{,}5 e^2,\; 0{,}3 e^4,\; 0{,}2] \approx [3{,}6945,\; 16{,}3794,\; 0{,}2000], \quad Z(x) \approx 20{,}2740.
+        blocks:
+          - type: paragraph
+            text: 'Logo $\pi^* \approx [0{,}1822,\; 0{,}8079,\; 0{,}0099]$ e o máximo do objetivo vale $J(\pi^*) = \beta \log Z(x) \approx 1{,}5047$.'
+      - label: 'Passo 2 — Recompensa implícita e cancelamento de $Z(x)$'
+        subgoal: '2. Avaliar recompensas implícitas e margem'
+        text: 'Calculando $\hat{r}^*(y_k) = \beta \log(\pi^*(y_k)/\pi_{\text{ref}}(y_k))$:'
+        formula: |
+          \hat{r}^* \approx [-0{,}5047,\; +0{,}4953,\; -1{,}5047] = r - 1{,}5047.
+        blocks:
+          - type: paragraph
+            text: 'Todas as coordenadas deslocaram-se em $-\beta \log Z(x) \approx -1{,}5047$. Assim $\hat{r}^*(y_2) - \hat{r}^*(y_1) = 1{,}0000 = r(y_2) - r(y_1)$, reproduzindo $\sigma(1{,}0) \approx 0{,}7311$.'
+      - label: 'Passo 3 — Peso de gradiente no acerto vs. inversão'
+        subgoal: '3. Medir perda, peso de gradiente e convergência'
+        faded: true
+        prompt: 'Com $\beta = 0{,}5$ no par $(y_2, y_1)$, compare **(i) acerto** com razões logarítmicas $(+3{,}0,\; +0{,}5)$ e **(ii) inversão** com $(-1{,}0,\; +2{,}0)$. Calcule margem, $w_\theta$ e perda DPO.'
+        text: 'Em **(i)**, $\Delta = +1{,}25$, $w_\theta = \sigma(-1{,}25) \approx 0{,}2227$ e $\mathcal{L}_{\text{DPO}} \approx 0{,}2519$ nats. Em **(ii)**, $\Delta = -1{,}50$, $w_\theta = \sigma(+1{,}50) \approx 0{,}8176$ e $\mathcal{L}_{\text{DPO}} \approx 1{,}7014$ nats ($3{,}67\times$ mais peso no gradiente).'
+    takeaway: '$\pi^*$ codifica exatamente as diferenças de recompensa na razão logarítmica com $\pi_{\text{ref}}$, enquanto $w_\theta$ concentra a atualização nos pares invertidos.'
+
+  - type: paragraph
+    text: 'Na implementação em PyTorch [@paszke2019pytorch], a máscara de *prompt* herdada do SFT ([Capítulo 12](cap12)) zera os tokens de entrada $x$ para somar ou mediar apenas os tokens da resposta $y$. O código executável abaixo implementa `dpo_loss` e a variante `simpo_loss` (derivada na próxima seção) e valida que otimizar o DPO tabular converge para a $\pi^*$ analítica do [Exemplo 14.1](#cap14-we-dpo-discreto).'
+
+  - type: codewalk
+    id: cap14-code-dpo-simpo
+    title: 'Perdas DPO e SimPO com máscara de *prompt* e convergência para $\pi^*$'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn.functional as F
+
+      def sequence_logprobs(
+          logits: torch.Tensor, labels: torch.Tensor, response_mask: torch.Tensor
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          shift_logits = logits[:, :-1, :]
+          shift_labels = labels[:, 1:]
+          shift_mask = response_mask[:, 1:].float()
+          log_probs = F.log_softmax(shift_logits, dim=-1)
+          token_lp = log_probs.gather(-1, shift_labels.unsqueeze(-1)).squeeze(-1)
+          masked_lp = token_lp * shift_mask
+          sum_lp = masked_lp.sum(dim=-1)
+          mean_lp = sum_lp / shift_mask.sum(dim=-1).clamp_min(1.0)
+          return sum_lp, mean_lp
+
+      def dpo_loss(
+          pi_w: torch.Tensor, pi_l: torch.Tensor,
+          ref_w: torch.Tensor, ref_l: torch.Tensor, beta: float = 0.1
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          r_hat_w = beta * (pi_w - ref_w)
+          r_hat_l = beta * (pi_l - ref_l)
+          margin = r_hat_w - r_hat_l
+          loss = -F.logsigmoid(margin).mean()
+          grad_weight = torch.sigmoid(-margin).mean()
+          return loss, grad_weight
+
+      def simpo_loss(
+          mean_pi_w: torch.Tensor, mean_pi_l: torch.Tensor,
+          beta: float = 2.0, gamma: float = 0.5
+      ) -> torch.Tensor:
+          margin = beta * (mean_pi_w - mean_pi_l) - gamma
+          return -F.logsigmoid(margin).mean()
+
+      # 1. Validacao tabular exata: DPO converge para pi* do Exemplo 14.1
+      pi_ref = torch.tensor([0.50, 0.30, 0.20], dtype=torch.float64)
+      rewards = torch.tensor([1.0, 2.0, 0.0], dtype=torch.float64)
+      beta = 0.5
+      log_ref = torch.log(pi_ref)
+      p_bt = torch.sigmoid(rewards[:, None] - rewards[None, :])
+
+      theta = log_ref.clone().requires_grad_(True)
+      opt = torch.optim.Adam([theta], lr=0.1)
+      for _ in range(500):
+          opt.zero_grad()
+          r_hat = beta * (F.log_softmax(theta, dim=0) - log_ref)
+          loss = -(p_bt * F.logsigmoid(r_hat[:, None] - r_hat[None, :])).mean()
+          loss.backward()
+          opt.step()
+
+      pi_dpo = F.softmax(theta.detach(), dim=0)
+      unnorm = pi_ref * torch.exp(rewards / beta)
+      pi_star = unnorm / unnorm.sum()
+      assert torch.allclose(pi_dpo, pi_star, atol=1e-10)
+
+      # 2. Verificacao em sequencias com mascara de prompt (B=2, T=6, |V|=16)
+      torch.manual_seed(0)
+      logits_w, logits_l = torch.randn(2, 6, 16), torch.randn(2, 6, 16)
+      labels_w, labels_l = torch.randint(0, 16, (2, 6)), torch.randint(0, 16, (2, 6))
+      mask_w = torch.tensor([[0, 0, 1, 1, 1, 1], [0, 0, 0, 1, 1, 1]])
+      mask_l = torch.tensor([[0, 0, 1, 1, 1, 0], [0, 0, 0, 1, 1, 0]])
+      sum_w, mean_w = sequence_logprobs(logits_w, labels_w, mask_w)
+      sum_l, mean_l = sequence_logprobs(logits_l, labels_l, mask_l)
+      loss_init, w_init = dpo_loss(sum_w, sum_l, sum_w, sum_l, beta=0.1)
+      assert abs(float(loss_init) - float(torch.log(torch.tensor(2.0)))) < 1e-6
+      assert float(simpo_loss(mean_w, mean_l, beta=2.0, gamma=0.5)) > 0.0
+    annotations:
+      - lines: "8-16"
+        note: 'Deslocamento causal e máscara de *prompt*: soma apenas os tokens de resposta $y$ (DPO) e calcula a média por token (SimPO).'
+        shape: '(B, T, |V|) -> (B,), (B,)'
+      - lines: "22-27"
+        note: '**2. Recompensas implícitas** e **3. Perda e peso:** usa `-F.logsigmoid(margin)` por estabilidade numérica.'
+        shape: '(B,) -> escalar'
+        eq_ref: '#cap14-eq-dpo-loss'
+      - lines: "33-34"
+        note: 'Perda SimPO sem $\pi_{\text{ref}}$, com margem alvo $\gamma > 0$ sobre a diferença média por token.'
+        shape: '(B,) -> escalar'
+        eq_ref: '#cap14-eq-simpo'
+      - lines: "45-55"
+        note: '**1. Política ótima analítica:** verifica que o mínimo tabular do DPO iguala $\pi^*$ até $10^{-10}$ (checado também em NumPy [@numpy2020harris]).'
+        shape: '(3,) -> (3,)'
+        eq_ref: '#cap14-eq-politica-otima'
+      - lines: "63-67"
+        note: 'Confere perda inicial $\log 2 \approx 0{,}6931$ nats quando $\pi_\theta = \pi_{\text{ref}}$.'
+        shape: '(2, 6, 16) -> escalar'
+
+  - type: heading
+    id: cap14-limites-offline-variantes
+    level: 2
+    text: 'Limites offline, IPO e SimPO'
+
+  - type: paragraph
+    text: 'Diferentemente do PPO ([Capítulo 13](cap13)), o DPO puro é estritamente ***offline***: os pares $(y_w, y_l)$ foram coletados antes do treino, sem *rollouts* da política corrente $\pi_\theta$. À medida que $\pi_\theta$ se afasta da distribuição geradora de $\mathcal{D}$, surge **deslocamento de distribuição** (*distribution shift*): a recompensa implícita fica descalibrada em novas respostas fora do suporte de $\mathcal{D}$.'
+
+  - type: heading
+    id: cap14-ipo-sobreajuste
+    level: 3
+    text: 'Sobreajuste determinístico e IPO'
+
+  - type: paragraph
+    text: 'Azar et al. [@azar2023general] mostraram outra fragilidade: quando um par tem preferência determinística ($P(y_w \succ y_l \mid x) = 1$), o modelo de Bradley–Terry só atinge probabilidade $1$ em $\Delta_\theta \to +\infty$. A perda DPO empurra a razão logarítmica ao infinito, anulando o freio $\beta$. A **Otimização de Preferências por Identidade** (*Identity Preference Optimization*, IPO) substitui a sigmoide por uma quadrática com alvo finito $(2\beta)^{-1}$:'
+
+  - type: formula
+    id: cap14-eq-ipo
+    label: "(14.5)"
+    latex: |
+      \mathcal{L}_{\text{IPO}}(\theta)
+      = \mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+        \left(
+          \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)}
+          - \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}
+          - \frac{1}{2\beta}
+        \right)^2
+      \right]
+    intuition: 'Ancora a separação logarítmica no alvo finito $(2\beta)^{-1}$, penalizando tanto margem curta quanto sobreajuste.'
+    annotations:
+      - symbol: '(2\beta)^{-1}'
+        meaning: 'Alvo finito que impede a divergência das probabilidades sob rótulos determinísticos.'
+
+  - type: paragraph
+    text: 'Mesmo se $y_w$ vencer $y_l$ em $100\%$ das anotações, o mínimo da Equação [(14.5)](#cap14-eq-ipo) permanece finito. Se a diferença ultrapassar $(2\beta)^{-1}$, o gradiente inverte o sinal e restaura a regularização.'
+
+  - type: heading
+    id: cap14-simpo-comprimento-memoria
+    level: 3
+    text: 'Normalização por comprimento e SimPO'
+
+  - type: paragraph
+    text: 'DPO e IPO ainda requerem $\pi_{\text{ref}}$ em memória (ou pré-computada) e somam log-probabilidades ao longo de toda a sequência, o que desalinha o objetivo de treino da métrica média por token usada na geração e favorece o **viés de verbosidade**. Meng et al. [@meng2024simpo] propuseram a **Otimização Simples de Preferências** (*Simple Preference Optimization*, SimPO), normalizando pelo comprimento $|y|$ com margem alvo $\gamma > 0$ e dispensando $\pi_{\text{ref}}$:'
+
+  - type: formula
+    id: cap14-eq-simpo
+    label: "(14.6)"
+    latex: |
+      \mathcal{L}_{\text{SimPO}}(\theta)
+      = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[
+        \log \sigma\!\left(
+          \frac{\beta}{|y_w|}\log \pi_\theta(y_w \mid x)
+          - \frac{\beta}{|y_l|}\log \pi_\theta(y_l \mid x)
+          - \gamma
+        \right)
+      \right]
+    intuition: 'Compara a log-probabilidade média por token e exige folga mínima $\gamma$ para $y_w$, eliminando $\pi_{\text{ref}}$.'
+    annotations:
+      - symbol: '\frac{1}{|y|}\log \pi_\theta(y \mid x)'
+        meaning: 'Confiança média por token, combatendo o viés de comprimento.'
+      - symbol: '\gamma > 0'
+        meaning: 'Margem alvo mínima exigida antes de a perda cair abaixo de $\log 2$.'
+
+  - type: paragraph
+    text: 'Quando $y_w$ e $y_l$ empatam em log-probabilidade média, o argumento da sigmoide vale $-\gamma < 0$, exigindo vantagem superior a $\gamma/\beta$ nats por token. Dispensar $\pi_{\text{ref}}$ reduz custo, mas enfraquece a âncora KL e exige ajuste fino mais cuidadoso de taxa de aprendizado e $\gamma/\beta$.'
+
+  - type: paragraph
+    text: 'Aplicando a contabilidade estática $16\Psi$ ([Capítulo 09](cap09#cap09-eq-memoria-16psi)) ao *Lumen-7B* ($\Psi = 5\,939\,400\,704$ *untied*), cada rede treinável gasta $88{,}50\text{ GiB}$ e cada rede congelada em `BF16` gasta $2\Psi = 11{,}06\text{ GiB}$. A tabela compara os quatro métodos.'
+
+  - type: table
+    id: cap14-tab-comparacao-alinhamento
+    caption: 'Comparação estrutural e memória estática em treino completo no *Lumen-7B* ($\Psi = 5{,}94\text{B}$, $1\text{ GiB} = 2^{30}\text{ bytes}$).'
+    variant: comparison
+    row_headers: true
+    columns:
+      - 'Algoritmo'
+      - 'Regime'
+      - 'Modelos em GPU'
+      - 'Memória estática'
+      - 'Mecanismo distintivo / limite'
+    align:
+      - left
+      - center
+      - center
+      - right
+      - left
+    rows:
+      - - 'PPO [@ouyang2022training]'
+        - '*Online*'
+        - '$4$ ($\pi_\theta, V_\psi, \pi_{\text{ref}}, r_\phi$)'
+        - '$36\Psi = 199{,}13\text{ GiB}$'
+        - 'Gera *rollouts* correntes; alta VRAM e risco de *reward hacking*.'
+      - - 'DPO [@rafailov2023direct]'
+        - '*Offline*'
+        - '$2$ ($\pi_\theta, \pi_{\text{ref}}$)'
+        - '$18\Psi = 99{,}57\text{ GiB}$'
+        - 'Solução fechada; sujeito a *distribution shift* e rótulos determinísticos.'
+      - - 'IPO [@azar2023general]'
+        - '*Offline*'
+        - '$2$ ($\pi_\theta, \pi_{\text{ref}}$)'
+        - '$18\Psi = 99{,}57\text{ GiB}$'
+        - 'Margem quadrática finita $(2\beta)^{-1}$; ainda requer $\pi_{\text{ref}}$.'
+      - - 'SimPO [@meng2024simpo]'
+        - '*Offline*'
+        - '$1$ ($\pi_\theta$)'
+        - '$16\Psi = 88{,}50\text{ GiB}$'
+        - 'Normaliza por $|y|$ sem $\pi_{\text{ref}}$; âncora KL mais fraca.'
+    source: 'Verificado em `verification/cap14_verify.py` com *Lumen-7B* ([Capítulo 09](cap09#cap09-tab-lumen-orcamento)). Pré-computar $\log\pi_{\text{ref}}$ em disco reduz DPO/IPO em GPU para $88{,}50\text{ GiB}$.'
+
+  - type: paragraph
+    text: 'Trocar PPO por DPO corta exatamente $50\%$ da memória estática no *Lumen-7B* (de $199{,}13$ para $99{,}57\text{ GiB}$) e elimina a rede crítica $V_\psi$ e os *rollouts*. O SimPO economiza mais $11{,}06\text{ GiB}$ e remove o passe *forward* de $\pi_{\text{ref}}$ a cada lote.'
+
+  - type: checkpoint
+    id: cap14-chk-ipo-margem-finita
+    title: 'Alvo finito do IPO sob preferência determinística'
+    prompt: 'Se $100\%$ das anotações preferem $y_w$ sobre $y_l$, o DPO empurra a razão logarítmica para $+\infty$. Para qual valor finito exato o IPO converge quando $\beta = 0{,}25$?'
+    verified_by: 'verification/cap14_verify.py::verify_checkpoint_ipo_margin'
+    numeric_check:
+      expected: 2.0
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 1.0'
+      traps:
+        - value: 0.5
+          tol_abs: 0.000001
+          feedback: 'Calculou $2\beta$ em vez de $(2\beta)^{-1}$.'
+        - value: 4.0
+          tol_abs: 0.000001
+          feedback: 'Calculou $1/\beta$, omitindo o fator $2$ no denominador da perda do IPO.'
+        - value: 0.125
+          tol_abs: 0.000001
+          feedback: 'Calculou $\beta/2$; a margem alvo do IPO cresce quando $\beta$ diminui.'
+    answer:
+      - type: paragraph
+        text: 'Pela Equação [(14.5)](#cap14-eq-ipo), o mínimo ocorre em $(2\beta)^{-1} = 1/(2 \cdot 0{,}25) = 2{,}0$. Critério: associou $\beta$ menor a alvo maior e obteve $2{,}0$.'
+
+  - type: paragraph
+    text: 'DPO, IPO e SimPO oferecem alinhamento estável e econômico sobre preferências estáticas, mas esbarram no teto *offline* quando o modelo precisa descobrir cadeias novas de raciocínio. Consolide no papel as derivações, contraexemplos e contas de memória abaixo.'
+
+  - type: heading
+    id: cap14-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap14-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap14
+    title: 'Recompensa implícita, peso e perda DPO'
+    prompt:
+      - type: paragraph
+        text: 'Com $\beta = 0{,}2$, sejam $\log \pi_\theta(y_w \mid x) = -12{,}0$, $\log \pi_{\text{ref}}(y_w \mid x) = -15{,}0$, $\log \pi_\theta(y_l \mid x) = -10{,}5$ e $\log \pi_{\text{ref}}(y_l \mid x) = -12{,}5$. Calcule **(a)** $\hat{r}_w$ e $\hat{r}_l$, **(b)** $w_\theta$ e **(c)** $\mathcal{L}_{\text{DPO}}$ (nats).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Subtraia $\log\pi_{\text{ref}}$ de $\log\pi_\theta$ antes de multiplicar por $\beta$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\Delta = \hat{r}_w - \hat{r}_l$ em [(14.3)](#cap14-eq-dpo-loss) e [(14.4)](#cap14-eq-dpo-grad).'
+    numeric_check:
+      expected: 0.5981388693815918
+      tol_abs: 0.001
+      unit: 'nats'
+      placeholder: 'Ex.: 0.6931'
+      traps:
+        - value: 0.7981388693815918
+          tol_abs: 0.001
+          feedback: 'Erro de sinal: avaliou $-\log\sigma(-0{,}2)$ em vez de $-\log\sigma(+0{,}2)$.'
+        - value: 0.31326168751822286
+          tol_abs: 0.001
+          feedback: 'Esqueceu o fator $\beta = 0{,}2$ na margem.'
+        - value: 0.8543552444685272
+          tol_abs: 0.001
+          feedback: 'Ignorou $\pi_{\text{ref}}$, usando apenas $\log\pi_\theta(y_w) - \log\pi_\theta(y_l)$.'
+    solution:
+      strategy: 'Calcular as razões logarítmicas frente a $\pi_{\text{ref}}$, escalar por $\beta$ e avaliar a sigmoide.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $\hat{r}_w = 0{,}2(-12{,}0 + 15{,}0) = 0{,}6$ e $\hat{r}_l = 0{,}2(-10{,}5 + 12{,}5) = 0{,}4$.'
+        - type: paragraph
+          text: '**(b)** Margem $\Delta = 0{,}2$, donde $P_\theta(y_w \succ y_l) = \sigma(0{,}2) \approx 0{,}5498$ e $w_\theta = \sigma(-0{,}2) \approx 0{,}4502$.'
+        - type: paragraph
+          text: '**(c)** $\mathcal{L}_{\text{DPO}} = -\log\sigma(0{,}2) = \log(1 + e^{-0{,}2}) \approx 0{,}5981$ nats, abaixo do ponto neutro $\log 2 \approx 0{,}6931$.'
+      audit_points:
+        - 'Obteve $\hat{r}_w = 0{,}6$, $\hat{r}_l = 0{,}4$ e $\Delta = 0{,}2$.'
+        - 'Confirmou $w_\theta \approx 0{,}4502$ e $\mathcal{L}_{\text{DPO}} \approx 0{,}5981$ nats.'
+      common_pitfall: 'Comparar $\log\pi_\theta(y_w)$ com $\log\pi_\theta(y_l)$ sem descontar $\pi_{\text{ref}}$.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap14-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap01
+      - cap14
+    title: 'Cadeia de variação: $\pi^*$ fechada, KL e entropia'
+    prompt:
+      - type: paragraph
+        text: 'Em $\{y_1, y_2, y_3\}$ com $\pi_{\text{ref}} = [0{,}25,\; 0{,}50,\; 0{,}25]$ e $r = [0{,}0,\; 1{,}0,\; 2{,}0]$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $\beta = 1{,}0$, calcule $Z(x)$ e $\pi^*(y \mid x)$.'
+          - title: '(b)'
+            text: 'Calcule $\mathbb{E}_{\pi^*}[r]$ e $D_{\text{KL}}(\pi^* \| \pi_{\text{ref}})$, conferindo $J(\pi^*) = \beta \log Z(x)$.'
+          - title: '(c)'
+            text: 'Ache os limites de $\pi^*$ e $H(\pi^*)$ ([Capítulo 01](cap01#cap01-eq-entropia-kl)) para $\beta \to 0^+$ e $\beta \to +\infty$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Pondere $\exp(r_k/\beta)$ por $\pi_{\text{ref}}(y_k)$ em $Z(x)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Veja qual exponencial domina quando $\beta \to 0^+$ ou $\beta \to +\infty$.'
+    numeric_check:
+      expected: 3.4564049389621854
+      tol_abs: 0.005
+      placeholder: 'Ex.: 4.120'
+      traps:
+        - value: 11.107337927389695
+          tol_abs: 0.005
+          feedback: 'Somou $\exp(r_k/\beta)$ sem multiplicar por $\pi_{\text{ref}}(y_k)$.'
+        - value: 1.0
+          tol_abs: 0.005
+          feedback: 'Calculou $\sum_k \pi_{\text{ref}}(y_k) r_k$ sem a exponencial.'
+    solution:
+      strategy: 'Normalizar $\pi^*$ via [(14.1)](#cap14-eq-politica-otima), conferir $J(\pi^*)$ e tomar limites da entropia.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pesos não normalizados $[0{,}25,\; 0{,}50 e,\; 0{,}25 e^2] \approx [0{,}2500,\; 1{,}3591,\; 1{,}8473]$, soma $Z(x) \approx 3{,}4564$ e $\pi^* \approx [0{,}0723,\; 0{,}3932,\; 0{,}5344]$.'
+        - type: paragraph
+          text: '**(b)** $\mathbb{E}_{\pi^*}[r] \approx 1{,}4621$ e $D_{\text{KL}}(\pi^* \| \pi_{\text{ref}}) \approx 0{,}2219$ nats; logo $J(\pi^*) = 1{,}4621 - 0{,}2219 = 1{,}2402 = \ln(3{,}4564)$.'
+        - type: paragraph
+          text: '**(c)** Em $\beta \to 0^+$, $e^{2/\beta}$ domina, dando $\pi^* \to [0, 0, 1]$ e $H(\pi^*) \to 0$. Em $\beta \to +\infty$, $\exp(r_k/\beta) \to 1$, recuperando $\pi^* \to \pi_{\text{ref}}$ e $H(\pi^*) \to H(\pi_{\text{ref}}) = \frac{3}{2}\ln 2 \approx 1{,}0397$ nats.'
+      audit_points:
+        - 'Obteve $Z(x) \approx 3{,}4564$ e $\sum_k \pi^*_k = 1$.'
+        - 'Validou $\mathbb{E}_{\pi^*}[r] - D_{\text{KL}} = \log Z(x) \approx 1{,}2402$.'
+        - 'Obteve $H \to 0$ ($\beta \to 0^+$) e $H \to 1{,}0397$ nats ($\beta \to +\infty$).'
+      common_pitfall: 'Supor que $\beta \to +\infty$ gera a uniforme ($\ln 3$): a âncora KL puxa para $\pi_{\text{ref}}$, não para a uniforme.'
+      sanity_check: 'Para $\beta = 1{,}0$, $H(\pi^*) \approx 0{,}8918$ nats está entre $0$ e $1{,}0397$ nats.'
+      insight: '$\beta$ controla continuamente a transição entre fidelidade a $\pi_{\text{ref}}$ e concentração na recompensa máxima.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap14-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap13
+      - cap14
+    title: 'Auditoria de afirmações sobre DPO e gradiente'
+    prompt:
+      - type: paragraph
+        text: 'Classifique como verdadeira ou falsa e prove ou exiba contraexemplo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Todo passo de descida do DPO eleva simultaneamente a margem e $\log \pi_\theta(y_w \mid x)$.”'
+          - title: '(II)'
+            text: '“Somar $g(x)$ a $r(x, y)$ não altera Bradley–Terry nem $\pi^*(y \mid x)$.”'
+          - title: '(III)'
+            text: '“Remover $w_\theta = \sigma(\hat{r}_l - \hat{r}_w)$ em [(14.4)](#cap14-eq-dpo-grad) preserva o ponto estacionário $\pi^*$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste $\mathbf{g}_w^\top(\mathbf{g}_w - \mathbf{g}_l)$ em (I) e substitua $r + g(x)$ em [(14.1)](#cap14-eq-politica-otima) em (II).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (III), some os dois sentidos de $\{y_a, y_b\}$ ponderados por $p$ e $1-p$ exatamente em $\pi^*$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $p(1-p) - (1-p)p$ com $p - (1-p)$ quando $w_\theta$ é omitido.'
+    solution:
+      verdict: '(I) Falsa; (II) Verdadeira; (III) Falsa.'
+      strategy: 'Exibir contraexemplo em $\mathbb{R}^2$ para (I), cancelar $\exp(g(x)/\beta)$ em (II) e testar estacionariedade em $\pi^*$ para (III).'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa.** Sob $\Delta\theta = \alpha(\mathbf{g}_w - \mathbf{g}_l)$ ($\alpha > 0$), a margem cresce em $\alpha\|\mathbf{g}_w - \mathbf{g}_l\|_2^2 \ge 0$, mas $\Delta \log\pi_\theta(y_w) \approx \alpha(\|\mathbf{g}_w\|_2^2 - \mathbf{g}_w^\top\mathbf{g}_l)$. Com $\mathbf{g}_w = [1, 0]^\top$ e $\mathbf{g}_l = [2, 1]^\top$, $\mathbf{g}_w - \mathbf{g}_l = [-1, -1]^\top$ dá margem $+2\alpha > 0$, mas $\Delta\log\pi_\theta(y_w) = -\alpha < 0$ e $\Delta\log\pi_\theta(y_l) = -3\alpha < 0$.'
+        - type: paragraph
+          text: '**(II) Verdadeira.** Em Bradley–Terry, $g(x)$ cancela-se na diferença $r_w - r_l$. Em [(14.1)](#cap14-eq-politica-otima), o fator $\exp(g(x)/\beta) > 0$ independe de $y$, multiplicando numerador e $Z(x)$ igualmente.'
+        - type: paragraph
+          text: '**(III) Falsa.** Para $\{y_a, y_b\}$ com $p = \sigma(r_a - r_b) > 0{,}5$, o gradiente esperado do DPO em $\pi^*$ é proporcional a $p(1-p) - (1-p)p = 0$. Sem $w_\theta$, sobra $p - (1-p) = 2p - 1 \ne 0$, logo $\pi^*$ deixa de ser ponto estacionário.'
+      audit_points:
+        - 'Contraexemplo em (I) com $\mathbf{g}_w^\top\mathbf{g}_l > \|\mathbf{g}_w\|_2^2$.'
+        - 'Cancelamento de $g(x)$ e $\exp(g(x)/\beta)$ em (II).'
+        - 'Quebra $2p - 1 \ne 0$ sem $w_\theta$ em (III).'
+      common_pitfall: 'Tratar $w_\theta$ como escala global: removê-lo muda o ponto ótimo.'
+      sanity_check: 'Com $r_a - r_b = 1$, $p \approx 0{,}7311$ zera o saldo DPO e deixa $+0{,}4621$ sem peso.'
+      insight: '$w_\theta$ alinha o equilíbrio detalhado do gradiente com $\pi^*$.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap14-ex-04
+    number: 4
+    level: proof
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap14
+    title: 'Gradiente do IPO e normalização no SimPO'
+    prompt:
+      - type: paragraph
+        text: 'Analise os dois refinamentos *offline*:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive $\nabla_\theta \mathcal{L}_{\text{IPO}}$ em [(14.5)](#cap14-eq-ipo) e mostre que o fator em frente a $(\mathbf{g}_w - \mathbf{g}_l)$ inverte o sinal acima de $(2\beta)^{-1}$.'
+          - title: '(b)'
+            text: 'Com $|y_w| = 20$ (média $-0{,}8$) e $|y_l| = 60$ (média $-0{,}6$), calcule a margem SimPO ($\beta = 2{,}0$, $\gamma = 0{,}5$) e compare com $\log\pi_\theta(y_w) - \log\pi_\theta(y_l)$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), chame a diferença logarítmica de $u_\theta$ e derive $(u_\theta - (2\beta)^{-1})^2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare o sinal de $-\nabla_\theta \mathcal{L}_{\text{IPO}}$ para $u_\theta < (2\beta)^{-1}$ e $u_\theta > (2\beta)^{-1}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), recupere a soma bruta multiplicando cada média por $|y|$.'
+    numeric_check:
+      expected: -0.9
+      tol_abs: 0.000001
+      placeholder: 'Ex.: -0.5'
+      traps:
+        - value: -0.4
+          tol_abs: 0.000001
+          feedback: 'Esqueceu de subtrair $\gamma = 0{,}5$.'
+        - value: 0.1
+          tol_abs: 0.000001
+          feedback: 'Somou $+\gamma$ em vez de subtrair $-\gamma$ na perda do SimPO.'
+        - value: 20.0
+          tol_abs: 0.000001
+          feedback: 'Informou a diferença bruta não normalizada.'
+        - value: 39.5
+          tol_abs: 0.000001
+          feedback: 'Aplicou $\beta$ e $-\gamma$ sobre a soma bruta em vez das médias.'
+    solution:
+      strategy: 'Diferenciar a quadrática do IPO para examinar a inversão de sinal e comparar soma acumulada com média por token no SimPO.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Definindo $u_\theta = \log(\pi_\theta(y_w)/\pi_{\text{ref}}(y_w)) - \log(\pi_\theta(y_l)/\pi_{\text{ref}}(y_l))$ e usando $\nabla_\theta\log\pi_{\text{ref}} = 0$, obtemos $\nabla_\theta \mathcal{L}_{\text{IPO}} = 2\,\mathbb{E}[(u_\theta - (2\beta)^{-1})(\mathbf{g}_w - \mathbf{g}_l)]$.'
+        - type: paragraph
+          text: 'Na descida ($-\nabla_\theta \mathcal{L}_{\text{IPO}}$), o peso $+2((2\beta)^{-1} - u_\theta)$ empurra $u_\theta$ para cima quando $u_\theta < (2\beta)^{-1}$ e para baixo quando $u_\theta > (2\beta)^{-1}$, freando o sobreajuste sob rótulos determinísticos.'
+        - type: paragraph
+          text: '**(b)** No SimPO, a margem é $2{,}0(-0{,}8 + 0{,}6) - 0{,}5 = -0{,}9$ (perda $\approx 1{,}2412$ nats). Na soma bruta, $\log\pi_\theta(y_w) = -16{,}0$ e $\log\pi_\theta(y_l) = -36{,}0$, gerando $+20{,}0$ de sinal oposto por efeito de comprimento.'
+      audit_points:
+        - 'Derivou $2(u_\theta - (2\beta)^{-1})(\mathbf{g}_w - \mathbf{g}_l)$ e verificou a inversão de sinal em $-\nabla_\theta \mathcal{L}_{\text{IPO}}$.'
+        - 'Obteve margem SimPO $-0{,}9$ versus diferença bruta $+20{,}0$.'
+      common_pitfall: 'Trocar o sinal entre gradiente e descida, ou ignorar como $|y|$ distorce log-probabilidades acumuladas.'
+      sanity_check: 'Com $\beta = 0{,}5$ no IPO, o alvo é $1{,}0$; a derivada escalar vale $-0{,}8$ em $u = 0{,}6$ e $+0{,}8$ em $u = 1{,}4$.'
+      insight: 'Ponto fixo finito (IPO) e média por token (SimPO) corrigem duas patologias do DPO sem voltar ao RL *online*.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap14-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap09
+      - cap12
+      - cap13
+      - cap14
+    title: 'Memória no *Lumen-7B*: PPO, DPO, SimPO e LoRA'
+    prompt:
+      - type: paragraph
+        text: 'Aplique $16\Psi$ treinável e $2\Psi$ congelado em `BF16` ([Capítulo 09](cap09#cap09-eq-memoria-16psi)) ao *Lumen-7B* ($\Psi = 5\,939\,400\,704$, $1\text{ GiB} = 2^{30}\text{ bytes}$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule em GiB a economia estática ao trocar PPO ([Capítulo 13](cap13)) por DPO e por SimPO completos.'
+          - title: '(b)'
+            text: 'Em DPO + LoRA ([Capítulo 12](cap12)) com $\Psi_{\text{LoRA}} = 20\,000\,000$ sobre a base congelada em `BF16`, explique por que não duplicamos a base para $\pi_{\text{ref}}$ e calcule o total estático em GiB.'
+          - title: '(c)'
+            text: 'Por que omitir a máscara de *prompt* preserva o DPO em aritmética exata, mas quebra o SimPO?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Some $16\Psi$ por rede treinável e $2\Psi$ por rede congelada em cada método.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em LoRA, desligar $\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ recupera $\mathbf{W}_0$ ($\pi_{\text{ref}}$) na mesma cópia.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $\log\pi_\theta(x)$ na subtração simples (DPO) vs. dividido por $|x|+|y|$ quando $|y_w| \ne |y_l|$ (SimPO).'
+    numeric_check:
+      expected: 11.361019134521484
+      tol_abs: 0.01
+      unit: 'GiB'
+      placeholder: 'Ex.: 24.50'
+      traps:
+        - value: 22.424015045166016
+          tol_abs: 0.01
+          feedback: 'Duplicou a base congelada ($11{,}06\text{ GiB}$); em LoRA, desligar adaptadores recupera $\pi_{\text{ref}}$.'
+        - value: 11.10024881362915
+          tol_abs: 0.01
+          feedback: 'Usou $2\Psi_{\text{LoRA}}$ em vez de $16\Psi_{\text{LoRA}}$ nos adaptadores treináveis.'
+        - value: 99.56696319580078
+          tol_abs: 0.05
+          feedback: 'Calculou DPO completo ($18\Psi$) em vez de DPO + LoRA.'
+    solution:
+      strategy: 'Contabilizar redes treináveis/congeladas, reutilizar $\mathbf{W}_0$ congelada para $\pi_{\text{ref}}$ no LoRA e aplicar a regra da cadeia ao *prompt*.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $2\Psi = 11{,}0630\text{ GiB}$ e $16\Psi = 88{,}5040\text{ GiB}$: PPO usa $36\Psi = 199{,}1339\text{ GiB}$, DPO $18\Psi = 99{,}5670\text{ GiB}$ (economia de $99{,}57\text{ GiB}$, $50\%$) e SimPO $16\Psi = 88{,}5040\text{ GiB}$ (economia de $110{,}63\text{ GiB}$, $55{,}6\%$).'
+        - type: paragraph
+          text: '**(b)** No LoRA, $\mathbf{W}_0$ permanece congelada na política SFT ($\pi_{\text{ref}}$). Desativar os adaptadores em modo *no-grad* avalia $\pi_{\text{ref}}$ na mesma cópia em VRAM. O total é $2\Psi + 16\Psi_{\text{LoRA}} = 11{,}0630 + 0{,}2980 = 11{,}3610\text{ GiB}$.'
+        - type: paragraph
+          text: '**(c)** Como $\log\pi_\theta(x, y) = \log\pi_\theta(x) + \log\pi_\theta(y \mid x)$, o termo do *prompt* cancela-se em $y_w - y_l$ no DPO (mas desperdiça grafo). No SimPO, dividir por $|x| + |y_w|$ e $|x| + |y_l|$ deixa o resíduo $\beta\log\pi_\theta(x)\bigl(\frac{1}{|x|+|y_w|} - \frac{1}{|x|+|y_l|}\bigr) \ne 0$ sempre que $|y_w| \ne |y_l|$.'
+      audit_points:
+        - 'Economias de $99{,}57\text{ GiB}$ (DPO) e $110{,}63\text{ GiB}$ (SimPO).'
+        - 'Reaproveitamento de $\mathbf{W}_0$ e total $11{,}36\text{ GiB}$ com $16\Psi_{\text{LoRA}}$.'
+        - 'Cancelamento no DPO versus resíduo no SimPO para $|y_w| \ne |y_l|$.'
+      common_pitfall: 'Duplicar $\mathbf{W}_0$ para $\pi_{\text{ref}}$ no LoRA ou omitir máscara de *prompt* no SimPO.'
+      sanity_check: 'Os adaptadores somam $2{,}6\%$ de $11{,}36\text{ GiB}$ ($17{,}5\times$ menos que PPO).'
+      insight: 'DPO + LoRA leva o alinhamento de $7\text{B}$ a uma única GPU de $24\text{ GiB}$.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'O alinhamento *offline* calibra preferências humanas com simplicidade e metade da memória do PPO, mas não gera novas soluções durante o treino. Em matemática e código, onde um verificador exato julga cada tentativa, o [Capítulo 15](cap15) mostra como o RL com recompensas verificáveis (RLVR) e o GRPO recuperam a exploração *online* sem a rede crítica.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: rafailov2023direct
+        context: 'Artigo original do DPO: derivação fechada de $\pi^*$, recompensa implícita, gradiente ponderado e ablações.'
+      - cite: bradley1952rank
+        context: 'Modelo de comparações pareadas cuja diferença cancela exatamente a função de partição $Z(x)$.'
+      - cite: azar2023general
+        context: 'Análise do sobreajuste determinístico no DPO e formulação do IPO.'
+      - cite: meng2024simpo
+        context: 'Proposta do SimPO com recompensa média por token e margem $\gamma$, dispensando $\pi_{\text{ref}}$.'
+      - cite: ouyang2022training
+        context: 'Pipeline clássico de RLHF com PPO em quatro modelos usado na comparação estrutural.'
+      - cite: paszke2019pytorch
+        context: 'Implementação executável de `sequence_logprobs`, `dpo_loss` e `simpo_loss` em PyTorch.'
+      - cite: numpy2020harris
+        context: 'Verificação numérica independente da política ótima $\pi^*$ em `verification/cap14_verify.py`.'
