@@ -176,42 +176,6 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.recurrenceGrowthLabWidget,
       ),
   },
-  'central-bank-taylor': {
-    id: 'central-bank-taylor',
-    bookSlug: 'macroeconomia-moeda',
-    kind: 'interactive_lab',
-    loader: () =>
-      import('./macroeconomia-moeda/central-bank-taylor').then(
-        (m) => m.centralBankTaylorWidget,
-      ),
-  },
-  'debt-dynamics-lab': {
-    id: 'debt-dynamics-lab',
-    bookSlug: 'macroeconomia-moeda',
-    kind: 'interactive_lab',
-    loader: () =>
-      import('./macroeconomia-moeda/debt-dynamics-lab').then(
-        (m) => m.debtDynamicsLabWidget,
-      ),
-  },
-  'open-economy-trilemma': {
-    id: 'open-economy-trilemma',
-    bookSlug: 'macroeconomia-moeda',
-    kind: 'interactive_lab',
-    loader: () =>
-      import('./macroeconomia-moeda/open-economy-trilemma').then(
-        (m) => m.openEconomyTrilemmaWidget,
-      ),
-  },
-  'macro-policy-cockpit': {
-    id: 'macro-policy-cockpit',
-    bookSlug: 'macroeconomia-moeda',
-    kind: 'interactive_lab',
-    loader: () =>
-      import('./macroeconomia-moeda/macro-policy-cockpit').then(
-        (m) => m.macroPolicyCockpitWidget,
-      ),
-  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
