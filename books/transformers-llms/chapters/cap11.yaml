@@ -1,0 +1,746 @@
+id: cap11
+kind: chapter
+number: "11"
+title: 'Treinamento Distribuído: Paralelismo de Dados, Tensor, Pipeline e Contexto'
+summary: 'Coletivos de rede, DDP e ZeRO/FSDP, paralelismo de tensor coluna-linha (Megatron-LM), pipeline 1F1B, paralelismo de contexto, *activation checkpointing* e composição 3D no *Lumen-70B*.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Pelo [Capítulo 09](cap09), treinar o *Lumen-7B* em precisão mista com AdamW exige $16\Psi \approx 88{,}5\text{ GiB}$ só de estados estáticos, excedendo uma placa de `80 GiB` antes do primeiro *token*. No *Lumen-70B* ($\Psi = 68\,989\,231\,104$), esses estados passam de $1\,028\text{ GiB}$, mais de um terabyte. Nem mesmo o FlashAttention do [Capítulo 10](cap10) faz um terabyte caber em uma GPU. Como repartir pesos, otimizador, camadas e contexto entre dezenas ou milhares de placas sem paralisar o *cluster* na rede?'
+
+  - type: chapter_contract
+    context: 'Fecha a Parte III ligando o orçamento $6ND$ e $16\Psi$ ([Capítulo 09](cap09)) e a eficiência BF16/FlashAttention ([Capítulo 10](cap10)) ao treino multi-GPU, preparando o modelo base para a Parte IV ([Capítulo 12](cap12)).'
+    prerequisites:
+      - 'GQA ([Capítulo 05](cap05)) e subcamada SwiGLU ([Capítulo 07](cap07)).'
+      - 'Orçamento $6ND$ e memória estática $16\Psi$ ([Capítulo 09](cap09)).'
+      - 'Precisão mista BF16 e *online softmax* do FlashAttention ([Capítulo 10](cap10)).'
+    objectives:
+      - 'Derivar o volume de coletivos em anel e relacioná-lo à hierarquia *NVLink* versus *InfiniBand*.'
+      - 'Comparar DDP e ZeRO-1/2/3 (FSDP) em memória estática e comunicação por passo.'
+      - 'Provar o particionamento coluna-linha do Megatron TP e a fração de bolha do *pipeline* 1F1B.'
+      - 'Dimensionar o paralelismo 3D com *activation checkpointing* no *Lumen-70B* e verificar TP em PyTorch.'
+    key_terms:
+      - term: 'DDP / ZeRO / FSDP'
+        role: 'Paralelismo de dados com particionamento progressivo de otimizador, gradientes e pesos.'
+      - term: 'TP (*Tensor Parallelism*)'
+        role: 'Fatiamento coluna-linha de matrizes dentro da camada sobre *NVLink*.'
+      - term: 'PP (*Pipeline Parallelism*) e 1F1B'
+        role: 'Camadas em estágios com agenda alternada que reduz ativações de $O(m)$ para $O(p)$.'
+      - term: 'SP / CP e *Checkpointing*'
+        role: 'Particionamento ao longo da sequência e rematerialização de ativações no *backward*.'
+
+  - type: heading
+    id: cap11-coletivos-topologia
+    level: 2
+    text: 'Coletivos de rede e topologia física'
+
+  - type: paragraph
+    text: 'Todo esquema distribuído apoia-se em quatro primitivas de **comunicação coletiva** executadas sobre $P$ GPUs, cada qual com um tensor de $M$ bytes. Conhecer quantos bytes cada operação trafega é o ponto de partida para evitar gargalos de rede.'
+
+  - type: list
+    style: definition
+    items:
+      - title: '*Broadcast*'
+        text: 'A GPU raiz envia cópia idêntica de $M$ bytes às demais $P - 1$ GPUs, sincronizando pesos iniciais.'
+      - title: '*Reduce-Scatter*'
+        text: 'Soma os $P$ tensores elemento a elemento e entrega a cada GPU apenas sua fatia de $M / P$ bytes.'
+      - title: '*All-Gather*'
+        text: 'Inverso do *Reduce-Scatter*: cada GPU inicia com $M / P$ bytes e reconstrói os $M$ bytes completos.'
+      - title: '*All-Reduce*'
+        text: 'Soma os $P$ tensores e entrega o resultado completo de $M$ bytes a todas as GPUs; em anel, equivale a *Reduce-Scatter* seguido de *All-Gather*.'
+
+  - type: paragraph
+    text: 'Em topologia em anel (*ring*), cada GPU fatiou o tensor em $P$ blocos de $M/P$ bytes e envia $P - 1$ blocos ao vizinho no *Reduce-Scatter*, repetindo outros $P - 1$ envios no *All-Gather*. Isso fixa o volume exato por placa.'
+
+  - type: formula
+    id: cap11-eq-coletivos-anel
+    label: "(11.1)"
+    latex: |
+      V_{\text{RS}}(M, P) = V_{\text{AG}}(M, P) = \frac{P - 1}{P}\,M,
+      \qquad
+      V_{\text{AR}}(M, P) = V_{\text{RS}} + V_{\text{AG}} = 2\,\frac{P - 1}{P}\,M
+    intuition: 'Em anel, o *All-Reduce* envia menos do que o dobro do tensor por GPU, independentemente de quão grande seja $P$.'
+    annotations:
+      - symbol: 'M'
+        meaning: 'Tamanho em bytes do tensor completo em cada GPU.'
+      - symbol: 'P'
+        meaning: 'Número de GPUs no grupo coletivo.'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (11.1)](#cap11-eq-coletivos-anel), $P = 1$ zera o tráfego, $P = 2$ envia $M$ bytes por GPU e $P \to \infty$ satura a largura de banda em $2M$ bytes, enquanto a latência cresce com os $2(P - 1)$ saltos do anel.'
+
+  - type: paragraph
+    text: 'O tempo real depende do enlace físico. Dentro de um servidor (**intra-nó**), $8$ GPUs trocam dados via *NVLink* (até `900 GB/s` bidirecionais, ou `450 GB/s` unidirecionais por GPU em H100). Entre servidores (**inter-nó**), portas *InfiniBand* NDR (`400 Gb/s`) entregam `50 GB/s` unidirecionais (`100 GB/s` bidirecionais).'
+
+  - type: paragraph
+    text: 'Essa diferença de $9\times$ na banda governa o projeto distribuído: coletivos frequentes dentro da camada ficam confinados ao nó em *NVLink*, enquanto o enlace *InfiniBand* carrega apenas trocas esparsas ou sobreponíveis ao cálculo.'
+
+  - type: heading
+    id: cap11-ddp-zero-fsdp
+    level: 2
+    text: 'Paralelismo de dados e particionamento ZeRO'
+
+  - type: paragraph
+    text: 'No **paralelismo de dados distribuído** (*Distributed Data Parallel*, DDP), replicamos o modelo em $N_d$ GPUs, dividimos o lote global em $N_d$ sublotes e aplicamos um *All-Reduce* nos gradientes durante o *backward*. Como cada camada sincroniza enquanto a anterior retropropaga, o DDP escala bem quando o modelo cabe na placa.'
+
+  - type: paragraph
+    text: 'O limite do DDP é a redundância: todas as $N_d$ GPUs guardam cópias idênticas dos $16\Psi$ bytes estáticos ([Capítulo 09](cap09)). Para o *Lumen-7B* ($88{,}5\text{ GiB}$), o DDP sequer inicia em GPUs de `80 GiB`.'
+
+  - type: paragraph
+    text: 'Rajbhandari et al. [@rajbhandari2020zero] eliminaram essa duplicação com o **otimizador de redundância zero** (*Zero Redundancy Optimizer*, ZeRO), adotado em PyTorch [@paszke2019pytorch] como **paralelismo de dados totalmente particionado** (*Fully Sharded Data Parallel*, FSDP). Os três estágios fatiam sucessivamente o otimizador ($12\Psi$), os gradientes ($2\Psi$) e os pesos BF16 ($2\Psi$) entre as $N_d$ réplicas.'
+
+  - type: formula
+    id: cap11-eq-zero-memoria
+    label: "(11.2)"
+    latex: |
+      \begin{aligned}
+      M_{\text{DDP}} &= 16\Psi, &
+      M_{\text{ZeRO-1}} &= 4\Psi + \frac{12\Psi}{N_d}, \\
+      M_{\text{ZeRO-2}} &= 2\Psi + \frac{14\Psi}{N_d}, &
+      M_{\text{ZeRO-3}} &= \frac{16\Psi}{N_d}
+      \end{aligned}
+    intuition: 'Cada estágio ZeRO move mais estados para o denominador $N_d$, chegando à divisão integral de $16\Psi$ no ZeRO-3/FSDP.'
+    annotations:
+      - symbol: '\Psi'
+        meaning: 'Total de parâmetros ($2\Psi$ pesos BF16, $2\Psi$ gradientes BF16 e $12\Psi$ estados FP32 do AdamW).'
+      - symbol: 'N_d'
+        meaning: 'Número de réplicas no grupo de paralelismo de dados.'
+
+  - type: paragraph
+    text: 'Para $N_d = 1$, todas as fórmulas voltam a $16\Psi$. Para $N_d$ grande, ZeRO-1 reduz a memória em até $4\times$, ZeRO-2 em até $8\times$ e ZeRO-3 linearmente em $N_d$. A tabela abaixo resume memória e comunicação assintótica (em elementos BF16; multiplique por $2$ para bytes e por $\frac{N_d - 1}{N_d}$ para $N_d$ finito).'
+
+  - type: table
+    id: cap11-tab-zero-comparacao
+    variant: comparison
+    caption: 'Memória estática por GPU e comunicação assintótica ($N_d \gg 1$) em DDP e ZeRO-1/2/3 para *Lumen-7B* ($N_d = 8$) e *Lumen-70B* ($N_d = 64$) [@rajbhandari2020zero].'
+    columns:
+      - 'Estratégia'
+      - 'Particionado'
+      - 'Memória / GPU'
+      - 'Rede (elem. BF16)'
+      - '*Lumen-7B* ($N_d{=}8$)'
+      - '*Lumen-70B* ($N_d{=}64$)'
+    align: [left, left, left, right, right, right]
+    rows:
+      - ['DDP', 'Nenhum', '$16\Psi$', '$2\Psi$ ($4\Psi\text{ B}$)', '$88{,}5\text{ GiB}$', '$1\,028{,}0\text{ GiB}$']
+      - ['ZeRO-1', 'Otimizador ($12\Psi$)', '$4\Psi + 12\Psi/N_d$', '$2\Psi$ ($4\Psi\text{ B}$)', '$30{,}4\text{ GiB}$', '$269{,}1\text{ GiB}$']
+      - ['ZeRO-2', 'Otim. + grad. ($14\Psi$)', '$2\Psi + 14\Psi/N_d$', '$2\Psi$ ($4\Psi\text{ B}$)', '$20{,}7\text{ GiB}$', '$142{,}6\text{ GiB}$']
+      - ['ZeRO-3 / FSDP', 'Todos ($16\Psi$)', '$16\Psi/N_d$', '$3\Psi$ ($6\Psi\text{ B}$)', '$11{,}1\text{ GiB}$', '$16{,}1\text{ GiB}$']
+
+  - type: paragraph
+    text: 'ZeRO-1 e ZeRO-2 preservam exatamente o volume $2\Psi$ do DDP porque trocam o *All-Reduce* de gradientes por um *Reduce-Scatter* de gradientes ($\Psi$), atualização local no AdamW e um *All-Gather* dos pesos atualizados ($\Psi$). No ZeRO-3/FSDP, descartar pesos após cada camada exige um *All-Gather* no *forward* ($\Psi$), outro no *backward* ($\Psi$) e o *Reduce-Scatter* de gradientes ($\Psi$), subindo a rede em $1{,}5\times$ para $3\Psi$.'
+
+  - type: checkpoint
+    id: cap11-chk-zero-comunicacao
+    title: 'Memória e rede ao migrar para ZeRO-2'
+    prompt: 'No *Lumen-7B* ($\Psi = 5\,939\,400\,704$) em $N_d = 8$ GPUs de `80 GiB`, migrar de DDP para ZeRO-2 faz os estados estáticos caberem na placa? Calcule a memória por GPU em GiB (base $1024^3$) e diga se a comunicação por passo cresce frente ao DDP.'
+    numeric_check:
+      expected: 20.7431173325
+      tol_abs: 0.1
+      unit: 'GiB'
+      placeholder: 'Ex.: 30.4'
+      traps:
+        - value: 88.5039672852
+          tol_abs: 0.15
+          feedback: 'Valor de DDP ($16\Psi$), sem particionar otimizador nem gradientes.'
+        - value: 30.4232387543
+          tol_abs: 0.15
+          feedback: 'Valor de ZeRO-1 ($4\Psi + 12\Psi/8$); faltou particionar os $2\Psi$ de gradientes.'
+        - value: 11.0629959106
+          tol_abs: 0.15
+          feedback: 'Valor de ZeRO-3 ($16\Psi/8$); no ZeRO-2 os pesos ($2\Psi$) ficam replicados.'
+        - value: 9.6801214218
+          tol_abs: 0.15
+          feedback: 'Calculou apenas $14\Psi/8$ e omitiu os $2\Psi$ de pesos replicados.'
+    verified_by: 'verification/cap11_verify.py::verify_section_2_zero_and_checkpoint'
+    answer:
+      - type: paragraph
+        text: 'Sim: $M = 2\Psi + 14\Psi/8 = 3{,}75\Psi\text{ B} \approx 20{,}74\text{ GiB}$ por GPU (cabe com folga em `80 GiB`). A comunicação **não cresce**, mantendo $2\frac{7}{8}\Psi$ elementos por GPU (*Reduce-Scatter* de gradientes mais *All-Gather* de pesos). Critério: acertou se chegou a $\approx 20{,}74\text{ GiB}$ e explicou por que o volume fica em $2\Psi$.'
+
+  - type: heading
+    id: cap11-tensor-pipeline
+    level: 2
+    text: 'Paralelismo de tensor e pipeline 1F1B'
+
+  - type: paragraph
+    text: 'O ZeRO divide pesos e otimizador, mas não divide as ativações de uma sequência nem evita o limite de tamanho do lote global. Para particionar o próprio grafo do modelo, combinamos **paralelismo de tensor** dentro da camada e **paralelismo de *pipeline*** entre camadas.'
+
+  - type: heading
+    id: cap11-tp-megatron
+    level: 3
+    text: 'Particionamento coluna-linha no Megatron-LM'
+
+  - type: paragraph
+    text: 'No *Megatron-LM*, Shoeybi et al. [@shoeybi2019megatron] introduziram o **paralelismo de tensor** (*Tensor Parallelism*, TP), fatiando matrizes entre $N_t$ GPUs no mesmo nó. O núcleo do método é encadear uma camada **particionada por colunas** (*Column-Parallel*) com uma camada **particionada por linhas** (*Row-Parallel*).'
+
+  - type: paragraph
+    text: 'Na SwiGLU da [Equação (7.4)](cap07#cap07-eq-swiglu), cortamos $W_{\text{gate}}$ e $W_{\text{up}}$ em $N_t$ blocos verticais de colunas ($d \times d_{\text{ff}}/N_t$) e $W_{\text{down}}$ em $N_t$ blocos horizontais de linhas ($d_{\text{ff}}/N_t \times d$). Como $\operatorname{SiLU}$ e o produto $\odot$ atuam elemento a elemento, cada GPU $r$ calcula $H^{(r)}$ sem nenhuma comunicação intermediária.'
+
+  - type: formula
+    id: cap11-eq-tp-swiglu
+    label: "(11.3)"
+    latex: |
+      \begin{aligned}
+      H^{(r)} &= \operatorname{SiLU}\!\big(X\,W_{\text{gate}}^{(r)}\big) \odot \big(X\,W_{\text{up}}^{(r)}\big) \in \mathbb{R}^{B_\mu \times T \times (d_{\text{ff}}/N_t)}, \\
+      Y &= \sum_{r=1}^{N_t} H^{(r)} W_{\text{down}}^{(r)} \in \mathbb{R}^{B_\mu \times T \times d}
+      \end{aligned}
+    intuition: 'Fatiar a primeira matriz em colunas preserva a independência através da não linearidade e concentra toda a sincronização em uma única soma na saída.'
+    annotations:
+      - symbol: 'W_{\text{gate}}^{(r)}, W_{\text{up}}^{(r)}'
+        meaning: 'Fatias de colunas na GPU $r$, formato $d \times (d_{\text{ff}}/N_t)$.'
+      - symbol: 'W_{\text{down}}^{(r)}'
+        meaning: 'Fatia de linhas correspondente na GPU $r$, formato $(d_{\text{ff}}/N_t) \times d$.'
+
+  - type: paragraph
+    text: 'Na atenção GQA ([Capítulo 05](cap05)), o mesmo corte aplica-se às cabeças: desde que $N_t \mid n_{\text{kv}}$, cada GPU $r$ guarda $h/N_t$ cabeças em $W_Q^{(r)}$ e $n_{\text{kv}}/N_t$ em $W_K^{(r)}, W_V^{(r)}$, executa atenção causal localmente e multiplica pela fatia de linhas $W_O^{(r)}$, somando a saída em um único *All-Reduce*.'
+
+  - type: paragraph
+    text: 'A dualidade entre *forward* e *backward* garante o mesmo custo reduzido na retropropagação.'
+
+  - type: callout
+    variant: proposition
+    id: cap11-prop-tp-equivalencia
+    title: 'Equivalência exata e contagem de *All-Reduce* no Megatron TP'
+    blocks:
+      - type: paragraph
+        text: 'Sob corte coluna-linha de GQA ($N_t \mid n_{\text{kv}}$) e SwiGLU ($N_t \mid d_{\text{ff}}$), o bloco distribuído em $N_t$ GPUs calcula a mesma saída e os mesmos gradientes que o bloco monolítico, exigindo exatamente **2 *All-Reduce* no *forward*** e **2 *All-Reduce* no *backward*** por camada.'
+    proof:
+      idea: 'Cercamos cada subcamada coluna-linha pelos operadores conjugados $f$ (identidade no *forward*, *All-Reduce* no *backward*) e $g$ (*All-Reduce* no *forward*, identidade no *backward*) e aplicamos multiplicação por blocos e regra da cadeia.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. *Forward*:** na SwiGLU, $H W_{\text{down}} = \sum_{r=1}^{N_t} H^{(r)} W_{\text{down}}^{(r)}$. Com $X$ replicado ($f = \text{id}$), o operador $g$ aplica $1$ *All-Reduce* somando os produtos parciais. Na GQA ocorre o mesmo pois cabeças não interagem antes de $W_O$: total de $2$ *All-Reduce* por bloco.'
+        - type: paragraph
+          text: '**2. *Backward*:** com $Y$ replicado, $\nabla_Y \mathcal{L}$ já chega igual em todas as GPUs ($g^* = \text{id}$). Cada GPU $r$ calcula localmente $\nabla_{W_{\text{down}}^{(r)}}\mathcal{L}$, $\nabla_{H^{(r)}}\mathcal{L}$ e o gradiente parcial $\nabla_X^{(r)}\mathcal{L}$.'
+        - type: paragraph
+          text: '**3. Soma em $X$:** como $X$ alimenta $N_t$ ramos paralelos, a regra da cadeia exige $\nabla_X \mathcal{L} = \sum_{r=1}^{N_t} \nabla_X^{(r)}\mathcal{L}$, executado por $f^*$ em $1$ *All-Reduce* por subcamada ($2$ por bloco).'
+
+  - type: paragraph
+    text: 'Cada *All-Reduce* do TP bloqueia a camada e transfere $2\frac{N_t-1}{N_t}(2 B_\mu T d)$ bytes em BF16 por GPU. Como o *Lumen-7B* e o *Lumen-70B* têm $n_{\text{kv}} = 8$ e um servidor comporta $8$ placas em *NVLink*, mantemos sempre $N_t \le 8$ intra-nó [@shoeybi2019megatron; @narayanan2021efficient].'
+
+  - type: heading
+    id: cap11-pp-1f1b
+    level: 3
+    text: 'Estágios de pipeline e agenda 1F1B'
+
+  - type: paragraph
+    text: 'Entre nós, o **paralelismo de *pipeline*** (*Pipeline Parallelism*, PP) reparte as $L$ camadas em $p = N_p$ estágios contíguos ($L/p$ camadas cada). Somente o tensor de fronteira $(B_\mu, T, d)$ cruza o *InfiniBand* via envio ponto a ponto.'
+
+  - type: paragraph
+    text: 'Com um único lote indivisível ($m = 1$), $p - 1$ estágios esperam ociosos, gerando bolha $(p - 1)/p$. Dividindo o lote da réplica em $m$ **microlotes** (*microbatches*) de tamanho $B_\mu$, cada estágio gasta $m(t_f + t_b)$ em trabalho útil e $(p - 1)(t_f + t_b)$ em espera de preenchimento (*warmup*) e esvaziamento (*cooldown*).'
+
+  - type: formula
+    id: cap11-eq-bolha-1f1b
+    label: "(11.4)"
+    latex: |
+      f_{\text{bolha}}
+      = \frac{(p - 1)(t_f + t_b)}{m(t_f + t_b) + (p - 1)(t_f + t_b)}
+      = \frac{p - 1}{m + p - 1}
+    intuition: 'A fração ociosa do *pipeline* independe de $t_b/t_f$ e encolhe à medida que $m \gg p$.'
+    annotations:
+      - symbol: 'p'
+        meaning: 'Número de estágios de *pipeline* ($N_p$).'
+      - symbol: 'm'
+        meaning: 'Número de microlotes sequenciais por réplica em um passo.'
+
+  - type: paragraph
+    text: 'Na [Equação (11.4)](#cap11-eq-bolha-1f1b), $p = 1$ dá bolha nula, $m = 1$ devolve $(p-1)/p$, e $p = 4, m = 32$ reduz a bolha a $3/35 \approx 8{,}57\%$. Contudo, a agenda de execução decide quanta memória de ativações o estágio $0$ precisa guardar [@narayanan2021efficient].'
+
+  - type: paragraph
+    text: 'No GPipe, todos os $m$ *forwards* executam antes do primeiro *backward*, retendo ativações de $m$ microlotes ($O(m)$). Na agenda **1F1B** (*One Forward, One Backward*), após encher os $p$ estágios, cada *forward* alterna com um *backward* que libera o microlote mais antigo: a bolha permanece $\frac{p-1}{m+p-1}$, mas a memória pendente cai de $O(m)$ para $O(p)$.'
+
+  - type: paragraph
+    text: 'No **1F1B intercalado** [@narayanan2021efficient], cada GPU recebe $v$ blocos virtuais não contíguos de $L/(pv)$ camadas (com $m$ múltiplo de $p$), reduzindo a bolha em um fator aproximado de $1/v$, isto é, $f_{\text{bolha}}^{\text{int}} = \frac{p - 1}{v\,m + p - 1}$, ao custo de multiplicar a comunicação ponto a ponto por $v$.'
+
+  - type: checkpoint
+    id: cap11-chk-tp-allreduce
+    title: 'Por que coluna-linha e não linha-coluna?'
+    prompt: 'Na SwiGLU, o que ocorre com a comunicação do TP se particionarmos $W_{\text{gate}}$ e $W_{\text{up}}$ por **linhas** (em vez de por colunas)? Responda em até duas frases destacando o papel de $\operatorname{SiLU}$.'
+    answer:
+      - type: paragraph
+        text: 'Cortar $W_{\text{gate}}$ e $W_{\text{up}}$ por linhas deixa cada GPU com apenas uma soma parcial de $X W_{\text{gate}}$ e $X W_{\text{up}}$. Como $\operatorname{SiLU}(a + b) \ne \operatorname{SiLU}(a) + \operatorname{SiLU}(b)$, seria necessário um *All-Reduce* extra antes da ativação, além de replicar toda a largura $d_{\text{ff}}$. Critério: acertou se ligou a não linearidade de $\operatorname{SiLU}$ (ou de $\odot$) à obrigação de somar parciais antes de aplicá-la.'
+
+  - type: heading
+    id: cap11-contexto-3d
+    level: 2
+    text: 'Contexto, rematerialização e composição 3D'
+
+  - type: paragraph
+    text: 'Para fechar o orçamento de ativações em redes profundas e janelas longas, somamos três mecanismos complementares ao 3D clássico.'
+
+  - type: list
+    style: bullet
+    items:
+      - title: '*Sequence Parallelism* (SP):'
+        text: 'Particiona RMSNorm e somas residuais fora da atenção/SwiGLU ao longo de $T$ ($T/N_t$ tokens por GPU), trocando cada *All-Reduce* do TP por *All-Gather* + *Reduce-Scatter*. Pela [Equação (11.1)](#cap11-eq-coletivos-anel), o volume de rede é idêntico, mas a memória dessas ativações divide-se por $N_t$.'
+      - title: '*Context Parallelism* (CP) e *Ring Attention*:'
+        text: 'Para contextos longos ($T \ge 32\text{k}$), particiona $Q, K, V$ ao longo da sequência entre $N_c$ GPUs: cada placa retém seu bloco $Q_i$ e circula pares $(K_j, V_j)$ em anel combinando-os via *online softmax* do FlashAttention [@dao2022flashattention] ([Capítulo 10](cap10)), sobrepondo rede e cálculo.'
+      - title: '*Activation Checkpointing*:'
+        text: 'Chen et al. [@chen2016training] reduziram ativações de $O(L)$ para $O(\sqrt{L})$ salvando pontos de verificação esparsos. Em LLMs, o padrão por bloco salva apenas a entrada $\mathbf{x}^{(l)}$ ($2 B_\mu T d$ bytes em BF16) e recomputa atenção e SwiGLU no *backward*.'
+
+  - type: paragraph
+    text: 'Recomputar cada bloco durante o *backward* acrescenta um passe *forward* completo ($2ND$ FLOPs), trocando espaço em HBM por computação.'
+
+  - type: formula
+    id: cap11-eq-checkpointing-flops
+    label: "(11.5)"
+    latex: |
+      C_{\text{ckpt}} = \underbrace{2ND}_{\text{forward}} + \underbrace{2ND}_{\text{recompute}} + \underbrace{4ND}_{\text{backward}} = 8ND
+      \qquad \left(+33{,}3\% \text{ sobre } 6ND\right)
+    intuition: 'Pagar um terço a mais de FLOPs elimina ativações intermediárias pesadas e libera memória para microlotes mais eficientes.'
+    annotations:
+      - symbol: '6ND \to 8ND'
+        meaning: 'Custo extra de $2ND$ FLOPs da rematerialização completa por bloco.'
+
+  - type: paragraph
+    text: 'No *checkpointing* seletivo, combinamos FlashAttention [@dao2022flashattention] com rematerialização parcial, mantendo a sobrecarga abaixo de $+33{,}3\%$.'
+
+  - type: paragraph
+    text: 'O **paralelismo 3D** compõe $N_{\text{GPU}} = N_d \times N_t \times N_p$ placas (ou 4D com $N_c$) alinhando cada eixo à rede física [@narayanan2021efficient]. No diagrama abaixo, acompanhe os três eixos em $64$ GPUs ($8$ nós $\times 8$ GPUs): TP ocupa as $8$ GPUs intra-nó em *NVLink*, PP encadeia $4$ nós em 1F1B via *InfiniBand* e ZeRO-1 sincroniza $2$ réplicas completas.'
+
+  - type: diagram
+    id: cap11-diag-paralelismo-3d
+    title: 'Composição de paralelismo 3D (TP + PP 1F1B + ZeRO) em 64 GPUs'
+    engine: svg_asset
+    src: assets/diagrams/paralelismo-3d-megatron.svg
+    caption: 'Grade 3D de $64$ GPUs ($N_t = 8$ intra-nó via *NVLink*, $N_p = 4$ estágios 1F1B entre nós e $N_d = 2$ réplicas ZeRO-1 via *InfiniBand*).'
+    alt: 'Grade 3D de 64 GPUs em 8 nós de 8 GPUs: eixo interno de Tensor Parallelism (N_t=8) via NVLink, eixo de Pipeline Parallelism (N_p=4 estágios 1F1B) entre nós via InfiniBand e eixo externo de paralelismo de dados ZeRO-1 (N_d=2) entre duas réplicas.'
+
+  - type: paragraph
+    text: 'O diagrama resume o mapeamento físico ótimo: TP + SP no barramento mais rápido, PP cruzando nós apenas com tensores de fronteira e ZeRO-1 no eixo externo sobreposto ao *backward*. Combinando TP, PP e ZeRO-1, a memória estática por GPU segue:'
+
+  - type: formula
+    id: cap11-eq-memoria-3d-zero1
+    label: "(11.6)"
+    latex: |
+      M_{\text{estática}}^{\text{3D+Z1}} = \frac{4\Psi}{N_t N_p} + \frac{12\Psi}{N_t N_p N_d}
+    intuition: 'TP e PP fatiam pesos e gradientes em $N_t N_p$ partes, enquanto ZeRO-1 divide os $12\Psi$ do otimizador por todas as $N_{\text{GPU}}$ placas.'
+    annotations:
+      - symbol: 'N_t N_p'
+        meaning: 'GPUs formando uma réplica completa do modelo.'
+      - symbol: 'N_t N_p N_d'
+        meaning: 'Total de GPUs $N_{\text{GPU}}$ particionando o otimizador.'
+
+  - type: paragraph
+    text: 'Com $N_t = N_p = 1$, a [Equação (11.6)](#cap11-eq-memoria-3d-zero1) devolve o ZeRO-1 da [Equação (11.2)](#cap11-eq-zero-memoria); com $N_d = 1$, reduz-se a $16\Psi/(N_t N_p)$. Apliquemos as quatro submetas ao *Lumen-70B* em $64$ GPUs.'
+
+  - type: worked_example
+    id: cap11-we-lumen70b-3d
+    kind: worked_example
+    title: 'Exemplo 11.1: Dimensionamento 3D + ZeRO-1 + 1F1B do *Lumen-70B* em 64 GPUs'
+    setup: '*Lumen-70B* ($L = 80, d = 8\,192, h = 64, n_{\text{kv}} = 8, d_{\text{ff}} = 28\,672, \Psi = 68\,989\,231\,104$, $16\Psi \approx 1\,028{,}02\text{ GiB}$) em $64$ GPUs de `80 GiB` ($N_t = 8, N_p = 4, N_d = 2$, ZeRO-1), $B_{\text{global}} = 128$, $T = 4\,096$, $B_\mu = 2$ e *checkpointing* por bloco (sem SP).'
+    verified_by: 'verification/cap11_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Estados estáticos por GPU'
+        subgoal: '1. Particionar estados estáticos'
+        text: 'Cada réplica usa $N_t N_p = 32$ GPUs ($20$ camadas/estágio; $1$ cabeça $K, V$/GPU). Sem ZeRO seriam $32{,}13\text{ GiB}$/GPU; com ZeRO-1 pela [Equação (11.6)](#cap11-eq-memoria-3d-zero1), pesos e gradientes ocupam $8{,}03\text{ GiB}$ e o otimizador cai para $12{,}05\text{ GiB}$, totalizando $20{,}08\text{ GiB}$/GPU.'
+        formula: |
+          M_{\text{estática}}^{\text{3D+Z1}} = \frac{4\Psi}{32} + \frac{12\Psi}{64} = 8{,}03 + 12{,}05 = 20{,}08\text{ GiB}
+      - label: 'Passo 2 — Tráfego TP versus PP'
+        subgoal: '2. Calcular tráfego coletivo'
+        text: 'Cada ativação $(B_\mu, T, d)$ em BF16 pesa $2 \times 4\,096 \times 8\,192 \times 2\text{ B} = 128\text{ MiB}$. Pela [Equação (11.1)](#cap11-eq-coletivos-anel), cada *All-Reduce* TP ($N_t = 8$) envia $2 \cdot \frac{7}{8} \cdot 128 = 224\text{ MiB}$/GPU ($40$ coletivos no *forward* = $8{,}75\text{ GiB}$ em *NVLink*). Entre estágios PP trafega só $1$ tensor de fronteira ($128\text{ MiB}$ em *InfiniBand*), $70\times$ menos volume.'
+      - label: 'Passo 3 — Bolha 1F1B e ativações retidas'
+        subgoal: '3. Quantificar bolha e ativações'
+        text: 'Com $m = \frac{128}{2 \times 2} = 32$ microlotes por réplica, a [Equação (11.4)](#cap11-eq-bolha-1f1b) dá $f_{\text{bolha}} = \frac{3}{35} \approx 8{,}57\%$. No estágio $0$, 1F1B retém no máximo $p = 4$ microlotes, somando $p \cdot (L/p) \cdot 128\text{ MiB} = 80 \times 128\text{ MiB} = 10{,}00\text{ GiB}$ de entradas salvas ($1{,}25\text{ GiB}$ com SP).'
+      - label: 'Passo 4 — Balanço final na GPU de 80 GiB'
+        subgoal: '4. Verificar teto de memória'
+        faded: true
+        prompt: 'Somando $12{,}00\text{ GiB}$ de reserva operacional (*workspace*, recomputação de um bloco e *buffers*), qual é a ocupação total e a folga restante em `80 GiB`?'
+        text: 'Temos $20{,}08 + 10{,}00 + 12{,}00 = 42{,}08\text{ GiB}$ por GPU, sobrando **$37{,}92\text{ GiB}$ de folga** ($47{,}4\%$ da HBM).'
+    takeaway: 'O arranjo 3D + ZeRO-1 + 1F1B comprime $1\,028\text{ GiB}$ estáticos em $42{,}08\text{ GiB}$ totais por placa com apenas $8{,}57\%$ de bolha.'
+
+  - type: paragraph
+    text: 'Uma tentação recorrente ao otimizar esse orçamento é eliminar a bolha estendendo o TP entre servidores.'
+
+  - type: callout
+    variant: pitfall
+    id: cap11-pit-tp-internode
+    title: 'Armadilha: estender $N_t$ entre nós para zerar a bolha'
+    blocks:
+      - type: paragraph
+        text: 'Cruzar o limite de $8$ GPUs de um nó (ex.: $N_t = 16$) move os $4$ *All-Reduce* síncronos por bloco do *NVLink* (`450 GB/s`) para o *InfiniBand* (`50 GB/s`). A perda de $9\times$ na banda trava o cálculo a cada camada, custando muito mais tempo do que uma bolha de $5\%$–$9\%$ no PP 1F1B.'
+
+  - type: paragraph
+    text: 'Abaixo, validamos a [Proposição 11.1](#cap11-prop-tp-equivalencia) em PyTorch [@paszke2019pytorch] simulando o Megatron Column–Row TP ($N_t = 2$) na SwiGLU do *Lumen-Nano* ($d = 128, d_{\text{ff}} = 384$) e comprovando equivalência (`max_diff < 1e-6`) no *forward* e nos gradientes do *backward*.'
+
+  - type: codewalk
+    id: cap11-code-megatron-tp
+    title: 'Megatron Column–Row Tensor Parallelism ($N_t = 2$) na SwiGLU do Lumen-Nano'
+    language: python
+    executable: true
+    code: |
+      import torch
+      import torch.nn.functional as F
+
+      def swiglu_mono(x, w_gate, w_up, w_down):
+          return (F.silu(x @ w_gate) * (x @ w_up)) @ w_down
+
+      def swiglu_megatron_tp(x_ranks, wg_shards, wu_shards, wd_shards):
+          partials = []
+          for x_r, wg, wu, wd in zip(x_ranks, wg_shards, wu_shards, wd_shards):
+              h_r = F.silu(x_r @ wg) * (x_r @ wu)       # Column-Parallel local
+              partials.append(h_r @ wd)                  # Row-Parallel parcial
+          return torch.stack(partials, dim=0).sum(dim=0) # 1 All-Reduce no forward
+
+      torch.manual_seed(11)
+      B, T, d, d_ff, N_t = 2, 16, 128, 384, 2            # SwiGLU do Lumen-Nano
+      x = torch.randn(B, T, d, requires_grad=True)
+      w_gate = (torch.randn(d, d_ff) * 0.02).detach().requires_grad_(True)
+      w_up   = (torch.randn(d, d_ff) * 0.02).detach().requires_grad_(True)
+      w_down = (torch.randn(d_ff, d) * 0.02).detach().requires_grad_(True)
+
+      y_ref = swiglu_mono(x, w_gate, w_up, w_down)
+      g_out = torch.randn_like(y_ref)
+      (y_ref * g_out).sum().backward()
+
+      # Fatia colunas (dim=1) em W_gate/W_up e linhas (dim=0) em W_down
+      x_ranks   = [x.detach().clone().requires_grad_(True) for _ in range(N_t)]
+      wg_shards = [w.detach().clone().requires_grad_(True) for w in w_gate.chunk(N_t, dim=1)]
+      wu_shards = [w.detach().clone().requires_grad_(True) for w in w_up.chunk(N_t, dim=1)]
+      wd_shards = [w.detach().clone().requires_grad_(True) for w in w_down.chunk(N_t, dim=0)]
+
+      y_tp = swiglu_megatron_tp(x_ranks, wg_shards, wu_shards, wd_shards)
+      (y_tp * g_out).sum().backward()
+
+      # Operador dual f* no backward: All-Reduce somando gradientes parciais dX_r
+      gx_tp  = sum(xr.grad for xr in x_ranks)
+      gwg_tp = torch.cat([w.grad for w in wg_shards], dim=1)
+      gwu_tp = torch.cat([w.grad for w in wu_shards], dim=1)
+      gwd_tp = torch.cat([w.grad for w in wd_shards], dim=0)
+
+      diffs = {
+          "forward": (y_ref - y_tp).abs().max().item(),
+          "grad_x":  (x.grad - gx_tp).abs().max().item(),
+          "grad_wg": (w_gate.grad - gwg_tp).abs().max().item(),
+          "grad_wu": (w_up.grad - gwu_tp).abs().max().item(),
+          "grad_wd": (w_down.grad - gwd_tp).abs().max().item(),
+      }
+      assert max(diffs.values()) < 1e-6, diffs
+      print("Megatron TP N_t=2 max_diff:", f"{max(diffs.values()):.2e}")
+    annotations:
+      - lines: "7-12"
+        note: '**Coluna-linha local:** `F.silu` e multiplicação rodam sem rede em `h_r`; apenas uma soma sincroniza a saída.'
+        shape: '(2, 16, 128) -> (2, 16, 192) -> (2, 16, 128)'
+        eq_ref: '#cap11-eq-tp-swiglu'
+      - lines: "26-29"
+        note: '**Fatiamento:** `dim=1` corta colunas em $W_{\text{gate}}, W_{\text{up}}$; `dim=0` corta linhas em $W_{\text{down}}$.'
+        shape: 'W_gate/up: (128, 192); W_down: (192, 128)'
+        eq_ref: '#cap11-eq-tp-swiglu'
+      - lines: "35-38"
+        note: '**Dualidade *backward*:** gradientes de peso já nascem particionados, enquanto $\nabla X$ soma `xr.grad` via *All-Reduce*.'
+        shape: 'dX: (2, 16, 128); dW_gate: (128, 192)'
+        eq_ref: '#cap11-prop-tp-equivalencia'
+
+  - type: paragraph
+    text: 'O erro máximo em `float32` fica em $2{,}6 \times 10^{-8}$, confirmando equivalência exata no *forward* e no *backward*. Além do 3D denso, modelos MoE ([Capítulo 07](cap07)) acrescentam **paralelismo de especialistas** (*Expert Parallelism*) com coletivo *All-to-All*, e *clusters* de milhares de placas exigem recuperação rápida por *checkpoints* assíncronos. As verificações numéricas apoiam-se em Python e NumPy [@numpy2020harris].'
+
+  - type: heading
+    id: cap11-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap11-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap11
+    title: 'Anel *All-Reduce* em *NVLink* versus *InfiniBand*'
+    prompt:
+      - type: paragraph
+        text: 'Em $P = 8$ GPUs executando *Ring All-Reduce* sobre $M = 1{,}0\text{ GiB}$ ($1\,073\,741\,824\text{ B}$), sem latência fixa: **(a)** calcule o volume enviado por GPU (GiB e bytes); **(b)** ache o tempo mínimo (ms) em *NVLink* (`450 GB/s`) e *InfiniBand* (`50 GB/s`), informando o tempo no ***InfiniBand***.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (11.1)](#cap11-eq-coletivos-anel) para $P = 8$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Converta GiB ($1024^3$) para comparar com GB/s ($10^9$).'
+    numeric_check:
+      expected: 37.58096384
+      tol_abs: 0.1
+      unit: 'ms'
+      placeholder: 'Ex.: 18.8'
+      traps:
+        - value: 18.79048192
+          tol_abs: 0.1
+          feedback: 'Metade do *All-Reduce* (faltou o fator $2$).'
+        - value: 42.94967296
+          tol_abs: 0.1
+          feedback: 'Usou $2M$ em vez de $2\frac{P-1}{P}M$.'
+        - value: 35.0
+          tol_abs: 0.1
+          feedback: 'Tratou $1\text{ GiB}$ como $10^9\text{ B}$.'
+        - value: 4.17566265
+          tol_abs: 0.1
+          feedback: 'Tempo em *NVLink*; pede-se *InfiniBand*.'
+    solution:
+      strategy: 'Aplicar a [Equação (11.1)](#cap11-eq-coletivos-anel) e dividir o volume em bytes pelas taxas unidirecionais.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pela [Equação (11.1)](#cap11-eq-coletivos-anel), cada GPU envia duas rodadas de $7/8$, somando $V_{\text{AR}} = 2 \cdot \frac{7}{8} \cdot 1{,}0\text{ GiB} = 1{,}75\text{ GiB} = 1\,879\,048\,192\text{ B}$.'
+        - type: paragraph
+          text: '**(b)** Dividindo pelas taxas decimais, obtemos $\frac{1\,879\,048\,192}{4{,}5 \times 10^{11}} \approx 4{,}18\text{ ms}$ em *NVLink* e $\frac{1\,879\,048\,192}{5{,}0 \times 10^{10}} \approx 37{,}58\text{ ms}$ em *InfiniBand*.'
+      audit_points:
+        - 'Obteve $1{,}75\text{ GiB}$ ($1\,879\,048\,192\text{ B}$).'
+        - 'Separou GiB ($1024^3$) de GB/s ($10^9$).'
+        - 'Chegou a $4{,}18\text{ ms}$ e $37{,}58\text{ ms}$.'
+      common_pitfall: 'Omitir o fator $2$ ou misturar GiB e GB.'
+      sanity_check: '$37{,}58 / 4{,}18 = 9{,}0 = 450 / 50$.'
+      insight: 'Um *All-Reduce* de `1 GiB` custa $33{,}4\text{ ms}$ extras fora do nó.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap11-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap09
+      - cap11
+    title: 'Fronteira ZeRO-1/2/3 no *Lumen-7B* em GPUs de 24 GiB'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ($\Psi = 5\,939\,400\,704$, [Capítulo 09](cap09)) em placas de `24 GiB` com teto estático de `16 GiB`/GPU (só ZeRO): **(a)** calcule ZeRO-1/2/3 em $N_d = 8$; **(b)** indique o estágio viável; **(c)** ache o menor inteiro $N_d$ que faz **ZeRO-2** respeitar `16 GiB` (informe no verificador); **(d)** compare o volume de rede finito (elementos BF16/GPU) entre ZeRO-3 ($N_d = 8$) e ZeRO-2 com esse $N_d$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie a [Equação (11.2)](#cap11-eq-zero-memoria) em $N_d = 8$ (em GiB).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Isole $N_d$ em $2\Psi + 14\Psi/N_d \le 16 \times 1024^3$.'
+    numeric_check:
+      expected: 16
+      tol_abs: 0.0001
+      placeholder: 'Ex.: 8'
+      traps:
+        - value: 8
+          tol_abs: 0.0001
+          feedback: 'Em $N_d = 8$, ZeRO-2 ocupa $20{,}74\text{ GiB} > 16\text{ GiB}$.'
+        - value: 32
+          tol_abs: 0.0001
+          feedback: 'Existe um $N_d$ menor que já fica abaixo de `16 GiB`.'
+        - value: 15
+          tol_abs: 0.0001
+          feedback: 'Em $N_d = 15$, ZeRO-2 dá $16{,}23\text{ GiB}$, acima do teto.'
+    solution:
+      strategy: 'Usar a [Equação (11.2)](#cap11-eq-zero-memoria), resolver a inequação de ZeRO-2 e comparar volumes finitos.'
+      steps:
+        - type: paragraph
+          text: '**(a)–(b)** Em $N_d = 8$: ZeRO-1 $= 30{,}42$, ZeRO-2 $= 20{,}74$ e ZeRO-3 $= 11{,}06\text{ GiB}$. Só **ZeRO-3** respeita `16 GiB`.'
+        - type: paragraph
+          text: '**(c)** Com $2\Psi \approx 11{,}063$ e $14\Psi \approx 77{,}441\text{ GiB}$, exigimos $77{,}441/N_d \le 4{,}937 \implies N_d \ge 15{,}69$, logo **$N_d = 16$** ($15{,}90\text{ GiB}$).'
+        - type: paragraph
+          text: '**(d)** ZeRO-3 ($N_d = 8$) envia $3\cdot\frac{7}{8}\Psi = 2{,}625\Psi$ elementos; ZeRO-2 ($N_d = 16$) envia $2\cdot\frac{15}{16}\Psi = 1{,}875\Psi$ ($28{,}6\%$ menos).'
+      audit_points:
+        - 'Obteve $30{,}42$, $20{,}74$ e $11{,}06\text{ GiB}$ e indicou ZeRO-3.'
+        - 'Concluiu $N_d = 16$ ($15{,}90\text{ GiB}$).'
+        - 'Incluiu $(N_d-1)/N_d$ em $2{,}625\Psi$ versus $1{,}875\Psi$.'
+      common_pitfall: 'Omitir $2\Psi$ replicados no ZeRO-2 ou truncar $15{,}69$.'
+      sanity_check: '$N_d = 15 \implies 16{,}23\text{ GiB}$; $N_d = 16 \implies 15{,}90\text{ GiB}$.'
+      insight: 'Ficar em ZeRO-2 quando $N_d$ permite poupa cerca de um terço da rede.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap11-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap05
+      - cap11
+    title: 'Avaliação de projeto: estender TP para $N_t = 16$ no *Lumen-70B*'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a proposta para o *Lumen-70B* ($h = 64, n_{\text{kv}} = 8, d_{\text{ff}} = 28\,672$) em dois nós de $8$ GPUs: *“Usando $N_t = 16, N_p = 1$, zeramos a bolha de pipeline e particionamos igualmente todas as matrizes de atenção e SwiGLU.”* Julgue: **(a)** divisibilidade na GQA ([Capítulo 05](cap05)) e SwiGLU; **(b)** rede inter-nó; **(c)** contraste com $N_t = 8, N_p = 2$ ($m = 16$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste separadamente se $16$ divide $h$, $n_{\text{kv}}$ e $d_{\text{ff}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Veja qual enlace carrega os coletivos da [Proposição 11.1](#cap11-prop-tp-equivalencia).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Contraste a bolha de [(11.4)](#cap11-eq-bolha-1f1b) em $(2, 16)$ com a queda de $9\times$ na banda.'
+    solution:
+      verdict: 'Falsa no corte uniforme e inviável em rede: $N_t = 16$ viola $N_t \le n_{\text{kv}} = 8$ (replicando $K, V$) e joga $4$ *All-Reduce*/camada no *InfiniBand* ($9\times$ mais lento).'
+      strategy: 'Auditar divisibilidade de $h, n_{\text{kv}}, d_{\text{ff}}$, enlace e bolha de $N_t = 8, N_p = 2$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $h = 64$ e $d_{\text{ff}} = 28\,672$ dividem por $16$, mas $n_{\text{kv}} = 8 < 16$ ([Capítulo 05](cap05)), replicando cada cabeça $K, V$ em duas GPUs.'
+        - type: paragraph
+          text: '**(b)** Sair de $8$ GPUs move $4$ *All-Reduce* síncronos/camada ($320$/microlote) do *NVLink* (`450 GB/s`) para *InfiniBand* (`50 GB/s`).'
+        - type: paragraph
+          text: '**(c)** Em $N_t = 8, N_p = 2$, $100\%$ do TP fica em *NVLink* ($1$ cabeça $K, V$/GPU), *InfiniBand* leva só $1$ fronteira e a bolha é $\frac{1}{17} \approx 5{,}88\%$.'
+      audit_points:
+        - 'Separar $h, d_{\text{ff}}$ divisíveis de $n_{\text{kv}} = 8$ (replicação).'
+        - 'Quantificar a queda de $9\times$ fora do *NVLink*.'
+        - 'Calcular a bolha $\frac{1}{17} \approx 5{,}88\%$ em $(N_t=8, N_p=2, m=16)$.'
+      common_pitfall: 'Checar só $h = 64$ e ignorar $N_t \le n_{\text{kv}}$ da GQA.'
+      sanity_check: 'Em $N_t = 8, N_p = 2$: $40$ camadas/estágio e $1$ cabeça $K, V$/GPU.'
+      insight: '$n_{\text{kv}} = 8$ no *Lumen-70B* alinha GQA ao nó de $8$ GPUs.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap11-ex-04
+    number: 4
+    level: application
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap11
+    title: 'Auditoria de pipeline: dobrar estágios cortando microlotes'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-70B* ($L = 80$, 1F1B com *checkpointing*, sem SP), muda-se de $(p = 4, m = 32, B_\mu)$ para $(p = 8, m = 16, 2 B_\mu)$ e relata-se: *“A bolha apenas dobrou ($\approx 8{,}6\% \to \approx 17\%$) e as ativações no estágio $0$ não mudaram.”* **(a)** Calcule a bolha real antes e depois (informe a nova em `%`); **(b)** derive a variação das ativações no estágio $0$; **(c)** ache o menor $v$ no 1F1B intercalado ($p = 8, m = 16$) para ficar abaixo de $10\%$ e cheque divisibilidade em $L = 80$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie [(11.4)](#cap11-eq-bolha-1f1b) em $(4, 32)$ e $(8, 16)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Multiplique $p$ microlotes em voo por $L/p$ camadas e $2 B_\mu T d$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Observe o cancelamento em $p(L/p)$ e resolva $\frac{p-1}{vm+p-1} < 0{,}10$.'
+    numeric_check:
+      expected: 30.4347826087
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 17.14'
+      traps:
+        - value: 17.1428571429
+          tol_abs: 0.1
+          feedback: 'Apenas dobrou $8{,}57\%$, ignorando o corte de $m$ e o salto de $p - 1$.'
+        - value: 17.9487179487
+          tol_abs: 0.1
+          feedback: 'Manteve $m = 32$ em vez de reduzir para $m = 16$.'
+        - value: 43.75
+          tol_abs: 0.1
+          feedback: 'Usou $(p-1)/m$ sem somar $p - 1$ no denominador.'
+        - value: 33.3333333333
+          tol_abs: 0.1
+          feedback: 'Usou $p/(m+p)$ em vez de $(p-1)/(m+p-1)$.'
+    solution:
+      strategy: 'Aplicar a [Equação (11.4)](#cap11-eq-bolha-1f1b), simplificar $p(L/p) = L$ nas ativações 1F1B e resolver a inequação intercalada.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pela [Equação (11.4)](#cap11-eq-bolha-1f1b), antes $f_1 = \frac{3}{35} \approx 8{,}57\%$; depois $f_2 = \frac{7}{23} \approx 30{,}43\%$. A bolha cresceu $3{,}55\times$, refutando a primeira alegação.'
+        - type: paragraph
+          text: '**(b)** No estágio $0$, a memória de entradas retidas sob 1F1B vale $M_{\text{act}}^{(0)} = p \cdot \frac{L}{p} \cdot (2 B_\mu T d) = L(2 B_\mu T d)$. Como $p$ cancela, **dobrar $B_\mu$ dobra ($2\times$) as ativações**, refutando também a segunda alegação.'
+        - type: paragraph
+          text: '**(c)** Impondo $\frac{7}{16v + 7} < 0{,}10$, vem $16v > 63 \implies v \ge 4$ ($f = \frac{7}{71} \approx 9{,}86\%$). Contudo, $8 \times 4 = 32 \nmid 80$; para dividir $L = 80$ igualmente, adota-se $v = 5$ ($2$ camadas/bloco virtual, bolha $\frac{7}{87} \approx 8{,}05\%$).'
+      audit_points:
+        - 'Refutou a bolha calculando $7/23 \approx 30{,}43\%$ ($3{,}55\times$).'
+        - 'Provou $p(L/p) = L$, concluindo aumento de $2\times$ nas ativações.'
+        - 'Achou $v = 4$ ($9{,}86\%$) e apontou $32 \nmid 80$ (sugerindo $v = 5$).'
+      common_pitfall: 'Supor que aumentar $p$ corta ativações do 1F1B: mais microlotes em voo anulam menos camadas por estágio.'
+      sanity_check: 'Para $v = 3$, $\frac{7}{55} \approx 12{,}73\% > 10\%$; para $v = 4$, $9{,}86\% < 10\%$.'
+      insight: 'Manter $B_\mu$ pequeno e $m \gg p$ reduz bolha e ativações juntas.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap11-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 20
+    source_chapters:
+      - cap07
+      - cap09
+      - cap10
+      - cap11
+    title: 'Síntese da Parte III: *Lumen-70B* Chinchilla em 256 GPUs'
+    prompt:
+      - type: paragraph
+        text: 'Projete o pré-treino Chinchilla ($D = 20\Psi$, [Capítulo 09](cap09)) do *Lumen-70B* ($\Psi = 68\,989\,231\,104, L = 80, h = 64, n_{\text{kv}} = 8$, [Capítulo 07](cap07)) em $256$ GPUs de `80 GiB` ($N_t = 8, N_p = 4, N_d = 8$, ZeRO-1, $B_{\text{global}} = 512, T = 4\,096, B_\mu = 2$, *checkpointing* por bloco): **(a)** ache memória estática/GPU, $m$ e bolha 1F1B; **(b)** usando $C_{\text{real}} = 8\Psi D$ e $400\text{ TFLOP/s}$ efetivos/GPU ($40\%$ do pico de $1\,000\text{ TFLOP/s}$), calcule o tempo de parede em **dias** (informe no verificador); **(c)** em $T = 32\,768$, calcule $S$ e $P$ (BF16) em um bloco por GPU ($h/N_t = 8$) sem FlashAttention ([Capítulo 10](cap10)) e indique o paralelismo extra necessário.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use [(11.6)](#cap11-eq-memoria-3d-zero1) com $N_t N_p = 32$ e $N_{\text{GPU}} = 256$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Divida $C_{\text{real}} = 8\Psi(20\Psi)$ por $256 \times 400\text{ TFLOP/s}$ e $86\,400\text{ s/dia}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Sem FlashAttention, $S, P \in \mathbb{R}^{B_\mu \times 8 \times T \times T}$ ainda existem dentro do bloco.'
+    numeric_check:
+      expected: 86.0733870139
+      tol_abs: 0.2
+      unit: 'dias'
+      placeholder: 'Ex.: 64.6'
+      traps:
+        - value: 64.5550402604
+          tol_abs: 0.2
+          feedback: 'Usou $6\Psi D$, omitindo os $+33{,}3\%$ da [Equação (11.5)](#cap11-eq-checkpointing-flops).'
+        - value: 34.4293548056
+          tol_abs: 0.2
+          feedback: 'Usou o pico de $1\,000\text{ TFLOP/s}$ em vez de $400\text{ TFLOP/s}$ efetivos.'
+        - value: 88.6140046296
+          tol_abs: 0.2
+          feedback: 'Arredondou $\Psi$ para $70 \times 10^9$ em vez de $68\,989\,231\,104$.'
+    solution:
+      strategy: 'Unir memória 3D + ZeRO-1, bolha 1F1B, Chinchilla com fator $8\Psi D$ e memória $O(T^2)$ da atenção.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pela [Equação (11.6)](#cap11-eq-memoria-3d-zero1), $M = \frac{4\Psi}{32} + \frac{12\Psi}{256} \approx 11{,}04\text{ GiB}$/GPU; $m = \frac{512}{16} = 32$ e bolha $\frac{3}{35} \approx 8{,}57\%$.'
+        - type: paragraph
+          text: '**(b)** Com $D = 20\Psi \approx 1{,}380 \times 10^{12}$ tokens, $C_{\text{real}} = 8\Psi D \approx 7{,}615 \times 10^{23}\text{ FLOPs}$. Dividindo por $1{,}024 \times 10^{17}\text{ FLOP/s}$ obtêm-se $7\,436\,741\text{ s} \approx \mathbf{86{,}07\text{ dias}}$.'
+        - type: paragraph
+          text: '**(c)** Em $T = 32\,768$ sem FlashAttention, $S$ e $P$ em BF16 de um bloco somam $2 \times 2 \times 8 \times (32\,768)^2 \times 2\text{ B} = \mathbf{64{,}0\text{ GiB}}$, estourando a placa de `80 GiB`. O FlashAttention ([Capítulo 10](cap10)) reduz a memória a $O(T)$, e o **CP** (*Ring Attention*) divide o tempo $O(T^2)$ entre $N_c$ GPUs.'
+      audit_points:
+        - 'Obteve $11{,}04\text{ GiB}$/GPU, $m = 32$ e bolha $8{,}57\%$.'
+        - 'Calculou $8\Psi D \approx 7{,}615 \times 10^{23}$ FLOPs e $\approx 86{,}1\text{ dias}$.'
+        - 'Calculou $64{,}0\text{ GiB}$ de $S, P$ e indicou FlashAttention + CP.'
+      common_pitfall: 'Usar $6\Psi D$ ou achar que *checkpointing* remove $O(T^2)$ da atenção.'
+      sanity_check: 'Sem rematerialização ($6\Psi D$), cairia para $64{,}56\text{ dias}$, mas estouraria a HBM.'
+      insight: 'Treino em escala integra arquitetura (GQA), núcleo (FlashAttention) e topologia (3D + CP).'
+      verified_by: 'verification/cap11_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a Parte III com o ciclo completo do pré-treinamento distribuído de um modelo base como o *Lumen-70B*. Esse modelo, porém, ainda apenas completa textos prováveis e não segue instruções humanas com segurança; no [Capítulo 12](cap12), iniciamos a Parte IV convertendo esse *checkpoint* em assistente via ajuste fino supervisionado e adaptação de baixo posto por uma fração mínima desse custo.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: rajbhandari2020zero
+        context: 'Particionamento progressivo ZeRO-1/2/3 e contabilidade de memória $16\Psi$ e rede $2\Psi$ versus $3\Psi$.'
+      - cite: shoeybi2019megatron
+        context: 'Particionamento intracamada coluna-linha (*Tensor Parallelism*) com dois *All-Reduce* por bloco.'
+      - cite: narayanan2021efficient
+        context: 'Paralelismo 3D, agenda 1F1B e 1F1B intercalado com redução de bolha por fator $1/v$.'
+      - cite: chen2016training
+        context: '*Activation checkpointing* (rematerialização), trocando $+33{,}3\%$ de FLOPs por redução sublinear de memória.'
+      - cite: dao2022flashattention
+        context: 'Atenção exata em memória $O(T)$, base do *Context Parallelism* em sequências longas.'
+      - cite: paszke2019pytorch
+        context: 'Diferenciação automática e tensores empregados no Megatron TP executável e no FSDP.'
+      - cite: numpy2020harris
+        context: 'Computação matricial utilizada na suíte de auditoria numérica do capítulo.'

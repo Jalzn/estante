@@ -1,0 +1,1173 @@
+id: pratica-parte-03
+kind: practice
+number: "P3"
+title: 'Caderno de Problemas — Parte III: Pré-Treinamento, Escala e Engenharia de Hardware'
+summary: 'Quatorze problemas *Paper-First* intercalando inicialização residual, AdamW, agendas WSD e cosseno, recorte global, *z-loss*, QK-Norm, $\mu$P, contabilidade $6ND$ e $16\Psi$, leis de escala Chinchilla, *overtraining*, precisão mista (`FP16`/`BF16`/`FP8`), *roofline*, *online softmax*, FlashAttention e paralelismo distribuído 3D (DDP, ZeRO/FSDP, Megatron TP, 1F1B, SP/CP e *activation checkpointing*).'
+status: rascunho
+practice_time_min: 210
+covers_chapters:
+  - cap08
+  - cap09
+  - cap10
+  - cap11
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este caderno reúne quatorze problemas para resolver integralmente no papel, com lápis e borracha, articulando otimização, leis de escala, aritmética de precisão mista e treinamento distribuído do [Capítulo 08](cap08), do [Capítulo 09](cap09), do [Capítulo 10](cap10) e do [Capítulo 11](cap11). O orçamento estimado de três horas e meia foi calibrado para três ou quatro sessões separadas, e não para uma única sentada: abra cada camada de dica apenas quando travar de fato, utilize o verificador numérico silencioso onde houver resposta escalar única e audite sua folha item por item contra o gabarito.'
+
+  - type: heading
+    id: pratica-parte-03-aquecimento-escala
+    level: 2
+    text: 'Aquecimento: precisão, escala e rede'
+
+  - type: exercise
+    id: pratica-parte-03-ex-01
+    number: 1
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap08
+      - cap10
+    title: 'Limiar de *swamping* em `BF16` sob transferência $\mu$P'
+    prompt:
+      - type: paragraph
+        text: 'Considere o ajuste de hiperparâmetros no *Lumen-Nano* ($d_{\text{base}} = 128$), que atinge taxa ótima $\eta_{\text{base}}^* = 8{,}0 \times 10^{-3}$ no AdamW, e sua transferência *zero-shot* sob $\mu$P para a largura do *Lumen-7B* ($d = 4\,096$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule o fator de largura $m = d / d_{\text{base}}$ e as taxas transferidas $\eta_{\text{hidden}}^*$ (para matrizes ocultas) e $\eta_{\text{emb}}^*$ (para *embeddings* e ganhos 1D da RMSNorm).'
+          - title: '(b)'
+            text: 'Considere um peso oculto $w = 0{,}25$ ($2^{-2}$) recebendo uma atualização do AdamW de magnitude $|\Delta w| = \eta_{\text{hidden}}^*$ (razão adaptativa unitária e decaimento nulo neste passo). Calcule $\operatorname{ulp}_{\text{BF16}}(0{,}25)$ e o limiar de absorção (*swamping*) $\tau_{\text{BF16}} = \frac{1}{2}\operatorname{ulp}_{\text{BF16}}(0{,}25)$ em arredondamento ao par, decidindo se a atualização direta em `BF16` altera $w$.'
+          - title: '(c)'
+            text: 'Calcule a razão adimensional $\tau_{\text{BF16}} / |\Delta w|$ e contraste $\tau_{\text{BF16}}$ com $\tau_{\text{FP32}} = \frac{1}{2}\operatorname{ulp}_{\text{FP32}}(0{,}25)$ para justificar a cópia mestra em `FP32`. Informe a razão $\tau_{\text{BF16}} / |\Delta w|$ no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Determine primeiro a taxa oculta transferida a partir de $d / d_{\text{base}}$; depois expresse $w = 0{,}25$ como potência de dois $2^e$ para calcular o espaçamento do formato.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a regra de escala do AdamW na [Equação (8.6)](cap08#cap08-eq-mup) com a definição de épsilon e mantissa da [Equação (10.1)](cap10#cap10-eq-ponto-flutuante) e da [Tabela 10.1](cap10#cap10-tab-formatos-fp).'
+    numeric_check:
+      expected: 3.90625
+      tol_abs: 0.001
+      placeholder: 'Ex.: 2.50'
+      traps:
+        - value: 7.8125
+          tol_abs: 0.005
+          feedback: 'Você comparou o passo com o espaçamento inteiro $\operatorname{ulp}_{\text{BF16}}(w)$ em vez do limiar de arredondamento $\frac{1}{2}\operatorname{ulp}_{\text{BF16}}(w)$.'
+        - value: 15.625
+          tol_abs: 0.01
+          feedback: 'Você avaliou o espaçamento em $w = 1{,}0$ em vez de usar o expoente correspondente a $w = 0{,}25$.'
+        - value: 0.6905
+          tol_abs: 0.01
+          feedback: 'Você dividiu a taxa de aprendizado pela raiz quadrada do fator de largura; sob $\mu$P no AdamW, a taxa oculta escala inversamente com $m$.'
+        - value: 0.48828125
+          tol_abs: 0.005
+          feedback: 'Você utilizou o número de bits de mantissa do formato `FP16` no lugar do formato `BF16`.'
+    solution:
+      strategy: 'Transferir a taxa oculta por $1/m$ sob $\mu$P, calcular $\frac{1}{2}\operatorname{ulp}(2^{-2})$ usando $p = 7$ em `BF16` e $p = 23$ em `FP32`, e tomar a razão contra $|\Delta w|$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Transferência $\mu$P:** a razão de larguras vale $m = 4\,096 / 128 = 32$. Pela [Equação (8.6)](cap08#cap08-eq-mup) e pela [Tabela 8.1](cap08#cap08-tab-sp-vs-mup), as matrizes ocultas recebem $\eta_{\text{hidden}}^* = \eta_{\text{base}}^* / m = 8{,}0 \times 10^{-3} / 32 = 2{,}5 \times 10^{-4}$, enquanto *embeddings* e ganhos 1D mantêm $\eta_{\text{emb}}^* = 8{,}0 \times 10^{-3}$.'
+        - type: paragraph
+          text: '**(b) Limiar de *swamping* em `BF16`:** como $w = 0{,}25 = 2^{-2}$ ($e = -2$) e `BF16` possui $p = 7$ bits de mantissa ([Tabela 10.1](cap10#cap10-tab-formatos-fp)), temos:'
+        - type: formula
+          latex: |
+            \operatorname{ulp}_{\text{BF16}}(0{,}25) = 2^{-2 - 7} = 2^{-9} = \frac{1}{512} = 1{,}953125 \times 10^{-3},
+            \qquad
+            \tau_{\text{BF16}} = \frac{1}{2}\operatorname{ulp}_{\text{BF16}}(0{,}25) = 2^{-10} = \frac{1}{1\,024} \approx 9{,}7656 \times 10^{-4}.
+        - type: paragraph
+          text: 'Como $|\Delta w| = 2{,}5 \times 10^{-4} < 9{,}7656 \times 10^{-4}$, o arredondamento ao par absorve inteiramente a atualização e devolve $w = 0{,}25$ sem alteração.'
+        - type: paragraph
+          text: '**(c) Razão e contraste com `FP32`:** dividindo o limiar pelo tamanho do passo:'
+        - type: formula
+          latex: |
+            \frac{\tau_{\text{BF16}}}{|\Delta w|} = \frac{1 / 1\,024}{2{,}5 \times 10^{-4}} = \frac{4\,000}{1\,024} = \mathbf{3{,}90625}.
+        - type: paragraph
+          text: 'Em `FP32` ($p = 23$), o limiar cai para $\tau_{\text{FP32}} = \frac{1}{2}\cdot 2^{-2 - 23} = 2^{-26} \approx 1{,}49 \times 10^{-8}$, mais de $16\,777\times$ menor que $|\Delta w|$, preservando integralmente o passo na cópia mestra.'
+      audit_points:
+        - 'Obteve $m = 32$, $\eta_{\text{hidden}}^* = 2{,}5 \times 10^{-4}$ e manteve $\eta_{\text{emb}}^* = 8{,}0 \times 10^{-3}$.'
+        - 'Calculou $\operatorname{ulp}_{\text{BF16}}(0{,}25) = 2^{-9}$ e $\tau_{\text{BF16}} = 2^{-10} \approx 9{,}77 \times 10^{-4}$, concluindo absorção total em `BF16`.'
+        - 'Encontrou a razão exata $3{,}90625$ e contrastou com $\tau_{\text{FP32}} = 2^{-26} \approx 1{,}49 \times 10^{-8}$.'
+      common_pitfall: 'Achar que, por estar em $w = 0{,}25 < 1$, o espaçamento de `BF16` já seria fino o suficiente para dispensar pesos mestres em `FP32`, ou aplicar $1/\sqrt{m}$ em vez de $1/m$ no AdamW.'
+      sanity_check: 'Em $w = 0{,}25$, multiplicar $|\Delta w| = 2{,}5 \times 10^{-4}$ por $3{,}90625$ devolve exatamente $0{,}0009765625 = 2^{-10}$, e em PyTorch `torch.tensor(0.25, dtype=torch.bfloat16) + 2.5e-4` resulta exatamente em `0.25`.'
+      insight: 'Escalar a largura sob $\mu$P reduz $\eta_{\text{hidden}}^*$ proporcionalmente a $1/d$, empurrando os passos reais cada vez mais fundo abaixo do limiar de *swamping* do `BF16` e tornando a cópia mestra `FP32` ainda mais crítica em modelos largos.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: pratica-parte-03-ex-02
+    number: 2
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap09
+      - cap11
+    title: 'Decomposição $16\Psi$, ZeRO-1/3 e tempo de anel *InfiniBand* no *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o pré-treinamento do *Lumen-7B* ($\Psi = 5\,939\,400\,704$ parâmetros *untied*, [Tabela 9.1](cap09#cap09-tab-lumen-orcamento)) em dois nós totalizando $N_d = 16$ GPUs de `80 GiB` sob paralelismo de dados puro, com estados estáticos em precisão mista $16\Psi$ (`BF16` para pesos e gradientes; `FP32` para estados do AdamW) e enlace *InfiniBand* de `50 GB/s` unidirecionais por GPU ($1\text{ GiB} = 2^{30}\text{ B}$; $1\text{ GB} = 10^9\text{ B}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a memória estática por GPU (em $\text{GiB}$) sob **DDP**, **ZeRO-1** e **ZeRO-3 (FSDP)** para $N_d = 16$.'
+          - title: '(b)'
+            text: 'Incluindo o fator finito do anel $\frac{N_d - 1}{N_d}$ ([Equação (11.1)](cap11#cap11-eq-coletivos-anel)), calcule o volume de comunicação enviado por GPU por passo de otimização (em $\text{GB}$ decimais e em $\text{GiB}$ binários) para **ZeRO-1** e para **ZeRO-3**.'
+          - title: '(c)'
+            text: 'Desprezando latência fixa e sobreposição com computação, calcule o tempo mínimo de rede por passo (em **milissegundos**, $2$ casas decimais) sobre o *InfiniBand* (`50 GB/s`) para **ZeRO-3** em $N_d = 16$ e informe esse valor no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe primeiro o valor de $1\Psi\text{ B}$ em $\text{GiB}$ para calcular DDP, ZeRO-1 e ZeRO-3; depois converta os elementos `BF16` comunicados em bytes antes de dividir pela banda em base decimal.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule a [Equação (9.3)](cap09#cap09-eq-memoria-16psi) com a [Equação (11.1)](cap11#cap11-eq-coletivos-anel), a [Equação (11.2)](cap11#cap11-eq-zero-memoria) e a [Tabela 11.1](cap11#cap11-tab-zero-comparacao).'
+    numeric_check:
+      expected: 668.18
+      tol_abs: 0.2
+      unit: 'ms'
+      placeholder: 'Ex.: 450.00'
+      traps:
+        - value: 712.73
+          tol_abs: 0.25
+          feedback: 'Você usou o volume assintótico sem aplicar o fator finito de anel $\frac{N_d - 1}{N_d}$ para $N_d = 16$.'
+        - value: 445.46
+          tol_abs: 0.25
+          feedback: 'Esse tempo corresponde ao volume de comunicação do ZeRO-1 (ou ZeRO-2); o item (c) pede ZeRO-3.'
+        - value: 334.09
+          tol_abs: 0.25
+          feedback: 'Faltou converter os elementos comunicados em `BF16` para bytes (multiplicar por $b = 2$ bytes por elemento).'
+        - value: 74.24
+          tol_abs: 0.25
+          feedback: 'Você dividiu o volume pela banda do *NVLink* intra-nó em vez da banda do *InfiniBand* entre nós.'
+    solution:
+      strategy: 'Avaliar a [Equação (11.2)](cap11#cap11-eq-zero-memoria) em $N_d = 16$, multiplicar os volumes de anel em elementos `BF16` por $2\frac{15}{16}$ bytes e dividir pela banda decimal de `50 GB/s`.'
+      steps:
+        - type: paragraph
+          text: '**(a) Memória estática por GPU:** como $\Psi / 2^{30} \approx 5{,}5315\text{ GiB}$, a [Equação (11.2)](cap11#cap11-eq-zero-memoria) em $N_d = 16$ fornece:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              M_{\text{DDP}} &= 16\Psi \approx 88{,}50\text{ GiB}, \\
+              M_{\text{ZeRO-1}} &= \left(4 + \frac{12}{16}\right)\Psi = 4{,}75\Psi \approx 26{,}27\text{ GiB}, \\
+              M_{\text{ZeRO-3}} &= \frac{16\Psi}{16} = 1\Psi \approx 5{,}53\text{ GiB}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) Volumes finitos em anel:** cada elemento `BF16` pesa $2\text{ B}$ e o fator de anel em $N_d = 16$ é $\frac{15}{16} = 0{,}9375$. Assim:'
+        - type: list
+          style: bullet
+          items:
+            - title: 'ZeRO-1 ($2\frac{15}{16}\Psi$ elementos `BF16`)'
+              text: '$3{,}75\Psi\text{ B} = 22\,272\,752\,640\text{ B} \approx 22{,}27\text{ GB}$ ($20{,}74\text{ GiB}$).'
+            - title: 'ZeRO-3 ($3\frac{15}{16}\Psi$ elementos `BF16`)'
+              text: '$5{,}625\Psi\text{ B} = 33\,409\,128\,960\text{ B} \approx 33{,}41\text{ GB}$ ($31{,}11\text{ GiB}$).'
+        - type: paragraph
+          text: '**(c) Tempo mínimo de rede no ZeRO-3:** dividindo o volume em bytes pela taxa unidirecional de $5{,}0 \times 10^{10}\text{ B/s}$:'
+        - type: formula
+          latex: |
+            t_{\text{ZeRO-3}} = \frac{33\,409\,128\,960\text{ B}}{5{,}0 \times 10^{10}\text{ B/s}} = 0{,}668183\text{ s} \approx \mathbf{668{,}18\text{ ms}}.
+      audit_points:
+        - 'Obteve $88{,}50\text{ GiB}$ (DDP), $26{,}27\text{ GiB}$ (ZeRO-1) e $5{,}53\text{ GiB}$ (ZeRO-3) em base binária $2^{30}$.'
+        - 'Incluiu o fator $\frac{15}{16}$ e $2\text{ B/elemento}$, obtendo $22{,}27\text{ GB}$ (ZeRO-1) e $33{,}41\text{ GB}$ (ZeRO-3).'
+        - 'Converteu corretamente para $668{,}18\text{ ms}$ em *InfiniBand* (`50 GB/s`).'
+      common_pitfall: 'Omitir o fator $2\text{ B}$ do `BF16`, misturar `GiB` com `GB/s` (erro de $7{,}37\%$) ou usar o coeficiente $2\Psi$ do ZeRO-1 ao calcular ZeRO-3.'
+      sanity_check: 'A razão entre os volumes de ZeRO-3 e ZeRO-1 é exatamente $33{,}409 / 22{,}273 = 1{,}50$, e $5{,}5315 \times 16 = 88{,}504\text{ GiB}$ fecha o total estático do *Lumen-7B*.'
+      insight: 'Em dois nós sobre *InfiniBand*, ZeRO-3 derruba a memória estática para apenas $5{,}53\text{ GiB}$ por GPU, mas impõe $50\%$ mais tráfego de rede por passo ($+222{,}7\text{ ms}$ sem sobreposição) frente ao ZeRO-1, que já cabe confortavelmente em `80 GiB`.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_02'
+
+  - type: heading
+    id: pratica-parte-03-padrao-acoplamentos
+    level: 2
+    text: 'Acoplamentos de otimização e hardware'
+
+  - type: exercise
+    id: pratica-parte-03-ex-03
+    number: 3
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap08
+      - cap09
+    title: 'Cadeia de variação: agenda WSD estendida e equilíbrio de *overtraining*'
+    prompt:
+      - type: paragraph
+        text: 'Considere um modelo denso com $N_1 = 10 \times 10^9$ parâmetros não-*embedding* modelado pela lei de escala paramétrica de Hoffmann et al. (Abordagem 3: $E = 1{,}69$, $A = 406{,}4$, $B = 410{,}7$, $\alpha = 0{,}34$, $\beta = 0{,}28$; [Equação (9.4)](cap09#cap09-eq-hoffmann)). O treinamento usa lote global fixo de $B_{\text{tok}} = 2 \times 10^6$ *tokens*/passo e agenda **WSD** com $T_w = 2\,000$, $\eta_{\max} = 3{,}0 \times 10^{-4}$, $\eta_{\min} = 3{,}0 \times 10^{-5}$ e cauda de decaimento linear cobrindo os últimos $10\%$ dos passos.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Na **Corrida A** ($D_A = 200 \times 10^9$ *tokens*, $20 N_1$), calcule o número total de passos $T_{\text{tot}}^{(A)}$, o fim do patamar estável $T_s^{(A)}$, o orçamento $C_A = 6 N_1 D_A$ e a perda prevista $L(N_1, D_A)$.'
+          - title: '(b)'
+            text: 'Antes de iniciar a cauda de decaimento em $T_s^{(A)}$, a equipe decide retomar do *checkpoint* estável e estender o treino na **Corrida B** até $D_B = 2{,}0 \times 10^{12}$ *tokens* ($200 N_1$), mantendo a cauda linear de $10\%$. Calcule $T_{\text{tot}}^{(B)}$, $T_s^{(B)}$, a taxa $\eta_{\text{WSD}}^{(B)}$ em $t = 950\,000$ e a nova perda $L(N_1, D_B)$. Explique por que a WSD evita desperdiçar os primeiros $90\%$ da Corrida A frente a uma agenda cosseno fechada em $D_A$.'
+          - title: '(c)'
+            text: 'Compare a Corrida B ($N_1 = 10\text{ B}, D_B = 2{,}0\text{ T}$) com um modelo maior $N_2 = 20\text{ B}$ treinado até atingir exatamente a mesma perda $L(N_2, D_2) = L(N_1, D_B)$. Determine $D_2$ (em bilhões de *tokens*), o aumento percentual de FLOPs de treino pago pela Corrida B e o limiar de inferência $D_{\text{inf}}^*$ (em **trilhões de *tokens***, $3$ casas decimais) da [Equação (9.6)](cap09#cap09-eq-ciclo-vida). Informe $D_{\text{inf}}^*$ (em trilhões de *tokens*) no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Converta *tokens* em passos dividindo por $B_{\text{tok}}$ para posicionar $T_s$ e $t = 950\,000$; no item (c), encontre primeiro $D_2$ igualando as perdas previstas antes de aplicar o balanço de ciclo de vida.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a fórmula linear de decaimento da WSD na [Equação (8.4)](cap08#cap08-eq-agendas), inverta a [Equação (9.4)](cap09#cap09-eq-hoffmann) para $D_2$ e substitua em $D_{\text{inf}}^*$ da [Equação (9.6)](cap09#cap09-eq-ciclo-vida).'
+    numeric_check:
+      expected: 0.272
+      tol_abs: 0.005
+      unit: 'trilhões de tokens'
+      placeholder: 'Ex.: 0.500'
+      traps:
+        - value: 0.091
+          tol_abs: 0.005
+          feedback: 'Faltou o fator $3$ no numerador de $D_{\text{inf}}^*$ (razão entre $6ND$ do treino e $2ND_{\text{inf}}$ da inferência).'
+        - value: 0.544
+          tol_abs: 0.008
+          feedback: 'Você aplicou fator $6$ em vez de $3$, tratando a inferência como $1N$ FLOPs por *token* em vez de $2N$.'
+        - value: 0.955
+          tol_abs: 0.008
+          feedback: 'Esse valor é o volume de treino $D_2$ do modelo maior em trilhões de *tokens*, não o limiar de equilíbrio de inferência $D_{\text{inf}}^*$.'
+    solution:
+      strategy: 'Traduzir *tokens* em passos WSD, inverter a lei de potência de Hoffmann para igualar $L(N_2, D_2) = L(N_1, D_B)$ e calcular o empate de FLOPs de ciclo de vida.'
+      steps:
+        - type: paragraph
+          text: '**(a) Corrida A ($20 N_1$):** dividindo $200 \times 10^9$ por $2 \times 10^6$, obtemos $T_{\text{tot}}^{(A)} = 100\,000$ passos e $T_s^{(A)} = 90\,000$. O orçamento é $C_A = 6(10^{10})(2\times 10^{11}) = 1{,}2 \times 10^{22}\text{ FLOPs}$. Na [Equação (9.4)](cap09#cap09-eq-hoffmann):'
+        - type: formula
+          latex: |
+            L(10\text{ B},\, 200\text{ B}) = 1{,}69 + \frac{406{,}4}{(10^{10})^{0{,}34}} + \frac{410{,}7}{(2 \times 10^{11})^{0{,}28}} \approx 1{,}69 + 0{,}1618 + 0{,}2813 = 2{,}1331\text{ nats}.
+        - type: paragraph
+          text: '**(b) Extensão WSD na Corrida B ($200 N_1$):** com $D_B = 2{,}0 \times 10^{12}$, temos $T_{\text{tot}}^{(B)} = 1\,000\,000$ e $T_s^{(B)} = 900\,000$. O passo $t = 950\,000$ está exatamente na metade da cauda linear $[900\,000,\, 1\,000\,000]$, logo $\eta_{\text{WSD}}^{(B)}(950\,000) = \frac{1}{2}(3{,}0 \times 10^{-4} + 3{,}0 \times 10^{-5}) = 1{,}65 \times 10^{-4}$. A nova perda é $L(10\text{ B}, 2{,}0\text{ T}) \approx 1{,}69 + 0{,}16179 + 0{,}14765 \approx 1{,}9994\text{ nats}$ ($C_B = 1{,}2 \times 10^{23}\text{ FLOPs}$). Como a WSD mantém $\eta_t = \eta_{\max}$ até $T_s^{(A)}$, os $90\,000$ passos iniciais já seguem exatamente a mesma trajetória do patamar da Corrida B, ao passo que um cosseno calibrado para $D_A$ teria derrubado $\eta_t$ prematuramente.'
+        - type: paragraph
+          text: '**(c) Modelo $N_2 = 20\text{ B}$ e equilíbrio $D_{\text{inf}}^*$:** para $N_2 = 20\text{ B}$, o termo de capacidade cai para $A / (2\times 10^{10})^{0{,}34} \approx 0{,}127821\text{ nat}$, deixando $1{,}999442 - 1{,}69 - 0{,}127821 = 0{,}181620\text{ nat}$ para o termo de dados. Invertendo:'
+        - type: formula
+          latex: |
+            D_2 = \left(\frac{410{,}7}{0{,}181620}\right)^{1/0{,}28} \approx 954{,}68 \times 10^9\text{ tokens},
+            \qquad
+            C_2 = 6 N_2 D_2 \approx 1{,}1456 \times 10^{23}\text{ FLOPs}.
+        - type: paragraph
+          text: 'A Corrida B paga apenas $+4{,}75\%$ de FLOPs extras no treino ($1{,}2000$ contra $1{,}1456 \times 10^{23}$). Pela [Equação (9.6)](cap09#cap09-eq-ciclo-vida):'
+        - type: formula
+          latex: |
+            D_{\text{inf}}^* = \frac{3(N_1 D_B - N_2 D_2)}{N_2 - N_1}
+            = \frac{3(10 \times 2{,}0 - 20 \times 0{,}95468)}{20 - 10}\text{ T}
+            \approx \mathbf{0{,}272\text{ trilhões de tokens}}.
+      audit_points:
+        - 'Obteve $T_{\text{tot}}^{(A)} = 100\,000$, $T_s^{(A)} = 90\,000$ e $L_A \approx 2{,}1331\text{ nats}$.'
+        - 'Calculou $\eta_{\text{WSD}}^{(B)}(950\,000) = 1{,}65 \times 10^{-4}$, $L_B \approx 1{,}9994\text{ nats}$ e justificou a reutilização do patamar WSD.'
+        - 'Inverteu a perda para $D_2 \approx 954{,}68\text{ B}$ ($+4{,}75\%$ de FLOPs) e obteve $D_{\text{inf}}^* \approx 0{,}272\text{ T}$.'
+      common_pitfall: 'Esquecer de converter *tokens* em passos usando $B_{\text{tok}}$ ou confundir o fator $3 = 6/2$ de $D_{\text{inf}}^*$ com $6$ ou $1$.'
+      sanity_check: 'Em $D_{\text{inf}}^* = 271{,}92\text{ B}$, ambos os modelos gastam exatamente $6 N_1 D_B + 2 N_1 D_{\text{inf}}^* = 6 N_2 D_2 + 2 N_2 D_{\text{inf}}^* \approx 1{,}2544 \times 10^{23}\text{ FLOPs}$ totais.'
+      insight: 'A agenda WSD casa-se naturalmente com o *overtraining* consciente de inferência: permite estender o horizonte de *tokens* de $20N$ para $200N$ sem recomeçar do zero e recuperar o modesto prêmio de $+4{,}75\%$ no treino após servir apenas $272\text{ B}$ de *tokens*.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: pratica-parte-03-ex-04
+    number: 4
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap10
+      - cap11
+    title: 'Orçamento de ativações: SDPA padrão, FlashAttention e *Sequence Parallelism*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *Lumen-70B* ($L = 80$, $d = 8\,192$, $h = 64$, $n_{\text{kv}} = 8$, $d_k = 128$) treinando em precisão mista `BF16` ($b = 2\text{ B}$) com contexto longo $T = 16\,384$ e microlote $B_\mu = 1$, sob paralelismo de tensor intra-nó $N_t = 8$, *pipeline* 1F1B com $p = 4$ estágios ($20$ camadas por estágio) e *activation checkpointing* por bloco.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Determine quantas cabeças de consulta ($h_{\text{loc}}$) e de $K, V$ ($n_{\text{kv,loc}}$) residem em cada GPU sob $N_t = 8$. Para **um bloco** em execução nessa GPU, calcule a memória HBM exigida pelas matrizes $(S, P)$ em `BF16` na SDPA padrão versus o vetor auxiliar $L$ em `FP32` ($4\text{ B}$) no FlashAttention.'
+          - title: '(b)'
+            text: 'No estágio $0$ do *pipeline* 1F1B (que retém $p = 4$ microlotes em voo simultaneamente), calcule a memória total das entradas de bloco $\mathbf{x}^{(l)}$ salvas pelo *activation checkpointing* em `BF16` **sem *Sequence Parallelism* (SP)** e **com SP** (que particiona a dimensão $T$ entre as $N_t = 8$ GPUs).'
+          - title: '(c)'
+            text: 'Some a memória das entradas salvas no estágio $0$ com o *buffer* auxiliar de atenção do bloco ativo em execução, comparando o cenário sem otimizações (SDPA padrão sem SP, em $\text{GiB}$) com o cenário otimizado (FlashAttention com SP, em $\text{MiB}$). Informe o total otimizado em **MiB** no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Trabalhe em potências de dois ($T = 2^{14}$, $d = 2^{13}$, $1\text{ MiB} = 2^{20}\text{ B}$, $1\text{ GiB} = 2^{30}\text{ B}$) e conte quantas camadas × microlotes ficam retidas no estágio $0$ sob 1F1B.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a memória auxiliar da [Equação (10.5)](cap10#cap10-eq-io-flashattention) (e do [Gráfico 10.1](cap10#cap10-chart-memoria-aux)) com o particionamento TP/SP e a retenção 1F1B do [Exemplo 11.1](cap11#cap11-we-lumen70b-3d).'
+    numeric_check:
+      expected: 2560.5
+      tol_abs: 0.2
+      unit: 'MiB'
+      placeholder: 'Ex.: 4096.0'
+      traps:
+        - value: 20480.5
+          tol_abs: 0.5
+          feedback: 'Você aplicou o FlashAttention, mas esqueceu de dividir a memória das entradas de bloco por $N_t$ com *Sequence Parallelism*.'
+        - value: 640.5
+          tol_abs: 0.5
+          feedback: 'Você contou apenas as $L/p$ camadas de um único microlote, esquecendo que o estágio $0$ do 1F1B mantém $p$ microlotes em voo.'
+        - value: 10752.0
+          tol_abs: 1.0
+          feedback: 'Você aplicou *Sequence Parallelism*, mas manteve as matrizes $(S, P)$ da SDPA padrão em vez do vetor $L$ do FlashAttention.'
+        - value: 2564.0
+          tol_abs: 0.2
+          feedback: 'Você somou todas as $h$ cabeças no vetor $L$ sem dividi-las pelo grau de paralelismo de tensor $N_t$.'
+    solution:
+      strategy: 'Usar potências de dois para contabilizar cabeças locais sob $N_t = 8$, retenção $p(L/p) = L$ no estágio $0$ do 1F1B, divisão por $N_t$ do SP e redução $T\times$ do FlashAttention.'
+      steps:
+        - type: paragraph
+          text: '**(a) Cabeças locais e atenção de um bloco:** sob $N_t = 8$, cada GPU guarda $h_{\text{loc}} = 64 / 8 = 8$ cabeças de consulta e $n_{\text{kv,loc}} = 8 / 8 = 1$ cabeça $K, V$. Com $B_\mu = 1$ e $T = 16\,384 = 2^{14}$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              M_{(S,P)} &= 2 \cdot 1 \cdot 8 \cdot (2^{14})^2 \cdot 2\text{ B} = 2^{33}\text{ B} = 8{,}0\text{ GiB}, \\
+              M_{L} &= 1 \cdot 8 \cdot 2^{14} \cdot 4\text{ B} = 2^{19}\text{ B} = 0{,}5\text{ MiB}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) Entradas salvas no estágio $0$ sob 1F1B:** cada entrada $\mathbf{x}^{(l)} \in \mathbb{R}^{1 \times 16\,384 \times 8\,192}$ em `BF16` ocupa $2^{14} \cdot 2^{13} \cdot 2 = 2^{28}\text{ B} = 256\text{ MiB} = 0{,}25\text{ GiB}$. Como o estágio $0$ retém $p = 4$ microlotes sobre $L/p = 20$ camadas, acumulam-se $p \cdot (L/p) = 80$ tensores de entrada: $80 \times 0{,}25 = 20{,}0\text{ GiB}$ sem SP. Ativando SP ao longo de $N_t = 8$, cada GPU retém $T / 8$ *tokens*, derrubando o consumo para $20{,}0 / 8 = 2{,}5\text{ GiB} = 2\,560\text{ MiB}$.'
+        - type: paragraph
+          text: '**(c) Balanço combinado no estágio $0$:** sem otimizações, a GPU precisa de $20{,}0 + 8{,}0 = 28{,}0\text{ GiB}$ só para entradas salvas e $(S, P)$ do bloco ativo. Combinando FlashAttention e SP, o total cai para:'
+        - type: formula
+          latex: |
+            M_{\text{otimizado}} = 2\,560\text{ MiB} + 0{,}5\text{ MiB} = \mathbf{2\,560{,}5\text{ MiB}} \approx 2{,}5005\text{ GiB}.
+      audit_points:
+        - 'Obteve $h_{\text{loc}} = 8$, $n_{\text{kv,loc}} = 1$, $M_{(S,P)} = 8{,}0\text{ GiB}$ e $M_L = 0{,}5\text{ MiB}$.'
+        - 'Multiplicou $p \cdot (L/p) = 80$ entradas de $256\text{ MiB}$, chegando a $20{,}0\text{ GiB}$ sem SP e $2{,}5\text{ GiB}$ ($2\,560\text{ MiB}$) com SP.'
+        - 'Somou $2\,560 + 0{,}5 = 2\,560{,}5\text{ MiB}$ ($11{,}2\times$ abaixo dos $28{,}0\text{ GiB}$ iniciais).'
+      common_pitfall: 'Esquecer os $p = 4$ microlotes simultâneos do estágio $0$ no 1F1B ou deixar de dividir o número de cabeças $h$ por $N_t$ na conta da atenção local.'
+      sanity_check: 'A razão $M_{(S,P)} / M_L = 8\,192\text{ MiB} / 0{,}5\text{ MiB} = 16\,384 = T$ confere exatamente a relação da [Equação (10.5)](cap10#cap10-eq-io-flashattention).'
+      insight: 'Em contextos longos, FlashAttention e *Sequence Parallelism* atacam parcelas complementares da HBM: o primeiro elimina a explosão $O(T^2)$ dentro do bloco ativo e o segundo divide por $N_t$ a pilha $O(L T d)$ de fronteiras retidas pelo *checkpointing*.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: pratica-parte-03-ex-05
+    number: 5
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap08
+      - cap10
+    title: 'Avaliação de tese: *loss scaling*, `BF16` e recorte de norma global'
+    prompt:
+      - type: paragraph
+        text: 'Classifique cada afirmação de engenharia abaixo como **verdadeira**, **falsa** ou **condicional**, apresentando demonstração algébrica ou contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Em treinamento com precisão mista `FP16` e *loss scaling* $S_{\text{loss}} > 1$, aplicar o recorte de norma global `clip_grad_norm_(max_norm=c)` antes de dividir os gradientes por $S_{\text{loss}}$ produz o mesmo gradiente efetivo que desescalonar primeiro e recortar depois, desde que $S_{\text{loss}}\|\mathbf{g}\|_2$ não sofra *overflow*.”'
+          - title: '(II)'
+            text: '“Ao migrar um pré-treinamento estável de `FP16` para `BF16`, podemos remover simultaneamente o *loss scaling* dinâmico e a cópia mestra em `FP32` dos pesos sem prejudicar a precisão do passo do AdamW, pois `BF16` preserva o mesmo alcance dinâmico do `FP32`.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (I), escreva simbolicamente os dois operadores compostos sobre $\mathbf{g}_{\text{esc}} = S_{\text{loss}}\mathbf{g}$ e compare as regiões definidas pelo limiar $c$. Em (II), analise separadamente as consequências dos bits de expoente e dos bits de mantissa.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare a fórmula do recorte global na [Equação (8.5)](cap08#cap08-eq-clipping-zloss) nos dois ordenamentos e consulte os limites de alcance e resolução da [Tabela 10.1](cap10#cap10-tab-formatos-fp) e da [Equação (10.1)](cap10#cap10-eq-ponto-flutuante).'
+    solution:
+      verdict: '(I) Condicional (falsa em geral; só coincide no regime trivial $\|\mathbf{g}\|_2 \le c / S_{\text{loss}}$). (II) Parcialmente verdadeira, logo falsa no enunciado conjunto: `BF16` dispensa o *loss scaling* dinâmico, mas continua exigindo a cópia mestra `FP32` contra *swamping*.'
+      strategy: 'Comparar explicitamente $\frac{1}{S}\operatorname{clip}(S\mathbf{g}, c)$ com $\operatorname{clip}(\mathbf{g}, c)$ em (I) e separar alcance dinâmico (expoente) de resolução relativa (mantissa) em (II).'
+      steps:
+        - type: paragraph
+          text: '**(I) Ordem de desescalonamento e recorte:** seja $\mathbf{g}_{\text{esc}} = S\mathbf{g}$ com $S = S_{\text{loss}} > 1$ e $\varepsilon = 0$ na [Equação (8.5)](cap08#cap08-eq-clipping-zloss). Desescalonando primeiro, obtemos $\tilde{\mathbf{g}}_{\text{correto}} = \min\!\left(1,\, \frac{c}{\|\mathbf{g}\|_2}\right)\mathbf{g}$. Recortando antes de dividir por $S$, obtemos:'
+        - type: formula
+          latex: |
+            \tilde{\mathbf{g}}_{\text{invertido}}
+            = \frac{1}{S}\min\!\left(1,\; \frac{c}{S\|\mathbf{g}\|_2}\right)(S\mathbf{g})
+            = \min\!\left(1,\; \frac{c/S}{\|\mathbf{g}\|_2}\right)\mathbf{g}.
+        - type: paragraph
+          text: 'A ordem invertida equivale a derrubar o limiar efetivo de $c$ para $c/S$. Os dois resultados só coincidem quando $\|\mathbf{g}\|_2 \le c/S$ (nenhum recorte dispara). Contraexemplo: para $\mathbf{g} = [0{,}6,\, 0{,}8]^\top$ ($\|\mathbf{g}\|_2 = 1{,}0$), $c = 1{,}0$ e $S = 1\,024$, a ordem correta preserva $\tilde{\mathbf{g}} = [0{,}6,\, 0{,}8]^\top$, enquanto recortar antes encolhe o gradiente em $1\,024\times$ para $\|\tilde{\mathbf{g}}\|_2 = 1/1\,024 \approx 9{,}77 \times 10^{-4}$.'
+        - type: paragraph
+          text: '**(II) Remoção de *loss scaling* e cópia mestra em `BF16`:** a primeira metade é verdadeira na prática porque `BF16` tem $8$ bits de expoente (menor normal $1{,}18 \times 10^{-38}$, máximo $3{,}39 \times 10^{38}$), eliminando o *underflow* de gradientes pequenos que exigia *loss scaling* em `FP16`. Porém, a segunda metade é falsa: `BF16` tem apenas $p = 7$ bits de mantissa ($\varepsilon_{\text{mach}} = 2^{-7} \approx 7{,}81 \times 10^{-3}$). Em $w = 1{,}0$, qualquer passo $|\Delta w| = 3 \times 10^{-4} < 2^{-8} \approx 3{,}91 \times 10^{-3}$ é zerado por *swamping* ([Armadilha do Capítulo 10](cap10#cap10-pitfall-swamping-bf16)), congelando o treino.'
+      audit_points:
+        - 'Mostrou algebricamente que recortar antes de desescalonar troca $c$ por $c/S_{\text{loss}}$ e identificou a única região de igualdade $\|\mathbf{g}\|_2 \le c/S_{\text{loss}}$.'
+        - 'Exibiu contraexemplo numérico explícito para (I) demonstrando a compressão indevida da norma.'
+        - 'Separou corretamente em (II) o papel dos $8$ bits de expoente (dispensa *loss scaling*) do papel dos $7$ bits de mantissa (exige cópia mestra `FP32`).'
+      common_pitfall: 'Achar que, como o recorte global é homogêneo na direção, multiplicar por $S$ antes e dividir por $S$ depois se cancelam mesmo quando $S\|\mathbf{g}\|_2 > c$.'
+      sanity_check: 'Para $S = 1\,024$ e $\mathbf{g} = [0{,}0003,\, 0{,}0004]^\top$ ($\|\mathbf{g}\|_2 = 5 \times 10^{-4} < 1/1\,024$), $\|S\mathbf{g}\|_2 = 0{,}512 < 1$ e ambas as ordens devolvem $\mathbf{g}$ intacto; acima de $c/S$, divergem.'
+      insight: 'No *loop* de precisão mista em `FP16`, a ordem canônica `unscale_ -> clip_grad_norm_ -> step` é invariante obrigatório, e mesmo no `BF16` a distinção entre alcance dinâmico e resolução mantém a cópia mestra `FP32` indispensável.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_05'
+
+  - type: heading
+    id: pratica-parte-03-sintese-auditoria
+    level: 2
+    text: 'Construção, variação e auditoria técnica'
+
+  - type: exercise
+    id: pratica-parte-03-ex-06
+    number: 6
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap08
+      - cap09
+    title: 'Otimização de Lagrange sob custo de ciclo de vida $6ND + 2ND_{\text{inf}}$'
+    prompt:
+      - type: paragraph
+        text: 'No [Teorema 9.1](cap09#cap09-thm-chinchilla-lagrange), minimizamos $L(N, D) = E + A N^{-\alpha} + B D^{-\beta}$ sob orçamento exclusivo de treinamento $C = 6ND$. Suponha agora que o orçamento **total de ciclo de vida** $C_{\text{tot}} = 6ND + 2 N D_{\text{inf}}$ seja fixo, com demanda de inferência conhecida $D_{\text{inf}} > 0$ ([Equação (9.6)](cap09#cap09-eq-ciclo-vida)).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Formule o Lagrangiano $\mathcal{L}(N, D, \lambda)$ para minimizar $L(N, D)$ sujeito a $6ND + 2 N D_{\text{inf}} = C_{\text{tot}}$ e derive a condição exata de primeira ordem relacionando $\alpha A N^{-\alpha}$ e $\beta B D^{-\beta}$ por meio de um fator dependente de $D_{\text{inf}} / D$.'
+          - title: '(b)'
+            text: 'Analise os regimes limites $D_{\text{inf}} \to 0$ e $D_{\text{inf}} \gg D$, demonstrando qualitativamente por que $D_{\text{inf}} > 0$ desloca o ponto ótimo na direção de menor $N$ e maior razão $D/N$.'
+          - title: '(c)'
+            text: 'Usando os coeficientes da Abordagem 3 ($A = 406{,}4$, $B = 410{,}7$, $\alpha = 0{,}34$, $\beta = 0{,}28$), fixe $N = 6{,}0 \times 10^9$ (porte do *Lumen-7B*) e $D = 1{,}2 \times 10^{12}$ *tokens* ($200 N$). Calcule a demanda de inferência exata $D_{\text{inf}}$ (em **trilhões de *tokens***, $3$ casas decimais) para a qual esse par $(N, D)$ satisfaz a condição de otimalidade derivada em (a), e informe esse valor no verificador abaixo.'
+          - title: '(d)'
+            text: 'Explique como deslocar o treino de $N = 6\text{ B}$ do ótimo puro de Chinchilla ($D_{\text{inf}} = 0$) para $D = 1{,}2\text{ T}$ *tokens* impacta a escolha da agenda de taxa de aprendizado (cosseno vs. WSD) e o decaimento acumulado $(1 - \eta_t\lambda)$ no AdamW ([Capítulo 08](cap08)).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Anule as derivadas parciais em $N$ e em $D$, multiplique cada equação pela respectiva variável para isolar $\lambda N$ e elimine o multiplicador dividindo uma equação pela outra.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Reproduza a estrutura do Passo 1 da prova do [Teorema 9.1](cap09#cap09-thm-chinchilla-lagrange), agora com a restrição $2N(3D + D_{\text{inf}}) = C_{\text{tot}}$ da [Equação (9.6)](cap09#cap09-eq-ciclo-vida).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Após eliminar $\lambda$, note que $D_{\text{inf}}$ aparece linearmente na razão entre os dois termos marginais $\alpha A N^{-\alpha}$ e $\beta B D^{-\beta}$; no item (d), relacione horizonte incerto de demanda à flexibilidade de parada da WSD.'
+    numeric_check:
+      expected: 1.339
+      tol_abs: 0.01
+      unit: 'trilhões de tokens'
+      placeholder: 'Ex.: 2.100'
+      traps:
+        - value: 0.446
+          tol_abs: 0.01
+          feedback: 'Faltou o fator $3$ vindo da razão $6D / (2D_{\text{inf}})$ ao isolar $D_{\text{inf}}$ na condição de Lagrange.'
+        - value: 4.939
+          tol_abs: 0.02
+          feedback: 'Você esqueceu de subtrair $1$ da razão entre os termos marginais antes de multiplicar por $3D$.'
+        - value: 2.678
+          tol_abs: 0.02
+          feedback: 'Você usou fator $6$ em vez de $3$, esquecendo que a inferência custa $2N$ FLOPs por *token* e não $1N$.'
+    solution:
+      strategy: 'Escrever as condições de primeira ordem do Lagrangiano com a restrição $6ND + 2ND_{\text{inf}} = C_{\text{tot}}$, dividir as duas equações para eliminar $\lambda$ e resolver explicitamente para $D_{\text{inf}}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Condição de primeira ordem:** para $\mathcal{L}(N, D, \lambda) = E + A N^{-\alpha} + B D^{-\beta} + \lambda(6ND + 2ND_{\text{inf}} - C_{\text{tot}})$, igualamos as derivadas parciais a zero:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \frac{\partial\mathcal{L}}{\partial N} &= -\alpha A N^{-\alpha - 1} + \lambda(6D + 2D_{\text{inf}}) = 0
+              \implies \alpha A N^{-\alpha} = \lambda N(6D + 2D_{\text{inf}}), \\
+              \frac{\partial\mathcal{L}}{\partial D} &= -\beta B D^{-\beta - 1} + 6\lambda N = 0
+              \implies \beta B D^{-\beta} = 6\lambda ND.
+            \end{aligned}
+        - type: paragraph
+          text: 'Dividindo a primeira identidade pela segunda, $\lambda N$ cancela-se e resulta a condição exata de ciclo de vida:'
+        - type: formula
+          latex: |
+            \frac{\alpha A N^{-\alpha}}{\beta B D^{-\beta}} = \frac{6D + 2D_{\text{inf}}}{6D} = 1 + \frac{D_{\text{inf}}}{3D}.
+        - type: paragraph
+          text: '**(b) Regimes limites:** quando $D_{\text{inf}} \to 0$, o fator direito converge para $1$, recuperando o equilíbrio clássico $\alpha A N^{-\alpha} = \beta B D^{-\beta}$ do [Teorema 9.1](cap09#cap09-thm-chinchilla-lagrange). Para $D_{\text{inf}} > 0$ (e especialmente para $D_{\text{inf}} \gg 3D$), o lado direito cresce acima de $1$, obrigando $N^{-\alpha}$ a ser proporcionalmente maior que $D^{-\beta}$, isto é, o ótimo de ciclo de vida reduz $N$ e eleva $D$ (deslocando o modelo para o regime de *overtraining*).'
+        - type: paragraph
+          text: '**(c) Cálculo de $D_{\text{inf}}$ para $N = 6{,}0\text{ B}$ e $D = 1{,}2\text{ T}$:** avaliando os termos marginais:'
+        - type: formula
+          latex: |
+            \alpha A N^{-\alpha} = 0{,}34(406{,}4)(6 \times 10^9)^{-0{,}34} \approx 0{,}065443,
+            \qquad
+            \beta B D^{-\beta} = 0{,}28(410{,}7)(1{,}2 \times 10^{12})^{-0{,}28} \approx 0{,}047699.
+        - type: paragraph
+          text: 'A razão vale $r = 0{,}065443 / 0{,}047699 \approx 1{,}371985$. Isolando $D_{\text{inf}} = 3D(r - 1)$:'
+        - type: formula
+          latex: |
+            D_{\text{inf}} = 3(1{,}2\text{ T})(1{,}371985 - 1) \approx \mathbf{1{,}339\text{ trilhões de tokens}}.
+        - type: paragraph
+          text: '**(d) Impacto em agendas e AdamW:** com $D_{\text{inf}} = 0$, o ótimo de Chinchilla para $N = 6\text{ B}$ ocorreria em $D \approx 387{,}8\text{ B}$ *tokens* ($3{,}1\times$ menos que $1{,}2\text{ T}$). Como a demanda real $D_{\text{inf}}$ é incerta antes do lançamento, fixar um decaimento cosseno em $388\text{ B}$ impediria estender o treino se a adoção crescer; a agenda WSD ([Capítulo 08](cap08#cap08-agendas-warmup-wsd)) permite prolongar o patamar estável conforme a projeção de $D_{\text{inf}}$. Além disso, triplicar o número de passos sob $\eta_{\max}$ constante eleva a soma $\sum_t \eta_t \lambda$ no AdamW, podendo exigir recalibrar $\lambda$ para evitar encolhimento excessivo das matrizes 2D.'
+      audit_points:
+        - 'Derivou $\frac{\alpha A N^{-\alpha}}{\beta B D^{-\beta}} = 1 + \frac{D_{\text{inf}}}{3D}$ sem saltos a partir do Lagrangiano.'
+        - 'Recuperou Chinchilla em $D_{\text{inf}} \to 0$ e provou o deslocamento para menor $N$ e maior $D$ quando $D_{\text{inf}} > 0$.'
+        - 'Obteve $r \approx 1{,}3720$ e $D_{\text{inf}} \approx 1{,}339\text{ T}$ *tokens*.'
+        - 'Conectou a expansão de $D$ à flexibilidade de horizonte da WSD e ao decaimento acumulado do AdamW.'
+      common_pitfall: 'Derivar $6ND + 2ND_{\text{inf}}$ em relação a $D$ incluindo $2ND_{\text{inf}}$ erroneamente, ou esquecer de subtrair $1$ ao inverter $1 + D_{\text{inf}}/(3D)$.'
+      alternative_approach:
+        title: 'Via substituição direta $D(N)$ sem multiplicador $\lambda$'
+        steps:
+          - type: paragraph
+            text: 'Isolando $D(N) = \frac{C_{\text{tot}}}{6N} - \frac{D_{\text{inf}}}{3}$ na restrição de ciclo de vida, temos $\frac{dD}{dN} = -\frac{C_{\text{tot}}}{6N^2} = -\frac{3D + D_{\text{inf}}}{3N}$. Anulando a derivada total $\frac{dL}{dN} = -\alpha A N^{-\alpha - 1} - \beta B D^{-\beta - 1}\frac{dD}{dN} = 0$, resulta imediatamente $\alpha A N^{-\alpha} = \beta B D^{-\beta}\left(1 + \frac{D_{\text{inf}}}{3D}\right)$.'
+      sanity_check: 'Fixando $C_{\text{tot}} = 6ND + 2ND_{\text{inf}}$ com $D_{\text{inf}} = 1{,}33914\text{ T}$, perturbar $N$ em $\pm 0{,}01\%$ (ajustando $D$ na restrição) eleva estritamente $L(N, D)$ nos dois lados, confirmando mínimo local estrito.'
+      insight: 'O *overtraining* não é uma heurística *ad hoc*: emerge exatamente da condição de primeira ordem de Lagrange assim que a inferência entra no orçamento global de FLOPs.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: pratica-parte-03-ex-07
+    number: 7
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap09
+      - cap10
+    title: 'Cadeia *Roofline* e *tiling* FlashAttention: `BF16` versus `FP8`'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma cabeça de autoatenção causal no passe *forward* ($d_k = 128$, $T = 8\,192$, $B = 1$, carga aritmética causal de $2 T^2 d_k$ FLOPs) executando em uma GPU classe H100 SXM5 ($\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$, pico $\pi_{\text{BF16}} = 989\text{ TFLOP/s}$ em `BF16` com $b = 2\text{ B}$ e pico $\pi_{\text{FP8}} = 1\,979\text{ TFLOP/s}$ em `FP8` `E4M3` com $b = 1\text{ B}$), com orçamento de SRAM por SM de $M_{\text{bytes}} = 64\text{ KiB}$ ($65\,536\text{ B}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule os pontos de joelho *roofline* $I^*_{\text{BF16}}$ e $I^*_{\text{FP8}}$ (em $\text{FLOP/byte}$). Por que, em `FP8`, a prática adota `E4M3` para pesos e ativações e `E5M2` para gradientes?'
+          - title: '(b)'
+            text: 'Usando a [Equação (10.4)](cap10#cap10-eq-tiling-sizes) com $M = M_{\text{bytes}} / b$ elementos, calcule as dimensões de bloco $(B_r, B_c)$ e o número de blocos $T_r = T / B_r$ tanto em `BF16` quanto em `FP8`.'
+          - title: '(c)'
+            text: 'No FlashAttention causal com *loop* externo em $Q$ (lendo $Q$, escrevendo $O$, lendo os pares causais $(K_j, V_j)$ para $j \le i$ e gravando $L$ em `FP32`), o tráfego exato na HBM por cabeça é $(T_r + 3) T d_k b + 4T$ bytes. Calcule os bytes transferidos, a razão de redução de HBM ao migrar de `BF16` para `FP8` e as intensidades aritméticas $I_{\text{BF16}}$ e $I_{\text{FP8}}$ (classificando o regime no *roofline*). Informe $I_{\text{FP8}}$ (em $\text{FLOP/byte}$, $2$ casas decimais) no verificador abaixo.'
+          - title: '(d)'
+            text: 'Com $B_c$ fixado pela SRAM de $64\text{ KiB}$, obtenha o limite assintótico de $I_{\text{FP8}}(T)$ quando $T \to \infty$ e compare-o com $I^*_{\text{FP8}}$. Como esse gargalo de banda interage com o ponto de cruzamento $T^*_{\text{causal}}$ das projeções lineares do [Capítulo 09](cap09#cap09-eq-flops-bloco)?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Atente ao duplo efeito de cortar $b$ de $2$ para $1$: além de reduzir à metade o tamanho em bytes de cada elemento trafegado, dobra a capacidade $M$ da SRAM em elementos e reduz $T_r$ à metade.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (10.2)](cap10#cap10-eq-roofline) para $I^*$, a [Equação (10.4)](cap10#cap10-eq-tiling-sizes) para $(B_r, B_c)$ e a [Tabela 10.1](cap10#cap10-tab-formatos-fp) para contrastar `E4M3` e `E5M2`.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), escreva $T_r = T / B_c$ dentro da fração $\text{FLOPs}/\text{bytes}$ e divida numerador e denominador por $T^2 d_k$ antes de fazer $T \to \infty$.'
+    numeric_check:
+      expected: 244.42
+      tol_abs: 0.2
+      unit: 'FLOP/byte'
+      placeholder: 'Ex.: 180.00'
+      traps:
+        - value: 488.85
+          tol_abs: 0.4
+          feedback: 'Você utilizou $4 T^2 d_k$ FLOPs (atenção densa completa) em vez dos $2 T^2 d_k$ FLOPs do passe causal.'
+        - value: 125.04
+          tol_abs: 0.3
+          feedback: 'Você manteve os blocos $(B_r, B_c)$ do `BF16` ao migrar para `FP8`, ignorando que a SRAM comporta o dobro de elementos em $1$ byte.'
+        - value: 62.53
+          tol_abs: 0.3
+          feedback: 'Esse valor é a intensidade aritmética em `BF16`; o verificador pede o resultado em `FP8`.'
+        - value: 256.0
+          tol_abs: 0.3
+          feedback: 'Esse é o limite assintótico $T \to \infty$; para $T = 8\,192$, mantenha os termos $+3 T d_k b$ e $+4T$ no denominador.'
+    solution:
+      strategy: 'Calcular os joelhos *roofline*, redimensionar $(B_r, B_c)$ conforme $M = M_{\text{bytes}}/b$, computar o tráfego HBM causal exato e tomar o limite $T \to \infty$ de $I_{\text{FP8}}(T)$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Joelhos *roofline* e papéis do `FP8`:** pela [Equação (10.2)](cap10#cap10-eq-roofline), $I^*_{\text{BF16}} = 989 / 3{,}35 \approx 295{,}22\text{ FLOP/byte}$ e $I^*_{\text{FP8}} = 1\,979 / 3{,}35 \approx 590{,}75\text{ FLOP/byte}$. Pela [Tabela 10.1](cap10#cap10-tab-formatos-fp), `E4M3` dedica $3$ bits à mantissa (máximo $448$), priorizando resolução para pesos e ativações escalados; `E5M2` dedica $5$ bits ao expoente (faixa até $57\,344$ e menor normal $6{,}10 \times 10^{-5}$), absorvendo a maior dispersão dinâmica dos gradientes.'
+        - type: paragraph
+          text: '**(b) Blocos na SRAM ($64\text{ KiB} = 65\,536\text{ B}$):** com $4 d_k = 512$, a [Equação (10.4)](cap10#cap10-eq-tiling-sizes) resulta em:'
+        - type: list
+          style: bullet
+          items:
+            - title: '`BF16` ($b = 2$, $M = 32\,768$ elementos)'
+              text: '$B_c = \lceil 32\,768 / 512 \rceil = 64$, $B_r = \min(64, 128) = 64$, logo $T_r = 8\,192 / 64 = 128$.'
+            - title: '`FP8` ($b = 1$, $M = 65\,536$ elementos)'
+              text: '$B_c = \lceil 65\,536 / 512 \rceil = 128$, $B_r = \min(128, 128) = 128$, logo $T_r = 8\,192 / 128 = 64$.'
+        - type: paragraph
+          text: '**(c) Tráfego HBM e intensidade aritmética:** os FLOPs causais de uma cabeça valem $2 (8\,192)^2 (128) = 17\,179\,869\,184\text{ FLOPs} \approx 17{,}18\text{ GFLOP}$. Substituindo em $(T_r + 3) T d_k b + 4T$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \text{Bytes}_{\text{BF16}} &= 131 \cdot 8\,192 \cdot 128 \cdot 2 + 32\,768 = 274\,759\,680\text{ B}
+              \implies I_{\text{BF16}} \approx 62{,}53\text{ FLOP/byte}, \\
+              \text{Bytes}_{\text{FP8}} &= 67 \cdot 8\,192 \cdot 128 \cdot 1 + 32\,768 = 70\,287\,360\text{ B}
+              \implies I_{\text{FP8}} \approx \mathbf{244{,}42\text{ FLOP/byte}}.
+            \end{aligned}
+        - type: paragraph
+          text: 'O tráfego na HBM cai $274{,}76 / 70{,}29 \approx 3{,}91\times$ (quase $4\times$, efeito quadrático de reduzir $b$ e $T_r$ juntos). Ainda assim, $I_{\text{BF16}} = 62{,}53 < 295{,}22$ e $I_{\text{FP8}} = 244{,}42 < 590{,}75$: ambos permanecem no regime *memory-bandwidth-bound*.'
+        - type: paragraph
+          text: '**(d) Saturação assintótica e cruzamento com as projeções lineares:** escrevendo $T_r = T / B_c$:'
+        - type: formula
+          latex: |
+            I_{\text{FP8}}(T) = \frac{2 T^2 d_k}{(T / B_c + 3) T d_k b + 4T}
+            \xrightarrow{T \to \infty} \frac{2 B_c}{b} = \frac{2 \cdot 128}{1} = 256\text{ FLOP/byte} < 590{,}75.
+        - type: paragraph
+          text: 'Aumentar $T$ jamais torna o FlashAttention *compute-bound* sob SRAM fixa de $64\text{ KiB}$. Portanto, embora a contabilidade de FLOPs do [Capítulo 09](cap09#cap09-eq-flops-bloco) diga que a atenção causal só iguala os FLOPs das projeções lineares em $T^*_{\text{causal}} = 43\,264$ no *Lumen-7B*, no tempo real de parede a atenção *memory-bound* começa a pesar muito antes de $T^*_{\text{causal}}$ porque as GEMMs lineares operam acima do joelho $I^*$ enquanto a atenção entrega menos de metade do pico.'
+      audit_points:
+        - 'Obteve $I^*_{\text{BF16}} \approx 295{,}22$, $I^*_{\text{FP8}} \approx 590{,}75$ e diferenciou os papéis de `E4M3` e `E5M2`.'
+        - 'Mostrou o salto de $B_r = B_c = 64$ (`BF16`) para $128$ (`FP8`), derrubando o tráfego HBM em $3{,}91\times$.'
+        - 'Calculou $I_{\text{BF16}} \approx 62{,}53$ e $I_{\text{FP8}} \approx 244{,}42\text{ FLOP/byte}$, ambos *memory-bound*.'
+        - 'Provou o teto assintótico $2 B_c / b = 256 < I^*_{\text{FP8}}$ e ligou a eficiência menor ao cruzamento $T^*_{\text{causal}}$ do [Capítulo 09](cap09).'
+      common_pitfall: 'Supor que cair de `BF16` para `FP8` reduz o I/O do FlashAttention apenas em $2\times$, esquecendo que dobrar $M$ em elementos dobra também o tamanho de bloco $B_r, B_c$ (redução próxima de $4\times$ na [Equação (10.5)](cap10#cap10-eq-io-flashattention)).'
+      alternative_approach:
+        title: 'Escalonamento direto pela lei de I/O do FlashAttention'
+        steps:
+          - type: paragraph
+            text: 'Pela [Equação (10.5)](cap10#cap10-eq-io-flashattention), os elementos transferidos escalam como $\Theta(T^2 d_k^2 / M)$, logo os **bytes** escalam como $b \cdot (T^2 d_k^2 / (M_{\text{bytes}}/b)) = b^2 T^2 d_k^2 / M_{\text{bytes}}$. Dividir $b$ por $2$ reduz assintoticamente os bytes por $b^2 \to 1/4$ (limite $4\times$, aproximado por $3{,}91\times$ em $T = 8\,192$ devido aos termos lineares $3 T d_k b + 4T$).'
+      sanity_check: 'Para $T = 8\,192$, $I_{\text{FP8}} = 244{,}42$ está $4{,}5\%$ abaixo do teto assintótico $256$, exatamente coerente com o fator de correção $64 / 67 = 0{,}9552$ ($256 \times 64/67 = 244{,}54$ antes dos $32\text{ KiB}$ de $L$).'
+      insight: 'O ganho de I/O do FlashAttention com `FP8` é quadrático em $1/b$ enquanto $B_r$ não satura em $d_k$, mas o teto $2 B_c / b$ explica por que aumentar a SRAM *on-chip* é tão valioso quanto elevar os TFLOP/s nominais.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: pratica-parte-03-ex-08
+    number: 8
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap08
+      - cap09
+      - cap11
+    title: 'Auditoria de um relatório de pré-treinamento do *Lumen-7B* em 8 GPUs'
+    prompt:
+      - type: paragraph
+        text: 'Um engenheiro propõe o seguinte plano para pré-treinar o *Lumen-7B* ($L = 32$, $d = 4\,096$, $|V| = 32\,768$, $\Psi = 5\,939\,400\,704$ *untied*) por $D = 200 \times 10^9$ *tokens* em um único nó de $8$ GPUs de `80 GiB` ligadas via *NVLink*, com precisão mista `BF16` + `FP32` e *activation checkpointing* completo por bloco:'
+      - type: list
+        style: numbered
+        items:
+          - title: 'Memória e paralelismo'
+            text: '“Como os pesos em `BF16` ocupam $11{,}06\text{ GiB}$, rodaremos em **DDP puro** nas $8$ placas de `80 GiB`, deixando quase $69\text{ GiB}$ livres em cada GPU para ativações e *buffers*.”'
+          - title: 'Inicialização e otimizador'
+            text: '“Aplicaremos escalonamento residual $\sigma_{\text{res}} = 0{,}02 / \sqrt{64} = 0{,}0025$ em $W_O$ e $W_{\text{down}}$ e treinaremos com **Adam usando regularização $L_2$ ($\lambda = 0{,}1$) em todos os parâmetros**, incluindo ganhos da RMSNorm e $W_E, W_U$, para assegurar encolhimento uniforme.”'
+          - title: 'Cronograma de computação'
+            text: '“Com *activation checkpointing* nos $32$ blocos, o custo computacional total permanece $C = 6\Psi D \approx 7{,}13 \times 10^{21}\text{ FLOPs}$; a $400\text{ TFLOP/s}$ efetivos por placa ($3{,}2\text{ PFLOP/s}$ no nó), o treino conclui em $25{,}8$ dias.”'
+      - type: paragraph
+        text: 'Audite cada uma das três seções: **(a)** separe o que está tecnicamente correto dos erros silenciosos em cada item, demonstrando por que cada erro falha; **(b)** recalcule o plano revisado, quantificando a estratégia de paralelismo de dados viável nas $8$ GPUs (comparando DDP e ZeRO-1/2/3 em $\text{GiB}$/GPU), a configuração correta do otimizador e dos grupos de parâmetros e o cronograma revisado em dias.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Verifique independentemente em cada seção se há premissas corretas misturadas a omissões ou equivalências falsas: memória estática completa, regra do otimizador e contabilidade de FLOPs com rematerialização.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Proposição 8.1](cap08#cap08-prop-adam-vs-adamw), a [Equação (9.3)](cap09#cap09-eq-memoria-16psi), a [Equação (11.2)](cap11#cap11-eq-zero-memoria) e a [Equação (11.5)](cap11#cap11-eq-checkpointing-flops).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em cada seção, pergunte-se: qual parcela da memória de treino foi omitida na comparação com `80 GiB`, como o decaimento interage com o pré-condicionador adaptativo e com cada tipo de parâmetro, e qual passe computacional adicional do *backward* precisa entrar na contagem de FLOPs?'
+    solution:
+      strategy: 'Auditar isoladamente memória estática ($16\Psi$ vs. $2\Psi$), otimizador (Adam+$L_2$ vs. AdamW em grupos) e FLOPs de rematerialização ($8\Psi D$ vs. $6\Psi D$), preservando os valores corretos do relatório.'
+      steps:
+        - type: paragraph
+          text: '**Seção 1 — Memória e paralelismo:** o tamanho dos pesos em `BF16` ($2\Psi \approx 11{,}06\text{ GiB}$) está correto, mas **usar DDP puro falha imediatamente por estouro de memória (OOM)**. Pela [Equação (9.3)](cap09#cap09-eq-memoria-16psi), o estado estático completo em precisão mista com AdamW soma $16\Psi \approx 88{,}50\text{ GiB}$ por réplica, superando `80 GiB` antes de alocar qualquer ativação. **Correção:** migrar para ZeRO no nó de $N_d = 8$ GPUs ([Equação (11.2)](cap11#cap11-eq-zero-memoria)): **ZeRO-1** reduz para $30{,}42\text{ GiB}$/GPU, **ZeRO-2** para $20{,}74\text{ GiB}$/GPU (ambos mantendo o mesmo volume de rede $2\Psi$ do DDP em *NVLink*) e **ZeRO-3** para $11{,}06\text{ GiB}$/GPU (com $+50\%$ de rede). ZeRO-1 ou ZeRO-2 já viabilizam o treino com ampla folga.'
+        - type: paragraph
+          text: '**Seção 2 — Inicialização e otimizador:** o fator residual $\sigma_{\text{res}} = 0{,}02 / \sqrt{2 \cdot 32} = 0{,}0025$ para $W_O$ e $W_{\text{down}}$ está correto ([Equação (8.1)](cap08#cap08-eq-init-residual)). Há, porém, **dois erros graves no otimizador**: (i) regularização $L_2$ acoplada no Adam **não** produz encolhimento uniforme, pois o termo $\lambda\bar{\theta}_{t,i}$ passa pelo denominador adaptativo $s_{t,i}$ ([Proposição 8.1](cap08#cap08-prop-adam-vs-adamw)), fazendo pesos de gradiente alto decaírem muito menos que pesos de gradiente baixo; (ii) aplicar $\lambda = 0{,}1$ aos ganhos 1D da RMSNorm distorce a escala normalizada, e aplicá-lo a $W_E, W_U$ encolhe *tokens* raros sem gradiente. **Correção:** usar **AdamW** com $\lambda = 0{,}1$ nas matrizes 2D dos $32$ blocos e $\lambda = 0$ nos $65 \times 4\,096 = 266\,240$ ganhos RMSNorm e nos $2 \times 32\,768 \times 4\,096 = 268\,435\,456$ pesos de $W_E, W_U$ (total de $268\,701\,696$ parâmetros sem decaimento).'
+        - type: paragraph
+          text: '**Seção 3 — Cronograma de computação:** a vazão agregada do nó ($8 \times 400\text{ TFLOP/s} = 3{,}2\text{ PFLOP/s}$) e a conta $6\Psi D \approx 7{,}13 \times 10^{21}\text{ FLOPs}$ ($\approx 25{,}78\text{ dias}$, mantendo a aproximação $N \approx \Psi$ adotada no relatório) estão aritmeticamente corretas para um treino **sem** rematerialização, mas **erram ao ignorar o custo de recomputação do *activation checkpointing***. Pela [Equação (11.5)](cap11#cap11-eq-checkpointing-flops), recomputar o *forward* dos $32$ blocos no *backward* acrescenta $+2\Psi D$ ($+33{,}3\%$), elevando o total para:'
+        - type: formula
+          latex: |
+            C_{\text{real}} = 8\Psi D = 8(5\,939\,400\,704)(2 \times 10^{11}) \approx 9{,}503 \times 10^{21}\text{ FLOPs},
+            \qquad
+            t_{\text{real}} = \frac{9{,}503 \times 10^{21}}{3{,}2 \times 10^{15} \times 86\,400} \approx \mathbf{34{,}37\text{ dias}}.
+      audit_points:
+        - 'Preservou explicitamente os acertos do relatório ($11{,}06\text{ GiB}$ de pesos, $\sigma_{\text{res}} = 0{,}0025$ e $3{,}2\text{ PFLOP/s}$ no nó).'
+        - 'Refutou o DDP ($88{,}50 > 80\text{ GiB}$) e calculou ZeRO-1 ($30{,}42\text{ GiB}$), ZeRO-2 ($20{,}74\text{ GiB}$) e ZeRO-3 ($11{,}06\text{ GiB}$).'
+        - 'Refutou Adam+$L_2$ uniforme pela [Proposição 8.1](cap08#cap08-prop-adam-vs-adamw) e isolou o grupo $\lambda = 0$ ($268\,701\,696$ pesos).'
+        - 'Corrigiu $6\Psi D$ para $8\Psi D \approx 9{,}50 \times 10^{21}\text{ FLOPs}$, elevando o cronograma de $25{,}78$ para $34{,}37$ dias.'
+      common_pitfall: 'Descartar como errado o cálculo de $\sigma_{\text{res}} = 0{,}0025$ (confundindo $2L = 64$ com $L = 32$) ou recomendar ZeRO-3 sem notar que ZeRO-1/2 já resolvem a memória em *NVLink* sem pagar $+50\%$ de comunicação.'
+      sanity_check: 'A razão entre os cronogramas corrigido e original é $34{,}37 / 25{,}78 = 1{,}333 = 4/3 = 8/6$, e no nó de $8$ placas $20{,}74\text{ GiB}$ sob ZeRO-2 deixam $59{,}26\text{ GiB}$ livres para ativações.'
+      insight: 'Em relatórios reais de infraestrutura, erros fatais costumam esconder-se ao lado de contas parciais exatas; auditar sistematicamente memória $16\Psi$, grupos do AdamW e fator $8\Psi D$ evita desperdiçar semanas de *cluster*.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_08'
+
+  - type: exercise
+    id: pratica-parte-03-ex-09
+    number: 9
+    archetype: synthesis
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap08
+      - cap09
+      - cap11
+    title: 'Plano 3D, agenda cosseno sob $\mu$P e bolha 1F1B no *Lumen-7B* em 32 GPUs'
+    prompt:
+      - type: paragraph
+        text: 'Dimensione o pré-treinamento do *Lumen-7B* ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $\Psi = 5\,939\,400\,704$ *untied*, $N_{\text{não-emb}} = 5\,670\,965\,248$) em $32$ GPUs ($4$ nós $\times 8$ GPUs de `80 GiB`) com grade 3D $(N_t = 4,\; N_p = 2,\; N_d = 4)$, **ZeRO-1**, **1F1B** e *activation checkpointing* por bloco. O lote global é $B_{\text{global}} = 256$ sequências de $T = 4\,096$ *tokens* ($1\,048\,576$ *tokens*/passo), com microlote $B_\mu = 2$, por exatamente $T_{\text{tot}} = 500\,000$ passos.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Verifique a divisibilidade ($N_t \mid n_{\text{kv}}$, $N_p \mid L$, $N_d B_\mu \mid B_{\text{global}}$) e se TP permanece intra-nó. Calcule a memória estática por GPU via [Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1), o número de microlotes por réplica $m$ e a fração de bolha 1F1B $f_{\text{bolha}}$.'
+          - title: '(b)'
+            text: 'Com $\eta_{\text{base}}^* = 9{,}6 \times 10^{-3}$ no *Lumen-Nano* ($d_{\text{base}} = 128$), obtenha $\eta_{\text{hidden}}^*$ sob $\mu$P e calcule a taxa de aprendizado em $t = 252\,500$ sob agenda *warmup*+cosseno com $T_w = 5\,000$, $T_{\text{tot}} = 500\,000$ e $\eta_{\min} = 0{,}1\,\eta_{\text{hidden}}^*$.'
+          - title: '(c)'
+            text: 'Calcule o total de *tokens* $D$, o custo real $C_{\text{real}} = 8 N_{\text{não-emb}} D$ (com *checkpointing*) e a perda prevista $L(N_{\text{não-emb}}, D)$ (e perplexidade $\exp L$) na Abordagem 3 de Hoffmann. Supondo que cada GPU sustente $450\text{ TFLOP/s}$ nas janelas ativas do 1F1B, de modo que a vazão efetiva do *cluster* é $32 \times 450\text{ TFLOP/s} \times (1 - f_{\text{bolha}})$, calcule o tempo total de parede em **dias** ($2$ casas decimais) e informe-o no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro $m = B_{\text{global}} / (N_d B_\mu)$ e a bolha $f_{\text{bolha}}$ em (a), pois o fator $(1 - f_{\text{bolha}})$ desconta diretamente a vazão agregada do *cluster* em (c).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (8.4)](cap08#cap08-eq-agendas) e a [Equação (8.6)](cap08#cap08-eq-mup) com a [Equação (9.4)](cap09#cap09-eq-hoffmann), a [Equação (11.4)](cap11#cap11-eq-bolha-1f1b) e a [Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Verifique a posição relativa de $t = 252\,500$ dentro do intervalo $[T_w,\, T_{\text{tot}}]$, e atente ao uso de $N_{\text{não-emb}}$ (e fator $8$ pelo *checkpointing*) no cálculo de $C_{\text{real}}$.'
+    numeric_check:
+      expected: 19.72
+      tol_abs: 0.08
+      unit: 'dias'
+      placeholder: 'Ex.: 24.50'
+      traps:
+        - value: 19.12
+          tol_abs: 0.08
+          feedback: 'Você omitiu o fator de eficiência do *pipeline* $(1 - f_{\text{bolha}})$ na vazão sustentada do *cluster*.'
+        - value: 14.79
+          tol_abs: 0.08
+          feedback: 'Você utilizou $6 N_{\text{não-emb}} D$, esquecendo o acréscimo de $+33{,}3\%$ do *activation checkpointing*.'
+        - value: 20.65
+          tol_abs: 0.08
+          feedback: 'Você substituiu $\Psi$ *untied* no lugar de $N_{\text{não-emb}}$ conforme especificado para $C_{\text{real}}$ no item (c).'
+    solution:
+      strategy: 'Verificar a grade 3D $(4, 2, 4)$ e obter $m$ e $f_{\text{bolha}}$, avaliar $\mu$P e cosseno no ponto médio e integrar $8 N_{\text{não-emb}} D$ com o desconto da bolha 1F1B.'
+      steps:
+        - type: paragraph
+          text: '**(a) Grade 3D, memória e bolha 1F1B:** temos $N_t N_p N_d = 4 \times 2 \times 4 = 32$. Como $N_t = 4 \le 8$, cabem $2$ grupos TP por nó inteiramente sobre *NVLink*, com $n_{\text{kv}}/N_t = 2$ cabeças $K, V$ por GPU; $L / N_p = 16$ camadas por estágio; e $m = 256 / (4 \times 2) = 32$ microlotes por réplica. Pela [Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1) e pela [Equação (11.4)](cap11#cap11-eq-bolha-1f1b):'
+        - type: formula
+          latex: |
+            M_{\text{estática}}^{\text{3D+Z1}} = \frac{4\Psi}{8} + \frac{12\Psi}{32} = 0{,}875\Psi \approx 4{,}840\text{ GiB/GPU},
+            \qquad
+            f_{\text{bolha}} = \frac{2 - 1}{32 + 2 - 1} = \frac{1}{33} \approx 3{,}03\%.
+        - type: paragraph
+          text: '**(b) $\mu$P e agenda cosseno:** com $m_{\text{larg}} = 4\,096 / 128 = 32$, resulta $\eta_{\text{hidden}}^* = 9{,}6 \times 10^{-3} / 32 = 3{,}0 \times 10^{-4}$ e $\eta_{\min} = 3{,}0 \times 10^{-5}$. Em $t = 252\,500$, o progresso de decaimento é $u = (252\,500 - 5\,000) / (500\,000 - 5\,000) = 247\,500 / 495\,000 = 0{,}5$, donde $\cos(\pi/2) = 0$ e $\eta_{\text{cos}}(252\,500) = 1{,}65 \times 10^{-4}$.'
+        - type: paragraph
+          text: '**(c) Tempo de parede e perda final:** em $500\,000$ passos, processam-se $D = 500\,000 \times 1\,048\,576 = 524{,}288 \times 10^9$ *tokens* ($\approx 92{,}45 N_{\text{não-emb}}$). O custo com *checkpointing* vale $C_{\text{real}} = 8(5\,670\,965\,248)(5{,}24288 \times 10^{11}) \approx 2{,}3786 \times 10^{22}\text{ FLOPs}$. Descontando a bolha ($1 - f_{\text{bolha}} = 32/33$), a vazão sustentada é $32 \times 4{,}5 \times 10^{14} \times \frac{32}{33} \approx 1{,}3964 \times 10^{16}\text{ FLOP/s}$, produzindo:'
+        - type: formula
+          latex: |
+            t_{\text{parede}} = \frac{2{,}3786 \times 10^{22}}{1{,}3964 \times 10^{16} \times 86\,400} \approx \mathbf{19{,}72\text{ dias}}.
+        - type: paragraph
+          text: 'Pela [Equação (9.4)](cap09#cap09-eq-hoffmann), $L(5{,}671\text{ B},\, 524{,}29\text{ B}) \approx 1{,}69 + 0{,}1962 + 0{,}2148 = 2{,}1010\text{ nats}$ ($\text{PPL} = \exp(2{,}1010) \approx 8{,}174$).'
+      audit_points:
+        - 'Confirmou divisibilidade e TP intra-nó ($N_t = 4 \le 8$), obtendo $4{,}840\text{ GiB}$/GPU, $m = 32$ e $f_{\text{bolha}} = 1/33 \approx 3{,}03\%$.'
+        - 'Obteve $\eta_{\text{hidden}}^* = 3{,}0 \times 10^{-4}$ e $\eta_{\text{cos}}(252\,500) = 1{,}65 \times 10^{-4}$ via $u = 0{,}5$.'
+        - 'Calculou $D = 524{,}288\text{ B}$, $C_{\text{real}} \approx 2{,}379 \times 10^{22}\text{ FLOPs}$, $L \approx 2{,}1010\text{ nats}$ e $19{,}72$ dias descontando $1/33$.'
+      common_pitfall: 'Ignorar a bolha $1/33$ na vazão efetiva ou aplicar $6ND$ em vez de $8ND$ quando o enunciado ativa *activation checkpointing*.'
+      sanity_check: 'Sem a bolha ($32/33$), o tempo cairia para $19{,}12$ dias ($19{,}12 \times 33/32 = 19{,}72$), e a memória estática $4{,}84\text{ GiB}$ representa apenas $6{,}05\%$ dos `80 GiB` da GPU.'
+      insight: 'Com $N_p = 2$ e $m = 32$, a bolha 1F1B custa apenas $0{,}60$ dia em quase três semanas de treino, enquanto $N_t = 4$ com ZeRO-1 comprime $88{,}50\text{ GiB}$ estáticos em menos de $5\text{ GiB}$ por GPU.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_09'
+
+  - type: heading
+    id: pratica-parte-03-desafios-fronteira
+    level: 2
+    text: 'Desafios distribuídos e síntese final'
+
+  - type: exercise
+    id: pratica-parte-03-ex-10
+    number: 10
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap09
+      - cap10
+      - cap11
+    title: 'Avaliação de teses: 1F1B, FlashAttention com *checkpointing* e *Ring Attention*'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada uma das três afirmações a seguir como **verdadeira**, **falsa** ou **condicional**, justificando com demonstração rigorosa ou contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Na agenda de *pipeline* 1F1B com *activation checkpointing* por bloco (sem *Sequence Parallelism*), dobrar o número de estágios de $p$ para $2p$ mantendo $B_\mu$, $T$, $d$ e $L$ fixos reduz à metade a memória de entradas de bloco retidas no estágio $0$.”'
+          - title: '(II)'
+            text: '“Em um Transformer denso com *activation checkpointing* por bloco, ativar o FlashAttention elimina completamente a sobrecarga de $+33{,}3\%$ em FLOPs ($6ND \to 8ND$) porque o algoritmo já recomputa $\tilde{P}_{ij}$ na SRAM durante o *backward*.”'
+          - title: '(III)'
+            text: '“Em *Ring Attention* (*Context Parallelism* com $N_c$ GPUs), acumular os blocos disjuntos $(K_j, V_j)$ em ordem cíclica diferente em cada GPU produz, em $\mathbb{R}$, exatamente a mesma saída da atenção causal monolítica, desde que se aplique a recorrência do *online softmax* com tratamento de blocos totalmente mascarados.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (I), conte simultaneamente quantas camadas cada estágio hospeda e quantos microlotes permanecem em voo no estágio $0$. Em (II), decomponha os FLOPs do bloco entre projeções lineares e atenção. Em (III), examine as propriedades algébricas da recorrência em blocos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Apoie-se na decomposição da [Equação (9.2)](cap09#cap09-eq-flops-bloco), no [Teorema 10.1](cap10#cap10-thm-equivalencia-online), na [Equação (10.5)](cap10#cap10-eq-io-flashattention) e no [Exemplo 11.1](cap11#cap11-we-lumen70b-3d).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (I), multiplique o número de camadas por estágio pelo número de microlotes em voo no estágio $0$ (e compare com o estágio $p - 1$) para decidir como a memória depende de $p$; em (II), determine qual fração dos $+2ND$ FLOPs pertence às projeções lineares frente à atenção; em (III), verifique se a recorrência em blocos depende ou não da ordenação dos blocos em $\mathbb{R}$ versus ponto flutuante finito.'
+    solution:
+      verdict: '(I) Falsa para o estágio $0$ (a memória independe de $p$, embora caia nos estágios finais). (II) Falsa: o *checkpointing* por bloco continua recomputando as projeções lineares (GQA e SwiGLU), que dominam $2ND$. (III) Verdadeira em $\mathbb{R}$ (condicional em aritmética finita, onde a ordem gera apenas ruído de arredondamento $\sim \varepsilon_{\text{mach}}$).'
+      strategy: 'Calcular simbolicamente $M_{\text{act}}^{(s)}$ em função de $p$ e $s$, decompor os $+2ND$ FLOPs da rematerialização e invocar a comutatividade/associatividade do [Teorema 10.1](cap10#cap10-thm-equivalencia-online).'
+      steps:
+        - type: paragraph
+          text: '**(I — Falsa no estágio $0$):** no 1F1B com $p$ estágios, o estágio $s \in \{0, \dots, p-1\}$ hospeda $L/p$ camadas e mantém no máximo $p - s$ microlotes em voo. No estágio $0$ (gargalo de memória do *pipeline*):'
+        - type: formula
+          latex: |
+            M_{\text{act}}^{(0)} = p \cdot \frac{L}{p} \cdot (2 B_\mu T d) = L(2 B_\mu T d).
+        - type: paragraph
+          text: 'O fator $p$ cancela-se exatamente: dobrar $p \to 2p$ (por exemplo, $p = 4 \to 8$ no *Lumen-70B* com $B_\mu = 2, T = 4\,096$) mantém exatos $10{,}0\text{ GiB}$ no estágio $0$. Apenas nos estágios posteriores ($s > 0$, em particular o último estágio com $1 \cdot L/p$ camadas) a memória diminui.'
+        - type: paragraph
+          text: '**(II — Falsa):** o FlashAttention recomputa apenas as matrizes de atenção $\tilde{P}_{ij}$ ($O(T^2 d)$) na SRAM a partir de $Q_i, K_j, L_i$. Já o *activation checkpointing* por bloco descarta todas as ativações intermediárias da camada (saídas de RMSNorm, projeções $Q, K, V, O$ e camadas intermediárias da SwiGLU $W_{\text{gate}}, W_{\text{up}}, W_{\text{down}}$) e precisa executar de novo o *forward* completo dessas GEMMs no *backward*. No *Lumen-7B* em $T = 4\,096$ (causal), as projeções lineares representam $91{,}35\%$ dos FLOPs de *forward* do bloco; logo, a sobrecarga $+2ND$ ($+33{,}3\%$ sobre $6ND$, [Equação (11.5)](cap11#cap11-eq-checkpointing-flops)) continua integralmente presente.'
+        - type: paragraph
+          text: '**(III — Verdadeira em $\mathbb{R}$, condicional em ponto flutuante):** pelo [Teorema 10.1](cap10#cap10-thm-equivalencia-online), após processar um conjunto de blocos $\mathcal{J}$, o estado $(m, \ell, \tilde{\mathbf{o}})$ depende apenas do conjunto $\mathcal{J}$ e não da ordem em que seus blocos disjuntos $(K_j, V_j)$ foram fundidos, porque $\max$ e soma são associativos e comutativos em $\mathbb{R}$ e a guarda `isfinite` ignora blocos estritamente futuros ($-\infty$). Assim, qualquer ordem cíclica do *Ring Attention* recupera exatamente $\operatorname{softmax}(\mathbf{s})V$ em $\mathbb{R}$. Em aritmética finita (`BF16`/`FP32`), a soma não é estritamente associativa, introduzindo apenas pequenas diferenças de arredondamento sem erro algorítmico.'
+      audit_points:
+        - 'Mostrou o cancelamento $p \cdot (L/p) = L$ no estágio $0$ do 1F1B (e distinguiu os estágios posteriores $s > 0$).'
+        - 'Separou a recomputação de $\tilde{P}_{ij}$ no FlashAttention da recomputação das projeções GQA/SwiGLU ($+2ND$) no *checkpointing* por bloco.'
+        - 'Justificou a invariância à permutação cíclica em $\mathbb{R}$ pelo [Teorema 10.1](cap10#cap10-thm-equivalencia-online) e ressalvou a não associatividade de ponto flutuante.'
+      common_pitfall: 'Acreditar que o FlashAttention evita a recomputação da SwiGLU, ou achar que a permutação de blocos no *Ring Attention* muda o resultado exato por causa da máscara causal.'
+      sanity_check: 'Em Python, executar o *online softmax* sobre $3$ blocos válidos mais $1$ bloco totalmente mascarado ($-\infty$) sob diferentes permutações produz diferença máxima $< 10^{-14}$ em `float64` frente à *softmax* monolítica.'
+      insight: 'Reduzir o pico de ativações no estágio $0$ do 1F1B exige encolher $B_\mu$ ou ativar *Sequence Parallelism*, não apenas aumentar $p$; apenas a **rematerialização seletiva** (retendo as ativações das projeções lineares e recomputando somente a atenção via FlashAttention) evita a parcela $+2ND$ das GEMMs ao custo de mais memória, enquanto a associatividade do *online softmax* sustenta o *Ring Attention*.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_10'
+
+  - type: exercise
+    id: pratica-parte-03-ex-11
+    number: 11
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap10
+      - cap11
+    title: 'Fusão associativa LSE do *Ring Attention* em duas GPUs'
+    prompt:
+      - type: paragraph
+        text: 'No *Context Parallelism* ($N_c = 2$ GPUs), uma consulta $\mathbf{q}$ na GPU 0 atende a $T = 4$ pares chave-valor repartidos em dois blocos disjuntos: a GPU 0 guarda $\mathcal{B}_A = \{1, 2\}$ e a GPU 1 guarda $\mathcal{B}_B = \{3, 4\}$. Cada GPU executa o FlashAttention localmente e resume seu bloco pelo par $(L_k, \mathbf{o}_k)$, onde $L_k = m_k + \ln \ell_k = \ln\sum_{c \in \mathcal{B}_k} e^{s_c}$ é o escalar *Log-Sum-Exp* e $\mathbf{o}_k = \tilde{\mathbf{o}}_k / \ell_k$ é a saída normalizada local.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive a regra fechada de fusão $(L_{AB}, \mathbf{o}_{AB}) = (L_A, \mathbf{o}_A) \oplus (L_B, \mathbf{o}_B)$ expressando $L_{AB}$ de forma numericamente estável e $\mathbf{o}_{AB}$ como combinação convexa de $\mathbf{o}_A$ e $\mathbf{o}_B$ ponderada pela sigmoide $\sigma(x) = (1 + e^{-x})^{-1}$.'
+          - title: '(b)'
+            text: 'Prove que o operador $\oplus$ é **comutativo e associativo** em $\mathbb{R}$, justificando por que ele viabiliza tanto o anel (*Ring Attention*) quanto reduções em árvore sobre $N_c$ GPUs.'
+          - title: '(c)'
+            text: 'Aplique sua fórmula aos escores pré-escalados $\mathbf{s}_A = [2{,}0,\, 4{,}0]$ com $V_A = \begin{bmatrix} 1 & 0 \\ 3 & 2 \end{bmatrix}$ na GPU 0 e $\mathbf{s}_B = [5{,}0,\, 3{,}0]$ com $V_B = \begin{bmatrix} 0 & 4 \\ 2 & 6 \end{bmatrix}$ na GPU 1. Calcule $L_A$, $L_B$, os pesos sigmoidais e o vetor global $\mathbf{o}_{AB} = [o_1, o_2]$. Informe a **primeira coordenada $o_1$** ($4$ casas decimais) no verificador abaixo.'
+          - title: '(d)'
+            text: 'Em um anel de $N_c = 8$ GPUs executando *Ring Attention* no *Lumen-70B* ($n_{\text{kv}} = 8$, $d_k = 128$, $B_\mu = 1$, `BF16`) com contexto total $T = 65\,536$ ($8\,192$ *tokens*/GPU), calcule quantos $\text{MiB}$ cada GPU envia por salto ao circular o bloco $(K_j, V_j)$ e o volume total enviado nos $N_c - 1$ saltos do anel.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Reescreva as somas parciais de exponenciais e de valores ponderados usando $e^{L_k} = \sum_{c \in \mathcal{B}_k} e^{s_c}$ e $e^{L_k}\mathbf{o}_k = \sum_{c \in \mathcal{B}_k} e^{s_c}\mathbf{v}_c$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Relacione $L_k = m_k + \ln \ell_k$ da [Equação (10.5)](cap10#cap10-eq-io-flashattention) à forma normalizada do [Teorema 10.1](cap10#cap10-thm-equivalencia-online) e divida numerador e denominador por $e^{L_A}$ ou $e^{L_B}$ para colocar os pesos na forma sigmoidal.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'No item (c), repare que os espaçamentos internos de $\mathbf{s}_A$ e $\mathbf{s}_B$ são idênticos, simplificando drasticamente a diferença $L_B - L_A$; no item (d), lembre que o *Ring Attention* circula apenas as $n_{\text{kv}}$ cabeças de $K$ e $V$.'
+    numeric_check:
+      expected: 0.9170
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.2500'
+      traps:
+        - value: 1.5000
+          tol_abs: 0.005
+          feedback: 'Você tirou a média simples das saídas locais $\frac{1}{2}(\mathbf{o}_A + \mathbf{o}_B)$, ignorando a ponderação exponencial por $L_A$ e $L_B$.'
+        - value: 2.0830
+          tol_abs: 0.005
+          feedback: 'Você inverteu os pesos sigmoidais, atribuindo o peso maior ao bloco de menor $L_k$.'
+        - value: 3.5723
+          tol_abs: 0.005
+          feedback: 'Esse valor é a segunda coordenada $o_2$ de $\mathbf{o}_{AB}$; o verificador pede a primeira coordenada $o_1$.'
+        - value: 0.2384
+          tol_abs: 0.005
+          feedback: 'Esse valor é apenas a saída local do bloco $B$, sem fundi-lo com o bloco $A$.'
+    solution:
+      strategy: 'Usar a bijeção $(L_k, \mathbf{o}_k) \leftrightarrow (e^{L_k}, e^{L_k}\mathbf{o}_k)$ para derivar a fusão sigmoidal, provar associatividade pela adição em $\mathbb{R} \times \mathbb{R}^{d_v}$ e avaliar o exemplo e o anel do *Lumen-70B*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Regra fechada de fusão:** pela definição $L_k = \ln\sum_{c \in \mathcal{B}_k} e^{s_c}$, temos $Z_k = e^{L_k}$ e $\mathbf{u}_k = \sum_{c \in \mathcal{B}_k} e^{s_c}\mathbf{v}_c = e^{L_k}\mathbf{o}_k$. Na união disjunta $\mathcal{B}_A \cup \mathcal{B}_B$, somam-se $Z_{AB} = e^{L_A} + e^{L_B}$ e $\mathbf{u}_{AB} = e^{L_A}\mathbf{o}_A + e^{L_B}\mathbf{o}_B$. Fatorando $\max(L_A, L_B)$ para estabilidade e dividindo $\mathbf{u}_{AB}$ por $Z_{AB}$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              L_{AB} &= \max(L_A, L_B) + \ln\!\left(1 + e^{-|L_A - L_B|}\right), \\
+              \mathbf{o}_{AB} &= \frac{e^{L_A}\mathbf{o}_A + e^{L_B}\mathbf{o}_B}{e^{L_A} + e^{L_B}}
+              = \frac{1}{1 + e^{L_B - L_A}}\,\mathbf{o}_A + \frac{1}{1 + e^{L_A - L_B}}\,\mathbf{o}_B
+              = \sigma(L_A - L_B)\,\mathbf{o}_A + \sigma(L_B - L_A)\,\mathbf{o}_B.
+            \end{aligned}
+        - type: paragraph
+          text: '**(b) Comutatividade e associatividade:** considere o mapa bijetivo $\Phi(L, \mathbf{o}) = (e^L,\; e^L\mathbf{o}) \in \mathbb{R}_{>0} \times \mathbb{R}^{d_v}$. Por construção, $\Phi((L_A, \mathbf{o}_A) \oplus (L_B, \mathbf{o}_B)) = \Phi(L_A, \mathbf{o}_A) + \Phi(L_B, \mathbf{o}_B)$. Como a adição vetorial em $\mathbb{R} \times \mathbb{R}^{d_v}$ é comutativa e associativa, o transporte por $\Phi^{-1}$ garante que $\oplus$ também é comutativo e associativo em $\mathbb{R}$, permitindo reduzir blocos em qualquer ordem (anel ou árvore binária em $O(\log N_c)$ passos).'
+        - type: paragraph
+          text: '**(c) Aplicação numérica:** no bloco $A$, $m_A = 4$, $\ell_A = 1 + e^{-2} \approx 1{,}135335$, $L_A = 4 + \ln(1 + e^{-2}) \approx 4{,}1269$ e $\mathbf{o}_A = \frac{1}{1+e^{-2}}[e^{-2} + 3,\; 2] \approx [2{,}7616,\; 1{,}7616]$. No bloco $B$, $m_B = 5$, $\ell_B = 1 + e^{-2}$, $L_B = 5 + \ln(1 + e^{-2}) \approx 5{,}1269$ e $\mathbf{o}_B = \frac{1}{1+e^{-2}}[2e^{-2},\; 4 + 6e^{-2}] \approx [0{,}2384,\; 4{,}2384]$. Logo $L_B - L_A = 1{,}0$ exato, com pesos $\sigma(-1) \approx 0{,}268941$ e $\sigma(1) \approx 0{,}731059$:'
+        - type: formula
+          latex: |
+            o_1 = 0{,}268941(2{,}7616) + 0{,}731059(0{,}2384) \approx \mathbf{0{,}9170},
+            \qquad
+            o_2 = 0{,}268941(1{,}7616) + 0{,}731059(4{,}2384) \approx 3{,}5723.
+        - type: paragraph
+          text: '**(d) Tráfego do *Ring Attention* no *Lumen-70B*:** cada fatia $(K_j, V_j)$ de $8\,192$ *tokens* nas $n_{\text{kv}} = 8$ cabeças (`BF16`) pesa $2 \times 8\,192 \times 8 \times 128 \times 2\text{ B} = 33\,554\,432\text{ B} = 32{,}0\text{ MiB}$ por salto. Nos $N_c - 1 = 7$ saltos do anel, cada GPU transmite $7 \times 32 = 224{,}0\text{ MiB}$, facilmente ocultáveis atrás dos FLOPs $O((T/N_c)^2 d)$ de cada bloco.'
+      audit_points:
+        - 'Derivou $L_{AB} = \max(L_A, L_B) + \ln(1 + e^{-|L_A - L_B|})$ e $\mathbf{o}_{AB} = \sigma(L_A - L_B)\mathbf{o}_A + \sigma(L_B - L_A)\mathbf{o}_B$.'
+        - 'Provou comutatividade e associatividade via homomorfismo/bijeção $(L, \mathbf{o}) \mapsto (e^L, e^L\mathbf{o})$.'
+        - 'Notou $L_B - L_A = 1{,}0$ e obteve $\mathbf{o}_{AB} \approx [0{,}9170,\; 3{,}5723]$.'
+        - 'Calculou $32{,}0\text{ MiB}$ por salto ($n_{\text{kv}} = 8$ da GQA) e $224{,}0\text{ MiB}$ totais em $7$ saltos.'
+      common_pitfall: 'Esquecer que $L_k$ inclui o termo $\ln \ell_k$ (usando apenas $m_B - m_A$ quando $\ell_A \ne \ell_B$) ou multiplicar o tráfego do anel por $h = 64$ em vez de $n_{\text{kv}} = 8$.'
+      alternative_approach:
+        title: 'Conferência direta pela recorrência $(m, \ell, \tilde{\mathbf{o}})$ do *online softmax*'
+        steps:
+          - type: paragraph
+            text: 'Partindo do estado do bloco $A$ ($m^{(1)} = 4$, $\ell^{(1)} = 1 + e^{-2}$, $\tilde{\mathbf{o}}^{(1)} = [3 + e^{-2},\; 2]$) e aplicando a [Equação (10.3)](cap10#cap10-eq-online-softmax) com $m^{(2)} = 5$, $\alpha = e^{-1}$ e $\beta = 1$, obtemos $\ell^{(2)} = (1 + e^{-1})(1 + e^{-2}) \approx 1{,}5530$ e $\tilde{\mathbf{o}}^{(2)} = [e^{-1}(3 + e^{-2}) + 2e^{-2},\; 2e^{-1} + 4 + 6e^{-2}] \approx [1{,}4241,\; 5{,}5478]$, cuja divisão por $\ell^{(2)}$ devolve exatamente $[0{,}9170,\; 3{,}5723]$.'
+      sanity_check: 'Na *softmax* global sobre $\mathbf{s} = [2, 4, 5, 3]$, os pesos normalizados são $[0{,}0321,\; 0{,}2369,\; 0{,}6439,\; 0{,}0871]$; o produto escalar com $[1, 3, 0, 2]$ dá $0{,}0321 + 0{,}7106 + 0 + 0{,}1743 = 0{,}9170$.'
+      insight: 'A forma sigmoidal $\mathbf{o}_{AB} = \sigma(L_A - L_B)\mathbf{o}_A + \sigma(L_B - L_A)\mathbf{o}_B$ condensa toda a geometria do *Context Parallelism*: cada GPU só precisa trafegar a dupla $(L_k, \mathbf{o}_k)$ ou circular fatias compactas $(K_j, V_j)$ de GQA.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_11'
+
+  - type: exercise
+    id: pratica-parte-03-ex-12
+    number: 12
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap08
+      - cap10
+      - cap11
+    title: 'Caça a três falhas silenciosas em um passo distribuído TP + `BF16`'
+    prompt:
+      - type: paragraph
+        text: 'O trecho abaixo ilustra um passo simplificado de pré-treinamento distribuído com Megatron Column–Row TP ($N_t = 2$ GPUs) sobre uma subcamada SwiGLU e parâmetros replicados de RMSNorm em `BF16`. O código executa sem exceções de *shape* ou tipo, mas perde equivalência com o modelo monolítico e degrada após centenas de passos:'
+      - type: codewalk
+        id: pratica-parte-03-code-bugs-tp
+        title: 'Trecho sob auditoria: passo SwiGLU TP ($N_t = 2$), recorte e atualização'
+        language: python
+        executable: false
+        code: |
+          def distributed_step(x, dY, wg_r, wu_r, wd_r, gamma, opt_state, lr, wd, c=1.0):
+              # 1. Forward SwiGLU Column-Row TP (wg_r, wu_r: col-shard; wd_r: row-shard)
+              u = rmsnorm(x, gamma)
+              h_r = silu(u @ wg_r) * (u @ wu_r)
+              y = all_reduce_sum(h_r @ wd_r)
+
+              # 2. Backward local (dY já é idêntico nos dois ranks)
+              d_wd_r, d_h_r = backward_row_linear(h_r, wd_r, dY)
+              d_wg_r, d_wu_r, d_u_r = backward_col_swiglu(u, wg_r, wu_r, d_h_r)
+              d_x, d_gamma = backward_rmsnorm(x, gamma, d_u_r)
+
+              # 3. Recorte de norma global antes do passo
+              local_params = [wg_r, wu_r, wd_r, gamma]
+              local_grads  = [d_wg_r, d_wu_r, d_wd_r, d_gamma]
+              local_norm = sqrt(sum(sq_norm(g) for g in local_grads))
+              scale = min(1.0, c / (local_norm + 1e-8))
+              local_grads = [g * scale for g in local_grads]
+
+              # 4. Atualização Adam nos tensores em BF16
+              for p, g in zip(local_params, local_grads):
+                  g_reg = g + wd * p
+                  m_hat, v_hat = update_moments(opt_state[p], g_reg)
+                  p.copy_((p.float() - lr * m_hat / (sqrt(v_hat) + 1e-8)).to(bfloat16))
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Audite o trecho linha a linha, localize as **três falhas silenciosas** e demonstre matematicamente por que cada uma quebra a equivalência distribuída ou a convergência.'
+          - title: '(b)'
+            text: 'Escreva a expressão exata da norma global de gradiente $\|\mathbf{g}\|_2$ sob Megatron TP ($N_t$ GPUs) separando o conjunto de pesos particionados $\mathcal{P}_{\text{shard}}$ do conjunto de pesos replicados $\mathcal{P}_{\text{rep}}$, e explique qual erro ocorre se uma agregação entre *ranks* não distinguir esses dois conjuntos.'
+          - title: '(c)'
+            text: 'No bloco mínimo $d = d_{\text{ff}} = 2$, $N_t = 2$ (com $\mathbf{u} = [1, 1]$, $W_{\text{gate}} = W_{\text{up}} = I_2$, $W_{\text{down}} = \begin{bmatrix} 1 & 0 \\ 2 & 0 \end{bmatrix}$ e perda $\mathcal{L} = y_1$), calcule o gradiente de entrada da subcamada no modelo monolítico e em cada GPU antes e depois da correção, e apresente a sequência corrigida para o trecho inteiro.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Inspecione separadamente as três fronteiras do algoritmo: a passagem do gradiente de ativação entre a subcamada particionada e a subcamada replicada, o cálculo da norma de recorte entre GPUs e o estado numérico do otimizador.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte o trecho com a [Proposição 11.1](cap11#cap11-prop-tp-equivalencia), a [Equação (8.5)](cap08#cap08-eq-clipping-zloss), a [Proposição 8.1](cap08#cap08-prop-adam-vs-adamw) e a [Equação (10.1)](cap10#cap10-eq-ponto-flutuante).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Pergunte-se: qual gradiente precisa entrar na `rmsnorm` quando a ativação de entrada é replicada nos dois *ranks*; o que acontece com o fator `scale` se os *ranks* apresentarem normas distintas; e qual é o efeito da precisão mantida nos pesos entre passos e da entrada de `wd` nos momentos do otimizador?'
+    solution:
+      strategy: 'Diagnosticar a omissão do *All-Reduce* dual $f^*$ em `d_u_r`, a distorção do recorte local sem sincronização de $\mathcal{P}_{\text{shard}}$ vs. $\mathcal{P}_{\text{rep}}$, e a dupla falha de atualização em `BF16` sem mestre `FP32` com $L_2$ acoplado.'
+      steps:
+        - type: paragraph
+          text: '**(a) As três falhas silenciosas:**'
+        - type: list
+          style: numbered
+          items:
+            - title: 'Falha 1 — Omissão do *All-Reduce* dual $f^*$ no *backward* (linhas 9–10)'
+              text: 'Pela [Proposição 11.1](cap11#cap11-prop-tp-equivalencia), `u` é replicado e alimenta os $N_t$ ramos paralelos. Logo, cada GPU calcula apenas a parcela $\nabla_{\mathbf{u}}^{(r)}\mathcal{L}$ (`d_u_r`), e a regra da cadeia exige `d_u = all_reduce_sum(d_u_r)` **antes** de retropropagar pela `rmsnorm`. Omitir essa soma entrega a cada GPU apenas metade das contribuições de gradiente e dessincroniza o peso replicado `gamma` entre os *ranks* já no passo $1$.'
+            - title: 'Falha 2 — Recorte local independente por GPU (linhas 15–17)'
+              text: 'Cada GPU calcula `local_norm` só sobre suas fatias, gerando escalares `scale` distintos nos dois *ranks*. Se o *rank* 0 tem norma $3$ e o *rank* 1 tem norma $4$ ($c = 1$), o recorte local escala o *rank* 0 por $1/3$ e o *rank* 1 por $1/4$, elevando a norma global real para $\sqrt{2} > 1$ e **rotacionando a direção do gradiente** exatamente como no recorte por coordenada ([Armadilha do Capítulo 08](cap08#cap08-pitfall-clipping-coordenada)), além de dessincronizar `d_gamma` entre os *ranks*.'
+            - title: 'Falha 3 — Atualização direta em `BF16` sem mestre `FP32` + Adam com $L_2$ acoplado em `gamma` (linhas 20–23)'
+              text: 'Converter o peso atualizado de volta para `BF16` sem guardar cópia mestra em `FP32` dispara *swamping* assim que $|\Delta p| < \frac{1}{2}\operatorname{ulp}_{\text{BF16}}(p)$ ([Capítulo 10](cap10#cap10-pitfall-swamping-bf16)), congelando o treino. Além disso, `g_reg = g + wd * p` implementa **Adam+$L_2$ acoplado** (distorcido por $1/s_{t,i}$, [Proposição 8.1](cap08#cap08-prop-adam-vs-adamw)) e aplica decaimento indevido ao ganho 1D `gamma` da RMSNorm.'
+        - type: paragraph
+          text: '**(b) Norma global exata sob Megatron TP:** a norma ao quadrado total deve contar os pesos replicados uma única vez e somar via *All-Reduce* apenas os pesos particionados:'
+        - type: formula
+          latex: |
+            \|\mathbf{g}\|_2 = \sqrt{\sum_{p \in \mathcal{P}_{\text{rep}}} \|\mathbf{g}_p\|_2^2 \;+\; \operatorname{AllReduceSum}_{\text{TP}}\!\left(\sum_{p \in \mathcal{P}_{\text{shard}}^{(r)}} \|\mathbf{g}_p\|_2^2\right)}.
+        - type: paragraph
+          text: 'Se somássemos `local_norm**2` em todos os *ranks* sem separar $\mathcal{P}_{\text{rep}}$, cada peso replicado (`gamma`, *embeddings* não particionados) teria sua norma quadrada multiplicada por $N_t$ (ex.: $1^2 + 3^2 + 4^2 = 26$ viraria $27$ com $N_t = 2$), superestimando $\|\mathbf{g}\|_2$ e encolhendo indevidamente o passo.'
+        - type: paragraph
+          text: '**(c) Contraexemplo numérico ($d = d_{\text{ff}} = 2$, $N_t = 2$) e correção:** no modelo monolítico, $y_1 = \operatorname{SiLU}(u_1)u_1 + 2\operatorname{SiLU}(u_2)u_2$. Em $\mathbf{u} = [1, 1]$, chamando $k = \left.\frac{d}{dz}[z\operatorname{SiLU}(z)]\right|_{z=1} = \sigma(1)(2 + 1 - \sigma(1)) \approx 1{,}6587$, o gradiente exato é $\nabla_{\mathbf{u}} y_1 = [k,\; 2k] \approx [1{,}6587,\; 3{,}3175]$. No TP sem *All-Reduce*, o *rank* 0 obtém `d_u_0` $= [k,\; 0]$ e o *rank* 1 obtém `d_u_1` $= [0,\; 2k]$: ambos erram a componente ausente e geram gradientes `d_gamma` incompatíveis. Aplicando `d_u = all_reduce_sum(d_u_r)`, ambos recuperam $[k,\; 2k]$. A correção completa consiste em: (1) inserir `d_u = all_reduce_sum(d_u_r)` antes da `backward_rmsnorm`; (2) calcular $\|\mathbf{g}\|_2$ pela fórmula de (b) gerando um único `scale` global; (3) manter cópia mestra `p_fp32` no estado do otimizador, aplicar AdamW desacoplado com `wd = 0` em `gamma` e copiar `p_fp32.to(bfloat16)` ao final.'
+      audit_points:
+        - 'Identificou a falta do *All-Reduce* em `d_u_r` (operador $f^*$) e a consequente dessincronização de `gamma`.'
+        - 'Identificou o recorte local independente e escreveu a fórmula correta de $\|\mathbf{g}\|_2$ separando $\mathcal{P}_{\text{rep}}$ de $\mathcal{P}_{\text{shard}}$.'
+        - 'Identificou a ausência de cópia mestra `FP32` (*swamping*) e o $L_2$ acoplado aplicado inclusive a `gamma`.'
+        - 'Construiu o contraexemplo $[k, 0]$ vs. $[0, 2k]$ somando $[k, 2k] \approx [1{,}6587,\; 3{,}3175]$ e detalhou as três correções.'
+      common_pitfall: 'Consertar o recorte global aplicando `all_reduce_sum(local_norm**2)` sem separar `gamma` (contando parâmetros replicados $N_t$ vezes) ou focar apenas no *swamping* e deixar passar o $L_2$ acoplado.'
+      sanity_check: 'Com as três correções aplicadas em PyTorch, `y`, `d_x`, `d_gamma` e as fatias de pesos atualizadas após o passo coincidem com o modelo monolítico em `float32` dentro de `1e-6`.'
+      insight: 'Equivalência matemática no paralelismo de tensor exige auditar não apenas as GEMMs da camada, mas também reduções globais auxiliares como a norma de recorte e o sincronismo das cópias mestras do otimizador.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_12'
+
+  - type: exercise
+    id: pratica-parte-03-ex-13
+    number: 13
+    archetype: claim_eval
+    difficulty: 5
+    paper_time_min: 20
+    source_chapters:
+      - cap08
+      - cap09
+      - cap10
+      - cap11
+    title: 'Fronteira da Parte III: quatro teses sobre $\mu$P, QK-Norm, `FP16` e paralelismo'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada uma das quatro teses de fronteira abaixo como **verdadeira**, **falsa** ou **condicional**, demonstrando algebricamente ou exibindo contraexemplo numérico explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Se dobrarmos a largura $d \to 2d$ de um Transformer denso mantendo $L$, $d_k$, $d_{\text{ff}}/d$ e $n_{\text{kv}}/h$ constantes sob $\mu$P (desprezando RMSNorm e *embeddings*), o número de parâmetros lineares $N$ cresce $4\times$, a taxa ótima $\eta_{\text{hidden}}^*$ cai $2\times$, o orçamento Chinchilla ($D \propto N$) cresce $16\times$ e a razão $T^*_{\text{denso}} / d$ permanece invariante.”'
+          - title: '(II)'
+            text: '“Aplicar QK-Norm com ganho unitário ($\boldsymbol{\gamma} = \mathbf{1}$) em $d_k = 128$ garante $|\tilde{\mathbf{q}}^\top\tilde{\mathbf{k}} / \sqrt{d_k}| \le \sqrt{128} \approx 11{,}31$, o que assegura que $\exp(\tilde{S}_{ij})$ jamais sofre *overflow* nem em `FP16` nem em `BF16`, mesmo omitindo a subtração do máximo $\tilde{m}_{ij}$ no *online softmax*.”'
+          - title: '(III)'
+            text: '“No pré-treinamento do *Lumen-70B* ($n_{\text{kv}} = 8$) em um *cluster* multi-nó de $N_{\text{GPU}} = N_t N_p N_d$ placas ($8$ GPUs por nó via *NVLink* a `450 GB/s` e nós conectados por *InfiniBand* a `50 GB/s`), partindo de $N_t = 8$ e $N_p \ge 2$ com ZeRO-3 (FSDP) no eixo $N_d$, a memória estática por GPU vale $16\Psi / N_{\text{GPU}}$, e migrar toda a divisão de camadas do *pipeline* ($N_p \to 1$) para o paralelismo de tensor ($N_t \to N_t N_p$) elimina a bolha sem penalidade prática de desempenho.”'
+          - title: '(IV)'
+            text: '“Substituir um treinamento em DDP ($N_d = 1$ com acumulação de gradientes) por ZeRO-2 ($N_d = 8$) mantendo o mesmo lote global $B_{\text{global}}$ altera matematicamente em $\mathbb{R}$ a trajetória do otimizador AdamW porque cada GPU atualiza apenas $1/8$ dos parâmetros.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Analise cada tese de forma independente e verifique todas as cláusulas compostas: basta uma cláusula falhar para uma afirmação conjunta ser falsa ou condicional.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Mobilize a [Equação (8.6)](cap08#cap08-eq-mup), a [Equação (9.2)](cap09#cap09-eq-flops-bloco), a [Tabela 10.1](cap10#cap10-tab-formatos-fp), a [Equação (11.2)](cap11#cap11-eq-zero-memoria) e [Coletivos de rede e topologia física](cap11#cap11-coletivos-topologia).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (I), cheque a homogeneidade em $d$ de cada quantidade; em (II), avalie numericamente $e^{\sqrt{128}}$ contra os máximos finitos de `FP16` e `BF16`; em (III), confronte $N_t$ com o limite do nó e de $n_{\text{kv}}$; em (IV), cheque se a regra do AdamW acopla coordenadas distintas.'
+    solution:
+      verdict: '(I) Verdadeira sob as hipóteses enunciadas (regime denso desprezando RMSNorm e $W_E, W_U$). (II) Condicional / falsa em `FP16` ($e^{\sqrt{128}} \approx 81\,937{,}2 > 65\,504$ gera `Inf`), embora não dê *overflow* em `BF16` (ainda exigindo $\tilde{m}_{ij}$ contra *underflow* ou $\boldsymbol{\gamma} > \mathbf{1}$). (III) Falsa na segunda parte: a fórmula de memória vale, mas estender $N_t$ acima do nó ($> 8$) viola GQA ($n_{\text{kv}} = 8$) e cai $9\times$ de banda no *InfiniBand*. (IV) Falsa em $\mathbb{R}$: ZeRO-2 reproduz exatamente a mesma trajetória do AdamW.'
+      strategy: 'Verificar homogeneidade algébrica em $d$ em (I), testar o limite $e^{\sqrt{128}}$ contra `FP16`/`BF16` em (II), auditar topologia física e GQA em (III) e usar a separabilidade coordenada a coordenada do AdamW em (IV).'
+      steps:
+        - type: paragraph
+          text: '**(I — Verdadeira sob as hipóteses):** com $d_{\text{ff}}/d$ e $n_{\text{kv}}/h$ constantes, $N_{\text{lin,bloco}} = c_0 d^2$ (por exemplo, $10{,}5 d^2$ quando $n_{\text{kv}} = h/4$ e $d_{\text{ff}} = \frac{8}{3}d$). Dobrando $d \to 2d$ com $L$ fixo: $N = L c_0 d^2$ cresce $4\times$; sob $\mu$P ([Equação (8.6)](cap08#cap08-eq-mup)), $m = 2 \implies \eta_{\text{hidden}}^*$ cai $2\times$; com $D \propto N$, $C = 6ND \propto N^2$ cresce $4^2 = 16\times$; e pela [Equação (9.2)](cap09#cap09-eq-flops-bloco), $T^*_{\text{denso}} = N_{\text{lin,bloco}} / (2d) = \frac{c_0}{2}d$, logo $T^*_{\text{denso}} / d = c_0 / 2$ é estritamente invariante.'
+        - type: paragraph
+          text: '**(II — Falsa para `FP16`; condicional para `BF16`):** a cota de Cauchy–Schwarz $|\tilde{\mathbf{q}}^\top\tilde{\mathbf{k}} / \sqrt{d_k}| \le \sqrt{128} \approx 11{,}3137$ está correta para $\boldsymbol{\gamma} = \mathbf{1}$. Contudo, o máximo finito de `FP16` é $65\,504$ ($\ln 65\,504 \approx 11{,}0899 < 11{,}3137$):'
+        - type: formula
+          latex: |
+            e^{\sqrt{128}} = e^{11{,}3137085} \approx \mathbf{81\,937{,}2} > 65\,504 \quad (\text{overflow para } \texttt{Inf} \text{ em FP16}).
+        - type: paragraph
+          text: 'Em `BF16` (máximo $3{,}39 \times 10^{38}$), $e^{\sqrt{128}}$ não sofre *overflow*, mas omitir $\tilde{m}_{ij}$ continua perigoso assim que os ganhos aprendidos $\boldsymbol{\gamma}$ da QK-Norm superam $1$ ou quando todos os escores da linha ficam muito negativos (risco de *underflow* simultâneo gerando $0/0 = \texttt{NaN}$).'
+        - type: paragraph
+          text: '**(III — Parcialmente verdadeira; falsa na conclusão operacional):** como TP e PP particionam $\Psi$ em $N_t N_p$ blocos e ZeRO-3 particiona os $16(\Psi / N_t N_p)$ bytes restantes por $N_d$, a memória estática por GPU é de fato $16\Psi / (N_t N_p N_d) = 16\Psi / N_{\text{GPU}}$, e $N_p = 1$ zera a bolha $\frac{p-1}{m+p-1}$. Porém, migrar camadas para $N_t$ acima de $8$ GPUs (um servidor) gera duas penalidades severas: (1) viola $N_t \le n_{\text{kv}} = 8$ na GQA do *Lumen-7B*/*Lumen-70B*, forçando replicação de $K, V$; (2) joga $4$ *All-Reduce* síncronos por bloco do *NVLink* (`450 GB/s`) para o *InfiniBand* (`50 GB/s`, queda de $9\times$, [Armadilha do Capítulo 11](cap11#cap11-pit-tp-internode)), destruindo a vazão.'
+        - type: paragraph
+          text: '**(IV — Falsa em $\mathbb{R}$):** no ZeRO-2, o *Reduce-Scatter* calcula a **mesma média exata** dos gradientes do lote global $B_{\text{global}}$ para cada fatia $1/8$. Como o AdamW ([Equação (8.2)](cap08#cap08-eq-adamw)) opera estritamente coordenada a coordenada (pré-condicionador diagonal $s_{t,i}$), atualizar cada fatia $1/8$ na GPU proprietária e reunir os pesos por *All-Gather* produz exatamente o mesmo vetor $\boldsymbol{\theta}_t$ em $\mathbb{R}$ que o DDP com acumulação de gradientes (salvo ruído mínimo de arredondamento finito pela ordem das somas).'
+      audit_points:
+        - 'Confirmou os quatro fatores de (I) ($4\times$, $1/2$, $16\times$ e $T^*_{\text{denso}}/d$ constante) via homogeneidade em $d$.'
+        - 'Calculou $e^{\sqrt{128}} \approx 81\,937{,}2 > 65\,504$, refutando a garantia em `FP16` e qualificando o comportamento em `BF16`.'
+        - 'Confirmou $16\Psi/N_{\text{GPU}}$ em (III), mas refutou a migração para $N_t > 8$ pela queda de $9\times$ fora do *NVLink* e limite $n_{\text{kv}} = 8$.'
+        - 'Refutou (IV) provando a equivalência exata do ZeRO-2 pela diagonalidade do AdamW e igualdade da soma de gradientes do *Reduce-Scatter*.'
+      common_pitfall: 'Supor sem calcular que $e^{11{,}31}$ caberia em `FP16` (perdendo o cruzamento em $\ln 65\,504 \approx 11{,}09$) ou imaginar que particionar o otimizador no ZeRO-2 introduz alguma aproximação matemática.'
+      alternative_approach:
+        title: 'Teste rápido de limite logarítmico em (II)'
+        steps:
+          - type: paragraph
+            text: 'Sem calcular $e^{\sqrt{128}}$ diretamente, basta notar que $2^{16} = 65\,536$ tem $\ln(2^{16}) = 16\ln 2 \approx 11{,}090$. Como $11{,}090^2 \approx 123{,}0 < 128$, concluímos imediatamente no papel que $\sqrt{128} > \ln(65\,504)$, provando o *overflow* em `FP16` sem calculadora científica.'
+      sanity_check: 'Em PyTorch, `torch.exp(torch.tensor(math.sqrt(128), dtype=torch.float16))` retorna `inf`, enquanto a comparação DDP vs. ZeRO-2 em `float64` sobre $8$ microlotes dá erro máximo $< 10^{-15}$.'
+      insight: 'As quatro fronteiras mostram que escalar LLMs não admite atalhos isolados: um único expoente (`FP16`), um enlace de rede (*InfiniBand*) ou uma invariância algébrica (diagonalidade do AdamW) decide entre sucesso e colapso.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: pratica-parte-03-ex-14
+    number: 14
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 24
+    source_chapters:
+      - cap08
+      - cap09
+      - cap10
+      - cap11
+    title: 'Projeto ponta a ponta da Parte III: pré-treinamento do *Lumen-25B* em 128 GPUs'
+    prompt:
+      - type: paragraph
+        text: 'Projete o pré-treinamento completo de um modelo intermediário da família *Lumen-LM*, o ***Lumen-25B*** ($L = 64$, $d = 6\,144$, $h = 48$, $n_{\text{kv}} = 8$, $d_k = 128$, $d_{\text{ff}} = 16\,384 = \frac{8}{3}d$, $|V| = 32\,768$, sem viés, *untied*), em um *cluster* de $128$ GPUs classe H100 SXM5 ($16$ nós $\times 8$ GPUs de `80 GiB`, pico `BF16` de $989\text{ TFLOP/s}$ por placa), sob orçamento nominal $C_0 = 3{,}0 \times 10^{23}\text{ FLOPs}$ (Abordagem 3 de Hoffmann: $E = 1{,}69$, $A = 406{,}4$, $B = 410{,}7$, $\alpha = 0{,}34$, $\beta = 0{,}28$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '**Otimização e estabilidade ([Capítulo 08](cap08)):** calcule o desvio-padrão residual $\sigma_{\text{res}} = 0{,}02 / \sqrt{2L}$ de $W_O$ e $W_{\text{down}}$, a taxa oculta $\eta_{\text{hidden}}^*$ transferida sob $\mu$P a partir de $\eta_{\text{base}}^* = 9{,}6 \times 10^{-3}$ no *Lumen-Nano* ($d_{\text{base}} = 128$), o número exato de parâmetros no grupo sem *weight decay* ($\lambda = 0$: $W_E, W_U$ e todas as $2L + 1$ RMSNorms) e o *z-loss* inicial ($\lambda_z = 10^{-4}$) para *logits* nulos $\mathbf{z} = \mathbf{0}$.'
+          - title: '(b)'
+            text: '**Contabilidade de escala e $16\Psi$ ([Capítulo 09](cap09)):** determine $N_{\text{lin,bloco}}$, $N_{\text{não-emb}}$, $\Psi$ total *untied*, a memória estática $16\Psi$ em $\text{GiB}$ e o cruzamento de atenção causal $T^*_{\text{causal}} = N_{\text{lin,bloco}} / d$. Compare $N_{\text{não-emb}}$ com o ótimo $N_{\text{opt}}(C_0)$ da Abordagem 3, calculando $D = C_0 / (6 N_{\text{não-emb}})$ e a perda prevista $L(N_{\text{não-emb}}, D)$.'
+          - title: '(c)'
+            text: '**Precisão mista e FlashAttention ([Capítulo 10](cap10)):** para $T = 8\,192$ e $B_\mu = 2$ sob $N_t = 8$ ($h_{\text{loc}} = 6$ cabeças/GPU), compare a memória por GPU de **um bloco** para $(S, P)$ em `BF16` (SDPA padrão) versus $L$ em `FP32` (FlashAttention), e verifique se $\eta_{\text{hidden}}^*$ sobrevive ou sofre *swamping* em `BF16` direto para um peso $w = 1{,}0$.'
+          - title: '(d)'
+            text: '**Paralelismo 3D e cronograma ([Capítulo 11](cap11)):** configure as $128$ GPUs como $(N_t = 8,\; N_p = 4,\; N_d = 4)$ com **ZeRO-1**, **1F1B**, *activation checkpointing* por bloco (sem SP) e lote global $B_{\text{global}} = 256$ sequências ($B_\mu = 2$, $T = 8\,192$). Calcule: (i) a memória estática por GPU pela [Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1), (ii) a memória de entradas salvas no estágio $0$ ($L \cdot 2 B_\mu T d$), (iii) $m$ e a bolha 1F1B $f_{\text{bolha}}$ e (iv) o tempo real de parede em **dias** ($2$ casas decimais) para $C_{\text{real}} = 8 N_{\text{não-emb}} D$, supondo $40\%$ do pico `BF16` ($395{,}6\text{ TFLOP/s}$/GPU) durante as janelas ativas multiplicado por $(1 - f_{\text{bolha}})$. Informe o tempo de parede em **dias** no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Resolva os quatro módulos em sequência encadeada: (a) fixa $\eta_{\text{hidden}}^*$ e os grupos do modelo, (b) fecha $\Psi$, $16\Psi$ e $D$, (c) audita o gargalo intra-bloco sob $N_t = 8$ e (d) integra $C_{\text{real}} = 8 N_{\text{não-emb}} D$ com a bolha 1F1B.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule as equações [(8.1)](cap08#cap08-eq-init-residual), [(8.5)](cap08#cap08-eq-clipping-zloss), [(8.6)](cap08#cap08-eq-mup), [(9.2)](cap09#cap09-eq-flops-bloco), [(9.5)](cap09#cap09-eq-lagrange-opt), [(10.1)](cap10#cap10-eq-ponto-flutuante), [(11.4)](cap11#cap11-eq-bolha-1f1b), [(11.5)](cap11#cap11-eq-checkpointing-flops) e [(11.6)](cap11#cap11-eq-memoria-3d-zero1).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), note que como $C_0 = 6 N_{\text{não-emb}} D$, ativar o *checkpointing* multiplica o orçamento de FLOPs por $8/6 = 4/3$, e a vazão efetiva do *cluster* incorpora simultaneamente $\text{MFU} = 0{,}40$ e o fator $(1 - f_{\text{bolha}})$.'
+    numeric_check:
+      expected: 100.00
+      tol_abs: 0.25
+      unit: 'dias'
+      placeholder: 'Ex.: 82.50'
+      traps:
+        - value: 75.00
+          tol_abs: 0.25
+          feedback: 'Você utilizou $C_0 = 6 N_{\text{não-emb}} D$ em vez de $C_{\text{real}} = 8 N_{\text{não-emb}} D$ com *activation checkpointing*.'
+        - value: 91.43
+          tol_abs: 0.25
+          feedback: 'Você omitiu o fator de eficiência do *pipeline* 1F1B $(1 - f_{\text{bolha}})$ na vazão do *cluster*.'
+        - value: 40.00
+          tol_abs: 0.25
+          feedback: 'Você usou o pico nominal da GPU sem multiplicar pelo fator de utilização efetiva de $40\%$.'
+        - value: 68.57
+          tol_abs: 0.25
+          feedback: 'Você omitiu simultaneamente o acréscimo de rematerialização ($6 \to 8$) e o desconto da bolha 1F1B.'
+    solution:
+      strategy: 'Fechar a anatomia paramétrica do *Lumen-25B*, verificar sua proximidade ao ótimo de Hoffmann para $3 \times 10^{23}\text{ FLOPs}$, auditar FlashAttention e *swamping* e integrar $C_{\text{real}} = 4 \times 10^{23}\text{ FLOPs}$ sobre a grade 3D $(8, 4, 4)$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Otimização e estabilidade:** com $L = 64$, $2L = 128$, logo $\sigma_{\text{res}} = 0{,}02 / \sqrt{128} \approx 0{,}001768$. A razão de larguras é $m_{\text{larg}} = 6\,144 / 128 = 48$, transferindo $\eta_{\text{hidden}}^* = 9{,}6 \times 10^{-3} / 48 = 2{,}0 \times 10^{-4}$ exatos sob $\mu$P. As tabelas *untied* somam $2|V|d = 2(32\,768)(6\,144) = 402\,653\,184$ pesos, e as $2L + 1 = 129$ RMSNorms somam $129 \times 6\,144 = 792\,576$ ganhos, totalizando $N_{\lambda = 0} = 403\,445\,760$ parâmetros sem *weight decay*. Em $\mathbf{z} = \mathbf{0}$, $\log Z = \ln(32\,768) = 15\ln 2 \approx 10{,}3972$, logo $\mathcal{L}_z = 10^{-4}(10{,}3972)^2 \approx 0{,}01081$ ($0{,}10\%$ da entropia cruzada inicial).'
+        - type: paragraph
+          text: '**(b) Escala e memória $16\Psi$:** em um bloco, GQA soma $2(6\,144)^2 + 2(6\,144)(1\,024) = 88\,080\,384$ pesos e SwiGLU soma $3(6\,144)(16\,384) = 301\,989\,888$, dando $N_{\text{lin,bloco}} = 390\,070\,272$ (e $390\,082\,560$ com $2$ RMSNorms). Multiplicando por $64$ e somando a RMSNorm final ($6\,144$), temos:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              N_{\text{não-emb}} &= 24\,965\,289\,984 \;\; (\approx 24{,}97\text{ B}), \\
+              \Psi_{\text{total}} &= N_{\text{não-emb}} + 2|V|d = 25\,367\,943\,168 \;\; (\approx 25{,}37\text{ B}), \\
+              16\Psi_{\text{total}} &= \frac{16 \times 25\,367\,943\,168}{2^{30}} \approx 378{,}01\text{ GiB},
+              \qquad
+              T^*_{\text{causal}} = \frac{390\,070\,272}{6\,144} = 63\,488\text{ tokens}.
+            \end{aligned}
+        - type: paragraph
+          text: 'Para $C_0 = 3{,}0 \times 10^{23}\text{ FLOPs}$, a [Equação (9.5)](cap09#cap09-eq-lagrange-opt) dá $N_{\text{opt}}(C_0) \approx 23{,}98\text{ B}$ e $D_{\text{opt}}(C_0) \approx 2{,}085\text{ T}$ ($L_{\text{opt}} \approx 1{,}9561\text{ nats}$). O *Lumen-25B* ($24{,}97\text{ B}$, apenas $+4{,}1\%$ acima de $N_{\text{opt}}$) treina em $D = C_0 / (6 N_{\text{não-emb}}) \approx 2{,}003\text{ T}$ *tokens* ($80{,}2 N_{\text{não-emb}}$) e atinge a mesma perda $L \approx 1{,}9561\text{ nats}$ (diferença $< 10^{-4}$ nat).'
+        - type: paragraph
+          text: '**(c) FlashAttention e *swamping*:** com $N_t = 8$ ($h_{\text{loc}} = 6$), $B_\mu = 2$ e $T = 8\,192$, a SDPA padrão ocupa $2 \cdot 2 \cdot 6 \cdot (8\,192)^2 \cdot 2\text{ B} = 3{,}0\text{ GiB}$ por bloco na GPU, ao passo que o vetor $L$ (`FP32`) do FlashAttention ocupa $2 \cdot 6 \cdot 8\,192 \cdot 4\text{ B} = 384\text{ KiB}$ ($8\,192\times$ menos). Para $w = 1{,}0$, $\tau_{\text{BF16}} = 2^{-8} = 3{,}90625 \times 10^{-3} \approx 19{,}53 \times \eta_{\text{hidden}}^*$: sem cópia mestra `FP32`, toda atualização seria absorvida.'
+        - type: paragraph
+          text: '**(d) Paralelismo 3D + ZeRO-1 + 1F1B em $128$ GPUs:** temos $N_t N_p = 32$ ($16$ camadas/estágio, $1$ cabeça $K, V$/GPU, TP 100% em *NVLink*), $m = 256 / (4 \times 2) = 32$ e $f_{\text{bolha}} = \frac{4 - 1}{32 + 4 - 1} = \frac{3}{35} \approx 8{,}57\%$. Pela [Equação (11.6)](cap11#cap11-eq-memoria-3d-zero1):'
+        - type: formula
+          latex: |
+            M_{\text{estática}}^{\text{3D+Z1}} = \frac{4\Psi}{32} + \frac{12\Psi}{128} = \frac{7}{32}\Psi \approx 5{,}17\text{ GiB/GPU},
+            \qquad
+            M_{\text{act}}^{(0)} = 64 \cdot (2 \cdot 2 \cdot 8\,192 \cdot 6\,144)\text{ B} = 12{,}0\text{ GiB/GPU}.
+        - type: paragraph
+          text: 'Restam $62{,}83\text{ GiB}$ de folga para *workspace* e recomputação na placa de `80 GiB`. Com *checkpointing*, $C_{\text{real}} = 8 N_{\text{não-emb}} D = \frac{4}{3} C_0 = 4{,}0 \times 10^{23}\text{ FLOPs}$. A vazão sustentada agregada é $128 \times (0{,}40 \times 989 \times 10^{12}) \times \frac{32}{35} \approx 4{,}6297 \times 10^{16}\text{ FLOP/s}$:'
+        - type: formula
+          latex: |
+            t_{\text{parede}} = \frac{4{,}0 \times 10^{23}}{4{,}6297 \times 10^{16} \times 86\,400} \approx \mathbf{100{,}00\text{ dias}}.
+      audit_points:
+        - 'Obteve $\sigma_{\text{res}} \approx 0{,}001768$, $\eta_{\text{hidden}}^* = 2{,}0 \times 10^{-4}$, $N_{\lambda=0} = 403\,445\,760$ e $\mathcal{L}_z \approx 0{,}01081$.'
+        - 'Fechou $\Psi = 25\,367\,943\,168$, $16\Psi \approx 378{,}01\text{ GiB}$, $T^*_{\text{causal}} = 63\,488$, $D \approx 2{,}003\text{ T}$ e $L \approx 1{,}9561\text{ nats}$.'
+        - 'Calculou $3{,}0\text{ GiB}$ (SDPA) vs. $384\text{ KiB}$ (FlashAttention) por bloco e provou *swamping* ($19{,}53\times$) sem mestre `FP32`.'
+        - 'Obteve $5{,}17\text{ GiB}$ estáticos, $12{,}0\text{ GiB}$ de ativações no estágio $0$, $f_{\text{bolha}} = 3/35$ e $100{,}00$ dias de parede.'
+      common_pitfall: 'Esquecer de multiplicar $C_0$ por $4/3$ ao ativar *checkpointing* ($75{,}00$ dias), ignorar o fator $32/35$ da bolha 1F1B ($91{,}43$ dias) ou esquecer o fator $2$ da precisão `BF16` nas ativações.'
+      sanity_check: 'Note que $N_{\lambda=0} + 64 \times N_{\text{lin,bloco}} = 403\,445\,760 + 24\,964\,497\,408 = 25\,367\,943\,168 = \Psi_{\text{total}}$, e $5{,}17 + 12{,}0 = 17{,}17\text{ GiB} \ll 80\text{ GiB}$ garante operação folgada.'
+      insight: 'O projeto do *Lumen-25B* fecha a Parte III integrando todas as camadas da pilha de pré-treinamento: $\mu$P transfere a taxa do *Lumen-Nano*, a lei de Hoffmann posiciona $(N, D)$ no fundo da bacia de $3 \times 10^{23}\text{ FLOPs}$, FlashAttention e cópia mestra `FP32` domam a aritmética local e a grade 3D $(8, 4, 4)$ com ZeRO-1 e 1F1B sustenta cem dias estáveis em $128$ GPUs.'
+      verified_by: 'verification/pratica_parte_03_verify.py::verify_ex_14'

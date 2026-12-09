@@ -1,0 +1,879 @@
+id: cap10
+kind: chapter
+number: "10"
+title: 'Aritmética de Precisão Mista e FlashAttention'
+summary: 'Formatos `FP32`, `FP16`, `BF16` e `FP8`, hierarquia HBM/SRAM e modelo *roofline*, *online softmax* com equivalência exata e *tiling* do FlashAttention verificado em PyTorch.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'No *Lumen-7B* com $T = 8\,192$, uma camada de atenção executa operações que a GPU conclui em fração de milissegundo, mas trava esperando a memória: gravar e reler $S$ e $P$ de tamanho $T \times T$ nas $32$ cabeças em $16$ bits consome $8{,}0\text{ GiB}$ por camada em uma só sequência, e reduzir precisão arrisca zerar gradientes pequenos. Como comprimir números sem quebrar a otimização e calcular atenção exata sem jamais materializar $S$ e $P$ na memória principal?'
+
+  - type: chapter_contract
+    context: 'Liga o custo $O(T^2)$ da atenção ([Capítulo 04](cap04#cap04-eq-complexidade)), AdamW ([Capítulo 08](cap08)) e o orçamento $6ND$ e $16\Psi$ ([Capítulo 09](cap09)) à física de aritmética e memória da GPU.'
+    prerequisites:
+      - 'SDPA causal e complexidade $O(T^2)$ ([Capítulo 04](cap04#cap04-eq-sdpa)).'
+      - 'AdamW e estabilidade de gradientes ([Capítulo 08](cap08)).'
+      - 'Contabilidade $6ND$ e memória $16\Psi$ ([Capítulo 09](cap09)).'
+    objectives:
+      - 'Comparar `FP32`, `FP16`, `BF16` e `FP8` (`E4M3`/`E5M2`) e justificar acumulação em `FP32`.'
+      - 'Distinguir regimes *compute-bound* e *memory-bandwidth-bound* no modelo *roofline*.'
+      - 'Derivar o *online softmax* em blocos e provar equivalência exata à SDPA padrão.'
+      - 'Derivar I/O $\Theta(T^2 d_k^2 / M)$ e memória $\Theta(T)$ do FlashAttention e verificá-lo em PyTorch.'
+    key_terms:
+      - term: 'Precisão mista'
+        role: 'Multiplicar em $16$/$8$ bits mantendo acumulações críticas em `FP32`.'
+      - term: 'Intensidade aritmética ($I$)'
+        role: 'Razão FLOPs/byte que define o gargalo na GPU.'
+      - term: '*Online softmax*'
+        role: 'Recorrência em passagem única sobre blocos de colunas.'
+      - term: '*Tiling* consciente de I/O'
+        role: 'Blocos $(B_r, B_c)$ em SRAM que eliminam $S, P$ da HBM.'
+
+  - type: heading
+    id: cap10-precisao-mista
+    level: 2
+    text: 'Precisão mista: FP32, FP16, BF16 e FP8'
+
+  - type: paragraph
+    text: 'Treinar um modelo inteiro em ponto flutuante de $32$ bits (`FP32`, *Floating-Point* de $32$ bits) subutiliza a banda de memória e os núcleos matriciais da GPU. Para reduzir para $16$ ou $8$ bits sem divergir, separamos alcance dinâmico de resolução relativa.'
+
+  - type: formula
+    id: cap10-eq-ponto-flutuante
+    label: "(10.1)"
+    latex: |
+      x = (-1)^s \cdot 2^{e - b_e} \cdot \left(1 + \sum_{k=1}^{p} m_k 2^{-k}\right),
+      \qquad
+      \varepsilon_{\text{mach}} = 2^{-p}
+    intuition: 'O expoente $e$ fixa quantas ordens de grandeza cabem no formato; os $p$ bits de mantissa fixam o passo relativo mínimo.'
+    annotations:
+      - symbol: 'e, b_e'
+        meaning: 'Expoente armazenado e viés; determinam menor normal e máximo finito.'
+      - symbol: '\varepsilon_{\text{mach}} = 2^{-p}'
+        meaning: 'Épsilon de máquina: distância $\operatorname{ulp}(1{,}0)$ entre $1{,}0$ e o próximo representável.'
+
+  - type: paragraph
+    text: 'Em `BF16` (*Brain Float* de $16$ bits, $p = 7$), o próximo número acima de $1{,}0$ é $1 + 2^{-7} = 1{,}0078125$. Qualquer acréscimo menor que metade desse passo ($2^{-8} \approx 3{,}91 \times 10^{-3}$) somado diretamente a $1{,}0$ arredonda de volta para $1{,}0$.'
+
+  - type: paragraph
+    text: 'A tabela compara `FP32`, `FP16` (*half precision* de $16$ bits), `BF16` e `FP8` (*Floating-Point* de $8$ bits) nas variantes `E4M3` ($4$ bits de expoente, $3$ de mantissa) e `E5M2` ($5$ de expoente, $2$ de mantissa).'
+
+  - type: table
+    id: cap10-tab-formatos-fp
+    variant: comparison
+    row_headers: true
+    caption: 'Decomposição em bits, faixa normal e épsilon de máquina dos formatos usados em LLMs.'
+    columns:
+      - 'Formato'
+      - 'S / E / M'
+      - 'Menor normal'
+      - 'Máximo'
+      - '$\varepsilon_{\text{mach}}$'
+      - 'Uso típico'
+    align:
+      - left
+      - center
+      - right
+      - right
+      - right
+      - left
+    rows:
+      - - '`FP32`'
+        - '$1/8/23$'
+        - '$1{,}18 \times 10^{-38}$'
+        - '$3{,}40 \times 10^{38}$'
+        - '$1{,}19 \times 10^{-7}$'
+        - 'Pesos mestres, AdamW, somas'
+      - - '`FP16`'
+        - '$1/5/10$'
+        - '$6{,}10 \times 10^{-5}$'
+        - '$65\,504$'
+        - '$9{,}77 \times 10^{-4}$'
+        - 'Matrizes com *loss scaling*'
+      - - '`BF16`'
+        - '$1/8/7$'
+        - '$1{,}18 \times 10^{-38}$'
+        - '$3{,}39 \times 10^{38}$'
+        - '$7{,}81 \times 10^{-3}$'
+        - 'Padrão de pré-treino'
+      - - '`FP8 E4M3`'
+        - '$1/4/3$'
+        - '$1{,}56 \times 10^{-2}$'
+        - '$448$'
+        - '$1{,}25 \times 10^{-1}$'
+        - 'Pesos e ativações escalados'
+      - - '`FP8 E5M2`'
+        - '$1/5/2$'
+        - '$6{,}10 \times 10^{-5}$'
+        - '$57\,344$'
+        - '$2{,}50 \times 10^{-1}$'
+        - 'Gradientes escalados'
+
+  - type: paragraph
+    text: 'Com $5$ bits de expoente, `FP16` satura em $65\,504$ e perde precisão normal abaixo de $2^{-14} \approx 6{,}10 \times 10^{-5}$ (zerando abaixo do menor subnormal $2^{-24} \approx 5{,}96 \times 10^{-8}$). Por isso Micikevicius et al. [@micikevicius2017mixed] introduziram o *loss scaling* dinâmico: multiplica-se a perda por $S_{\text{loss}}$ no *backward* para erguer gradientes pequenos, dividindo-os em `FP32` antes do passo e reduzindo $S_{\text{loss}}$ se surgir `Inf` ou `NaN` (*Not a Number*).'
+
+  - type: paragraph
+    text: 'O `BF16` mantém os $8$ bits de expoente do `FP32` (máximo $\approx 3{,}39 \times 10^{38}$), dispensando *loss scaling* na quase totalidade dos treinos. Em `FP8`, `E4M3` (sem infinito, máximo $448$) prioriza mantissa para ativações e pesos, enquanto `E5M2` amplia o expoente para gradientes; ambos exigem fatores de escala por tensor ou por bloco.'
+
+  - type: paragraph
+    text: 'Mesmo operando em `BF16` ou `FP8`, reduções permanecem em `FP32`: produtos internos de multiplicações matriciais (*General Matrix Multiply*, GEMM), *softmax*, RMSNorm e atualização do AdamW ([Capítulo 08](cap08)). Acumular $d = 4\,096$ parcelas em `BF16` descarta contribuições assim que a soma supera $2^7 = 128\times$ os novos termos.'
+
+  - type: callout
+    variant: pitfall
+    id: cap10-pitfall-swamping-bf16
+    title: 'Armadilha: atualizar pesos direto em `BF16` congela o treino'
+    blocks:
+      - type: paragraph
+        text: 'Eliminar a cópia mestra `FP32` para poupar $4\Psi$ bytes ([Capítulo 09](cap09)) falha por absorção (*swamping*). Com $w = 1{,}0$ e atualização $\Delta w = 10^{-3}$, temos $\frac{1}{2}\operatorname{ulp}_{\text{BF16}}(1{,}0) = 2^{-8} \approx 3{,}91 \times 10^{-3} > 10^{-3}$: o arredondamento devolve $1{,}0$ em toda iteração.'
+
+  - type: paragraph
+    text: 'Assim, a receita padrão [@micikevicius2017mixed] guarda pesos mestres e AdamW em `FP32`, converte pesos para `BF16` no *forward* e acumula somas em `FP32`. Teste esse limiar em $w = 2{,}0$.'
+
+  - type: checkpoint
+    id: cap10-chk-swamping
+    title: 'Limiar de *swamping* em `BF16` para $w = 2{,}0$'
+    prompt: 'Para $w = 2{,}0$ em `BF16` (arredondamento ao par), calcule $\operatorname{ulp}_{\text{BF16}}(2{,}0)$ e informe o limiar $\frac{1}{2}\operatorname{ulp}_{\text{BF16}}(2{,}0)$ abaixo do qual toda atualização $\Delta w$ zera.'
+    numeric_check:
+      expected: 0.0078125
+      tol_abs: 0.00001
+      placeholder: 'Ex.: 0.0039'
+      traps:
+        - value: 0.015625
+          tol_abs: 0.0001
+          feedback: 'Valor de $\operatorname{ulp}_{\text{BF16}}(2{,}0)$ inteiro; divida por $2$.'
+        - value: 0.00390625
+          tol_abs: 0.0001
+          feedback: 'Calculou em $w = 1{,}0$ ($2^0$); em $2{,}0 = 2^1$ o passo dobra.'
+        - value: 0.0009765625
+          tol_abs: 0.00005
+          feedback: 'Usou $p = 10$ (`FP16`) em vez de $p = 7$ (`BF16`).'
+    verified_by: 'verification/cap10_verify.py::verify_checkpoint_swamping'
+    answer:
+      - type: paragraph
+        text: 'Como $2{,}0 = 2^1$ e $p = 7$, $\operatorname{ulp}_{\text{BF16}}(2{,}0) = 2^{1 - 7} = 2^{-6} = 0{,}015625$ e $\frac{1}{2}\operatorname{ulp} = 2^{-7} = 0{,}0078125$. Critério: acertou se aplicou $2^{e - p}/2$ com $e = 1, p = 7$.'
+
+  - type: heading
+    id: cap10-hierarquia-roofline
+    level: 2
+    text: 'Hierarquia de memória e modelo Roofline'
+
+  - type: paragraph
+    text: 'Cortar a precisão para `BF16` eleva o pico aritmético, mas não acelera toda camada igualmente. Em uma GPU classe H100 SXM5, o pico denso em `BF16` chega a $\pi_{\text{pico}} \approx 989\text{ TFLOP/s}$ (tera-FLOPs por segundo), enquanto a HBM3 ($80\text{ GB}$) entrega $\beta_{\text{HBM}} \approx 3{,}35\text{ TB/s}$.'
+
+  - type: paragraph
+    text: 'Ao lado dos núcleos vive a **SRAM** (*Static Random-Access Memory*, memória estática *on-chip*): dezenas de MiB agregados, porém com largura de banda de $20\text{–}30\text{ TB/s}$. Imagine a SRAM como uma bancada pequena às mãos e a HBM como um galpão no fim de um corredor estreito; na GPU real, essa bancada divide-se entre dezenas de **SMs** (*Streaming Multiprocessors*, como $132$ SMs com até $256\text{ KiB}$ de memória compartilhada/L1 cada).'
+
+  - type: paragraph
+    text: 'O modelo *roofline* quantifica se um operador está preso nos núcleos de cálculo ou no corredor da HBM por meio da intensidade aritmética $I$.'
+
+  - type: formula
+    id: cap10-eq-roofline
+    label: "(10.2)"
+    latex: |
+      I = \frac{\text{FLOPs}}{\text{Bytes transferidos da HBM}},
+      \qquad
+      P_{\text{alcançável}}(I) = \min\!\left(\pi_{\text{pico}},\; I \cdot \beta_{\text{HBM}}\right),
+      \qquad
+      I^* = \frac{\pi_{\text{pico}}}{\beta_{\text{HBM}}}
+    intuition: 'Abaixo do joelho $I^*$, dobrar os FLOPs do chip não gera ganho porque os núcleos esperam a HBM.'
+    annotations:
+      - symbol: 'I'
+        meaning: 'Intensidade aritmética em $\text{FLOP/byte}$.'
+      - symbol: 'I^*'
+        meaning: 'Ponto de joelho (*ridge point*): razão mínima para saturar a computação.'
+
+  - type: paragraph
+    text: 'Na classe H100 SXM5, $I^* = 989 / 3{,}35 \approx 295{,}2\text{ FLOP/byte}$. Operadores com $I > I^*$ são *compute-bound*; com $I < I^*$, são *memory-bandwidth-bound*.'
+
+  - type: paragraph
+    text: 'Em `BF16` ($b = 2\text{ B}$), uma GEMM quadrada $N = 4\,096$ executa $2N^3$ FLOPs sobre $6N^2\text{ B}$, dando $I_{\text{GEMM}} = N/3 \approx 1\,365\text{ FLOP/byte} \gg 295{,}2$ (*compute-bound*). Já a *softmax* sobre $S \in \mathbb{R}^{T\times T}$ faz $\approx 5T^2$ FLOPs lendo $S$ e gravando $P$ ($4T^2\text{ B}$), resultando em $I_{\text{softmax}} \approx 1{,}25\text{ FLOP/byte}$, mais de $230\times$ abaixo do joelho.'
+
+  - type: paragraph
+    text: 'Na SDPA padrão ([Capítulo 04](cap04#cap04-eq-sdpa)), três *kernels* acessam a HBM: $QK^\top$ lê $Q, K$ e grava $S$; *softmax* lê $S$ e grava $P$; $PV$ lê $P, V$ e grava $O$. O tráfego de **I/O** (*Input/Output*) soma $4Td_k + 4T^2$ elementos. No *Lumen-7B* ($d_k = 128$, $T = 8\,192$), $4T^2 / (4Td_k) = T/d_k = 64$: trafegam $64\times$ mais dados para $S$ e $P$ do que para $Q, K, V, O$.'
+
+  - type: heading
+    id: cap10-online-softmax
+    level: 2
+    text: 'Online softmax e equivalência exata'
+
+  - type: paragraph
+    text: 'Fundir $QK^\top$, *softmax* e $PV$ na SRAM enfrenta um obstáculo: a *softmax* estável (`logsumexp`, [Capítulo 01](cap01#cap01-eq-logsumexp)) parece exigir três passagens pela linha $\mathbf{s} \in \mathbb{R}^T$ (máximo $m$, soma $\ell$ e ponderação de $V$). Milakov e Gimelshein [@milakov2018online] eliminaram essa barreira com uma recorrência em passagem única sobre blocos $j = 1, \dots, T_c$.'
+
+  - type: paragraph
+    text: 'Adotamos três submetas fixas: **(1) pontuar e reduzir o bloco** ($\tilde{S}_{ij} = Q_i K_j^\top / \sqrt{d_k} + M_{ij}$, $\tilde{m}_{ij} = \operatorname{rowmax}(\tilde{S}_{ij})$, $\tilde{P}_{ij} = \exp(\tilde{S}_{ij} - \tilde{m}_{ij})$, $\tilde{\ell}_{ij} = \operatorname{rowsum}(\tilde{P}_{ij})$), **(2) atualizar máximo e normalizador** e **(3) reescalonar e acumular a saída**.'
+
+  - type: formula
+    id: cap10-eq-online-softmax
+    label: "(10.3)"
+    latex: |
+      \begin{aligned}
+      m_i^{(j)} &= \max\!\left(m_i^{(j-1)},\, \tilde{m}_{ij}\right), \\
+      \ell_i^{(j)} &= e^{m_i^{(j-1)} - m_i^{(j)}}\,\ell_i^{(j-1)} + e^{\tilde{m}_{ij} - m_i^{(j)}}\,\tilde{\ell}_{ij}, \\
+      \tilde{O}_i^{(j)} &= \operatorname{diag}\!\left(e^{m_i^{(j-1)} - m_i^{(j)}}\right)\tilde{O}_i^{(j-1)} + \operatorname{diag}\!\left(e^{\tilde{m}_{ij} - m_i^{(j)}}\right)\tilde{P}_{ij} V_j, \\
+      O_i^{(T_c)} &= \operatorname{diag}\!\left(\ell_i^{(T_c)}\right)^{-1}\tilde{O}_i^{(T_c)}
+      \end{aligned}
+    intuition: 'Se um novo bloco eleva o máximo, multiplicar o passado por $e^{m_{\text{antigo}} - m_{\text{novo}}} \le 1$ reajusta retroativamente toda a soma anterior.'
+    annotations:
+      - symbol: 'm_i^{(j)}, \ell_i^{(j)}'
+        meaning: 'Máximo e normalizador acumulados até o bloco $j$ (iniciados em $-\infty$ e $0$).'
+      - symbol: '\tilde{O}_i^{(j)}'
+        meaning: 'Numerador sem divisão intermediária; equivale à forma normalizada $O_i^{(j)} = \tilde{O}_i^{(j)} / \ell_i^{(j)}$ [@dao2022flashattention], economizando $T_c - 1$ divisões.'
+
+  - type: paragraph
+    text: 'Como $m_i^{(j)} \ge \max(m_i^{(j-1)}, \tilde{m}_{ij})$, todo expoente é $\le 0$ e os fatores ficam em $(0, 1]$, impedindo *overflow*. Com $T_c = 1$, $e^{-\infty - \tilde{m}_{i1}} = 0$ e recupera-se a *softmax* segura padrão. O teorema abaixo prova que a recorrência é algebricamente exata.'
+
+  - type: callout
+    variant: theorem
+    id: cap10-thm-equivalencia-online
+    title: 'Equivalência exata do *online softmax* em blocos'
+    blocks:
+      - type: paragraph
+        text: 'Para qualquer partição de $\{1, \dots, T\}$ em $T_c$ blocos disjuntos $(K_j, V_j)$ com máscaras $M_{ij}$ (ao menos uma entrada não mascarada por linha) e estado inicial $m_i^{(0)} = -\infty$, $\ell_i^{(0)} = 0$, $\tilde{O}_i^{(0)} = 0$, a saída $O_i^{(T_c)}$ da [Equação (10.3)](#cap10-eq-online-softmax) coincide exatamente em $\mathbb{R}$ com $\operatorname{softmax}(Q_i K^\top / \sqrt{d_k} + M_i)\, V$.'
+    proof:
+      idea: 'Indução em $j$: após cada bloco, $(m_i^{(j)}, \ell_i^{(j)}, \tilde{O}_i^{(j)})$ igualam o máximo, o denominador deslocado e o numerador deslocado do prefixo $1..j$; no fim, dividir por $\ell_i^{(T_c)}$ cancela $e^{-m_i^{(T_c)}}$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Invariante:** fixe uma linha de $Q_i$ e seja $\mathcal{J}_j$ a união das colunas dos blocos $1..j$ com escores mascarados $s_c$. Afirmamos:'
+        - type: formula
+          latex: |
+            m^{(j)} = \max_{c \in \mathcal{J}_j} s_c,
+            \qquad
+            \ell^{(j)} = \sum_{c \in \mathcal{J}_j} e^{s_c - m^{(j)}},
+            \qquad
+            \tilde{\mathbf{o}}^{(j)} = \sum_{c \in \mathcal{J}_j} e^{s_c - m^{(j)}}\,\mathbf{v}_c
+        - type: paragraph
+          text: '**2. Base ($j = 1$):** com $m^{(0)} = -\infty$, $\ell^{(0)} = 0$ e $\tilde{\mathbf{o}}^{(0)} = \mathbf{0}$, resulta imediatamente $m^{(1)} = \tilde{m}_1$, $\ell^{(1)} = \tilde{\ell}_1$ e $\tilde{\mathbf{o}}^{(1)} = \tilde{\mathbf{p}}_1 V_1$.'
+        - type: paragraph
+          text: '**3. Passo indutivo ($j - 1 \to j$):** seja $\mathcal{B}_j$ o bloco $j$ ($\mathcal{J}_j = \mathcal{J}_{j-1} \cup \mathcal{B}_j$). Então $m^{(j)} = \max(m^{(j-1)}, \tilde{m}_j) = \max_{c \in \mathcal{J}_j} s_c$ e:'
+        - type: formula
+          latex: |
+            \ell^{(j)}
+            = \sum_{c \in \mathcal{J}_{j-1}} e^{m^{(j-1)} - m^{(j)}} e^{s_c - m^{(j-1)}}
+            + \sum_{c \in \mathcal{B}_j} e^{\tilde{m}_j - m^{(j)}} e^{s_c - \tilde{m}_j}
+            = \sum_{c \in \mathcal{J}_j} e^{s_c - m^{(j)}}
+        - type: paragraph
+          text: 'A mesma manipulação algébrica aplicada a cada $\mathbf{v}_c$ produz $\tilde{\mathbf{o}}^{(j)} = \sum_{c \in \mathcal{J}_j} e^{s_c - m^{(j)}} \mathbf{v}_c$.'
+        - type: paragraph
+          text: '**4. Conclusão ($j = T_c$):** como $\mathcal{J}_{T_c} = \{1, \dots, T\}$, $e^{-m^{(T_c)}} > 0$ cancela na divisão $\mathbf{o} = \tilde{\mathbf{o}}^{(T_c)} / \ell^{(T_c)} = \sum_{c=1}^{T} \operatorname{softmax}(\mathbf{s})_c\,\mathbf{v}_c$.'
+
+  - type: paragraph
+    text: 'Acompanhe na animação abaixo como $(m_i, \ell_i, \tilde{O}_i)$ permanecem na SRAM enquanto blocos $(K_j, V_j)$ chegam da HBM e disparam o reescalonamento exponencial.'
+
+  - type: animation
+    id: cap10-anim-online-softmax
+    title: 'Atualização incremental do *online softmax* em blocos na SRAM'
+    engine: manim_video
+    src: 'assets/animations/online-softmax-tiling.mp4'
+    poster: 'assets/animations/online-softmax-tiling-poster.png'
+    caption: 'Evolução de $(m_i, \ell_i, \tilde{O}_i)$ bloco a bloco na SRAM até a normalização exata final.'
+    alt: 'Animação em quatro estágios mostrando o carregamento de blocos K_j e V_j em SRAM, o máximo local, o reescalonamento dos acumuladores e a normalização final.'
+    steps:
+      - time_s: 0
+        label: '1. Pontuar bloco inicial'
+        note: 'Carrega $Q_i, K_1, V_1$ e inicializa $(m_i^{(1)}, \ell_i^{(1)}, \tilde{O}_i^{(1)})$.'
+      - time_s: 4.4
+        label: '2. Novo máximo local'
+        note: 'Detecta $\tilde{m}_{i2} > m_i^{(1)}$ e calcula $e^{m_i^{(1)} - m_i^{(2)}} < 1$.'
+      - time_s: 8.7
+        label: '3. Reescalonar e fundir'
+        note: 'Corrige $\ell_i$ e $\tilde{O}_i$ anteriores e soma o bloco atual.'
+      - time_s: 13.4
+        label: '4. Normalização final'
+        note: 'Divide $\tilde{O}_i^{(T_c)}$ por $\ell_i^{(T_c)}$, igualando a atenção global.'
+
+  - type: paragraph
+    text: 'Para revisar todo o passado quando o máximo cresce, bastam os dois escalares $(m_i, \ell_i)$ por linha, sem reler blocos anteriores. Rastreemos dois blocos de tamanho $B_c = 2$.'
+
+  - type: worked_example
+    id: cap10-we-online-softmax
+    kind: worked_example
+    title: 'Exemplo 10.1: *Online softmax* numérico em dois blocos ($B_c = 2$)'
+    setup: 'Dada uma linha com escores pré-escalados $\mathbf{s} = [1,\, 3 \mid 4,\, 2]$ e valores $V_1 = \begin{bmatrix} 1 & 0 \\ 0 & 2 \end{bmatrix}$, $V_2 = \begin{bmatrix} 3 & 1 \\ 2 & 4 \end{bmatrix}$, calcule $\mathbf{o}$ pela [Equação (10.3)](#cap10-eq-online-softmax).'
+    verified_by: 'verification/cap10_verify.py::verify_worked_example_online_softmax'
+    steps:
+      - label: 'Passo 1 — Bloco 1'
+        subgoal: '1. Pontuar e reduzir o bloco'
+        text: 'Em $[1, 3]$ temos $m^{(1)} = 3$, $\tilde{\mathbf{p}}_1 = [e^{-2}, 1]$, $\ell^{(1)} = 1 + e^{-2} \approx 1{,}1353$ e $\tilde{\mathbf{o}}^{(1)} = [e^{-2},\, 2] \approx [0{,}1353,\, 2{,}0000]$.'
+      - label: 'Passo 2 — Bloco 2 e estatísticas'
+        subgoal: '2. Atualizar máximo e normalizador'
+        text: 'Em $[4, 2]$, $\tilde{m}_2 = 4$, $\tilde{\mathbf{p}}_2 = [1, e^{-2}]$ e $\tilde{\ell}_2 = 1 + e^{-2}$. Com $m^{(2)} = 4$, $\alpha = e^{-1}$, $\beta = 1$ e $\ell^{(2)} = (1 + e^{-1})(1 + e^{-2}) \approx 1{,}5530$.'
+      - label: 'Passo 3 — Acumular e normalizar'
+        subgoal: '3. Reescalonar e acumular a saída'
+        faded: true
+        prompt: 'Compute $\tilde{\mathbf{p}}_2 V_2$, atualize $\tilde{\mathbf{o}}^{(2)} = e^{-1}\tilde{\mathbf{o}}^{(1)} + \tilde{\mathbf{p}}_2 V_2$ e divida por $\ell^{(2)}$.'
+        text: 'Temos $\tilde{\mathbf{p}}_2 V_2 = [3 + 2e^{-2},\, 1 + 4e^{-2}] \approx [3{,}2707,\, 1{,}5413]$ e $\tilde{\mathbf{o}}^{(2)} \approx [3{,}3205,\, 2{,}2771]$. Dividindo por $1{,}5530$, resulta $\mathbf{o} \approx [2{,}1381,\, 1{,}4663]$, idêntico à *softmax* global.'
+    takeaway: 'O fator $e^{-1}$ atualizou retroativamente o bloco 1 sem revisitar suas chaves ou valores.'
+
+  - type: heading
+    id: cap10-flashattention-tiling
+    level: 2
+    text: 'Tiling, complexidade de I/O e código'
+
+  - type: paragraph
+    text: 'O **FlashAttention** [@dao2022flashattention] executa a [Equação (10.3)](#cap10-eq-online-softmax) em um *kernel* fundido. Com SRAM de capacidade $M$ elementos, particionamos $Q$ em $T_r = \lceil T/B_r \rceil$ blocos $Q_i \in \mathbb{R}^{B_r \times d_k}$ e $(K, V)$ em $T_c = \lceil T/B_c \rceil$ blocos $K_j, V_j \in \mathbb{R}^{B_c \times d_k}$:'
+
+  - type: formula
+    id: cap10-eq-tiling-sizes
+    label: "(10.4)"
+    latex: |
+      B_c = \left\lceil \frac{M}{4 d_k} \right\rceil,
+      \qquad
+      B_r = \min\!\left(\left\lceil \frac{M}{4 d_k} \right\rceil,\; d_k\right)
+    intuition: 'Limitar $B_r \le d_k$ assegura que $Q_i, K_j, V_j, O_i$ e o bloco $\tilde{S}_{ij} \in \mathbb{R}^{B_r \times B_c}$ caibam juntos em $M$.'
+    annotations:
+      - symbol: 'M'
+        meaning: 'Capacidade de SRAM em elementos ($M_{\text{bytes}} / b$).'
+      - symbol: 'B_r, B_c'
+        meaning: 'Dimensões dos blocos residentes na SRAM.'
+
+  - type: paragraph
+    text: 'Observe no diagrama como $Q_i$ e os acumuladores ficam na SRAM enquanto blocos $(K_j, V_j)$ percorrem o chip, escrevendo $O_i$ na HBM uma única vez.'
+
+  - type: diagram
+    id: cap10-diag-flash-tiling
+    title: 'Hierarquia HBM/SRAM e *tiling* $(B_r, B_c)$ do FlashAttention'
+    engine: svg_asset
+    src: 'assets/diagrams/flashattention-tiling.svg'
+    caption: 'Blocos $Q_i$ e acumuladores residem na SRAM enquanto $(K_j, V_j)$ fluem da HBM, evitando materializar $S, P \in \mathbb{R}^{T\times T}$.'
+    alt: 'Diagrama da hierarquia HBM versus SRAM mostrando o particionamento de Q em blocos B_r por d_k e de K e V em blocos B_c por d_k com saída O_i e escalar L_i.'
+
+  - type: paragraph
+    text: 'No *loop* externo sobre $Q_i$, cada bloco grava $O_i$ e a estatística **LSE** (*Log-Sum-Exp*) $L_i = m_i + \ln \ell_i$ uma única vez, pulando blocos estritamente futuros na máscara causal. Dao et al. [@dao2022flashattention] provaram a redução assintótica de I/O e memória auxiliar.'
+
+  - type: formula
+    id: cap10-eq-io-flashattention
+    label: "(10.5)"
+    latex: |
+      \text{I/O}_{\text{padrão}} = \Theta(T^2 + T d_k),
+      \qquad
+      \text{I/O}_{\text{Flash}} = \Theta\!\left(\frac{T^2 d_k^2}{M}\right),
+      \qquad
+      \text{Mem}_{\text{aux}} = \Theta(T)
+    intuition: 'Quando $M \gg d_k^2$, o tráfego HBM cai pelo fator $M/d_k^2$ e a memória auxiliar encolhe de $T^2$ para $T$.'
+    annotations:
+      - symbol: 'L_i = m_i + \ln \ell_i'
+        meaning: 'Único vetor auxiliar ($\Theta(T)$ por cabeça) salvo em `FP32` para o *backward*.'
+
+  - type: paragraph
+    text: 'Na retropropagação, cada placa $\tilde{P}_{ij} = \exp(Q_i K_j^\top/\sqrt{d_k} - L_i)$ é **recomputada na SRAM** sem jamais ler $P \in \mathbb{R}^{T\times T}$ da HBM. Mesmo elevando ligeiramente os FLOPs do *backward*, trocar banda lenta de HBM por FLOPs rápidos na SRAM reduz drasticamente o tempo real.'
+
+  - type: callout
+    variant: pitfall
+    id: cap10-pitfall-flops-vs-memoria
+    title: 'Armadilha: FlashAttention não reduz os FLOPs para $O(T)$'
+    blocks:
+      - type: paragraph
+        text: 'Os FLOPs da atenção exata seguem $\Theta(T^2 d_k)$ (e crescem um pouco no *backward* pela recomputação). O que cai para $\Theta(T)$ é a **memória auxiliar**, e o que cai por $M/d_k^2$ é o **I/O em HBM**.'
+
+  - type: paragraph
+    text: 'O gráfico logarítmico compara a memória auxiliar de uma camada do *Lumen-7B* ($h = 32$, $B = 1$) entre $T = 512$ e $T = 32\,768$.'
+
+  - type: chart
+    id: cap10-chart-memoria-aux
+    title: 'Gráfico 10.1: Memória auxiliar por camada no *Lumen-7B* (escala log)'
+    kind: line
+    x_label: 'Comprimento da sequência (T)'
+    y_label: 'Memória auxiliar por camada (MiB)'
+    y_unit: 'MiB'
+    y_min: 0.05
+    y_max: 200000
+    y_scale: log
+    labels:
+      - '512'
+      - '1024'
+      - '2048'
+      - '4096'
+      - '8192'
+      - '16384'
+      - '32768'
+    series:
+      - name: 'SDPA padrão: (S, P) em BF16'
+        values:
+          - 32
+          - 128
+          - 512
+          - 2048
+          - 8192
+          - 32768
+          - 131072
+        style: solid
+      - name: 'FlashAttention: L em FP32'
+        values:
+          - 0.0625
+          - 0.125
+          - 0.25
+          - 0.5
+          - 1
+          - 2
+          - 4
+        style: dashed
+    annotations:
+      - axis: x
+        at: '8192'
+        label: 'Lumen-7B (T=8192): 8 GiB vs 1 MiB'
+      - axis: y
+        at: 81920
+        label: 'HBM de 1 GPU (80 GiB)'
+    caption: 'Memória auxiliar por camada ($h = 32$, $B = 1$): $4hT^2\text{ B}$ para $(S, P)$ em `BF16` contra $4hT\text{ B}$ para $L$ em `FP32` (razão exata $T$).'
+    alt: 'Gráfico logarítmico comparando memória auxiliar de atenção padrão (32 a 131072 MiB) versus FlashAttention (0,0625 a 4 MiB) no Lumen-7B.'
+
+  - type: paragraph
+    text: 'Em $T = 32\,768$, uma única camada padrão exige $128\text{ GiB}$ (mais que toda uma GPU de $80\text{ GiB}$), contra $4\text{ MiB}$ de $L$. Quantifiquemos agora o *roofline* e o tráfego HBM no *Lumen-7B* em $T = 8\,192$.'
+
+  - type: worked_example
+    id: cap10-we-roofline-lumen
+    kind: worked_example
+    title: 'Exemplo 10.2: Joelho *Roofline* e tráfego HBM no *Lumen-7B* ($T = 8\,192$)'
+    setup: 'Na classe H100 SXM5 ($\pi_{\text{pico}} = 989\text{ TFLOP/s}$, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$), compare SDPA padrão (`BF16`) e FlashAttention causal (*loop* externo em $Q$, $B_r = B_c = 128$, $L$ em `FP32`) em uma camada do *Lumen-7B* ($h = 32$, $d_k = 128$, $T = 8\,192$, $B = 1$).'
+    verified_by: 'verification/cap10_verify.py::verify_section_4_chart_and_worked_example_roofline'
+    steps:
+      - label: 'Passo 1 — Joelho Roofline'
+        subgoal: 'Determinar regime de hardware'
+        text: 'Pela [Equação (10.2)](#cap10-eq-roofline), $I^* = 989 / 3{,}35 \approx 295{,}2\text{ FLOP/byte}$.'
+      - label: 'Passo 2 — SDPA padrão'
+        subgoal: 'Medir I/O padrão'
+        text: 'Por cabeça, $4Td_k + 4T^2 = 272\,629\,760$ elementos `BF16` ($520\text{ MiB}$; $16\,640\text{ MiB} = 16{,}25\text{ GiB}$ nas $32$ cabeças). Com $4T^2 d_k \approx 34{,}36\text{ GFLOP}$, resulta $I_{\text{padrão}} \approx 63{,}0\text{ FLOP/byte} \ll 295{,}2$ (*memory-bound*).'
+      - label: 'Passo 3 — FlashAttention causal'
+        subgoal: 'Quantificar ganho do tiling'
+        faded: true
+        prompt: 'Com $T_r = 64$ blocos, quantos bytes por camada trafegam na HBM e qual é a redução frente a $16\,640\text{ MiB}$?'
+        text: 'Cada cabeça transfere $Q$ ($Td_k$), $O$ ($Td_k$) e $\sum_{i=1}^{64} i$ pares $(K_j, V_j)$ ($65Td_k$), somando $67Td_k \cdot 2\text{ B} = 134\text{ MiB}$ mais $32\text{ KiB}$ de $L$. Nas $32$ cabeças, o tráfego cai para $4\,289\text{ MiB}$ ($\approx 4{,}19\text{ GiB}$, redução de $3{,}88\times$, com intensidade causal $\approx 124{,}2\text{ FLOP/byte}$) e a memória auxiliar despenca $8\,192\times$ ($8\,192 \to 1{,}0\text{ MiB}$).'
+    takeaway: 'O *tiling* corta $3{,}88\times$ do I/O em HBM, pula metade dos FLOPs mascarados e elimina $99{,}99\%$ da memória auxiliar.'
+
+  - type: paragraph
+    text: 'Implementemos `flash_attention_tiled` em PyTorch [@paszke2019pytorch] seguindo as três submetas da [Equação (10.3)](#cap10-eq-online-softmax) e validando `max_diff < 1e-6` frente a `scaled_dot_product_attention`.'
+
+  - type: codewalk
+    id: cap10-code-flash-tiling
+    title: 'FlashAttention em blocos (Br, Bc) com máscara causal em PyTorch'
+    language: python
+    executable: true
+    code: |
+      import math
+      import torch
+      import torch.nn.functional as F
+
+      def flash_attention_tiled(Q, K, V, Br=16, Bc=16, causal=True):
+          T, d_k = Q.shape
+          scale = 1.0 / math.sqrt(d_k)
+          O = torch.zeros((T, V.shape[-1]), dtype=torch.float32)
+          L = torch.empty((T,), dtype=torch.float32)
+
+          for i0 in range(0, T, Br):
+              i1 = min(i0 + Br, T)
+              Q_i = Q[i0:i1].float()
+              m_i = torch.full((i1 - i0, 1), float("-inf"))
+              l_i = torch.zeros((i1 - i0, 1))
+              O_acc = torch.zeros((i1 - i0, V.shape[-1]))
+
+              for j0 in range(0, T, Bc):
+                  if causal and j0 >= i1:
+                      break
+                  j1 = min(j0 + Bc, T)
+                  K_j, V_j = K[j0:j1].float(), V[j0:j1].float()
+
+                  S_ij = (Q_i @ K_j.T) * scale
+                  if causal and j1 > i0:
+                      r = torch.arange(i0, i1)[:, None]
+                      c = torch.arange(j0, j1)[None, :]
+                      S_ij = S_ij.masked_fill(c > r, float("-inf"))
+
+                  m_ij = S_ij.max(dim=-1, keepdim=True).values
+                  valid = torch.isfinite(m_ij)
+                  m_safe = torch.where(valid, m_ij, torch.zeros_like(m_ij))
+                  P_ij = torch.where(valid, torch.exp(S_ij - m_safe), torch.zeros_like(S_ij))
+
+                  m_new = torch.maximum(m_i, m_ij)
+                  alpha = torch.where(torch.isfinite(m_i), torch.exp(m_i - m_new), torch.zeros_like(m_i))
+                  beta = torch.where(valid, torch.exp(m_ij - m_new), torch.zeros_like(m_ij))
+
+                  l_i = alpha * l_i + beta * P_ij.sum(dim=-1, keepdim=True)
+                  O_acc = alpha * O_acc + (beta * P_ij) @ V_j
+                  m_i = m_new
+
+              O[i0:i1] = O_acc / l_i
+              L[i0:i1] = (m_i + torch.log(l_i)).squeeze(-1)
+          return O, L
+
+      torch.manual_seed(42)
+      Q, K, V = torch.randn(64, 32), torch.randn(64, 32), torch.randn(64, 32)
+      O_flash, L_flash = flash_attention_tiled(Q, K, V, Br=16, Bc=16, causal=True)
+      O_ref = F.scaled_dot_product_attention(
+          Q.unsqueeze(0), K.unsqueeze(0), V.unsqueeze(0), is_causal=True
+      ).squeeze(0)
+      max_diff = (O_flash - O_ref).abs().max().item()
+      assert max_diff < 1e-6, f"Divergencia inesperada: {max_diff}"
+      print(f"max_diff={max_diff:.2e}, L.shape={tuple(L_flash.shape)}")
+    annotations:
+      - lines: "11-16"
+        note: 'Loop externo em $Q_i$; inicializa acumuladores $(m_i, \ell_i, \tilde{O}_i)$ em `FP32`.'
+        shape: 'Q_i: (Br, d_k), O_acc: (Br, d_v)'
+      - lines: "18-28"
+        note: '**1. Pontuar e reduzir o bloco:** pula blocos futuros ($j_0 \ge i_1$) e mascara blocos diagonais.'
+        shape: 'S_ij: (Br, Bc)'
+        eq_ref: 'cap04#cap04-eq-sdpa'
+      - lines: "30-37"
+        note: '**2. Atualizar máximo e normalizador:** guarda `valid` impede `NaN` em linhas mascaradas.'
+        shape: 'm_new, alpha, beta: (Br, 1)'
+        eq_ref: '#cap10-eq-online-softmax'
+      - lines: "39-44"
+        note: '**3. Reescalonar e acumular a saída:** normaliza por $\ell_i$ no fim e grava $L_i$ para o *backward*.'
+        shape: 'O: (T, d_v), L: (T,)'
+        eq_ref: '#cap10-eq-online-softmax'
+
+  - type: paragraph
+    text: 'O código valida equivalência numérica (`max_diff < 1e-6`) em CPU; `cap10_verify.py` testa também $T$ não divisível e $L$ contra `torch.logsumexp`. A velocidade real vem da fusão em baixo nível mantendo os blocos na SRAM do SM.'
+
+  - type: checkpoint
+    id: cap10-chk-recomputacao
+    title: 'Diagnóstico de complexidade no FlashAttention'
+    prompt: 'Um colega diz: “FlashAttention acelera o treino porque baixa os FLOPs da atenção exata para $O(T d_k)$ e elimina o custo de $P$ no *backward*.” Aponte os dois erros e explique por que o tempo real cai.'
+    answer:
+      - type: paragraph
+        text: '**Erro 1:** os FLOPs seguem $\Theta(T^2 d_k)$; apenas memória auxiliar cai para $\Theta(T)$ e I/O cai para $\Theta(T^2 d_k^2/M)$. **Erro 2:** o *backward* faz *mais* FLOPs por recomputar $\tilde{P}_{ij}$ em SRAM via $L_i$. **Motivo do ganho:** a atenção padrão é *memory-bound*, logo trocar banda lenta de HBM por FLOPs rápidos na SRAM reduz o tempo de parede. Critério: acertou se distinguiu FLOPs de I/O/memória, citou recomputação no *backward* e ligou ao regime *memory-bound*.'
+
+  - type: paragraph
+    text: 'Duas fronteiras permanecem abertas: abaixo de `BF16`, canais *outliers* exigem quantização dedicada (Parte V); além disso, o FlashAttention resolve a atenção dentro de uma GPU, mas o estado estático $16\Psi$ ([Capítulo 09](cap09)) ainda excede a HBM de um único chip em modelos grandes.'
+
+  - type: heading
+    id: cap10-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap10-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    source_chapters:
+      - cap10
+    title: 'Faixa normal de `FP16` e *loss scaling* mínimo'
+    prompt:
+      - type: paragraph
+        text: 'Pela [Equação (10.1)](#cap10-eq-ponto-flutuante), obtenha o menor normal e o máximo finito de `FP16` ($1/5/10$, $b_e = 15$). Avalie se $g = 10^{-6}$ sofre *underflow* normal em `FP16` e `BF16`, e informe a menor potência de dois $S = 2^k$ com $S \cdot g \ge 2^{-14}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $e \in \{1, \dots, 30\}$ em `FP16` para obter $x_{\min,\text{normal}}$ e $x_{\max}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Resolva $2^k \cdot 10^{-6} \ge 2^{-14}$ na [Equação (10.1)](#cap10-eq-ponto-flutuante).'
+    numeric_check:
+      expected: 64
+      tol_abs: 0.001
+      placeholder: 'Ex.: 128'
+      traps:
+        - value: 32
+          tol_abs: 0.01
+          feedback: '$32 \times 10^{-6} < 2^{-14} \approx 6{,}10 \times 10^{-5}$.'
+        - value: 128
+          tol_abs: 0.01
+          feedback: 'Serve, mas não é a menor potência de dois.'
+        - value: 62
+          tol_abs: 1
+          feedback: 'O fator $S$ deve ser potência de dois $2^k$.'
+        - value: 1
+          tol_abs: 0.01
+          feedback: '$10^{-6} < 2^{-14}$ sai da faixa normal em `FP16`.'
+    solution:
+      strategy: 'Calcular os extremos normais de `FP16` e resolver $2^k \ge 2^{-14}/10^{-6}$.'
+      steps:
+        - type: paragraph
+          text: '**1.** Em `FP16` ($b_e = 15, p = 10$): menor normal $2^{-14} \approx 6{,}1035 \times 10^{-5}$; máximo $(2 - 2^{-10})2^{15} = 65\,504$.'
+        - type: paragraph
+          text: '**2.** Como $g = 10^{-6} < 2^{-14}$, há *underflow* normal em `FP16`; em `BF16`, $2^{-126} \ll 10^{-6}$ segue normal.'
+        - type: paragraph
+          text: '**3.** De $2^k \ge 2^{-14}/10^{-6} \approx 61{,}035$, vem $S = 2^6 = 64$.'
+      audit_points:
+        - 'Obteve $2^{-14}$ e $65\,504$ via $b_e = 15, p = 10$.'
+        - 'Contrastou *underflow* em `FP16` com permanência normal em `BF16`.'
+        - 'Chegou a $S = 64$.'
+      common_pitfall: 'Usar $e = 31$ (reservado a `Inf`/`NaN`) ou confundir menor subnormal ($2^{-24}$) com normal ($2^{-14}$).'
+      verified_by: 'verification/cap10_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap10-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap10
+    title: '*Online softmax*: permutação de blocos e bloco mascarado'
+    prompt:
+      - type: paragraph
+        text: 'Dada uma consulta com $\mathbf{s} = [2,\, 0 \mid 6,\, 4]$ ($B_c = 2$) e valores $\mathbf{v} = [1,\, 5 \mid 2,\, 10]^\top$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Execute a [Equação (10.3)](#cap10-eq-online-softmax) nos dois blocos e informe $o$ ($4$ casas).'
+          - title: '(b)'
+            text: 'Inverta os blocos ($\mathbf{s}'' = [6,\, 4 \mid 2,\, 0]$, $\mathbf{v}'' = [2,\, 10 \mid 1,\, 5]^\top$): ache $\alpha'', \beta''$ e diga se $o$ muda.'
+          - title: '(c)'
+            text: 'Para um bloco totalmente mascarado $\tilde{\mathbf{s}}_3 = [-\infty, -\infty]$, mostre o `NaN` ingênuo e escreva a guarda.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $\tilde{m}_1 = 2$ e $\tilde{m}_2 = 6$; ambos os blocos têm espaçamento $2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (10.3)](#cap10-eq-online-softmax) e avalie $-\infty - (-\infty)$ em (c).'
+    numeric_check:
+      expected: 2.9271
+      tol_abs: 0.001
+      placeholder: 'Ex.: 3.1500'
+      traps:
+        - value: 4.3507
+          tol_abs: 0.005
+          feedback: 'Esqueceu de multiplicar $\tilde{o}^{(1)}$ por $\alpha = e^{-4}$.'
+        - value: 2.9536
+          tol_abs: 0.005
+          feedback: 'Usou apenas o bloco 2, ignorando o bloco 1.'
+        - value: 4.5
+          tol_abs: 0.01
+          feedback: 'Calculou média simples de $\mathbf{v}$ sem *softmax*.'
+    solution:
+      strategy: 'Aplicar a recorrência nas duas ordens e tratar $-\infty - (-\infty)$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Bloco 1: $m^{(1)} = 2$, $\ell^{(1)} = 1 + e^{-2} \approx 1{,}1353$, $\tilde{o}^{(1)} = 1 + 5e^{-2} \approx 1{,}6767$. Bloco 2: $\tilde{m}_2 = 6$, $\tilde{\ell}_2 = 1 + e^{-2}$, $\tilde{\mathbf{p}}_2 \mathbf{v}_2 = 2 + 10e^{-2} \approx 3{,}3534$. Com $m^{(2)} = 6$, $\alpha = e^{-4}, \beta = 1$: $\ell^{(2)} \approx 1{,}1561$, $\tilde{o}^{(2)} \approx 3{,}3841$ e $o = \tilde{o}^{(2)}/\ell^{(2)} \approx 2{,}9271$.'
+        - type: paragraph
+          text: '**(b)** Invertendo os blocos, $\alpha'' = 1$ e $\beta'' = e^{-4}$; pelo [Teorema 10.1](#cap10-thm-equivalencia-online), $o \approx 2{,}9271$ é invariante.'
+        - type: paragraph
+          text: '**(c)** Com $\tilde{m}_3 = -\infty$, resulta $-\infty - (-\infty) = \text{NaN}$. A guarda testa `isfinite(m_3)`, fixando $\tilde{P}_3 = 0, \beta = 0$ quando falso.'
+      audit_points:
+        - 'Calculou $\alpha = e^{-4}$, $\ell^{(2)} \approx 1{,}1561$ e $o \approx 2{,}9271$.'
+        - 'Mostrou $\alpha'' = 1, \beta'' = e^{-4}$ e invariância de $o$.'
+        - 'Identificou $-\infty - (-\infty) = \text{NaN}$ e a guarda.'
+      common_pitfall: 'Aplicar $\alpha = e^{-4}$ só em $\ell^{(1)}$ e esquecer $\tilde{o}^{(1)}$ ($4{,}3507$).'
+      sanity_check: 'Pesos $\approx 0{,}865$ em $2$ e $0{,}117$ em $10$ dão $\approx 2{,}90$, coerente com $2{,}9271$.'
+      insight: 'A associatividade da recorrência permite dividir chaves entre blocos ou GPUs sem aproximação.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap10-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap04
+      - cap10
+    title: 'Intensidade aritmética de $X W_Q$ e cruzamento *Roofline*'
+    prompt:
+      - type: paragraph
+        text: 'Para $Q = X W_Q$ ([Capítulo 04](cap04#cap04-eq-projecoes-qkv)) em `BF16` ($b = 2\text{ B}$) no *Lumen-7B* ($d = 4\,096$), com $X \in \mathbb{R}^{M_{\text{tok}} \times d}$, na classe H100 SXM5 ($\pi_{\text{pico}} = 989\text{ TFLOP/s}$, $\beta_{\text{HBM}} = 3{,}35\text{ TB/s}$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive $I(M_{\text{tok}})$ supondo leituras de $X, W_Q$ e escrita de $Q$ ($2 M_{\text{tok}} d^2$ FLOPs).'
+          - title: '(b)'
+            text: 'Avalie e classifique $I(1)$ e $I(8\,192)$ no *roofline*.'
+          - title: '(c)'
+            text: 'Encontre o menor inteiro $M_{\text{tok}}^*$ com $I(M_{\text{tok}}^*) \ge I^*$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Some os bytes de $X, W_Q, Q$ antes de dividir os FLOPs.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (10.2)](#cap10-eq-roofline) e resolva $I(M_{\text{tok}}) \ge I^*$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Mantenha o termo $2 M_{\text{tok}}$ no denominador ao isolar $M_{\text{tok}}$.'
+    numeric_check:
+      expected: 345
+      tol_abs: 1
+      unit: 'tokens'
+      placeholder: 'Ex.: 512'
+      traps:
+        - value: 295
+          tol_abs: 2
+          feedback: 'Omitiu leitura de $X$ e escrita de $Q$.'
+        - value: 344
+          tol_abs: 0.5
+          feedback: 'Em $344$, $I \approx 294{,}5 < 295{,}2$ (*memory-bound*).'
+        - value: 160
+          tol_abs: 2
+          feedback: 'Usou `FP8` ($1\text{ B}$) em vez de `BF16` ($2\text{ B}$).'
+    solution:
+      strategy: 'Escrever $I(M_{\text{tok}})$ racional e inverter $I(M_{\text{tok}}) \ge I^*$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Os FLOPs somam $2 M_{\text{tok}} d^2$ e o tráfego mínimo em `BF16` lê $X$ e $W_Q$ e grava $Q$, totalizando $2d(2 M_{\text{tok}} + d)$ bytes; cancelando $2d$:'
+        - type: formula
+          latex: |
+            I(M_{\text{tok}}) = \frac{M_{\text{tok}}\, d}{2 M_{\text{tok}} + d}
+        - type: paragraph
+          text: '**(b)** Com $d = 4\,096$ e joelho $I^* \approx 295{,}22\text{ FLOP/byte}$: para um único *token*, $I(1) \approx 1{,}00 \ll I^*$ fica *memory-bandwidth-bound*; para a sequência completa, $I(8\,192) = 1\,638{,}4 \gg I^*$ fica *compute-bound*.'
+        - type: paragraph
+          text: '**(c)** Resolvendo $M_{\text{tok}} d \ge I^*(2 M_{\text{tok}} + d)$, isolamos $M_{\text{tok}}(d - 2 I^*) \ge I^* d$ e tomamos o teto inteiro:'
+        - type: formula
+          latex: |
+            M_{\text{tok}}^* = \left\lceil \frac{I^* d}{d - 2 I^*} \right\rceil = \lceil 344{,}95 \rceil = 345\text{ tokens}
+      audit_points:
+        - 'Obteve $I = M_{\text{tok}} d / (2 M_{\text{tok}} + d)$.'
+        - 'Classificou $M_{\text{tok}} = 1$ e $8\,192$.'
+        - 'Tomou o teto em $345$ *tokens*.'
+      common_pitfall: 'Supor toda GEMM $d = 4\,096$ *compute-bound*, ignorando $M_{\text{tok}} = 1$.'
+      sanity_check: '$I(344) \approx 294{,}53 < 295{,}22 < 295{,}26 \approx I(345)$.'
+      insight: 'O limiar $345$ antecipa o gargalo de geração *token* a *token* na Parte V.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap10-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap10
+    title: 'Auditoria de afirmações sobre *online softmax* e I/O'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute com contraexemplo explícito cada afirmação:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '“Omitir $\operatorname{diag}(e^{m_i^{(j-1)} - m_i^{(j)}})$ em $\tilde{O}_i \leftarrow \tilde{O}_i + \tilde{P}_{ij} V_j$ e dividir no fim pelo $\ell_i^{(T_c)}$ correto zera o erro se o bloco 1 tiver escores positivos.”'
+          - title: '(II)'
+            text: '“Para qualquer bloco $(B_r, B_c)$ que caiba em SRAM, o FlashAttention transfere menos bytes da HBM que a SDPA padrão, mesmo para $T \ll d_k$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (I), teste dois escalares com salto de máximo; em (II), compare contagens de elementos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use o [Teorema 10.1](#cap10-thm-equivalencia-online) em (I) e $4Td_k + 4T^2$ vs. $2Td_k + (T_r + 1)Td_k$ em (II).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Teste $v_1 = v_2 = 1$ em (I) e $T \ll d_k$ com $B_r \ll T$ em (II).'
+    solution:
+      verdict: 'Falsas (ambas): (I) quebra a escala e a convexidade quando $m_i$ cresce; (II) falha para $T \ll d_k$ e $B_r$ pequeno.'
+      strategy: 'Exibir um contraexemplo escalar positivo para (I) e um caso $T \ll d_k$ para (II).'
+      steps:
+        - type: paragraph
+          text: '**(I — Falsa):** tome $s_1 = 1, s_2 = 10$ e $v_1 = v_2 = 1$. Temos $\alpha = e^{-9}$, $\ell^{(2)} = 1 + e^{-9} \approx 1{,}000123$ e saída exata $1{,}0$. Sem multiplicar $\tilde{o}^{(1)}$ por $\alpha$, resulta $(1 + 1)/(1 + e^{-9}) \approx 1{,}9998$, fora do intervalo convexo de $V$.'
+        - type: paragraph
+          text: '**(II — Falsa):** tome $T = 16, d_k = 128, B_r = B_c = 4$ ($T_r = 4$). A SDPA padrão transfere $4Td_k + 4T^2 = 9\,216$ elementos; o FlashAttention (*loop* externo em $Q$) transfere $20\,480$ elementos sem máscara (e $14\,336$ com pulo causal), superando o padrão.'
+      audit_points:
+        - 'Contraexemplo positivo em (I) violando convexidade.'
+        - 'Contraexemplo $T \ll d_k$ em (II) com I/O maior que $4Td_k + 4T^2$.'
+        - 'Ligou o ganho a maximizar $B_r, B_c$ perto de $M/(4d_k)$.'
+      common_pitfall: 'Achar que a [Equação (10.5)](#cap10-eq-io-flashattention) vence para qualquer $B_r$ pequeno.'
+      sanity_check: 'Subindo $B_r = 16$ ($T_r = 1$), o tráfego cai para $4Td_k = 8\,192 < 9\,216$.'
+      insight: 'Dimensionar $(B_r, B_c)$ perto do teto da SRAM é condição necessária para vencer a SDPA padrão.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap10-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap08
+      - cap09
+      - cap10
+    title: 'Orçamento integrado do *Lumen-7B*: $16\Psi$, atenção e *swamping*'
+    prompt:
+      - type: paragraph
+        text: 'Para uma configuração nominal de $7\text{ B}$ baseada no *Lumen-7B* ($\Psi = 7 \times 10^9$, $L = 32$, $h = 32$, $d_k = 128$) treinando $B = 1$ sequência com $T = 8\,192$ em `BF16` + `FP32` ([Capítulos 04](cap04#cap04-eq-complexidade), [08](cap08) e [09](cap09)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule em $\text{GiB}$ ($2^{30}\text{ B}$) o estado estático $16\Psi$ e compare com a memória auxiliar de atenção nas $32$ camadas: SDPA padrão ($(S, P)$ em `BF16`) vs. FlashAttention ($L$ em `FP32`).'
+          - title: '(b)'
+            text: 'Informe em $\text{GiB}$ o total auxiliar das $32$ camadas na **SDPA padrão**.'
+          - title: '(c)'
+            text: 'Com $\eta = 3 \times 10^{-4}$ e razão AdamW unitária, prove numericamente por que $w = 0{,}5$ exige cópia mestra em `FP32` mesmo em `BF16`.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe $16\Psi$, o total nas $L = 32$ camadas e o espaçamento $\operatorname{ulp}(0{,}5)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $4hT^2\text{ B}$ vs. $4hT\text{ B}$ por camada e $\operatorname{ulp}(2^e) = 2^{e-p}$ da [Equação (10.1)](#cap10-eq-ponto-flutuante).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $\Delta w = 3 \times 10^{-4}$ com $\frac{1}{2}\operatorname{ulp}_{\text{BF16}}(0{,}5)$ e $\operatorname{ulp}_{\text{FP32}}(0{,}5)$.'
+    numeric_check:
+      expected: 256
+      tol_abs: 0.01
+      unit: 'GiB'
+      placeholder: 'Ex.: 64'
+      traps:
+        - value: 8
+          tol_abs: 0.01
+          feedback: '$8\text{ GiB}$ é $1$ camada; multiplique por $L = 32$.'
+        - value: 128
+          tol_abs: 0.01
+          feedback: 'Contou apenas $P$ e omitiu $S$.'
+        - value: 512
+          tol_abs: 0.01
+          feedback: 'Usou `FP32` ($4\text{ B}$) em vez de `BF16` ($2\text{ B}$).'
+        - value: 0.03125
+          tol_abs: 0.001
+          feedback: 'Informou FlashAttention; o campo pede SDPA padrão.'
+    solution:
+      strategy: 'Converter $16\Psi$ e ativações das $32$ camadas para $\text{GiB}$ e comparar $\Delta w$ com $\operatorname{ulp}(0{,}5)$.'
+      steps:
+        - type: paragraph
+          text: '**(a) e (b)** O estado estático soma $16\Psi \approx 104{,}31\text{ GiB}$. Na SDPA padrão, cada camada ocupa $8{,}0\text{ GiB}$ ($256\text{ GiB}$ nas $32$ camadas, $2{,}45\times$ o estado estático). No FlashAttention, cada camada ocupa $1{,}0\text{ MiB}$ ($32\text{ MiB} = 0{,}03125\text{ GiB}$ ao todo, $8\,192\times$ menos).'
+        - type: paragraph
+          text: '**(c)** Em $w = 0{,}5 = 2^{-1}$, $\operatorname{ulp}_{\text{BF16}}(0{,}5) = 2^{-8} \approx 3{,}91 \times 10^{-3}$ e $\frac{1}{2}\operatorname{ulp} = 2^{-9} \approx 1{,}95 \times 10^{-3} > 3 \times 10^{-4}$, zerando a atualização em `BF16`. Em `FP32`, $\operatorname{ulp}_{\text{FP32}}(0{,}5) = 2^{-24} \approx 5{,}96 \times 10^{-8} \ll \Delta w$.'
+      audit_points:
+        - 'Obteve $16\Psi \approx 104{,}31\text{ GiB}$ via $2^{30}$.'
+        - 'Calculou $256\text{ GiB}$ (SDPA) vs. $0{,}03125\text{ GiB}$ (Flash).'
+        - 'Mostrou $\Delta w < 2^{-9}$ em `BF16` vs. $2^{-24}$ em `FP32`.'
+      common_pitfall: 'Esquecer $L = 32$ ou achar que `BF16` dispensa pesos mestres `FP32`.'
+      sanity_check: '$256 / 0{,}03125 = 8\,192 = T$.'
+      insight: 'Mesmo reduzindo atenção para $32\text{ MiB}$, os $104{,}31\text{ GiB}$ estáticos excedem $1$ GPU de $80\text{ GiB}$.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'A precisão mista (`BF16`/`FP8` com acumulação em `FP32`) e o FlashAttention resolvem o rendimento aritmético e reduzem a memória auxiliar de atenção do *Lumen-7B* de $256\text{ GiB}$ para $32\text{ MiB}$. Ainda assim, o estado estático de treino ($16\Psi \approx 88{,}5\text{ GiB}$ no *Lumen-7B* exato e acima de $1\text{ TiB}$ no *Lumen-70B*) supera a HBM de uma única GPU. No [Capítulo 11](cap11), particionamos dados, otimizador, tensores, camadas e contexto entre múltiplas GPUs.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: micikevicius2017mixed
+        context: 'Introduz treino em precisão mista com cópia mestra `FP32`, acumulação `FP32` e *loss scaling* dinâmico.'
+      - cite: milakov2018online
+        context: 'Deriva o *online softmax* em passagem única com reescalonamento seguro, base do FlashAttention.'
+      - cite: dao2022flashattention
+        context: 'Formula o *tiling* HBM/SRAM, a recomputação via $L_i$ e os limites $\Theta(T^2 d_k^2/M)$ de I/O e $\Theta(T)$ de memória.'
+      - cite: vaswani2017attention
+        context: 'Define a SDPA cuja equivalência exata é preservada pelo *tiling* do FlashAttention.'
+      - cite: paszke2019pytorch
+        context: 'Fornece tensores e `scaled_dot_product_attention` usados no `codewalk` executável.'
+      - cite: numpy2020harris
+        context: 'Sustenta a auditoria de limites de ponto flutuante (`np.finfo`) em `cap10_verify.py`.'

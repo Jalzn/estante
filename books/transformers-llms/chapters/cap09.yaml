@@ -1,0 +1,824 @@
+id: cap09
+kind: chapter
+number: "09"
+title: 'Contabilidade de FLOPs, Memória e Leis de Escala (Kaplan & Chinchilla)'
+summary: 'Derivação de $C \approx 6ND$ e do termo quadrático de atenção, orçamento estático de memória $16\Psi$, leis de escala de Kaplan e Chinchilla via Lagrange e *overtraining* consciente de inferência.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Receba um orçamento fixo de computação para pré-treinar um modelo de linguagem e multiplique seus parâmetros por quatro, reduzindo os dados na mesma razão. A rede maior deveria aprender mais; na prática, termina com perplexidade pior e custa quatro vezes mais caro para servir.'
+
+  - type: paragraph
+    text: 'O segundo choque ocorre antes da primeira iteração. Os pesos de um modelo de seis bilhões de parâmetros cabem em pouco mais de onze gigabytes, mas tentar treiná-lo em uma placa gráfica de oitenta gigabytes falha imediatamente por falta de memória. Para dimensionar pré-treinamento sem desperdício, precisamos contabilizar operações, bytes e curvas de escala.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Entropia cruzada e perplexidade ([Capítulo 01](cap01#cap01-eq-nll)).'
+      - 'Parâmetros do *Lumen-Nano*, *Lumen-7B* e *Lumen-70B* ([Capítulo 07](cap07#cap07-tab-anatomia-parametros)).'
+      - 'Estados do AdamW e agendas de taxa de aprendizado ([Capítulo 08](cap08)).'
+    objectives:
+      - 'Derivar $C \approx 6ND$ e o termo quadrático da autoatenção ($12 d T$ denso vs. $6 d T$ causal) por bloco.'
+      - 'Calcular o orçamento estático $16\Psi$ em precisão mista para o *Lumen-7B* e o *Lumen-70B*.'
+      - 'Deduzir por multiplicadores de Lagrange o ótimo $(N_{\text{opt}}, D_{\text{opt}})$ de Chinchilla e contrastá-lo com Kaplan.'
+      - 'Avaliar o *overtraining* consciente de inferência pelo custo de ciclo de vida $6ND + 2ND_{\text{inf}}$.'
+    key_terms:
+      - term: 'FLOP'
+        role: 'Operação de ponto flutuante; cada produto matricial $(m \times k)(k \times n)$ custa $2mkn$ FLOPs.'
+      - term: 'Orçamento $16\Psi$'
+        role: 'Bytes estáticos por parâmetro para pesos (`BF16`), gradientes (`BF16`) e estados AdamW (`FP32`).'
+      - term: 'Curva iso-FLOP'
+        role: 'Conjunto de pares $(N, D)$ sob computação fixa $C = 6ND$ usado para achar a perda mínima.'
+      - term: 'MFU'
+        role: 'Fração do pico nominal de FLOP/s da GPU convertida em computação útil do modelo.'
+
+  - type: heading
+    id: cap09-contabilidade-flops
+    level: 2
+    text: 'Contabilidade de FLOPs: de $6ND$ à atenção'
+
+  - type: paragraph
+    text: 'Quase toda a carga aritmética de um Transformer denso concentra-se em multiplicações gerais de matrizes (*General Matrix Multiplication*, GEMM). Ao multiplicar $\mathbf{X} \in \mathbb{R}^{m \times k}$ por $\mathbf{W} \in \mathbb{R}^{k \times n}$, cada uma das $mn$ saídas realiza $k$ multiplicações e $k-1 \approx k$ adições, somando $2mkn$ operações de ponto flutuante (*Floating-Point Operations*, FLOPs). Com $m = T$ tokens, cada peso executa exatamente $2$ FLOPs por token no passe *forward*.'
+
+  - type: paragraph
+    text: 'No passe *backward*, o custo dobra. Dado o gradiente de saída $\nabla_{\mathbf{Y}}\mathcal{L} \in \mathbb{R}^{T \times n}$, calculamos dois produtos matriciais: o gradiente das ativações $\nabla_{\mathbf{X}}\mathcal{L} = (\nabla_{\mathbf{Y}}\mathcal{L})\mathbf{W}^\top$ ($2Tnk$ FLOPs) e o gradiente dos pesos $\nabla_{\mathbf{W}}\mathcal{L} = \mathbf{X}^\top(\nabla_{\mathbf{Y}}\mathcal{L})$ ($2kTn$ FLOPs). Somando $2$ FLOPs no *forward* com $4$ no *backward* sobre $N$ parâmetros e $D$ tokens, obtemos a regra de Kaplan et al. [@kaplan2020scaling]:'
+
+  - type: formula
+    id: cap09-eq-6nd
+    label: "(9.1)"
+    latex: |
+      C_{\text{denso}} = C_{\text{fwd}} + C_{\text{bwd}} \approx 2ND + 4ND = 6ND
+    intuition: 'Cada parâmetro denso realiza $2$ FLOPs por token no passe direto e $4$ no reverso, totalizando $6$ FLOPs por parâmetro por token.'
+    annotations:
+      - symbol: 'N'
+        meaning: 'Número de parâmetros em projeções matriciais densas.'
+      - symbol: 'D'
+        meaning: 'Total de tokens processados no pré-treinamento.'
+
+  - type: paragraph
+    text: 'Dois testes refinam a Equação [(9.1)](#cap09-eq-6nd). A tabela de *embedding* $\mathbf{W}_E$ faz apenas indexação (zero GEMM), mas o *unembedding* $\mathbf{W}_U \in \mathbb{R}^{d \times |V|}$ custa $6 d |V|$ FLOPs por token: $+8{,}3\%$ sobre $N_{\text{não-emb}}$ no *Lumen-Nano*, $+2{,}37\%$ no *Lumen-7B* e $+0{,}39\%$ no *Lumen-70B*. Além disso, descartar ativações e recalcular o *forward* no *backward* (*activation checkpointing* [@chen2016training], [Capítulo 11](cap11)) adiciona $+2ND$, elevando o total para $8ND$.'
+
+  - type: heading
+    id: cap09-termo-quadratico
+    level: 3
+    text: 'O termo quadrático da autoatenção e o cruzamento em $T$'
+
+  - type: paragraph
+    text: 'As projeções da GQA e da SwiGLU são lineares em $T$, custando $6 N_{\text{lin,bloco}}$ FLOPs por token. Já a autoatenção realiza duas contrações dependentes do contexto: $\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{P}\mathbf{V}$, cada uma com $2 T^2 d$ FLOPs no *forward*. Multiplicando por $3$ no treino (*forward* + *backward*), obtemos $12 T^2 d$ FLOPs por bloco, ou $12 d T$ FLOPs por token.'
+
+  - type: paragraph
+    text: 'Quando o núcleo de atenção calcula toda a matriz $T \times T$ antes de mascarar, paga-se o custo **denso** ($12 d T$). Quando o núcleo explora a máscara causal e avalia apenas pares $j \le i$, o custo cai à metade (**causal otimizado**, $6 d T$). Explicitamos ambas as convenções por token no bloco:'
+
+  - type: formula
+    id: cap09-eq-flops-bloco
+    label: "(9.2)"
+    latex: |
+      \frac{C_{\text{bloco}}}{T} =
+      \begin{cases}
+        6 N_{\text{lin,bloco}} + 12 d T & \text{(atenção densa)}, \\
+        6 N_{\text{lin,bloco}} + 6 d T & \text{(máscara causal explorada)}.
+      \end{cases}
+    intuition: 'Aos FLOPs fixos das projeções lineares soma-se um termo de atenção proporcional ao comprimento de contexto $T$.'
+    annotations:
+      - symbol: 'N_{\text{lin,bloco}}'
+        meaning: 'Parâmetros matriciais do bloco (GQA + SwiGLU, excluindo RMSNorm).'
+      - symbol: '12 d T \;/\; 6 d T'
+        meaning: 'FLOPs/token da atenção sem e com economia triangular causal.'
+
+  - type: paragraph
+    text: 'Igualando os termos da Equação [(9.2)](#cap09-eq-flops-bloco), o cruzamento onde a atenção iguala as projeções ocorre em $T^*_{\text{denso}} = N_{\text{lin,bloco}}/(2d)$ e $T^*_{\text{causal}} = N_{\text{lin,bloco}}/d$. No *Lumen-7B* ($d = 4096$, $N_{\text{lin,bloco}} = 177\,209\,344$), $T^*_{\text{denso}} = 21\,632$ tokens ($43\,264$ causal); em $T_{\max} = 8192$, a atenção já responde por $27{,}5\%$ dos FLOPs densos do bloco ($15{,}9\%$ causais). No *Lumen-70B* ($d = 8192$), o cruzamento sobe para $52\,224$ ($104\,448$ causal).'
+
+  - type: checkpoint
+    id: cap09-chk-cruzamento-flops
+    title: 'Ponto de cruzamento no *Lumen-Nano*'
+    prompt: 'No *Lumen-Nano*, cada bloco possui $d = 128$ e $N_{\text{lin,bloco}} = 196\,608$ parâmetros lineares (GQA + SwiGLU). Sob a convenção densa ($12 d T$), em qual comprimento $T^*_{\text{denso}}$ a atenção iguala $6 N_{\text{lin,bloco}}$?'
+    verified_by: 'verification/cap09_verify.py::verify_checkpoint_crossover'
+    numeric_check:
+      expected: 768
+      tol_abs: 0.000001
+      unit: 'tokens'
+      placeholder: 'Ex.: 512'
+      traps:
+        - value: 1536
+          tol_abs: 0.000001
+          feedback: 'Esse valor corresponde à convenção causal ($6 d T$); o enunciado pede a convenção densa ($12 d T$).'
+        - value: 384
+          tol_abs: 0.000001
+          feedback: 'Sobrou um fator $2$ no denominador: de $6 N_{\text{lin,bloco}} = 12 d T$ segue $T = N_{\text{lin,bloco}} / (2d)$.'
+        - value: 769
+          tol_abs: 0.000001
+          feedback: 'Incluiu os $256$ parâmetros da RMSNorm ($196\,864$) em vez de usar apenas $N_{\text{lin,bloco}} = 196\,608$.'
+    answer:
+      - type: paragraph
+        text: '$T^*_{\text{denso}} = 196\,608 / (2 \cdot 128) = 768$ tokens. Critério: simplificou $6/12 = 1/2$ sem incluir a RMSNorm (em $T_{\max} = 256$, a atenção densa responde por exatamente $25\%$ do bloco).'
+
+  - type: heading
+    id: cap09-orcamento-memoria
+    level: 2
+    text: 'Orçamento de memória em precisão mista'
+
+  - type: paragraph
+    text: 'Os FLOPs definem o tempo de treino, mas a memória de alta largura de banda (*High Bandwidth Memory*, HBM) define se o modelo cabe na GPU. Em inferência, pesos em *Brain Floating Point 16* (`BF16`) gastam $2$ bytes por parâmetro. No treinamento misto com AdamW [@loshchilov2017decoupled; @rajbhandari2020zero], retemos estados extras em ponto flutuante de $32$ bits (`FP32`, $4$ bytes) para evitar que atualizações pequenas sumam por arredondamento ([Capítulo 10](cap10)).'
+
+  - type: paragraph
+    text: 'Para $\Psi$ parâmetros treináveis totais (incluindo $\mathbf{W}_E$ e $\mathbf{W}_U$), uma réplica guarda pesos de trabalho em `BF16` ($2\Psi$), gradientes em `BF16` ($2\Psi$) e três vetores `FP32` do AdamW: cópia mestra $\boldsymbol{\theta}_{\text{FP32}}$, primeiro momento $\mathbf{m}_t$ e segundo momento $\mathbf{v}_t$ ($12\Psi$). Somando as cinco parcelas:'
+
+  - type: formula
+    id: cap09-eq-memoria-16psi
+    label: "(9.3)"
+    latex: |
+      M_{\text{estático}} = \underbrace{2\Psi}_{\text{pesos BF16}} + \underbrace{2\Psi}_{\text{grad. BF16}} + \underbrace{4\Psi + 4\Psi + 4\Psi}_{\text{AdamW FP32 (mestre, }\mathbf{m},\mathbf{v}\text{)}} = 16\Psi \text{ bytes}
+    intuition: 'Os estados `FP32` do AdamW consomem três quartos da memória estática, elevando a pegada para $8\times$ o tamanho dos pesos em `BF16`.'
+    annotations:
+      - symbol: '\Psi'
+        meaning: 'Total de parâmetros treináveis do modelo.'
+      - symbol: '12\Psi'
+        meaning: 'Estados do otimizador em `FP32` (cópia mestra, $\mathbf{m}_t$ e $\mathbf{v}_t$).'
+
+  - type: paragraph
+    text: 'Distinguimos gibibytes binários ($1\,\text{GiB} = 2^{30}$ bytes) de gigabytes decimais ($1\,\text{GB} = 10^9$ bytes, diferença de $7{,}37\%$). Quando os gradientes são acumulados em `FP32`, o total sobe para $18\Psi$ bytes. Além disso, a Equação [(9.3)](#cap09-eq-memoria-16psi) ainda exclui totalmente as ativações intermediárias retidas para o *backward*.'
+
+  - type: table
+    id: cap09-tab-lumen-orcamento
+    caption: 'Parâmetros, memória estática de treino ($16\Psi$) e cruzamento de atenção ($T^*$) na família *Lumen-LM*.'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Modelo'
+      - '$\Psi$ total'
+      - 'Pesos `BF16` ($2\Psi$)'
+      - 'AdamW `FP32` ($12\Psi$)'
+      - 'Estático ($16\Psi$)'
+      - '$T^*_{\text{denso}}$ / $T^*_{\text{causal}}$'
+    align:
+      - left
+      - right
+      - right
+      - right
+      - right
+      - right
+    rows:
+      - - '*Lumen-Nano* (*tied*)'
+        - '$853\,120$'
+        - '$1{,}63\text{ MiB}$'
+        - '$9{,}76\text{ MiB}$'
+        - '$13{,}02\text{ MiB}$'
+        - '$768$ / $1\,536$'
+      - - '*Lumen-7B* (*untied*)'
+        - '$5\,939\,400\,704$'
+        - '$11{,}06\text{ GiB}$'
+        - '$66{,}38\text{ GiB}$'
+        - '$88{,}50\text{ GiB}$'
+        - '$21\,632$ / $43\,264$'
+      - - '*Lumen-70B* (*untied*)'
+        - '$68\,989\,231\,104$'
+        - '$128{,}50\text{ GiB}$'
+        - '$771{,}01\text{ GiB}$'
+        - '$1\,028{,}02\text{ GiB}$'
+        - '$52\,224$ / $104\,448$'
+    source: 'Verificado em `verification/cap09_verify.py` sobre as especificações do [Capítulo 07](cap07#cap07-tab-anatomia-parametros) ($1\,\text{GiB} = 2^{30}\text{ bytes}$).'
+
+  - type: paragraph
+    text: 'A tabela resolve a segunda fratura da abertura. Os pesos do *Lumen-7B* ocupam $11{,}06\text{ GiB}$, mas seus estados estáticos exigem $88{,}50\text{ GiB}$ ($95{,}03\text{ GB}$), estourando uma GPU de $80\text{ GiB}$ antes da primeira ativação. No *Lumen-70B*, o piso chega a $1\,028{,}02\text{ GiB}$ ($1{,}004\text{ TiB}$, tebibyte de $2^{40}$ bytes), exigindo ao menos $13$ GPUs de $80\text{ GiB}$ só para os estados estáticos — razão direta para o particionamento ZeRO/FSDP [@rajbhandari2020zero] do [Capítulo 11](cap11).'
+
+  - type: callout
+    variant: pitfall
+    id: cap09-pitfall-memoria-pesos
+    title: 'Dimensionar VRAM de treino pelo arquivo de pesos'
+    blocks:
+      - type: paragraph
+        text: 'Olhar para um *checkpoint* `BF16` de $12\text{ GB}$ e supor que uma GPU de $24\text{ GiB}$ ou $40\text{ GiB}$ basta ignora a multiplicação de $8\times$ dos estados estáticos ($16\Psi$ vs. $2\Psi$), que chega a $9\times$ com gradientes em `FP32` antes mesmo de somar ativações.'
+
+  - type: heading
+    id: cap09-leis-escala
+    level: 2
+    text: 'Leis de escala: Kaplan versus Chinchilla'
+
+  - type: paragraph
+    text: 'Dado um orçamento fixo $C \approx 6ND$, quantos parâmetros $N$ e tokens $D$ minimizam a perda de entropia cruzada? Ao longo de seis ordens de grandeza, a perda segue leis de potência suaves [@kaplan2020scaling; @hoffmann2022training]. Na Abordagem 3 paramétrica de Hoffmann et al. [@hoffmann2022training], a perda em nats escreve-se:'
+
+  - type: formula
+    id: cap09-eq-hoffmann
+    label: "(9.4)"
+    latex: |
+      L(N, D) = E + \frac{A}{N^\alpha} + \frac{B}{D^\beta}
+    intuition: 'O excesso de perda sobre a entropia da linguagem separa-se em erro de capacidade ($N$) e erro de amostra finita ($D$).'
+    annotations:
+      - symbol: 'E = 1{,}69'
+        meaning: 'Perda irredutível em nats (entropia intrínseca do texto, [Capítulo 01](cap01)).'
+      - symbol: 'A = 406{,}4,\; \alpha = 0{,}34'
+        meaning: 'Escala e expoente do termo de parâmetros.'
+      - symbol: 'B = 410{,}7,\; \beta = 0{,}28'
+        meaning: 'Escala e expoente do termo de tokens.'
+
+  - type: paragraph
+    text: 'Nos extremos da Equação [(9.4)](#cap09-eq-hoffmann), escalar uma única variável estagna. Com $D \to \infty$, o *Lumen-7B* ($N_{\text{não-emb}} = 5{,}671\text{ B}$) congela no piso de capacidade $E + A/N^\alpha = 1{,}886\text{ nats}$; com $N \to \infty$, a perda congela em $E + B/D^\beta$. Sob $C = 6ND$ fixo, o ótimo equilibra ambas as derivadas.'
+
+  - type: callout
+    variant: theorem
+    id: cap09-thm-chinchilla-lagrange
+    title: 'Alocação ótima iso-FLOP por multiplicadores de Lagrange'
+    blocks:
+      - type: paragraph
+        text: 'Para $A, B, \alpha, \beta, C > 0$, minimizar $L(N, D) = E + A N^{-\alpha} + B D^{-\beta}$ sujeito a $6ND = C$ possui mínimo global único em:'
+      - type: formula
+        id: cap09-eq-lagrange-opt
+        label: "(9.5)"
+        latex: |
+          N_{\text{opt}}(C) = G\left(\frac{C}{6}\right)^{a},
+          \qquad
+          D_{\text{opt}}(C) = G^{-1}\left(\frac{C}{6}\right)^{b},
+        intuition: 'No ótimo, $N$ e $D$ escalam como potências complementares de $C$ cujos expoentes somam exatamente $1$.'
+        annotations:
+          - symbol: 'a = \frac{\beta}{\alpha+\beta},\; b = \frac{\alpha}{\alpha+\beta}'
+            meaning: 'Expoentes ótimos de alocação ($a + b = 1$).'
+          - symbol: 'G = \left(\frac{\alpha A}{\beta B}\right)^{\frac{1}{\alpha+\beta}}'
+            meaning: 'Constante que iguala os retornos marginais de $N$ e $D$.'
+    proof:
+      idea: 'Anulamos as derivadas do Lagrangiano para obter o equilíbrio marginal $\alpha A N^{-\alpha} = \beta B D^{-\beta}$, substituímos $D = C/(6N)$ e garantimos unicidade global pela convexidade estrita em coordenadas logarítmicas.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 (Primeira ordem):** Para $\mathcal{L}(N, D, \lambda) = E + A N^{-\alpha} + B D^{-\beta} + \lambda(6ND - C)$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              \frac{\partial \mathcal{L}}{\partial N} &= -\alpha A N^{-\alpha - 1} + 6\lambda D = 0 \implies 6\lambda ND = \alpha A N^{-\alpha}, \\
+              \frac{\partial \mathcal{L}}{\partial D} &= -\beta B D^{-\beta - 1} + 6\lambda N = 0 \implies 6\lambda ND = \beta B D^{-\beta}.
+            \end{aligned}
+        - type: paragraph
+          text: '**Passo 2 (Solução fechada):** Igualando ambos e substituindo $D = C/(6N)$:'
+        - type: formula
+          latex: |
+            \frac{\alpha A}{\beta B} = N^{\alpha+\beta}\left(\frac{C}{6}\right)^{-\beta}
+            \implies
+            N_{\text{opt}}(C) = G\left(\frac{C}{6}\right)^{\frac{\beta}{\alpha+\beta}},
+            \quad
+            D_{\text{opt}}(C) = \frac{C}{6 N_{\text{opt}}(C)} = G^{-1}\left(\frac{C}{6}\right)^{\frac{\alpha}{\alpha+\beta}}.
+        - type: paragraph
+          text: '**Passo 3 (Unicidade):** Em $u = \ln N$ e $v = \ln D$, a restrição é afim ($u + v = \ln(C/6)$) e $f(u, v) = E + A e^{-\alpha u} + B e^{-\beta v}$ tem Hessiana diagonal estritamente positiva ($\alpha^2 A e^{-\alpha u} > 0$, $\beta^2 B e^{-\beta v} > 0$), provando mínimo global único.'
+
+  - type: paragraph
+    text: 'Com os coeficientes da Abordagem 3, temos $\alpha + \beta = 0{,}62$, $a \approx 0{,}4516$, $b \approx 0{,}5484$ e $G \approx 1{,}3447$. Antes disso, Kaplan et al. [@kaplan2020scaling] haviam obtido $a \approx 0{,}73$ e $b \approx 0{,}27$ porque mantiveram fixa a agenda cosseno sem ajustá-la ao horizonte $D$ (prejudicando modelos menores) e excluíram *embeddings* de $N$. Ajustando o decaimento cosseno a cada orçamento, Hoffmann et al. [@hoffmann2022training] encontraram $a \approx b \approx 0{,}50$ nas Abordagens 1 e 2, gerando a regra prática **$D_{\text{opt}} \approx 20\,N$**.'
+
+  - type: paragraph
+    text: 'A bacia iso-FLOP é rasa perto do mínimo. Em $C = 5{,}76 \times 10^{23}$ FLOPs, a Abordagem 3 coloca o ótimo matemático em $32{,}2\text{ B}$ e $2{,}98\text{ T}$ ($L = 1{,}9307$), enquanto Chinchilla ($70\text{ B}$, $1{,}4\text{ T}$, $D/N = 20$) atinge $L = 1{,}9366$ (apenas $+0{,}0059$ nat). Já Gopher ($280\text{ B}$, $300\text{ B}$, regime Kaplan) fica em $L = 1{,}9933$, quase $0{,}06$ nat pior e quatro vezes maior na inferência.'
+
+  - type: paragraph
+    text: 'Inspecione o gráfico logarítmico abaixo para o excesso de perda $L(N, C/(6N)) - E$. Observe os vales amplos deslocando-se para a direita e para baixo a cada salto de $100\times$ em $C$.'
+
+  - type: chart
+    id: cap09-chart-chinchilla
+    title: 'Curvas iso-FLOP de $L(N, C/(6N)) - E$ (Hoffmann et al., Abordagem 3)'
+    kind: line
+    x_label: 'Parâmetros N'
+    y_label: 'Excesso de perda L - E (nats)'
+    y_unit: 'nats'
+    y_min: 0.25
+    y_max: 6.0
+    y_scale: log
+    labels: ['30M', '100M', '300M', '1B', '3B', '10B', '30B', '100B', '300B']
+    series:
+      - name: 'C = 10^19 FLOPs'
+        values: [1.5688, 1.3385, 1.3004, 1.4290, 1.7058, 2.2102, 2.8975, 3.9770, 5.3598]
+        style: dotted
+      - name: 'C = 10^21 FLOPs'
+        values: [1.2770, 0.9298, 0.7444, 0.6500, 0.6463, 0.7260, 0.8787, 1.1489, 1.5131]
+        style: dashed
+      - name: 'C = 10^23 FLOPs'
+        values: [1.1966, 0.8172, 0.5912, 0.4355, 0.3545, 0.3172, 0.3227, 0.3700, 0.4536]
+        style: solid
+    annotations:
+      - axis: x
+        at: '300M'
+        label: 'Mín. 10^19 (~228M)'
+      - axis: x
+        at: '3B'
+        label: 'Mín. 10^21 (~1,8B)'
+      - axis: x
+        at: '10B'
+        label: 'Mín. 10^23 (~14,6B)'
+    caption: 'Excesso de perda $L(N, D) - E$ sob $D = C/(6N)$ com $A=406{,}4, B=410{,}7, \alpha=0{,}34, \beta=0{,}28$ [@hoffmann2022training].'
+    alt: 'Gráfico logarítmico de três curvas iso-FLOP para 10^19, 10^21 e 10^23 FLOPs com mínimos migrando de 228M para 1,8B e 14,6B parâmetros.'
+    source: 'Parametrização de Hoffmann et al. [@hoffmann2022training], verificada em `verification/cap09_verify.py`.'
+
+  - type: paragraph
+    text: 'Nos extremos, as curvas aproximam-se de retas log-log porque domina um único termo de potência. Perto do vale, porém, variar $N$ por $2\times$ eleva o excesso de perda em menos de $2{,}5\%$, ao passo que um desvio de $10\times$ desperdiça grande parte do orçamento.'
+
+  - type: paragraph
+    text: 'Explore agora o acoplamento entre $C$, razão $D/N$ e memória estática $16\Psi$ no laboratório interativo. Responda mentalmente à previsão antes de arrastar os controles.'
+
+  - type: interactive_lab
+    id: cap09-lab-scaling
+    title: 'Laboratório de Orçamento de Escala e Memória ($6ND$ e $16\Psi$)'
+    widget: scaling-budget-lab
+    props:
+      computeLog10: 23
+      ratioDperN: 20
+      precision: 'bf16'
+      preset: 'chinchilla-70b'
+    predict_prompt: 'Em $C = 10^{23}$ FLOPs fixos, ao reduzir $D/N$ de $20$ (Chinchilla) para $2$ (subtreinado estilo Kaplan), por qual fator crescem $N$ e a memória estática $16\Psi$, e o que ocorre com a perda prevista?'
+    instructions: 'Teste os *presets* `chinchilla-70b`, `overtrained-7b` e `lumen-nano`; depois fixe `computeLog10 = 23` e varie `ratioDperN` de `2` a `200`.'
+    fallback_summary: 'Em $C = 10^{23}$ FLOPs, cair $D/N$ de $20$ para $2$ multiplica $N$ e $16\Psi$ por $\sqrt{10} \approx 3{,}16\times$ ($28{,}9\text{ B} \to 91{,}3\text{ B}$; $430\text{ GiB} \to 1\,360\text{ GiB}$) e piora a perda prevista por escassez de tokens.'
+
+  - type: paragraph
+    text: 'Empurrar `ratioDperN` para $100$ ou $200$ no laboratório revela a alavanca central da engenharia atual: a perda varia pouco perto do fundo da bacia, mas o modelo encolhe drasticamente em VRAM e custo por token servido. Esse deslocamento deliberado é o *overtraining* consciente de inferência.'
+
+  - type: heading
+    id: cap09-overtraining-inferencia
+    level: 2
+    text: '*Overtraining* consciente de inferência e código'
+
+  - type: paragraph
+    text: 'Chinchilla minimiza apenas $C_{\text{treino}}$. Na prática, o pré-treinamento é pago uma vez, enquanto a inferência ($\approx 2N$ FLOPs por token, apenas *forward*) repete-se sobre todos os $D_{\text{inf}}$ tokens servidos. Comparando um modelo menor $(N_1, D_1)$ e outro maior $(N_2, D_2)$ com a mesma perda $L_0$, igualamos seus custos totais para achar o ponto de equilíbrio $D_{\text{inf}}^*$:'
+
+  - type: formula
+    id: cap09-eq-ciclo-vida
+    label: "(9.6)"
+    latex: |
+      C_{\text{total}}(N, D) = 6ND + 2 N D_{\text{inf}},
+      \qquad
+      D_{\text{inf}}^* = \frac{3(N_1 D_1 - N_2 D_2)}{N_2 - N_1}
+    intuition: 'O modelo menor paga um prêmio único de treino para economizar $2(N_2 - N_1)$ FLOPs em cada token servido.'
+    annotations:
+      - symbol: 'D_{\text{inf}}'
+        meaning: 'Tokens acumulados processados em inferência na vida útil do modelo.'
+      - symbol: 'D_{\text{inf}}^*'
+        meaning: 'Limiar de inferência a partir do qual o modelo *overtrained* vence em custo total.'
+
+  - type: paragraph
+    text: 'Em $C_0 = 10^{23}$ FLOPs, o ótimo da Abordagem 3 ($N_2 = 14{,}60\text{ B}$, $D_2 = 1{,}142\text{ T}$) atinge $L_0 = 2{,}0050$. Para igualar $L_0$ com o *Lumen-7B* ($N_1 = 5{,}671\text{ B}$ não-*embedding*, $2{,}57\times$ menor), treinamos em $D_1 = 4{,}347\text{ T}$ tokens ($\approx 766\,N_1$), pagando $+47{,}9\%$ de FLOPs no treino. O empate ocorre em $D_{\text{inf}}^* \approx 2{,}683\text{ T}$ tokens servidos, marca facilmente superada por modelos abertos populares — explicando o treino atual de modelos 7B–8B em $100N$–$2000N$ tokens.'
+
+  - type: checkpoint
+    id: cap09-chk-overtraining
+    title: 'Quando o *overtraining* deixa de compensar'
+    prompt: 'Para o mesmo alvo $L_0 = 2{,}0050$ ($D_{\text{inf}}^* = 2{,}683\text{ T}$), compare (A) um modelo interno que servirá apenas $20\text{ B}$ tokens e (B) um modelo aberto que servirá $20\text{ T}$ tokens. Qual estratégia vence em cada cenário?'
+    answer:
+      - type: paragraph
+        text: 'Em (A), $D_{\text{inf}} \ll D_{\text{inf}}^*$: o custo de treino domina, logo vence o ótimo de Chinchilla ($14{,}60\text{ B}$). Em (B), $D_{\text{inf}} \gg D_{\text{inf}}^*$: a inferência domina, logo vence o *Lumen-7B* *overtrained*. Critério: comparou $D_{\text{inf}}$ diretamente ao limiar $D_{\text{inf}}^*$.'
+
+  - type: paragraph
+    text: 'Reunimos agora as quatro submetas de dimensionamento do capítulo **(1) contar FLOPs**, **(2) dimensionar memória $16\Psi$**, **(3) otimizar $N$ e $D$ sob $C$** e **(4) estimar tempo e ciclo de vida** em um exemplo completo de planejamento de *cluster*.'
+
+  - type: worked_example
+    id: cap09-we-planejamento-1e22
+    kind: worked_example
+    title: 'Exemplo 9.1: Planejando um pré-treinamento de $C = 10^{22}$ FLOPs'
+    setup: 'Dispondo de $C = 10^{22}$ FLOPs em $256$ GPUs com pico de $989\text{ TFLOP/s}$ em `BF16` e $\text{MFU} = 40\%$ (*Model FLOPs Utilization*), dimensione $(N_{\text{opt}}, D_{\text{opt}})$ pela Abordagem 3, verifique a perda, a memória $16\Psi$ ($\Psi \approx N_{\text{opt}}$) e o tempo de treino.'
+    verified_by: 'verification/cap09_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Alocação ótima $(N_{\text{opt}}, D_{\text{opt}})$'
+        subgoal: '3. Otimizar N e D sob C'
+        text: 'Com $a = 0{,}451613$, $b = 0{,}548387$, $G = 1{,}344711$ e $C/6 = 1{,}6667 \times 10^{21}$ na Equação [(9.5)](#cap09-eq-lagrange-opt):'
+        formula: |
+          N_{\text{opt}} \approx 5{,}1605 \times 10^9 \text{ parâmetros}, \qquad
+          D_{\text{opt}} \approx 322{,}97 \times 10^9 \text{ tokens} \quad (D_{\text{opt}}/N_{\text{opt}} \approx 62{,}6).
+      - label: 'Passo 2 — Conferência de FLOPs e perda prevista'
+        subgoal: '1. Contar FLOPs por token'
+        text: 'Temos $6 N_{\text{opt}} D_{\text{opt}} = 10^{22}$ FLOPs. Na Equação [(9.4)](#cap09-eq-hoffmann), $L = 1{,}69 + 0{,}2026 + 0{,}2460 = 2{,}1386\text{ nats}$ (perplexidade $\approx 8{,}49$).'
+      - label: 'Passo 3 — Memória estática $16\Psi$'
+        subgoal: '2. Dimensionar memória 16Ψ'
+        text: 'Pela Equação [(9.3)](#cap09-eq-memoria-16psi), $16 \times 5{,}1605 \times 10^9 = 82{,}568\text{ GB} = 76{,}90\text{ GiB}$, restando apenas $3{,}10\text{ GiB}$ em uma placa de $80\text{ GiB}$ (insuficientes para ativações sem particionamento).'
+      - label: 'Passo 4 — Vazão efetiva e tempo de relógio'
+        subgoal: '4. Estimar tempo e ciclo de vida'
+        faded: true
+        prompt: 'Calcule a vazão efetiva agregada do *cluster* (em PFLOP/s) a $40\%$ de MFU e divida $C = 10^{22}$ por ela para obter horas e dias.'
+        text: 'Vazão efetiva $= 256 \times 989 \times 10^{12} \times 0{,}40 = 101{,}274\text{ PFLOP/s}$. Tempo $= 10^{22} / (1{,}012736 \times 10^{17}) = 98\,742{,}4\text{ s} \approx 27{,}43\text{ h} \approx 1{,}14\text{ dias}$.'
+    takeaway: 'O ótimo de $10^{22}$ FLOPs tem porte próximo ao *Lumen-7B*, já exige particionamento em GPUs de $80\text{ GiB}$ e conclui em pouco mais de um dia em $256$ placas.'
+
+  - type: paragraph
+    text: 'O script executável em Python e NumPy [@numpy2020harris] a seguir unifica as quatro submetas em uma calculadora auditável para o *Lumen-7B* e o orçamento de $10^{22}$ FLOPs.'
+
+  - type: codewalk
+    id: cap09-code-calculadora-escala
+    title: 'Calculadora executável de FLOPs, memória $16\Psi$ e ótimo de Chinchilla'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import numpy as np
+
+      E, A, B, ALPHA, BETA = 1.69, 406.4, 410.7, 0.34, 0.28
+      GIB = 1024 ** 3
+
+
+      def block_flops_per_token(
+          d: int, h: int, n_kv: int, d_ff: int, T: int, causal_opt: bool = False
+      ) -> tuple[int, int, float]:
+          d_k = d // h
+          n_lin = (2 * d * d + 2 * d * (n_kv * d_k)) + 3 * d * d_ff
+          flops_lin = 6 * n_lin
+          flops_attn = (6 if causal_opt else 12) * d * T
+          t_cross = n_lin / (d if causal_opt else 2 * d)
+          return flops_lin, flops_attn, t_cross
+
+
+      def static_training_memory_gib(psi: int, grad_fp32: bool = False) -> float:
+          return ((18 if grad_fp32 else 16) * psi) / GIB
+
+
+      def chinchilla_opt(C: float) -> tuple[float, float, float]:
+          a = BETA / (ALPHA + BETA)
+          b = ALPHA / (ALPHA + BETA)
+          G = ((ALPHA * A) / (BETA * B)) ** (1.0 / (ALPHA + BETA))
+          N_opt = G * ((C / 6.0) ** a)
+          D_opt = (1.0 / G) * ((C / 6.0) ** b)
+          loss = E + A / (N_opt ** ALPHA) + B / (D_opt ** BETA)
+          return N_opt, D_opt, loss
+
+
+      def overtraining_breakeven_tokens(
+          N_small: float, D_small: float, N_big: float, D_big: float
+      ) -> float:
+          return 3.0 * (N_small * D_small - N_big * D_big) / (N_big - N_small)
+
+
+      f_lin, f_attn, t_star = block_flops_per_token(4096, 32, 8, 11008, 8192)
+      attn_share = f_attn / (f_lin + f_attn)
+      mem_7b_gib = static_training_memory_gib(5_939_400_704)
+      N_opt, D_opt, L_opt = chinchilla_opt(1e22)
+      rho = 2.0
+      L_rho = E + A / ((rho * N_opt) ** ALPHA) + B / ((D_opt / rho) ** BETA)
+      ratio_excess = (L_rho - E) / (L_opt - E)
+
+      assert abs(t_star - 21632.0) < 1e-9
+      assert abs(attn_share - 0.27467811) < 1e-6
+      assert abs(mem_7b_gib - 88.503967) < 1e-5
+      assert abs(N_opt / 1e9 - 5.160472) < 1e-4
+      assert abs(ratio_excess - 1.022642) < 1e-5
+      print(f"Lumen-7B: T*_denso={t_star:.0f}, mem16={mem_7b_gib:.2f} GiB")
+      print(f"C=1e22: N_opt={N_opt/1e9:.3f}B, D_opt={D_opt/1e9:.1f}B, L={L_opt:.4f}")
+    annotations:
+      - lines: "8-16"
+        note: '**1. Contar FLOPs por token:** separa $6 N_{\text{lin,bloco}}$ do termo de atenção ($12 d T$ ou $6 d T$) e retorna $T^*$.'
+        shape: 'escalar -> (FLOPs_lin, FLOPs_attn, T*)'
+        eq_ref: '#cap09-eq-flops-bloco'
+      - lines: "19-20"
+        note: '**2. Dimensionar memória $16\Psi$:** converte estados estáticos ($16\Psi$ ou $18\Psi$) para `GiB` binários.'
+        eq_ref: '#cap09-eq-memoria-16psi'
+      - lines: "23-30"
+        note: '**3. Otimizar $N$ e $D$ sob $C$:** calcula o ótimo fechado de Lagrange e a perda prevista.'
+        eq_ref: '#cap09-eq-lagrange-opt'
+      - lines: "33-36"
+        note: '**4. Estimar tempo e ciclo de vida:** computa o limiar $D_{\text{inf}}^*$ de equilíbrio em inferência.'
+        eq_ref: '#cap09-eq-ciclo-vida'
+
+  - type: paragraph
+    text: 'Três limites demarcam o alcance dessas leis. Primeiro, repetir o mesmo *corpus* por muitas épocas degrada o retorno marginal de $D$. Segundo, em modelos esparsos MoE ([Capítulo 07](cap07#cap07-mistura-especialistas-moe)), FLOPs acompanham $N_{\text{ativo}}$ enquanto a memória $16\Psi$ depende de $N_{\text{total}}$. Terceiro, a MFU real depende de precisão aritmética e largura de banda HBM, tópicos do próximo capítulo.'
+
+  - type: heading
+    id: cap09-exercicios
+    level: 2
+    text: 'Exercícios *Paper-First*'
+
+  - type: exercise
+    id: cap09-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap07
+      - cap09
+    title: 'Orçamento $6ND$ e horas de treino no *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *Lumen-7B* ($N_{\text{não-emb}} = 5\,670\,965\,248$, [Cap. 07](cap07#cap07-tab-anatomia-parametros)) treinado em $D = 20\,N_{\text{não-emb}}$ sob $C = 6ND$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $D$ e $C$ em FLOPs.'
+          - title: '(b)'
+            text: 'Em $64$ GPUs de $1\,000\text{ TFLOP/s}$ a $\text{MFU} = 50\%$, quantas **horas** dura o treino?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Substitua $D = 20N$ em $C = 6ND$ e multiplique GPUs, pico e MFU.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $1\,000\text{ TFLOP/s} = 10^{15}\text{ FLOP/s}$ e divida segundos por $3\,600$.'
+    numeric_check:
+      expected: 33.4998404625
+      tol_abs: 0.1
+      unit: 'horas'
+      placeholder: 'Ex.: 48,0'
+      traps:
+        - value: 16.7499202313
+          tol_abs: 0.1
+          feedback: 'Faltou aplicar $\text{MFU} = 0{,}50$.'
+        - value: 11.1666134875
+          tol_abs: 0.1
+          feedback: 'Usou $2ND$ (*forward*) em vez de $6ND$.'
+        - value: 36.7463340861
+          tol_abs: 0.1
+          feedback: 'Usou parâmetros *untied* em vez de $N_{\text{não-emb}}$.'
+        - value: 1.3958266859
+          tol_abs: 0.05
+          feedback: 'Valor em dias; converta para horas.'
+    solution:
+      strategy: 'Calcular $C = 120 N^2$, dividir pela vazão efetiva e converter para horas.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Multiplicando os parâmetros não-*embedding* por vinte, obtemos o volume de tokens $D = 20N = 113{,}42\text{ B}$. Pela Equação [(9.1)](#cap09-eq-6nd), o orçamento computacional fecha em $C = 6ND = 120N^2 \approx 3{,}8592 \times 10^{21}\text{ FLOPs}$.'
+        - type: paragraph
+          text: '**(b)** A vazão efetiva agregada das placas sob metade do pico nominal vale $64 \times 10^{15} \times 0{,}50 = 3{,}2 \times 10^{16}\text{ FLOP/s}$. Dividindo o total de operações por essa vazão e convertendo segundos em horas, chegamos a $t = 120\,599{,}4\text{ s} \approx 33{,}50\text{ horas}$.'
+      audit_points:
+        - 'Obteve $C \approx 3{,}86 \times 10^{21}\text{ FLOPs}$ com $D = 20 N_{\text{não-emb}}$.'
+        - 'Aplicou $\text{MFU} = 0{,}50$ e converteu para $33{,}50\text{ h}$.'
+      common_pitfall: 'Usar $\text{MFU} = 100\%$ subestima o tempo real por um fator de $2\times$.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap09-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap07
+      - cap08
+      - cap09
+    title: 'Memória $16\Psi$ vs. $18\Psi$ e mínimo de GPUs no *Lumen-70B*'
+    prompt:
+      - type: paragraph
+        text: 'Para o *Lumen-70B* ($\Psi = 68\,989\,231\,104$ *untied*, [Cap. 07](cap07#cap07-tab-anatomia-parametros)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Decomponha $16\Psi$ em `GiB` ($2^{30}$ bytes) para pesos, gradientes e AdamW.'
+          - title: '(b)'
+            text: 'Recalcule o total em `GiB` com gradientes em `FP32` ($18\Psi$).'
+          - title: '(c)'
+            text: 'Com $60\text{ GiB}$ úteis por GPU ($25\%$ de margem em $80\text{ GiB}$), qual o **mínimo de GPUs** em $18\Psi$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $\Psi / 2^{30}$ em `GiB` e multiplique por $2, 12, 16, 18$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(9.3)](#cap09-eq-memoria-16psi) e a função teto sobre a divisão por $60\text{ GiB}$.'
+    numeric_check:
+      expected: 20
+      tol_abs: 0.000001
+      unit: 'GPUs'
+      placeholder: 'Ex.: 16'
+      traps:
+        - value: 15
+          tol_abs: 0.000001
+          feedback: 'Dividiu por $80\text{ GiB}$ sem a reserva de $25\%$.'
+        - value: 18
+          tol_abs: 0.000001
+          feedback: 'Usou $16\Psi$ em vez de $18\Psi$.'
+        - value: 13
+          tol_abs: 0.000001
+          feedback: 'Usou $16\Psi$ com $80\text{ GiB}$ integrais.'
+        - value: 19
+          tol_abs: 0.000001
+          feedback: 'Arredondou $19{,}28$ para baixo em vez de aplicar teto.'
+    solution:
+      strategy: 'Converter $1\Psi$ para `GiB`, somar $16\Psi$ e $18\Psi$ e aplicar teto sobre $60\text{ GiB}$/GPU.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $\Psi / 2^{30} = 64{,}2512\text{ GiB}$, temos $128{,}50\text{ GiB}$ de pesos `BF16`, $128{,}50\text{ GiB}$ de gradientes `BF16` e $771{,}01\text{ GiB}$ do AdamW `FP32`, totalizando $1\,028{,}02\text{ GiB}$ ($16\Psi$).'
+        - type: paragraph
+          text: '**(b)–(c)** Gradientes em `FP32` somam $+2\Psi = 128{,}50\text{ GiB}$, dando $18\Psi = 1\,156{,}52\text{ GiB}$. Dividindo por $60\text{ GiB}$ úteis, obtemos $\lceil 19{,}275 \rceil = 20$ GPUs.'
+      audit_points:
+        - 'Usou base binária $2^{30}$ e somou $+2\Psi$ para $18\Psi$.'
+        - 'Aplicou $60\text{ GiB}$/GPU e teto, chegando a $20$ GPUs.'
+      common_pitfall: 'Misturar `GB` decimais com `GiB` ou truncar $19{,}28$.'
+      sanity_check: '$19 \times 60 = 1\,140 < 1\,156{,}52 < 1\,200 = 20 \times 60\text{ GiB}$.'
+      insight: 'Esse piso exige particionar os estados do otimizador entre as $20$ GPUs (ZeRO/FSDP, [Cap. 11](cap11)).'
+      verified_by: 'verification/cap09_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap09-ex-03
+    number: 3
+    level: application
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap05
+      - cap07
+      - cap09
+    title: 'Cadeia de variação: cruzamento entre atenção e projeções'
+    prompt:
+      - type: paragraph
+        text: 'Considere um bloco com GQA ($n_{\text{kv}} = h/4$) e SwiGLU ($d_{\text{ff}} = \frac{8}{3} d$), sem RMSNorm.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Expresse $N_{\text{lin,bloco}}$ em função de $d$.'
+          - title: '(b)'
+            text: 'Deduza $T^*_{\text{denso}}(d)$ e $T^*_{\text{causal}}(d)$ por [(9.2)](#cap09-eq-flops-bloco).'
+          - title: '(c)'
+            text: 'Avalie $T^*_{\text{denso}}(4096)$ e compare com os $21\,632$ do *Lumen-7B*.'
+          - title: '(d)'
+            text: 'Ao dobrar $d \to 2d$, como varia $T^*$ e qual o efeito em contextos longos?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Some $\mathbf{W}_Q, \mathbf{W}_O$ ($2d^2$), $\mathbf{W}_K, \mathbf{W}_V$ ($2d \cdot d/4$) e SwiGLU ($3 d d_{\text{ff}}$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $T^*_{\text{denso}} = N_{\text{lin,bloco}}/(2d)$ e $T^*_{\text{causal}} = N_{\text{lin,bloco}}/d$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare o grau em $d$ das matrizes ($O(d^2)$) com o da atenção ($O(dT)$).'
+    numeric_check:
+      expected: 21504
+      tol_abs: 0.000001
+      unit: 'tokens'
+      placeholder: 'Ex.: 16384'
+      traps:
+        - value: 43008
+          tol_abs: 0.000001
+          feedback: 'Valor causal $T^*_{\text{causal}}$; pede-se $T^*_{\text{denso}}$.'
+        - value: 24576
+          tol_abs: 0.000001
+          feedback: 'Contou MHA ($4d^2$) em vez de GQA ($2{,}5 d^2$).'
+        - value: 21632
+          tol_abs: 0.000001
+          feedback: 'Usou $d_{\text{ff}} = 11\,008$ do *Lumen-7B* em vez de $\frac{8}{3}d$.'
+    solution:
+      strategy: 'Somar GQA e SwiGLU em $d^2$, dividir por $2d$ e $d$ e avaliar em $d = 4096$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $N_{\text{gqa}} = 2d^2 + 0{,}5 d^2 = 2{,}5 d^2$ e $N_{\text{ffn}} = 3d(\frac{8}{3}d) = 8d^2$, somando $N_{\text{lin,bloco}} = 10{,}5\,d^2$.'
+        - type: paragraph
+          text: '**(b)–(c)** $T^*_{\text{denso}}(d) = 5{,}25\,d$ e $T^*_{\text{causal}}(d) = 10{,}5\,d$. Em $d = 4096$, $T^*_{\text{denso}} = 21\,504$ ($T^*_{\text{causal}} = 43\,008$), $128$ tokens abaixo do *Lumen-7B* pelo arredondamento de $d_{\text{ff}} = 11\,008$.'
+        - type: paragraph
+          text: '**(d)** Como $T^* \propto d$, dobrar $d$ dobra $T^*$: modelos largos toleram contextos maiores antes de a atenção dominar os FLOPs.'
+      audit_points:
+        - 'Obteve $N_{\text{lin,bloco}} = 10{,}5 d^2$, $T^*_{\text{denso}} = 5{,}25 d$ e $21\,504$.'
+        - 'Justificou a diferença de $128$ tokens e o escalonamento $T^* \propto d$.'
+      common_pitfall: 'Usar $4d^2$ de MHA na GQA ou confundir FLOPs com tráfego de HBM.'
+      sanity_check: '$10{,}5 \times 4096^2 = 176\,160\,768$, apenas $0{,}59\%$ abaixo de $177\,209\,344$ no *Lumen-7B*.'
+      insight: 'A aproximação $6ND$ segura-se até contextos bem mais longos em modelos de $70\text{B}$ do que em redes pequenas.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap09-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap09
+    title: 'Avaliação de tese: dobrar $N$ dobra o excesso de perda?'
+    prompt:
+      - type: paragraph
+        text: 'Sob $C = 6ND$ e [(9.4)](#cap09-eq-hoffmann) ($\alpha = 0{,}34, \beta = 0{,}28$), afirma-se: *“Desviar $N = \rho N_{\text{opt}}$ com $D = D_{\text{opt}}/\rho$ ($\rho > 1$) multiplica $L - E$ por $\rho$ e penaliza igualmente $\rho$ e $1/\rho$.”*'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive $R(\rho) = \frac{L(\rho N_{\text{opt}},\, D_{\text{opt}}/\rho) - E}{L(N_{\text{opt}},\, D_{\text{opt}}) - E}$ em função apenas de $\alpha, \beta, \rho$.'
+          - title: '(b)'
+            text: 'Calcule $R(2)$ e $R(1/2)$ e verifique se a bacia é simétrica.'
+          - title: '(c)'
+            text: 'Explique o impacto prático de $R(\rho)$ próximo de $\rho = 1$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $\alpha A N_{\text{opt}}^{-\alpha} = \beta B D_{\text{opt}}^{-\beta} = \kappa$ ([Teorema 9.1](#cap09-thm-chinchilla-lagrange)).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Substitua $A N_{\text{opt}}^{-\alpha} = \kappa/\alpha$ e $B D_{\text{opt}}^{-\beta} = \kappa/\beta$ em $R(\rho)$ e cancele $\kappa$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare os coeficientes de $\rho^{-\alpha}$ e $\rho^{\beta}$ com $a$ e $b$, e teste $R(\rho) \stackrel{?}{=} R(1/\rho)$.'
+    solution:
+      verdict: 'Falsa em ambas as partes: o aumento é de segunda ordem ($+2{,}26\%$ em $\rho = 2$) e a bacia é assimétrica pois $\alpha \ne \beta$.'
+      strategy: 'Usar o equilíbrio marginal para obter $R(\rho) = a\rho^{-\alpha} + b\rho^{\beta}$, independente de $C, A, B, E$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $\alpha A N_{\text{opt}}^{-\alpha} = \beta B D_{\text{opt}}^{-\beta} = \kappa$, o excesso ótimo vale $\kappa\frac{\alpha+\beta}{\alpha\beta}$. Substituindo $(\rho N_{\text{opt}}, D_{\text{opt}}/\rho)$ e cancelando $\kappa$:'
+        - type: formula
+          latex: |
+            R(\rho) = \frac{\beta}{\alpha+\beta}\rho^{-\alpha} + \frac{\alpha}{\alpha+\beta}\rho^{\beta} = a\rho^{-\alpha} + b\rho^{\beta}.
+        - type: paragraph
+          text: '**(b)** Com $a = 0{,}4516$ e $b = 0{,}5484$: $R(2) \approx 1{,}02264$ ($+2{,}26\%$) e $R(1/2) \approx 1{,}02328$ ($+2{,}33\%$), logo assimétrica.'
+        - type: paragraph
+          text: '**(c)** Em $\delta = \ln\rho$, $R(e^\delta) = 1 + \frac{1}{2}\alpha\beta\,\delta^2 + O(\delta^3)$ ($\alpha\beta = 0{,}0952$): desvios de $2\times$ custam pouco, mas $10\times$ ($R(10) \approx 1{,}251$) desperdiçam muito orçamento.'
+      audit_points:
+        - 'Derivou $R(\rho) = a\rho^{-\alpha} + b\rho^{\beta}$ sem depender de $C, A, B, E$.'
+        - 'Obteve $R(2) \approx 1{,}0226$ e $R(1/2) \approx 1{,}0233$, refutando ambas as teses.'
+        - 'Relacionou a baixa curvatura $\alpha\beta$ à flexibilidade perto do ótimo.'
+      common_pitfall: 'Supor dependência em $C$ ou supor simetria exata apenas olhando o gráfico.'
+      sanity_check: 'Por AM–GM ponderada, $a\rho^{-\alpha} + b\rho^{\beta} \ge \rho^{-a\alpha + b\beta} = 1$ para todo $\rho > 0$.'
+      insight: 'AM–GM fornece prova direta do mínimo global e explica por que o *overtraining* moderado quase não perde em entropia cruzada.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap09-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap07
+      - cap08
+      - cap09
+    title: 'Síntese: perplexidade, *overtraining* e ciclo de vida no *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'Integre perplexidade ([Cap. 01](cap01#cap01-eq-nll)), *Lumen-7B* ([Cap. 07](cap07#cap07-tab-anatomia-parametros)) e agendas ([Cap. 08](cap08)) sob a Abordagem 3 ($E=1{,}69, A=406{,}4, B=410{,}7, \alpha=0{,}34, \beta=0{,}28$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Em $C_0 = 5 \times 10^{22}$ FLOPs, calcule $(N_{\text{opt}}, D_{\text{opt}})$, $L_0$ e $\text{PPL}_0 = \exp(L_0)$.'
+          - title: '(b)'
+            text: 'Ache $D_{\text{over}}$ para o *Lumen-7B* ($N_{\text{não-emb}} = 5\,670\,965\,248$) igualar $\text{PPL}_0$ e o aumento percentual de FLOPs.'
+          - title: '(c)'
+            text: 'Calcule o equilíbrio $D_{\text{inf}}^*$ (**trilhões de tokens**) em $6ND + 2ND_{\text{inf}}$.'
+          - title: '(d)'
+            text: 'Por que ir de $20N$ a $D_{\text{over}}$ exige ajustar a agenda cosseno (ou usar WSD, [Cap. 08](cap08))?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use [(9.5)](#cap09-eq-lagrange-opt) em (a), inverta [(9.4)](#cap09-eq-hoffmann) em (b) e aplique [(9.6)](#cap09-eq-ciclo-vida) em (c).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Isole $D_{\text{over}} = (B / (L_0 - E - A/N_{\text{7B}}^\alpha))^{1/0{,}28}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Avalie o que acontece com $\eta_t$ ao prolongar uma agenda cosseno já encerrada.'
+    numeric_check:
+      expected: 0.8299776042
+      tol_abs: 0.01
+      unit: 'trilhões de tokens'
+      placeholder: 'Ex.: 1,50'
+      traps:
+        - value: 0.2766592014
+          tol_abs: 0.01
+          feedback: 'Faltou o fator $3$ em $D_{\text{inf}}^* = 3(N_1 D_1 - N_2 D_2)/(N_2 - N_1)$.'
+        - value: 1.6599552085
+          tol_abs: 0.02
+          feedback: 'Usou fator $6$ em vez de $3$ (inferência custa $2N$, não $1N$).'
+        - value: 1.7135790737
+          tol_abs: 0.02
+          feedback: 'Esse valor é $D_{\text{over}}$ de treino, não $D_{\text{inf}}^*$.'
+    solution:
+      strategy: 'Achar o ótimo de $5 \times 10^{22}$, inverter a perda para o *Lumen-7B*, computar $D_{\text{inf}}^*$ e ligar à agenda.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Por [(9.5)](#cap09-eq-lagrange-opt): $N_{\text{opt}} \approx 10{,}6746\text{ B}$, $D_{\text{opt}} \approx 780{,}67\text{ B}$, $L_0 = 1{,}69 + 0{,}1582 + 0{,}1921 = 2{,}04039\text{ nats}$ e $\text{PPL}_0 \approx 7{,}694$.'
+        - type: paragraph
+          text: '**(b)** No *Lumen-7B* ($N_1 = 5{,}671\text{ B}$), $A/N_1^{0{,}34} = 0{,}19621$, restando $0{,}15418$ nat. Invertendo: $D_{\text{over}} = (410{,}7 / 0{,}15418)^{1/0{,}28} \approx 1{,}7136\text{ T}$ ($302{,}2\,N_1$), elevando $C_{\text{treino}}$ a $5{,}8306 \times 10^{22}$ ($+16{,}61\%$).'
+        - type: paragraph
+          text: '**(c)** Por [(9.6)](#cap09-eq-ciclo-vida), $D_{\text{inf}}^* = \frac{3(N_1 D_{\text{over}} - N_{\text{opt}} D_{\text{opt}})}{N_{\text{opt}} - N_1} \approx 0{,}830\text{ T}$ tokens servidos.'
+        - type: paragraph
+          text: '**(d)** Em uma agenda cosseno encerrada em $20N$, $\eta_t$ trava em $\eta_{\min}$ e congela o ganho nos tokens extras; é preciso reajustar o horizonte do cosseno ou usar WSD (*Warmup–Stable–Decay*, [Cap. 08](cap08)).'
+      audit_points:
+        - 'Obteve $N_{\text{opt}} \approx 10{,}67\text{ B}$, $D_{\text{opt}} \approx 780{,}7\text{ B}$ e $\text{PPL}_0 \approx 7{,}69$.'
+        - 'Inverteu a perda para $D_{\text{over}} \approx 1{,}714\text{ T}$ ($+16{,}6\%$) e $D_{\text{inf}}^* \approx 0{,}830\text{ T}$.'
+        - 'Conectou o ajuste de $\eta_t$ ao decaimento cosseno/WSD.'
+      common_pitfall: 'Fixar $C = C_0$ ao buscar $D_{\text{over}}$ ou esquecer que $L_0 = \ln \text{PPL}_0$.'
+      sanity_check: 'Em $D_{\text{inf}} = 0{,}830\text{ T}$, ambos gastam exatamente $6{,}772 \times 10^{22}$ FLOPs totais.'
+      insight: 'Bastam $830\text{ B}$ de tokens servidos para o *Lumen-7B* pagar o *overtraining* e custar quase metade na produção.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a contabilidade macroscópica de pré-treinamento: $6ND + 12LdT$ FLOPs, $16\Psi$ bytes estáticos e alocação $(N, D)$ para todo o ciclo de vida. Restam dois gargalos físicos de hardware: evitar *underflow* em $16$ e $8$ bits e eliminar a materialização $O(T^2)$ da atenção na HBM. O [Capítulo 10](cap10) resolve ambos com precisão mista (`FP16`, `BF16`, `FP8`) e *FlashAttention*.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: kaplan2020scaling
+        context: 'Estabelece $C \approx 6ND$ e as primeiras leis de escala empíricas para modelos de linguagem.'
+      - cite: hoffmann2022training
+        context: 'Introduz as leis de escala Chinchilla ($D \approx 20N$ nas Abordagens 1–2 e coeficientes da Abordagem 3 usados em (9.4)–(9.5)).'
+      - cite: rajbhandari2020zero
+        context: 'Decompõe o orçamento estático $16\Psi$ em precisão mista com AdamW, motivando o particionamento ZeRO.'
+      - cite: loshchilov2017decoupled
+        context: 'Formula o otimizador AdamW cujos estados em `FP32` dominam o orçamento $16\Psi$.'
+      - cite: chen2016training
+        context: 'Fundamenta o *activation checkpointing*, trocando memória de ativações por $+2ND$ FLOPs ($8ND$ no total).'
+      - cite: numpy2020harris
+        context: 'Biblioteca utilizada na calculadora de escala executável e na verificação numérica.'

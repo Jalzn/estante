@@ -1,0 +1,788 @@
+id: cap08
+kind: chapter
+number: "08"
+title: 'Otimização de Transformers: AdamW, Aquecimento e Estabilidade'
+summary: 'Inicialização residual $1/\sqrt{2L}$, prova da não equivalência entre Adam com $L_2$ e AdamW, agendas *warmup*+cosseno e WSD, recorte de gradiente, *z-loss*, QK-Norm e transferência *zero-shot* via $\mu$P.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'No capítulo anterior, o *Lumen-Nano* começou com perda próxima de $\ln(512) \approx 6{,}24$. Pegue essa arquitetura, amplie a profundidade para $32$ camadas e treine com taxa constante sem escalonar as somas residuais: em poucas dezenas de passos, a perda salta para `NaN` ou trava num platô. O que separa uma pilha profunda que diverge no primeiro minuto de um modelo que desce suavemente por trilhões de *tokens*?'
+
+  - type: chapter_contract
+    context: 'Abre a Parte III sobre o bloco Pré-RMSNorm do [Capítulo 07](cap07), estabilizando o treino antes da contabilidade de computação e leis de escala do [Capítulo 09](cap09).'
+    prerequisites:
+      - 'Entropia cruzada e perda inicial $\ln|V|$ ([Capítulo 01](cap01#cap01-eq-nll)).'
+      - '*Embeddings*, *unembedding* e fluxo residual ([Capítulo 03](cap03#cap03-eq-fluxo-residual)).'
+      - 'Bloco Pré-RMSNorm com GQA, RoPE e SwiGLU ([Capítulo 07](cap07#cap07-eq-pre-norm-bloco)).'
+    objectives:
+      - 'Derivar o escalonamento residual $1/\sqrt{2L}$ na inicialização de Transformers profundos.'
+      - 'Provar a não equivalência entre regularização $L_2$ acoplada no Adam e decaimento desacoplado no AdamW.'
+      - 'Projetar agendas (*warmup*+cosseno e WSD), recorte de norma global, *z-loss* e QK-Norm.'
+      - 'Aplicar $\mu$P para transferir hiperparâmetros *zero-shot* do *Lumen-Nano* ao *Lumen-7B*.'
+    key_terms:
+      - term: 'AdamW'
+        role: 'Otimizador adaptativo com decaimento de peso direto sobre $\boldsymbol{\theta}$, fora da curvatura.'
+      - term: 'WSD'
+        role: 'Agenda *Warmup–Stable–Decay* com patamar estável e cauda curta de decaimento.'
+      - term: '*z-loss*'
+        role: 'Penalidade $\lambda_z(\log Z)^2$ que ancora o denominador da *softmax* perto de zero.'
+      - term: '$\mu$P'
+        role: 'Parametrização que mantém atualizações $\Delta\mathbf{h} = \Theta(1)$ ao escalar $d$.'
+
+  - type: heading
+    id: cap08-inicializacao-residual
+    level: 2
+    text: 'Inicialização e escala do fluxo residual'
+
+  - type: paragraph
+    text: 'No bloco Pré-RMSNorm ([Equação (7.2)](cap07#cap07-eq-pre-norm-bloco)), cada camada soma dois ramos ao fluxo residual: atenção e SwiGLU. Para preservar variância numa projeção linear $\mathbf{y} = \mathbf{x}W$ ($W \in \mathbb{R}^{d_{\text{in}} \times d_{\text{out}}}$), inicializamos $W_{ij} \sim \mathcal{N}(0, 1/\sqrt{d_{\text{in}}})$ na linha da análise de propagação de sinal de He et al. [@he2016deep].'
+
+  - type: paragraph
+    text: 'Controlar cada ramo isolado, porém, não detém o acúmulo em profundidade. Somar $2L$ incrementos independentes de variância $\sigma_{\text{out}}^2$ a um *embedding* de variância $\sigma_0^2$ faz a variância do barramento crescer como $\Theta(L)$. Reescalonar as projeções de saída ($W_O$ e $W_{\text{down}}$) por $1/\sqrt{2L}$ cancela esse crescimento.'
+
+  - type: formula
+    id: cap08-eq-init-residual
+    label: "(8.1)"
+    latex: |
+      \operatorname{Var}\!\left(x_i^{(L)}\right) = \sigma_0^2 + \sum_{l=0}^{L-1}\Big(\operatorname{Var}(\Delta_{\text{attn},i}^{(l)}) + \operatorname{Var}(\Delta_{\text{ffn},i}^{(l)})\Big) = \sigma_0^2 + 2L\,\sigma_{\text{out}}^2,
+      \qquad
+      \sigma_{\text{res}} = \frac{\sigma_{\text{base}}}{\sqrt{2L}}
+    intuition: 'Dividir o desvio-padrão de $W_O$ e $W_{\text{down}}$ por $\sqrt{2L}$ cancela as $2L$ somas residuais e mantém a escala do fluxo em $O(1)$ para qualquer $L$.'
+    annotations:
+      - symbol: '\sigma_{\text{base}}'
+        meaning: 'Desvio-padrão padrão da projeção linear ($1/\sqrt{d_{\text{in}}}$ ou $0{,}02$).'
+      - symbol: '\sigma_{\text{res}}'
+        meaning: 'Desvio-padrão reduzido aplicado somente a $W_O$ e $W_{\text{down}}$.'
+
+  - type: paragraph
+    text: 'Com $\sigma_0 = \sigma_{\text{base}} = 1$, a ausência de escala leva $\operatorname{RMS}(\mathbf{x}^{(L)}) = \sqrt{1+2L}$ a $3{,}00$ no *Lumen-Nano* ($L=4$), $8{,}06$ no *Lumen-7B* ($L=32$) e $12{,}69$ no *Lumen-70B* ($L=80$). Aplicando $1/\sqrt{2L}$, cada ramo contribui com $1/(2L)$ e a variância fixa-se em $1 + 2L\cdot\frac{1}{2L} = 2$ ($\operatorname{RMS} = \sqrt{2} \approx 1{,}414$).'
+
+  - type: paragraph
+    text: 'Após a RMSNorm final ($\operatorname{RMS} = 1$), multiplicar por $W_U$ de escala pequena (no *Lumen-Nano* com *weight tying* [@press2017using] e $\sigma_e = 0{,}02$, $\operatorname{Var}(z_v) = 128\cdot 0{,}02^2 = 0{,}0512$, desvio $0{,}226$) mantém os *logits* em $O(1)$ e a perda inicial colada a $\ln|V|$ ([Capítulo 01](cap01#cap01-eq-nll)): $6{,}2383\text{ nats}$ no *Lumen-Nano* e $10{,}3972\text{ nats}$ no *Lumen-7B*. *Logits* iniciais dez vezes maiores saturam a *softmax* logo no passo $1$ e disparam gradientes violentos.'
+
+  - type: heading
+    id: cap08-adam-vs-adamw
+    level: 2
+    text: 'AdamW e decaimento de peso desacoplado'
+
+  - type: paragraph
+    text: 'Mesmo bem inicializado, um Transformer resiste ao gradiente descendente estocástico (*Stochastic Gradient Descent*, SGD) puro. Atenção, SwiGLU e *embeddings* de *tokens* raros exibem curvaturas que diferem em ordens de grandeza: uma taxa escalar $\eta$ capaz de mover direções rasas faz direções íngremes divergirem.'
+
+  - type: paragraph
+    text: 'O otimizador **Adam** (*Adaptive Moment Estimation*) estima médias móveis exponenciais do gradiente ($\mathbf{m}_t$) e de seu quadrado ($\mathbf{v}_t$) coordenada a coordenada, com correção de viés. Loshchilov e Hutter [@loshchilov2017decoupled] formularam o **AdamW** (*Adam with Decoupled Weight Decay*), aplicando o encolhimento de pesos diretamente sobre $\boldsymbol{\theta}_{t-1}$.'
+
+  - type: formula
+    id: cap08-eq-adamw
+    label: "(8.2)"
+    latex: |
+      \begin{aligned}
+      \mathbf{m}_t &= \beta_1 \mathbf{m}_{t-1} + (1 - \beta_1)\mathbf{g}_t, & \hat{\mathbf{m}}_t &= \frac{\mathbf{m}_t}{1 - \beta_1^t}, \\
+      \mathbf{v}_t &= \beta_2 \mathbf{v}_{t-1} + (1 - \beta_2)\mathbf{g}_t^{\odot 2}, & \hat{\mathbf{v}}_t &= \frac{\mathbf{v}_t}{1 - \beta_2^t}, \\
+      \boldsymbol{\theta}_t &= (1 - \eta_t \lambda)\boldsymbol{\theta}_{t-1} - \eta_t \frac{\hat{\mathbf{m}}_t}{\sqrt{\hat{\mathbf{v}}_t} + \varepsilon}
+      \end{aligned}
+    intuition: 'Os momentos corrigidos normalizam o passo pela escala típica do gradiente em cada coordenada, enquanto $(1 - \eta_t\lambda)$ aplica o mesmo decaimento relativo a todos os pesos.'
+    annotations:
+      - symbol: '\beta_1, \beta_2'
+        meaning: 'Fatores exponenciais (no pré-treino de LLMs, tipicamente $0{,}9$ e $0{,}95$).'
+      - symbol: '\hat{\mathbf{m}}_t, \hat{\mathbf{v}}_t'
+        meaning: 'Estimativas sem viés do 1.º e 2.º momentos ($\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$).'
+      - symbol: '\lambda, \varepsilon'
+        meaning: 'Coeficiente de *weight decay* (padrão $0{,}1$) e estabilizador ($10^{-8}$).'
+
+  - type: paragraph
+    text: 'Em $t = 1$ ($\mathbf{m}_0 = \mathbf{v}_0 = \mathbf{0}$), a correção por $1 - \beta_1$ e $1 - \beta_2$ devolve $\hat{\mathbf{m}}_1 = \mathbf{g}_1$ e $\hat{\mathbf{v}}_1 = \mathbf{g}_1^{\odot 2}$. Para $|g_{1,i}| \gg \varepsilon$, o passo adaptativo inicial tem magnitude $\approx \eta_1$ em toda coordenada, independente da escala bruta do gradiente.'
+
+  - type: paragraph
+    text: 'Por anos, bibliotecas somaram regularização $L_2$ à perda ($\mathcal{L} + \frac{\lambda}{2}\|\boldsymbol{\theta}\|_2^2$). No SGD, isso coincide com decaimento de peso; no Adam, a equivalência falha [@loshchilov2017decoupled].'
+
+  - type: callout
+    variant: proposition
+    id: cap08-prop-adam-vs-adamw
+    title: 'Não equivalência entre regularização $L_2$ acoplada no Adam e AdamW'
+    blocks:
+      - type: paragraph
+        text: 'Sob pré-condicionador diagonal $s_{t,i} = \sqrt{\hat{v}_{t,i}^{\text{reg}}} + \varepsilon$, acoplar $\lambda\boldsymbol{\theta}_{t-1}$ ao gradiente no Adam produz decaimento inversamente proporcional a $s_{t,i}$, diferindo do decaimento uniforme do AdamW sempre que $s_{t,i}$ varia entre coordenadas:'
+      - type: formula
+        id: cap08-eq-adam-l2-distorcao
+        label: "(8.3)"
+        latex: |
+          \Delta\theta_{t,i}^{\text{Adam}+L_2}
+          = -\,\eta_t\,\frac{\hat{m}_{t,i}^{(g)}}{s_{t,i}}
+          - \eta_t\,\frac{\lambda\,\bar{\theta}_{t,i}}{s_{t,i}}
+          \qquad \neq \qquad
+          \Delta\theta_{t,i}^{\text{AdamW}}
+          = -\,\eta_t\,\frac{\hat{m}_{t,i}^{(g)}}{\sqrt{\hat{v}_{t,i}} + \varepsilon}
+          - \eta_t\,\lambda\,\theta_{t-1,i}
+        intuition: 'No Adam+$L_2$, pesos de gradiente grande quase não decaem, enquanto pesos de gradiente pequeno são encolhidos agressivamente.'
+    proof:
+      idea: 'Substituímos $\mathbf{g}_t^{\text{reg}} = \mathbf{g}_t + \lambda\boldsymbol{\theta}_{t-1}$ na recorrência linear de $\hat{\mathbf{m}}_t$ e mostramos que o termo $\lambda\bar{\theta}_{t,i}$ atravessa o denominador $s_{t,i}$, quebrando a uniformidade de $\eta_t\lambda$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. SGD:** sob $\mathbf{g}_t^{\text{reg}} = \mathbf{g}_t + \lambda\boldsymbol{\theta}_{t-1}$, $\boldsymbol{\theta}_t = \boldsymbol{\theta}_{t-1} - \eta_t(\mathbf{g}_t + \lambda\boldsymbol{\theta}_{t-1}) = (1 - \eta_t\lambda)\boldsymbol{\theta}_{t-1} - \eta_t\mathbf{g}_t$.'
+        - type: paragraph
+          text: '**2. 1.º momento no Adam+$L_2$:** pela linearidade da média móvel com $\mathbf{m}_0 = \mathbf{0}$, resulta $\hat{m}_{t,i}^{\text{reg}} = \hat{m}_{t,i}^{(g)} + \lambda\,\bar{\theta}_{t,i}$, com $\bar{\theta}_{t,i} = \frac{1 - \beta_1}{1 - \beta_1^t}\sum_{k=1}^{t}\beta_1^{t-k}\theta_{k-1,i}$.'
+        - type: paragraph
+          text: '**3. Distorção por $s_{t,i}$:** dividindo por $s_{t,i} = \sqrt{\hat{v}_{t,i}^{\text{reg}}} + \varepsilon$, o decaimento efetivo torna-se $\eta_t\lambda / s_{t,i}$. Se $s_{t,B} = 10\,s_{t,A}$, $B$ decai $10\times$ menos que $A$, além de $\lambda\boldsymbol{\theta}_{t-1}$ contaminar $\hat{\mathbf{v}}_t^{\text{reg}}$ e acoplar $\lambda$ à escolha de $\eta_t$ [@loshchilov2017decoupled].'
+
+  - type: paragraph
+    text: 'No AdamW, nem todo parâmetro recebe $\lambda > 0$. Ganhos 1D $\boldsymbol{\gamma}$ da RMSNorm [@zhang2019root] e vieses são inicializados em $\mathbf{1}$ ou $\mathbf{0}$ e encolhê-los distorce a escala da subcamada. Por isso, aplicamos $\lambda = 0{,}1$ às matrizes 2D de atenção e SwiGLU, e $\lambda = 0$ aos ganhos 1D e frequentemente aos *embeddings* $W_E$ (protegendo *tokens* raros que passariam passos sem gradiente).'
+
+  - type: checkpoint
+    id: cap08-chk-adamw-ratio
+    title: 'Distorção de decaimento no Adam com L2 acoplado'
+    prompt: 'Duas coordenadas têm $\theta = 2{,}0$, $\eta = 0{,}01$, $\lambda = 0{,}1$ e $\varepsilon = 0$, com pré-condicionadores $s_A = 0{,}5$ e $s_B = 5{,}0$. Sob Adam+$L_2$ (decaimento efetivo $\eta\lambda\theta / s_i$), qual é a razão entre o decaimento em $A$ e o em $B$?'
+    verified_by: 'verification/cap08_verify.py::verify_checkpoint_adamw_ratio'
+    numeric_check:
+      expected: 10
+      tol_abs: 0.001
+      placeholder: 'Ex.: 5'
+      traps:
+        - value: 1
+          tol_abs: 0.001
+          feedback: 'Razão $1$ vale para o AdamW desacoplado; pede-se Adam+$L_2$.'
+        - value: 0.1
+          tol_abs: 0.001
+          feedback: 'Inverteu $B/A$ em vez de $A/B$: menor $s_A$ amplifica o decaimento.'
+        - value: 100
+          tol_abs: 0.01
+          feedback: 'Usou $s_B^2 / s_A^2$ ignorando a raiz em $\sqrt{\hat{v}}$.'
+        - value: 3.162
+          tol_abs: 0.01
+          feedback: 'Extraiu raiz extra de $s_B / s_A$; $s_i$ já é $\sqrt{\hat{v}_i}$.'
+    answer:
+      - type: paragraph
+        text: 'Em $A$, $0{,}002 / 0{,}5 = 0{,}004$; em $B$, $0{,}002 / 5{,}0 = 0{,}0004$. A razão $A/B$ vale $s_B/s_A = 10$ (contra $1$ no AdamW). Critério: acertou se ligou a razão à inversão $1/s_i$.'
+
+  - type: heading
+    id: cap08-agendas-estabilidade
+    level: 2
+    text: 'Agendas de aprendizado, recorte e estabilidade'
+
+  - type: heading
+    id: cap08-agendas-warmup-wsd
+    level: 3
+    text: 'Aquecimento, cosseno e agenda WSD'
+
+  - type: paragraph
+    text: 'No início do treino, $\hat{\mathbf{v}}_t$ apoia-se em poucas amostras ruidosas e pesos aleatórios geram gradientes de alta variância. Largar já em $\eta_{\max}$ satura projeções de atenção [@vaswani2017attention]. O **aquecimento linear (*warmup*)** sobe $\eta_t$ de $0$ até $\eta_{\max}$ nos primeiros $T_w$ passos ($0{,}5\%$–$2\%$ do treino), estabilizando os momentos.'
+
+  - type: paragraph
+    text: 'Depois de $T_w$, o **decaimento cosseno** reduz $\eta_t$ até $\eta_{\min} \approx 0{,}1\,\eta_{\max}$ em $T_{\text{tot}}$, mas obriga a fixar o horizonte antes de iniciar o treino. A agenda **WSD (*Warmup–Stable–Decay*)** mantém $\eta_t = \eta_{\max}$ constante até $T_s$ e concentra o decaimento nos últimos $10\%$–$20\%$ de *tokens*, permitindo encerrar ou estender corridas a partir de qualquer *checkpoint* estável.'
+
+  - type: formula
+    id: cap08-eq-agendas
+    label: "(8.4)"
+    latex: |
+      \begin{aligned}
+      \eta_{\text{cos}}(t) &=
+      \begin{cases}
+      \eta_{\max}\,\dfrac{t}{T_w}, & 0 \le t \le T_w, \\[6pt]
+      \eta_{\min} + \dfrac{\eta_{\max} - \eta_{\min}}{2}\!\left(1 + \cos\!\left(\pi\,\dfrac{t - T_w}{T_{\text{tot}} - T_w}\right)\right), & T_w < t \le T_{\text{tot}},
+      \end{cases} \\[8pt]
+      \eta_{\text{WSD}}(t) &=
+      \begin{cases}
+      \eta_{\max}\,\dfrac{t}{T_w}, & 0 \le t \le T_w, \\
+      \eta_{\max}, & T_w < t \le T_s, \\
+      \eta_{\min} + (\eta_{\max} - \eta_{\min})\,\dfrac{T_{\text{tot}} - t}{T_{\text{tot}} - T_s}, & T_s < t \le T_{\text{tot}}
+      \end{cases}
+      \end{aligned}
+    intuition: 'O cosseno compromete o horizonte $T_{\text{tot}}$ na largada; a WSD adia a escolha do fim para uma cauda curta de decaimento.'
+    annotations:
+      - symbol: 'T_w, T_{\text{tot}}'
+        meaning: 'Passos de *warmup* linear e horizonte total do treino.'
+      - symbol: 'T_s'
+        meaning: 'Fim do patamar estável na WSD ($0{,}8\,T_{\text{tot}}$ a $0{,}9\,T_{\text{tot}}$).'
+      - symbol: '\eta_{\max}, \eta_{\min}'
+        meaning: 'Taxa de pico e piso final (tipicamente $\eta_{\min} = 0{,}1\,\eta_{\max}$).'
+
+  - type: paragraph
+    text: 'Compare no gráfico abaixo as curvas normalizadas $\eta(t)/\eta_{\max}$ para $T_{\text{tot}} = 10\,000$, $T_w = 1\,000$ e $T_s = 8\,000$, observando o descolamento no meio do treino.'
+
+  - type: chart
+    id: cap08-chart-agendas
+    title: 'Comparação entre agenda Warmup+Cosseno e WSD'
+    kind: line
+    x_label: 'Passo de treinamento (t)'
+    y_label: 'Taxa relativa (η / η_max)'
+    y_min: 0
+    y_max: 1.05
+    y_scale: linear
+    labels: ['0', '500', '1000', '2000', '3500', '5500', '7000', '8000', '9000', '10000']
+    series:
+      - name: 'Warmup + Cosseno'
+        style: solid
+        values: [0.0, 0.5, 1.0, 0.9729, 0.8393, 0.55, 0.325, 0.2053, 0.1271, 0.1]
+      - name: 'WSD (Warmup–Stable–Decay)'
+        style: dashed
+        values: [0.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.55, 0.1]
+    annotations:
+      - axis: x
+        at: '1000'
+        label: 'Fim do warmup (T_w)'
+      - axis: x
+        at: '8000'
+        label: 'Início do decay WSD (T_s)'
+    caption: 'Evolução de $\eta(t)/\eta_{\max}$ em $10\,000$ passos ($\eta_{\min} = 0{,}1\,\eta_{\max}$).'
+    alt: 'Gráfico de linhas comparando Warmup+Cosseno (contínua) e WSD (tracejada) em 10000 passos: ambas sobem de 0 a 1 até t=1000; o cosseno passa por 0,55 em t=5500 até 0,1 em t=10000; a WSD fica em 1,0 até t=8000 e cai linearmente até 0,1.'
+    source: 'Cálculo analítico da [Equação (8.4)](#cap08-eq-agendas), verificado em `verification/cap08_verify.py`.'
+
+  - type: paragraph
+    text: 'Em $t = 5\,500$, o cosseno já cedeu metade da amplitude ($0{,}55\,\eta_{\max}$), enquanto a WSD mantém $100\%$ de $\eta_{\max}$ até receber o sinal de decaimento.'
+
+  - type: heading
+    id: cap08-clipping-zloss-qknorm
+    level: 3
+    text: 'Recorte de gradiente, z-loss e QK-Norm'
+
+  - type: paragraph
+    text: 'Em escalas longas, um único minilote anômalo pode contaminar os momentos do AdamW e disparar um **pico de perda (*loss spike*)**. O **recorte de norma global (*gradient clipping*)** mede $\|\mathbf{g}\|_2 = \sqrt{\sum_p \|\nabla_p\mathcal{L}\|_2^2}$ de todos os tensores e reescalona o vetor inteiro quando excede $c = 1{,}0$.'
+
+  - type: paragraph
+    text: 'Uma segunda patologia é a **deriva de *logits* (*logit drift*)**: como $\operatorname{softmax}(\mathbf{z} + a\mathbf{1}) = \operatorname{softmax}(\mathbf{z})$, a entropia cruzada não penaliza o crescimento coletivo de $\log Z_t = \log\sum_v e^{z_{t,v}}$. O ***z-loss*** soma $\lambda_z(\log Z_t)^2$ ($\lambda_z \approx 10^{-4}$), ancorando $\log Z_t \approx 0$ sem restringir a distribuição alvo.'
+
+  - type: formula
+    id: cap08-eq-clipping-zloss
+    label: "(8.5)"
+    latex: |
+      \tilde{\mathbf{g}} = \min\!\left(1,\; \frac{c}{\|\mathbf{g}\|_2 + \varepsilon}\right)\mathbf{g},
+      \qquad
+      \mathcal{L}_{\text{tot}} = \mathcal{L}_{\text{CE}} + \lambda_z\,\frac{1}{N_{\text{tok}}}\sum_{t=1}^{N_{\text{tok}}}\big(\log Z_t\big)^2,
+      \qquad
+      Z_t = \sum_{v=1}^{|V|} e^{z_{t,v}}
+    intuition: 'O recorte global limita o comprimento do passo mantendo a direção exata, enquanto o *z-loss* fixa a origem livre dos *logits* perto de zero.'
+    annotations:
+      - symbol: 'c'
+        meaning: 'Limiar máximo da norma global do gradiente (padrão $1{,}0$).'
+      - symbol: '\log Z_t'
+        meaning: 'Logaritmo da partição $\operatorname{logsumexp}(\mathbf{z}_t)$ por *token*.'
+      - symbol: '\lambda_z'
+        meaning: 'Peso do *z-loss* (tipicamente $10^{-4}$).'
+
+  - type: paragraph
+    text: 'Dentro da atenção, o crescimento de $W_Q$ e $W_K$ eleva $\mathbf{q}^\top\mathbf{k}/\sqrt{d_k}$ até colapsar a entropia da *softmax*. A **normalização de consultas e chaves (*Query–Key Normalization*, QK-Norm)** aplica RMSNorm independente a $\mathbf{q}$ e $\mathbf{k}$ por cabeça antes do produto escalar ($\tilde{\mathbf{q}} = \operatorname{RMSNorm}(\mathbf{q})$, $\tilde{\mathbf{k}} = \operatorname{RMSNorm}(\mathbf{k})$). Por Cauchy–Schwarz, com ganho unitário os *scores* ficam limitados a $|\tilde{\mathbf{q}}^\top\tilde{\mathbf{k}}/\sqrt{d_k}| \le \sqrt{d_k}$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap08-pitfall-clipping-coordenada
+    title: 'Recorte por coordenada distorce a direção do gradiente'
+    blocks:
+      - type: paragraph
+        text: 'Recortar entradas ou tensores isoladamente (`clip_grad_value_`) não equivale ao recorte global (`clip_grad_norm_`). Em $\mathbf{g} = [0{,}5, 5{,}0]^\top$, truncar cada coordenada a $1{,}0$ gera $[0{,}5, 1{,}0]^\top$ e gira o vetor em quase $21^\circ$; o recorte global divide ambas por $\|\mathbf{g}\|_2 \approx 5{,}025$, preservando exatamente a direção.'
+
+  - type: heading
+    id: cap08-transferencia-mup
+    level: 2
+    text: 'Transferência de hiperparâmetros com μP'
+
+  - type: paragraph
+    text: 'Tunar $\eta_{\max}$ diretamente no *Lumen-7B* custa caro. Na **Parametrização Padrão (*Standard Parametrization*, SP)**, a taxa ótima muda drasticamente ao escalar a largura $d$: em uma camada oculta $\mathbf{h} = \mathbf{x}W$ com $W \in \mathbb{R}^{d\times d}$, o gradiente $\nabla_W\mathcal{L} = \mathbf{x}^\top\mathbf{g}_h$ alinha o sinal de cada passo $\Delta W_{ij} = \Theta(\eta)$ do AdamW ao de $x_i g_{h,j}$. Na passagem seguinte, os $d$ produtos $x_i\Delta W_{ij}$ **somam coerentemente**, dando $\Delta h_j = \Theta(\eta\,d)$: escalar $d$ em $32\times$ com $\eta$ fixo amplifica $\Delta\mathbf{h}$ em $32\times$.'
+
+  - type: paragraph
+    text: 'Yang et al. [@yang2022tensor] introduziram a **Parametrização de Atualização Máxima ($\mu$P, *Maximal Update Parametrization*)**: definindo $m = d / d_{\text{base}}$, reescalamos a taxa oculta e a projeção $W_U$ por $1/m$, mantendo $\Delta\mathbf{h} = \Theta(1)$ em todas as larguras.'
+
+  - type: formula
+    id: cap08-eq-mup
+    label: "(8.6)"
+    latex: |
+      \Delta h_j = \sum_{i=1}^{d} x_i\,\Delta W_{ij} = \Theta(\eta_{\text{hidden}}\,d)
+      \quad \Longrightarrow \quad
+      \eta_{\text{hidden}} = \frac{\eta_{\text{base}}}{m},
+      \qquad
+      \eta_{\text{emb}} = \eta_{\text{base}},
+      \qquad
+      \mathbf{z} = \frac{1}{m}\,\tilde{\mathbf{x}} W_U
+    intuition: 'Dividir a taxa das matrizes ocultas e a escala de $W_U$ por $m = d/d_{\text{base}}$ compensa a soma coerente de $d$ termos e mantém a dinâmica invariante à largura.'
+    annotations:
+      - symbol: 'm = d / d_{\text{base}}'
+        meaning: 'Razão entre largura-alvo e largura do modelo *proxy* tunado.'
+      - symbol: '\eta_{\text{hidden}}, \eta_{\text{emb}}'
+        meaning: 'Taxas no AdamW para matrizes ocultas versus *embeddings* e ganhos 1D.'
+
+  - type: paragraph
+    text: 'Se a dimensão por cabeça $d_k$ também escalar sob $\mu$P, a atenção usa $1/d_k$ em vez de $1/\sqrt{d_k}$; mantendo $d_k$ fixo e escalando apenas $h$, $1/\sqrt{d_k}$ permanece constante [@yang2022tensor]. A tabela seguinte contrasta SP e $\mu$P no AdamW.'
+
+  - type: table
+    id: cap08-tab-sp-vs-mup
+    variant: comparison
+    caption: 'Escalonamento de inicialização, taxa no AdamW e saída em SP versus $\mu$P [@yang2022tensor] ($m = d / d_{\text{base}}$).'
+    columns:
+      - 'Família de parâmetros'
+      - 'Init (SP)'
+      - 'Init ($\mu$P)'
+      - 'LR AdamW (SP)'
+      - 'LR AdamW ($\mu$P)'
+      - 'Saída ($\mu$P)'
+    align: [left, center, center, center, center, center]
+    rows:
+      - ['*Embedding* $W_E$', '$\Theta(1)$', '$\Theta(1)$', '$\eta$', '$\eta_{\text{base}}$', '$1$']
+      - ['Matrizes ocultas ($W_{Q,K,V,O}, W_{\text{FFN}}$)', '$\Theta(1/\sqrt{d})$', '$\Theta(1/\sqrt{d})$', '$\eta$', '$\eta_{\text{base}} / m$', '$1$']
+      - ['*Unembedding* $W_U$', '$\Theta(1/\sqrt{d})$', '$\Theta(1/\sqrt{d})$', '$\eta$', '$\eta_{\text{base}} / m$', '$1/m$']
+      - ['Ganhos 1D (RMSNorm $\boldsymbol{\gamma}$)', '$1$', '$1$', '$\eta$', '$\eta_{\text{base}}$', '$1$']
+
+  - type: paragraph
+    text: 'Pela [Tabela 8.1](#cap08-tab-sp-vs-mup), encontrar $\eta_{\text{base}}^* = 9{,}6\times 10^{-3}$ no *Lumen-Nano* ($d_{\text{base}} = 128$) transfere *zero-shot* ao *Lumen-7B* ($d = 4\,096, m = 32$) como $\eta_{\text{hidden}}^* = 3{,}0\times 10^{-4}$ e $\eta_{\text{emb}}^* = 9{,}6\times 10^{-3}$.'
+
+  - type: checkpoint
+    id: cap08-chk-mup-transfer
+    title: 'Transferência zero-shot de taxa sob μP'
+    prompt: 'Com $\eta_{\text{base}}^* = 6{,}4\times 10^{-3}$ no *Lumen-Nano* ($d_{\text{base}} = 128$), qual taxa $\eta_{\text{hidden}}^*$ (em decimal, ex.: `0.0005`) deve ser aplicada às matrizes ocultas sob $\mu$P para $d = 2\,048$?'
+    verified_by: 'verification/cap08_verify.py::verify_checkpoint_mup_transfer'
+    numeric_check:
+      expected: 0.0004
+      tol_abs: 0.000005
+      placeholder: 'Ex.: 0.0005'
+      traps:
+        - value: 0.0064
+          tol_abs: 0.00005
+          feedback: 'Manteve constante: vale apenas para *embeddings* e ganhos 1D.'
+        - value: 0.0016
+          tol_abs: 0.00005
+          feedback: 'Dividiu por $\sqrt{m} = 4$; no AdamW a soma coerente exige dividir por $m = 16$.'
+        - value: 0.1024
+          tol_abs: 0.0005
+          feedback: 'Multiplicou por $m$ em vez de dividir.'
+        - value: 0.000025
+          tol_abs: 0.000005
+          feedback: 'Dividiu por $m^2 = 256$ em vez de $m = 16$.'
+    answer:
+      - type: paragraph
+        text: '$m = 2\,048 / 128 = 16$, logo $\eta_{\text{hidden}}^* = 6{,}4\times 10^{-3} / 16 = 0{,}0004$. Critério: acertou se dividiu linearmente por $m = 16$.'
+
+  - type: heading
+    id: cap08-pratica-loop-lumen
+    level: 2
+    text: 'Rastreamento numérico e loop no Lumen-Nano'
+
+  - type: paragraph
+    text: 'O exemplo abaixo percorre as quatro submetas de um passo completo de otimização, contrastando AdamW com Adam+$L_2$ e fechando no *z-loss*.'
+
+  - type: worked_example
+    id: cap08-we-adamw-agenda-clip
+    kind: worked_example
+    title: 'Exemplo 8.1: Passo Adam vs. AdamW, agenda cosseno e recorte global'
+    setup: 'Em $t = 600$ ($T_w = 100, T_{\text{tot}} = 1\,100, \eta_{\max} = 10^{-3}, \eta_{\min} = 10^{-4}$), duas matrizes 2D têm gradiente concatenado $\mathbf{g} = [3{,}0, 4{,}0]^\top$ sob recorte $c = 1{,}0$. Após os momentos ($\varepsilon = 0$), duas coordenadas com $\theta = 2{,}0$ e $\lambda = 0{,}1$ têm $(\hat{m}_1, s_1) = (0{,}6, 0{,}6)$ e $(\hat{m}_2, s_2) = (0{,}8, 8{,}0)$.'
+    verified_by: 'verification/cap08_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Grupos e escala residual'
+        subgoal: '1. Escalonar pesos e grupos de decaimento'
+        text: 'Matrizes 2D ocultas recebem $\lambda = 0{,}1$ (ganhos 1D ficam com $\lambda = 0$). Em $W_O$ ou $W_{\text{down}}$ do *Lumen-Nano* ($L = 4$), o fator inicial é $1/\sqrt{8} \approx 0{,}3536$.'
+      - label: 'Passo 2 — Taxa cosseno e recorte global'
+        subgoal: '2. Calcular taxa de aprendizado e recorte'
+        text: 'O progresso é $(600-100)/1\,000 = 0{,}5$, donde $\cos(\pi/2) = 0$ e $\eta_{600} = 5{,}5\times 10^{-4}$. Como $\|\mathbf{g}\|_2 = 5{,}0 > 1{,}0$, multiplicar por $1/5 = 0{,}2$ resulta em $\tilde{\mathbf{g}} = [0{,}6, 0{,}8]^\top$.'
+      - label: 'Passo 3 — Passo AdamW versus Adam+L2'
+        subgoal: '3. Atualizar momentos e decaimento desacoplado'
+        text: 'No **AdamW**, ambas recebem decaimento $\eta\lambda\theta = 1{,}1\times 10^{-4}$. Acoplando $\lambda\theta = 0{,}2$ antes de dividir por $s_i$ (**Adam+$L_2$**), o decaimento sobe para $1{,}833\times 10^{-4}$ em $\theta_1$ ($1{,}67\times$) e cai para $1{,}375\times 10^{-5}$ em $\theta_2$ ($8\times$ abaixo), distorcendo a razão em $13{,}33\times$.'
+        formula: |
+          \theta_1^{\text{AdamW}} = 2{,}0 - 1{,}1\times 10^{-4} - 5{,}5\times 10^{-4}\!\left(\frac{0{,}6}{0{,}6}\right) = 1{,}999340,
+          \qquad
+          \theta_2^{\text{AdamW}} = 2{,}0 - 1{,}1\times 10^{-4} - 5{,}5\times 10^{-4}\!\left(\frac{0{,}8}{8{,}0}\right) = 1{,}999835
+      - label: 'Passo 4 — Penalidade z-loss sob deslocamento'
+        subgoal: '4. Auditar estabilidade de logits e norma'
+        faded: true
+        prompt: 'Para $\mathbf{z} = [10, 10]$ e $\lambda_z = 10^{-4}$, calcule $\log Z$ e $\mathcal{L}_z$, comparando com $\mathbf{z} = [0, 0]$.'
+        text: 'Em $[10, 10]$, $\log Z = 10 + \ln 2 \approx 10{,}6931$ e $\mathcal{L}_z \approx 0{,}01143$. Em $[0, 0]$, a *softmax* mantém $[0{,}5, 0{,}5]$, mas $\log Z = \ln 2 \approx 0{,}6931$ e $\mathcal{L}_z \approx 4{,}80\times 10^{-5}$ ($238\times$ menor).'
+    takeaway: 'O recorte preserva a direção, o AdamW iguala o decaimento sob curvaturas distintas e o *z-loss* penaliza severamente qualquer deriva coletiva dos *logits*.'
+
+  - type: paragraph
+    text: 'Executamos agora o loop completo no *Lumen-Nano* em PyTorch [@paszke2019pytorch], unindo as quatro submetas acima e validando queda monotônica da perda e norma pós-recorte $\le 1{,}0$.'
+
+  - type: codewalk
+    id: cap08-code-treino-lumen-nano
+    title: 'Loop de treinamento estável do Lumen-Nano (1/√2L, AdamW, cosseno, clipping e z-loss)'
+    language: python
+    executable: true
+    code: |
+      import math, torch, torch.nn as nn, torch.nn.functional as F
+
+      class RMSNorm(nn.Module):
+          def __init__(self, d: int, eps: float = 1e-6) -> None:
+              super().__init__()
+              self.eps, self.gamma = eps, nn.Parameter(torch.ones(d))
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.gamma
+
+      class LumenBlock(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int, d_ff: int) -> None:
+              super().__init__()
+              self.h, self.n_kv, self.dk = h, n_kv, d // h
+              self.n1, self.n2 = RMSNorm(d), RMSNorm(d)
+              self.wq, self.wo = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+              self.wk = nn.Linear(d, n_kv * self.dk, bias=False)
+              self.wv = nn.Linear(d, n_kv * self.dk, bias=False)
+              self.wg, self.wu = nn.Linear(d, d_ff, bias=False), nn.Linear(d, d_ff, bias=False)
+              self.wd = nn.Linear(d_ff, d, bias=False)
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              B, T, d = x.shape
+              u = self.n1(x)
+              q = self.wq(u).view(B, T, self.h, self.dk).transpose(1, 2)
+              rep = self.h // self.n_kv
+              k = self.wk(u).view(B, T, self.n_kv, self.dk).transpose(1, 2).repeat_interleave(rep, 1)
+              v = self.wv(u).view(B, T, self.n_kv, self.dk).transpose(1, 2).repeat_interleave(rep, 1)
+              a = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2).reshape(B, T, d)
+              x = x + self.wo(a)
+              u2 = self.n2(x)
+              return x + self.wd(F.silu(self.wg(u2)) * self.wu(u2))
+
+      class LumenNano(nn.Module):
+          def __init__(self, V: int = 512, L: int = 4, d: int = 128,
+                       h: int = 4, n_kv: int = 2, d_ff: int = 384) -> None:
+              super().__init__()
+              self.w_e = nn.Embedding(V, d)
+              self.blocks = nn.ModuleList([LumenBlock(d, h, n_kv, d_ff) for _ in range(L)])
+              self.norm_f = RMSNorm(d)
+              res_std = 0.02 / math.sqrt(2 * L)
+              for name, p in self.named_parameters():
+                  if p.ndim >= 2:
+                      std = res_std if name.endswith((".wo.weight", ".wd.weight")) else 0.02
+                      nn.init.normal_(p, 0.0, std)
+          def forward(self, ids: torch.Tensor) -> torch.Tensor:
+              x = self.w_e(ids)
+              for blk in self.blocks:
+                  x = blk(x)
+              return F.linear(self.norm_f(x), self.w_e.weight)
+
+      def lr_schedule(t: int, T_w: int = 4, T_tot: int = 16, lr_max: float = 3e-3) -> float:
+          if t <= T_w:
+              return lr_max * t / T_w
+          u = (t - T_w) / (T_tot - T_w)
+          return 0.1 * lr_max + 0.45 * lr_max * (1.0 + math.cos(math.pi * u))
+
+      torch.manual_seed(42)
+      model = LumenNano()
+      decay = [p for n, p in model.named_parameters() if p.ndim >= 2 and not n.startswith("w_e")]
+      no_decay = [p for n, p in model.named_parameters() if p.ndim < 2 or n.startswith("w_e")]
+      opt = torch.optim.AdamW(
+          [{"params": decay, "weight_decay": 0.1}, {"params": no_decay, "weight_decay": 0.0}],
+          lr=3e-3, betas=(0.9, 0.95), eps=1e-8,
+      )
+      ids = (torch.arange(17)[None, :] + torch.arange(4)[:, None] * 7) % 512
+      losses, max_post = [], 0.0
+      for step in range(1, 17):
+          for g in opt.param_groups:
+              g["lr"] = lr_schedule(step)
+          logits = model(ids[:, :-1])
+          ce = F.cross_entropy(logits.reshape(-1, 512), ids[:, 1:].reshape(-1))
+          z_loss = 1e-4 * torch.logsumexp(logits, dim=-1).pow(2).mean()
+          opt.zero_grad(set_to_none=True)
+          (ce + z_loss).backward()
+          torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+          post = math.sqrt(sum(p.grad.pow(2).sum().item() for p in model.parameters()))
+          max_post = max(max_post, post)
+          opt.step()
+          losses.append((ce + z_loss).item())
+
+      assert all(losses[i] < losses[i - 1] for i in range(1, len(losses))) and max_post <= 1.0 + 1e-5
+      print(f"step1={losses[0]:.4f} step16={losses[-1]:.4f} max_norm={max_post:.4f}")
+    annotations:
+      - lines: "39-43"
+        note: '**1. Escalonamento residual:** reduz `std` de `wo` e `wd` por $1/\sqrt{2L}$.'
+        shape: 'wo:(128,128), wd:(128,384)'
+        eq_ref: '#cap08-eq-init-residual'
+      - lines: "50-54"
+        note: '**2. Agenda *warmup*+cosseno:** aquece até `T_w=4` e decai até `0.1 * lr_max`.'
+        eq_ref: '#cap08-eq-agendas'
+      - lines: "58-63"
+        note: '**3. Grupos AdamW:** $\lambda = 0{,}1$ em $786\,432$ pesos 2D e $\lambda = 0$ em $66\,688$ (`w_e` e RMSNorms).'
+        eq_ref: '#cap08-eq-adamw'
+      - lines: "69-75"
+        note: '**4. *z-loss* e recorte global:** soma $10^{-4}\overline{(\log Z)^2}$ e limita $\|\mathbf{g}\|_2 \le 1{,}0$.'
+        shape: 'logits:(4, 16, 512)'
+        eq_ref: '#cap08-eq-clipping-zloss'
+
+  - type: paragraph
+    text: 'A saída confirma o comportamento (auditado em NumPy [@numpy2020harris]): `step1=6.2236` (junto a $\ln 512 \approx 6{,}2383$), queda monotônica até `step16=1.5446` e `max_norm=1.0000`.'
+
+  - type: paragraph
+    text: 'Essa estabilidade traz um limite prático: manter $\mathbf{m}_t$ e $\mathbf{v}_t$ no AdamW consome memória por parâmetro, e a convergência sozinha não responde como repartir um orçamento fixo de GPU entre tamanho do modelo e volume de *tokens*, questão central do [Capítulo 09](cap09).'
+
+  - type: heading
+    id: cap08-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap08-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    title: 'Escalonamento residual $1/\sqrt{2L}$ no *Lumen-7B* e *Lumen-70B*'
+    prompt:
+      - type: paragraph
+        text: 'Pela [Equação (8.1)](#cap08-eq-init-residual) com $\sigma_{\text{base}} = 0{,}02$, calcule $\sigma_{\text{res}}$ para $W_O$ e $W_{\text{down}}$ no *Lumen-7B* ($L = 32$) e no *Lumen-70B* ($L = 80$). Informe $\sigma_{\text{res}}$ do *Lumen-7B*.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Conte as duas somas residuais por bloco ($2L$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Avalie $\sqrt{2L}$ para $L = 32$ e divida $\sigma_{\text{base}}$ por esse valor.'
+    numeric_check:
+      expected: 0.0025
+      tol_abs: 0.00001
+      placeholder: 'Ex.: 0.0035'
+      traps:
+        - value: 0.0035355
+          tol_abs: 0.0001
+          feedback: 'Usou $\sqrt{L}$ em vez de $\sqrt{2L}$.'
+        - value: 0.0003125
+          tol_abs: 0.00001
+          feedback: 'Dividiu por $2L$ sem raiz.'
+        - value: 0.000625
+          tol_abs: 0.00001
+          feedback: 'Dividiu por $L$ sem raiz.'
+        - value: 0.001581
+          tol_abs: 0.00005
+          feedback: 'Valor do *Lumen-70B*; pede-se o *Lumen-7B*.'
+    solution:
+      strategy: 'Aplicar $\sigma_{\text{res}} = \sigma_{\text{base}}/\sqrt{2L}$ em $L = 32$ e $L = 80$.'
+      steps:
+        - type: paragraph
+          text: '**1. *Lumen-7B*:** cada bloco possui duas subcamadas residuais, totalizando $2L = 64$ incrementos. Extraindo a raiz obtemos $\sqrt{64} = 8$, donde $\sigma_{\text{res}} = 0{,}02 / 8 = 0{,}0025$.'
+        - type: paragraph
+          text: '**2. *Lumen-70B*:** com oitenta blocos somamos $2L = 160$ incrementos, cujo fator de escala vale $\sqrt{160} \approx 12{,}6491$, resultando em $\sigma_{\text{res}} = 0{,}02 / 12{,}6491 \approx 0{,}001581$.'
+      audit_points:
+        - 'Contou $2L$ subcamadas residuais por pilha.'
+        - 'Obteve $0{,}0025$ ($L=32$) e $\approx 0{,}001581$ ($L=80$).'
+      common_pitfall: 'Omitir o fator $2$ ou dividir o desvio-padrão diretamente por $2L$.'
+      sanity_check: '$64\cdot(0{,}0025)^2 = 4\times 10^{-4} = \sigma_{\text{base}}^2$.'
+      insight: 'A variância acumulada permanece igual a $\sigma_{\text{base}}^2$ em qualquer profundidade.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap08-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    title: 'Agendas cosseno versus WSD e recorte global'
+    prompt:
+      - type: paragraph
+        text: 'Para $T_{\text{tot}} = 20\,000$, $T_w = 2\,000$, $\eta_{\max} = 6\times 10^{-4}$ e $\eta_{\min} = 6\times 10^{-5}$: **(a)** calcule $\eta_{\text{cos}}$ em $t = 1\,000$ e $t = 8\,000$; **(b)** na WSD com $T_s = 16\,000$, calcule $\eta_{\text{WSD}}$ em $t = 8\,000$ e $t = 18\,000$; **(c)** se em $t = 8\,000$ as subcamadas têm normas $\|\mathbf{g}_{\text{attn}}\|_2 = 1{,}5$ e $\|\mathbf{g}_{\text{ffn}}\|_2 = 2{,}0$ sob recorte $c = 1{,}0$, informe $\|\tilde{\mathbf{g}}_{\text{attn}}\|_2$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $u = (t - T_w)/(T_{\text{tot}} - T_w)$ em $t = 8\,000$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine as normas via Pitágoras na [Equação (8.5)](#cap08-eq-clipping-zloss).'
+    numeric_check:
+      expected: 0.6
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.5'
+      traps:
+        - value: 1
+          tol_abs: 0.005
+          feedback: 'Recortou a atenção isoladamente; use a norma global.'
+        - value: 0.4286
+          tol_abs: 0.005
+          feedback: 'Somou normas ($3{,}5$) em vez de $\sqrt{1{,}5^2 + 2{,}0^2} = 2{,}5$.'
+        - value: 0.4
+          tol_abs: 0.005
+          feedback: 'Fator de escala $c/\|\mathbf{g}\|_2$; multiplique por $1{,}5$.'
+        - value: 0.8
+          tol_abs: 0.005
+          feedback: 'Norma pós-recorte da FFN, não da atenção.'
+    solution:
+      strategy: 'Avaliar a [Equação (8.4)](#cap08-eq-agendas) nos quatro pontos e aplicar o fator escalar global $c/\|\mathbf{g}\|_2$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Cosseno:** no meio do aquecimento linear em $t = 1\,000$, a taxa atinge metade do pico, $\eta_{\text{cos}} = 3{,}0\times 10^{-4}$. Em $t = 8\,000$, o progresso vale $u = 6\,000 / 18\,000 = 1/3$, produzindo $\cos(\pi/3) = 0{,}5$ e $\eta_{\text{cos}} = 6\times 10^{-5} + 2{,}7\times 10^{-4}(1{,}5) = 4{,}65\times 10^{-4}$.'
+        - type: paragraph
+          text: '**(b) WSD:** em $t = 8\,000$ o modelo ainda percorre o patamar estável com $\eta_{\text{WSD}} = 6{,}0\times 10^{-4}$. Em $t = 18\,000$, exatamente na metade da cauda linear, a taxa desce à média entre pico e piso, $\eta_{\text{WSD}} = 3{,}3\times 10^{-4}$.'
+        - type: paragraph
+          text: '**(c) Recorte global:** a norma euclidiana conjunta vale $\|\mathbf{g}\|_2 = \sqrt{1{,}5^2 + 2{,}0^2} = 2{,}5 > 1{,}0$. Aplicando o fator único $1{,}0 / 2{,}5 = 0{,}4$ a ambas as subcamadas, resulta $\|\tilde{\mathbf{g}}_{\text{attn}}\|_2 = 0{,}6$ e $\|\tilde{\mathbf{g}}_{\text{ffn}}\|_2 = 0{,}8$.'
+      audit_points:
+        - 'Obteve $3{,}0\times 10^{-4}$ e $4{,}65\times 10^{-4}$ em (a).'
+        - 'Obteve $6{,}0\times 10^{-4}$ e $3{,}3\times 10^{-4}$ em (b).'
+        - 'Usou norma global $2{,}5$ e escalou a atenção para $0{,}6$.'
+      common_pitfall: 'Somar normas linearmente ou recortar cada subcamada em separado.'
+      sanity_check: '$\sqrt{0{,}6^2 + 0{,}8^2} = 1{,}0$ e $0{,}6/0{,}8 = 1{,}5/2{,}0$.'
+      insight: 'O recorte global preserva a razão exata entre gradientes de atenção e FFN.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap08-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    title: 'O *z-loss* cria viés inevitável sobre o ótimo da entropia cruzada?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a tese: *“Somar $\mathcal{L}_z = \lambda_z(\log Z)^2$ à entropia cruzada impede o minimizador de $\mathcal{L}_{\text{CE}} + \mathcal{L}_z$ de representar exatamente a distribuição alvo $p^*(v \mid x)$ para qualquer $\lambda_z > 0$.”* Classifique a tese, demonstre ou refute construindo o vetor de *logits* adequado e explique quando $\lambda_z$ grande ainda atrapalha.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste somar $a\mathbf{1}$ aos *logits* na *softmax* e em $\log Z$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Expresse $\log Z(\mathbf{z} + a\mathbf{1})$ em função de $\log Z(\mathbf{z})$ e $a$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Examine também o gradiente $\nabla_{\mathbf{z}}\mathcal{L}_z = 2\lambda_z(\log Z)\,\mathbf{p}$ no transiente.'
+    solution:
+      verdict: 'Falsa no ótimo teórico (mas exige $\lambda_z$ pequeno na prática). A invariância translacional da *softmax* permite deslocar $\mathbf{z}$ para $\mathbf{z}^* = \mathbf{z} - (\log Z)\mathbf{1}$, zerando $\mathcal{L}_z$ sem alterar $\mathcal{L}_{\text{CE}}$.'
+      strategy: 'Usar a simetria $\mathbf{z} \mapsto \mathbf{z} + a\mathbf{1}$ para zerar $\log Z$ e diferenciar $\mathcal{L}_z$ para o regime transiente.'
+      steps:
+        - type: paragraph
+          text: '**1. Simetria:** para qualquer escalar $a$, $\mathbf{z}'' = \mathbf{z} + a\mathbf{1}$ preserva exatamente $\operatorname{softmax}(\mathbf{z}'') = \operatorname{softmax}(\mathbf{z})$ e $\mathcal{L}_{\text{CE}}$, enquanto desloca $\log Z(\mathbf{z}'') = \log Z(\mathbf{z}) + a$.'
+        - type: paragraph
+          text: '**2. Construção:** tomando qualquer $\mathbf{z}$ que realize $p^*$, definimos $\mathbf{z}^* = \mathbf{z} - (\log Z(\mathbf{z}))\mathbf{1}$. Então $\operatorname{softmax}(\mathbf{z}^*) = p^*$ e $\log Z(\mathbf{z}^*) = 0$, anulando $\mathcal{L}_z$ no ótimo de $\mathcal{L}_{\text{CE}}$.'
+        - type: paragraph
+          text: '**3. Limite de $\lambda_z$:** o gradiente $\frac{\partial\mathcal{L}_z}{\partial z_v} = 2\lambda_z(\log Z)\,p_v$ pode dominar o gradiente da entropia cruzada no transiente se $\lambda_z$ for alto; usa-se $\lambda_z \approx 10^{-4}$.'
+      audit_points:
+        - 'Classificou como falsa no ótimo teórico e ressalvou $\lambda_z$ excessivo.'
+        - 'Derivou $\log Z(\mathbf{z} + a\mathbf{1}) = \log Z(\mathbf{z}) + a$ com *softmax* invariante.'
+        - 'Construiu $\mathbf{z}^* = \mathbf{z} - (\log Z)\mathbf{1}$ zerando $\mathcal{L}_z$.'
+      common_pitfall: 'Confundir *z-loss* com regularização de entropia ou *label smoothing*, que de fato alteram $p^*$.'
+      sanity_check: 'Para $\mathbf{z} = [3, 1]$, $\log Z \approx 3{,}1269$; em $\mathbf{z}^* \approx [-0{,}1269, -2{,}1269]$, $\log Z(\mathbf{z}^*) = 0$ e as probabilidades continuam $[0{,}8808, 0{,}1192]$.'
+      insight: 'O *z-loss* fixa apenas o grau de liberdade redundante de translação dos *logits*.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap08-ex-04
+    number: 4
+    level: proof
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 16
+    title: 'Derivação de $\eta_{\text{hidden}} = \Theta(1/d)$ sob AdamW e cota de QK-Norm'
+    prompt:
+      - type: paragraph
+        text: '**(a)** Para $\mathbf{h} = \mathbf{x}W$ ($\mathbf{x} \in \mathbb{R}^d$ com entradas $\Theta(1)$, $W \in \mathbb{R}^{d\times d}$) sob AdamW onde $\Delta W_{ij} \approx -\eta_{\text{hidden}}\operatorname{sign}(x_i g_{h,j})$, derive a ordem de $\Delta h_j = \sum_{i=1}^{d} x_i\Delta W_{ij}$ e prove por que $\Delta h_j = \Theta(1)$ obriga $\eta_{\text{hidden}} = \Theta(1/d)$. **(b)** Com QK-Norm ($\boldsymbol{\gamma}=\mathbf{1}, \varepsilon=0$), prove a cota superior de $|\tilde{\mathbf{q}}^\top\tilde{\mathbf{k}} / \sqrt{d_k}|$ e avalie-a no *Lumen-7B* ($d_k = 128$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Fatore $\operatorname{sign}(x_i g_{h,j}) = \operatorname{sign}(x_i)\operatorname{sign}(g_{h,j})$ dentro do somatório.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Recupere $\|\tilde{\mathbf{q}}\|_2$ da [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm) e aplique Cauchy–Schwarz.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Verifique que $x_i\operatorname{sign}(x_i) = |x_i| \ge 0$ impede cancelamento estatístico.'
+    solution:
+      strategy: 'Fatorar o sinal no somatório coerente em (a) e combinar RMS unitária com Cauchy–Schwarz em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Escala $\mu$P:** substituindo $\Delta W_{ij}$ obtemos $\Delta h_j = -\eta_{\text{hidden}}\operatorname{sign}(g_{h,j})\sum_{i=1}^{d} |x_i|$. Como $|x_i| = \Theta(1) \ge 0$, os $d$ termos somam coerentemente sem cancelamento: $\sum|x_i| = \Theta(d)$ e $\Delta h_j = \Theta(\eta_{\text{hidden}}\,d)$. Impor $\Delta h_j = \Theta(1)$ obriga $\eta_{\text{hidden}} = \Theta(1/d)$.'
+        - type: paragraph
+          text: '**(b) Cota QK-Norm:** da RMSNorm com $\boldsymbol{\gamma} = \mathbf{1}$ segue $\|\tilde{\mathbf{q}}\|_2 = \|\tilde{\mathbf{k}}\|_2 = \sqrt{d_k}$. Por Cauchy–Schwarz, $|\tilde{\mathbf{q}}^\top\tilde{\mathbf{k}}| \le d_k$, logo $|\tilde{\mathbf{q}}^\top\tilde{\mathbf{k}} / \sqrt{d_k}| \le \sqrt{d_k}$. Para $d_k = 128$, a cota vale $\sqrt{128} = 8\sqrt{2} \approx 11{,}3137$.'
+      audit_points:
+        - 'Mostrou $x_i\operatorname{sign}(x_i) = |x_i|$ justificando $\Theta(d)$ e concluindo $\eta_{\text{hidden}} = \Theta(1/d)$.'
+        - 'Derivou $\|\tilde{\mathbf{q}}\|_2 = \sqrt{d_k}$ e aplicou Cauchy–Schwarz chegando a $\sqrt{d_k}$.'
+        - 'Avaliou $\sqrt{128} \approx 11{,}3137$.'
+      common_pitfall: 'Supor independência entre $\mathbf{x}$ e $\Delta W$ (obtendo $\sqrt{d}$ errado) ou confundir RMS unitária com norma unitária $\|\tilde{\mathbf{q}}\|_2 = 1$.'
+      alternative_approach:
+        title: 'Via norma espectral de posto 1 em (a)'
+        steps:
+          - type: paragraph
+            text: '$\Delta W = -\eta_{\text{hidden}}\operatorname{sign}(\mathbf{x})\operatorname{sign}(\mathbf{g}_h)^\top$ tem posto $1$ e norma espectral $\eta_{\text{hidden}}\,d$; atuando sobre $\mathbf{x}$ alinhado ($\|\mathbf{x}\|_2 = \Theta(\sqrt{d})$), gera RMS por coordenada $\Theta(\eta_{\text{hidden}}\,d)$.'
+      sanity_check: 'Para $\tilde{\mathbf{q}} = \tilde{\mathbf{k}} = \mathbf{1}_{128}$, o *score* atinge exatamente $128/\sqrt{128} = \sqrt{128}$.'
+      insight: 'Com denominador $1/d_k$ sob $\mu$P, a cota de QK-Norm cai para $1{,}0$ independente de $d_k$.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap08-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap03
+      - cap07
+      - cap08
+    title: 'Auditoria de otimização do *Lumen-7B*: perda inicial, grupos AdamW e $\mu$P'
+    prompt:
+      - type: paragraph
+        text: 'Para o *Lumen-7B* *untied* da [Tabela 7.1](cap07#cap07-tab-anatomia-parametros) ($L=32, d=4\,096, h=32, n_{\text{kv}}=8, d_{\text{ff}}=11\,008, |V|=32\,768$, total $5\,939\,400\,704$): **(a)** calcule a perda inicial esperada ([Capítulo 01](cap01#cap01-eq-nll)); **(b)** colocando matrizes 2D dos $32$ blocos em $\lambda = 0{,}1$ e ganhos RMSNorm (blocos + final) mais $W_E, W_U$ ([Capítulo 03](cap03)) em $\lambda = 0$, determine quantos parâmetros ficam com $\lambda = 0$ e sua fração percentual; **(c)** dado $\eta_{\text{base}}^* = 9{,}6\times 10^{-3}$ no *Lumen-Nano* ($d_{\text{base}}=128$), ache $\eta_{\text{hidden}}^*$ sob $\mu$P. Informe a contagem de $\lambda = 0$ do item **(b)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $32\,768 = 2^{15}$ e a [Tabela 7.1](cap07#cap07-tab-anatomia-parametros).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Modelo *untied* inclui $2|V|d$ mais $2L + 1$ vetores RMSNorm.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Confira se $N_{\lambda=0} + L(N_{\text{GQA}} + N_{\text{SwiGLU}}) = 5\,939\,400\,704$.'
+    numeric_check:
+      expected: 268701696
+      tol_abs: 0.5
+      placeholder: 'Ex.: 268435456'
+      traps:
+        - value: 266240
+          tol_abs: 0.5
+          feedback: 'Contou apenas as RMSNorms e esqueceu $W_E, W_U$.'
+        - value: 134483968
+          tol_abs: 0.5
+          feedback: 'Contou só $W_E$ (*weight tying*); o modelo é *untied*.'
+        - value: 268435456
+          tol_abs: 0.5
+          feedback: 'Esqueceu os $266\,240$ parâmetros das RMSNorms.'
+        - value: 268697600
+          tol_abs: 0.5
+          feedback: 'Esqueceu a RMSNorm final ($4\,096$ pesos).'
+    solution:
+      strategy: 'Calcular $\ln|V|$, particionar a anatomia da [Tabela 7.1](cap07#cap07-tab-anatomia-parametros) em $2|V|d + (2L+1)d$ e dividir $\eta_{\text{base}}^*$ por $m$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Perda inicial:** como o vocabulário possui $|V| = 32\,768 = 2^{15}$ símbolos equiprováveis na inicialização, a entropia cruzada de partida vale $\ln(32\,768) = 15\ln 2 \approx 10{,}3972\text{ nats}$.'
+        - type: paragraph
+          text: '**(b) Grupos AdamW:** somando as duas normalizações de cada um dos $32$ blocos com a normalização final antes de $W_U$, temos $65 \times 4\,096 = 266\,240$ ganhos 1D ($0{,}0045\%$). As tabelas de vocabulário *untied* ($W_E$ e $W_U$) contribuem com $2\times 32\,768\times 4\,096 = 268\,435\,456$ pesos. Reunindo ambos, o grupo sem *weight decay* ($\lambda = 0$) totaliza $268\,701\,696$ parâmetros ($4{,}524\%$ do modelo), deixando $5\,670\,699\,008$ pesos densos ($95{,}476\%$) no grupo com $\lambda = 0{,}1$.'
+        - type: paragraph
+          text: '**(c) Transferência $\mu$P:** a razão entre as larguras ocultas vale $m = 4\,096 / 128 = 32$, logo a taxa ótima transferida para as matrizes ocultas é $\eta_{\text{hidden}}^* = 9{,}6\times 10^{-3} / 32 = 3{,}0\times 10^{-4}$.'
+      audit_points:
+        - 'Obteve $\ln(32\,768) \approx 10{,}3972\text{ nats}$.'
+        - 'Somou $65$ RMSNorms ($266\,240$) e $W_E, W_U$ ($268\,435\,456$), dando $268\,701\,696$ ($4{,}524\%$).'
+        - 'Calculou $m = 32$ e $\eta_{\text{hidden}}^* = 3{,}0\times 10^{-4}$.'
+      common_pitfall: 'Omitir a RMSNorm final ou usar apenas $W_E$ como em *weight tying*.'
+      sanity_check: '$268\,701\,696 + 32(41\,943\,040 + 135\,266\,304) = 5\,939\,400\,704$.'
+      insight: 'Isolar apenas $4{,}5\%$ dos pesos preserva a escala das normalizações e evita decaimento indevido em *tokens* raros.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com inicialização $1/\sqrt{2L}$, AdamW em grupos, agendas cosseno ou WSD, recorte global, *z-loss*, QK-Norm e $\mu$P, o treinamento de Transformers escala de modo previsível. Resta a equação econômica do pré-treino: quantos FLOPs e gigabytes de estados do otimizador esse loop exige, e como dividir um orçamento fixo entre parâmetros e *tokens*? O [Capítulo 09](cap09) responde a ambos.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: loshchilov2017decoupled
+        context: 'Prova a não equivalência entre $L_2$ acoplado e decaimento de peso no Adam e introduz o AdamW.'
+      - cite: yang2022tensor
+        context: 'Formula $\mu$P para transferência *zero-shot* de hiperparâmetros entre larguras.'
+      - cite: he2016deep
+        context: 'Conexões residuais e inicialização preservadora de variância em redes profundas.'
+      - cite: vaswani2017attention
+        context: 'Introduz o *warmup* da taxa de aprendizado na estabilidade de Transformers.'
+      - cite: zhang2019root
+        context: 'Define a RMSNorm, cujos ganhos 1D integram o grupo sem *weight decay*.'
+      - cite: press2017using
+        context: 'Amarração de pesos ($W_U = W_E^\top$) adotada no *Lumen-Nano*.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca usada no loop executável de treinamento do *Lumen-Nano*.'
+      - cite: numpy2020harris
+        context: 'Biblioteca usada na suíte independente de verificação numérica.'
