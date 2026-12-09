@@ -28,6 +28,10 @@ import { euclidRsaLabWidget } from './matematica-discreta/euclid-rsa-lab';
 import { recurrenceGrowthLabWidget } from './matematica-discreta/recurrence-growth-lab';
 import { graphTraversalLabWidget } from './matematica-discreta/graph-traversal-lab';
 import { maxflowMincutLabWidget } from './matematica-discreta/maxflow-mincut-lab';
+import { centralBankTaylorWidget } from './macroeconomia-moeda/central-bank-taylor';
+import { debtDynamicsLabWidget } from './macroeconomia-moeda/debt-dynamics-lab';
+import { openEconomyTrilemmaWidget } from './macroeconomia-moeda/open-economy-trilemma';
+import { macroPolicyCockpitWidget } from './macroeconomia-moeda/macro-policy-cockpit';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -50,6 +54,10 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [recurrenceGrowthLabWidget.id]: recurrenceGrowthLabWidget,
   [graphTraversalLabWidget.id]: graphTraversalLabWidget,
   [maxflowMincutLabWidget.id]: maxflowMincutLabWidget,
+  [centralBankTaylorWidget.id]: centralBankTaylorWidget,
+  [debtDynamicsLabWidget.id]: debtDynamicsLabWidget,
+  [openEconomyTrilemmaWidget.id]: openEconomyTrilemmaWidget,
+  [macroPolicyCockpitWidget.id]: macroPolicyCockpitWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
