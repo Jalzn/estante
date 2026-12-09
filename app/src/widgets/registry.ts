@@ -149,6 +149,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.truthTableSatWidget,
       ),
   },
+  'relation-closure-lab': {
+    id: 'relation-closure-lab',
+    bookSlug: 'matematica-discreta',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./matematica-discreta/relation-closure-lab').then(
+        (m) => m.relationClosureLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();

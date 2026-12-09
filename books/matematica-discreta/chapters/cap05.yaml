@@ -1,0 +1,782 @@
+id: cap05
+kind: chapter
+number: "05"
+title: 'Relações Binárias, Equivalência e Ordens Parciais'
+summary: 'Relações como subconjuntos do produto cartesiano, matrizes booleanas, fechos e Warshall, equivalência e partições, ordens parciais, diagramas de Hasse e ordenação topológica.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Na Rede de Comunicação Confiável, uma atualização de seis microsserviços exige duas garantias simultâneas: agrupar servidores com a mesma chave de sessão em zonas isoladas e fixar uma ordem de inicialização que respeite cada dependência entre módulos. Um engenheiro junta dois nós porque ambos falam com um terceiro, sem checar se o agrupamento se fecha sem sobreposição; outro ordena os módulos alfabeticamente e trava o sistema em um ciclo oculto.'
+
+  - type: paragraph
+    text: 'Os dois problemas tratam de ligações entre pares, mas obedecem a leis opostas: agrupar exige simetria, enquanto hierarquizar proíbe ciclos. Formalizamos agora a álgebra das relações binárias para separar, provar e calcular essas duas estruturas.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Conjuntos, dupla inclusão, $\mathcal{P}(A)$ e produto cartesiano $A \times B$ ([Capítulo 04](cap04#cap04-def-conjuntos) e [Capítulo 04](cap04#cap04-def-partes-cartesiano)).'
+      - 'Quantificadores e técnicas de prova ([Capítulo 02](cap02#cap02-def-quantificadores) e [Capítulo 03](cap03)).'
+      - 'Divisibilidade em $\mathbb{Z}$ ([Capítulo 03](cap03#cap03-def-paridade-divisibilidade)).'
+    objectives:
+      - 'Representar relações por pares, matrizes booleanas e dígrafos, e calcular composições $S \circ R$.'
+      - 'Auditar reflexividade, irreflexividade, simetria, antissimetria, assimetria e transitividade.'
+      - 'Calcular fechos e o fecho transitivo via algoritmo de Warshall em $O(n^3)$.'
+      - 'Provar a correspondência unívoca entre relações de equivalência e partições.'
+      - 'Construir diagramas de Hasse, distinguir minimais de mínimos e provar a existência de ordenação topológica.'
+
+  - type: heading
+    id: cap05-relacoes-propriedades
+    level: 2
+    text: 'Relações binárias, matrizes e propriedades'
+
+  - type: paragraph
+    text: 'Uma **relação binária** de $A$ em $B$ é qualquer subconjunto $R \subseteq A \times B$ ([Capítulo 04](cap04#cap04-def-partes-cartesiano)) [@epp2019discrete, cap. 8]. Escrevemos $a \mathrel{R} b$ para $(a, b) \in R$; quando $A = B$, dizemos que $R$ é uma relação em $A$.'
+
+  - type: paragraph
+    text: 'Para $A = \{a_1, \dots, a_n\}$ e $B = \{b_1, \dots, b_m\}$ finitos, a **matriz booleana** $M_R \in \{0, 1\}^{n \times m}$ tem $(M_R)_{ij} = 1 \iff (a_i, b_j) \in R$. Quando $A = B$, o **dígrafo da relação** desenha um ponto por elemento e uma seta $a_i \to a_j$ para cada $(a_i, a_j) \in R$, com laço em $(a_i, a_i) \in R$ (retrato visual de $R$; grafos gerais entram na Parte V).'
+
+  - type: paragraph
+    text: 'Se $R \subseteq A \times B$ liga usuários a papéis e $S \subseteq B \times C$ liga papéis a servidores, encadear os dois saltos define a **composição** $S \circ R \subseteq A \times C$, traduzida pelo produto booleano $M_R \odot M_S$.'
+
+  - type: formula
+    id: cap05-eq-composicao
+    label: "(5.1)"
+    latex: |
+      (a, c) \in S \circ R \;\Longleftrightarrow\; \exists b \in B,\; \bigl((a, b) \in R \land (b, c) \in S\bigr),
+      \qquad
+      (M_{S \circ R})_{ik} = \bigvee_{j=1}^{|B|} \bigl((M_R)_{ij} \land (M_S)_{jk}\bigr)
+    intuition: 'Há ligação composta de $a$ até $c$ exatamente quando algum intermediário $b$ recebe seta de $a$ em $R$ e dispara para $c$ em $S$.'
+    annotations:
+      - symbol: 'S \circ R'
+        meaning: 'Aplica primeiro $R$ e depois $S$; em geral $S \circ R \ne R \circ S$.'
+      - symbol: '\bigvee_{j=1}^{|B|}'
+        meaning: 'Disjunção booleana sobre os intermediários $b_j \in B$ (produto $M_R \odot M_S$).'
+
+  - type: paragraph
+    text: 'Testando [(5.1)](#cap05-eq-composicao): para a diagonal $\Delta_A = \{(a, a) \mid a \in A\}$, vale $R \circ \Delta_A = \Delta_B \circ R = R$; para $R$ em $A$, $R^2 = R \circ R$ reúne pares ligados em dois passos. Classificamos relações em $A$ por seis propriedades [@rosen2019discrete, cap. 9].'
+
+  - type: callout
+    variant: definition
+    id: cap05-def-relacao-propriedades
+    title: 'Propriedades fundamentais de uma relação $R$ em $A$'
+    blocks:
+      - type: list
+        style: definition
+        items:
+          - title: 'Reflexiva'
+            text: '$\forall a \in A,\; (a, a) \in R$ (diagonal de $M_R$ toda $1$; laço em todo elemento).'
+          - title: 'Irreflexiva'
+            text: '$\forall a \in A,\; (a, a) \notin R$ (diagonal toda $0$; nenhum laço).'
+          - title: 'Simétrica'
+            text: '$\forall a, b \in A,\; (a, b) \in R \to (b, a) \in R$ ($M_R = M_R^\top$).'
+          - title: 'Antissimétrica'
+            text: '$\forall a, b \in A,\; \bigl((a, b) \in R \land (b, a) \in R\bigr) \to a = b$ (sem pares opostos fora da diagonal).'
+          - title: 'Assimétrica'
+            text: '$\forall a, b \in A,\; (a, b) \in R \to (b, a) \notin R$ (irreflexiva e antissimétrica).'
+          - title: 'Transitiva'
+            text: '$\forall a, b, c \in A,\; \bigl((a, b) \in R \land (b, c) \in R\bigr) \to (a, c) \in R$ ($R^2 \subseteq R$).'
+
+  - type: paragraph
+    text: 'Pela matriz $M_R$, reflexividade e irreflexividade leem apenas a diagonal; simetria e antissimetria comparam pares espelhados fora dela; transitividade verifica $M_R \odot M_R \le M_R$. Uma armadilha frequente ocorre ao negar simetria.'
+
+  - type: callout
+    variant: pitfall
+    id: cap05-pitfall-antissimetrica
+    title: 'Confundir “antissimétrica” com “não simétrica”'
+    blocks:
+      - type: paragraph
+        text: 'Simetria e antissimetria são independentes. Em $A = \{1, 2, 3\}$, a diagonal $\Delta_A$ é **ambas** (antissimetria vale por vacuidade para $a \ne b$), enquanto $R = \{(1, 2), (2, 1), (1, 3)\}$ não é simétrica (falta $(3, 1)$) nem antissimétrica (tem $(1, 2)$ e $(2, 1)$). O mesmo vale para reflexiva versus irreflexiva.'
+
+  - type: paragraph
+    text: 'Verifique essas distinções no papel antes de avançar aos fechos.'
+
+  - type: checkpoint
+    id: cap05-chk-propriedades
+    title: 'Auditoria rápida de quatro propriedades'
+    prompt: 'Em $A = \{1, 2, 3\}$, tome $R = \{(1, 1), (2, 2), (1, 2), (2, 1)\}$. Classifique $R$ quanto a reflexividade, simetria, antissimetria e transitividade, indicando o par que confirma ou derruba cada item. Quantas das quatro valem?'
+    numeric_check:
+      expected: 2
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 3'
+      traps:
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'Falta $(3, 3) \in R$ para reflexividade em todo $A$.'
+        - value: 1
+          tol_abs: 0.000001
+          feedback: 'Revise simetria e transitividade: ambas valem em $R$.'
+        - value: 0
+          tol_abs: 0.000001
+          feedback: '$(1, 2)$ e $(2, 1)$ são espelhados e fecham $(1, 1), (2, 2)$.'
+    verified_by: 'verification/cap05_verify.py::verify_chk_propriedades'
+    answer:
+      - type: paragraph
+        text: 'Valem exatamente **$2$**: **simétrica** ($(1, 2), (2, 1)$ espelhados) e **transitiva** (todos os saltos de comprimento $2$ caem em $R$). Falham reflexividade ($(3, 3) \notin R$) e antissimetria ($(1, 2), (2, 1) \in R$). Critério: acertou se apontou $(3, 3)$ e o par $(1, 2), (2, 1)$.'
+
+  - type: heading
+    id: cap05-fechos-warshall
+    level: 2
+    text: 'Fechos de relações e algoritmo de Warshall'
+
+  - type: paragraph
+    text: 'Em uma rede, se $a$ alcança $b$ e $b$ alcança $c$, então $c$ é alcançável desde $a$. O **fecho** de $R$ relativo a uma propriedade $P$ é a menor relação $R'' \supseteq R$ que satisfaz $P$. Com $R^{-1} = \{(b, a) \mid (a, b) \in R\}$ e $|A| = n$, os fechos reflexivo, simétrico, transitivo e reflexivo-transitivo escrevem-se diretamente.'
+
+  - type: formula
+    id: cap05-eq-fechos
+    label: "(5.2)"
+    latex: |
+      r(R) = R \cup \Delta_A, \qquad
+      s(R) = R \cup R^{-1}, \qquad
+      R^+ = \bigcup_{k=1}^{n} R^k, \qquad
+      R^* = R^+ \cup \Delta_A
+    intuition: 'Fechar reflexivamente acende a diagonal; simetricamente espelha setas; transitivamente adiciona todo atalho de $1$ a $n$ passos.'
+    annotations:
+      - symbol: 'R^+'
+        meaning: 'Fecho transitivo (caminhos de comprimento $\ge 1$; em $|A| = n$, basta até $k = n$).'
+      - symbol: 'R^*'
+        meaning: 'Fecho reflexivo-transitivo (caminhos de comprimento $\ge 0$).'
+
+  - type: paragraph
+    text: 'A união de $R^+$ para em $k = n$ porque qualquer caminho mais longo repete algum elemento, permitindo cortar o laço sem alterar os extremos. Em $R = \{(1, 2), (2, 3)\}$ sobre $\{1, 2, 3\}$, $R^+$ acrescenta só $(1, 3)$ e $R^*$ soma ainda os três laços.'
+
+  - type: paragraph
+    text: 'Multiplicar matrizes até $M_R^{\odot n}$ custa $O(n^4)$. O **algoritmo de Warshall** [@rosen2019discrete, § 9.4] cai para $O(n^3)$ gerando $W^{(0)}, \dots, W^{(n)}$ em que $W^{(k)}_{ij} = 1$ se há caminho de $a_i$ a $a_j$ usando apenas intermediários em $\{a_1, \dots, a_k\}$.'
+
+  - type: formula
+    id: cap05-eq-warshall
+    label: "(5.3)"
+    latex: |
+      W^{(k)}_{ij} = W^{(k-1)}_{ij} \lor \bigl(W^{(k-1)}_{ik} \land W^{(k-1)}_{kj}\bigr),
+      \qquad k = 1, \dots, n, \quad W^{(0)} = M_R
+    intuition: 'Liberar o pivô $k$ preserva caminhos anteriores e acrescenta todo caminho que entra em $k$ vindo de $i$ e sai de $k$ rumo a $j$.'
+    annotations:
+      - symbol: 'W^{(k)}'
+        meaning: 'Alcançabilidade usando intermediários em $\{a_1, \dots, a_k\}$; ao final, $W^{(n)} = M_{R^+}$.'
+
+  - type: paragraph
+    text: 'Conferindo [(5.3)](#cap05-eq-warshall): em $k = 1$, só atalhos $i \to 1 \to j$ entram; em $k = n$, todos os intermediários foram liberados, dando $W^{(n)} = M_{R^+}$ em $n^3$ passos. Antes do rastreamento manual, explore no laboratório como cada fecho altera dígrafo e matriz a partir de “Quase Transitiva” em “Relação original”.'
+
+  - type: interactive_lab
+    id: cap05-lab-relacoes
+    title: 'Propriedades e fechos de relações binárias'
+    widget: 'relation-closure-lab'
+    props:
+      preset: 'quase-transitiva'
+      showClosure: 'none'
+    predict_prompt: 'Em “Quase Transitiva” com “Relação original”, preveja quais atalhos surgirão ao ativar “Fecho transitivo (Warshall)” e se aparecerá algum ciclo bidirecional. Depois, preveja o que ocorre com a antissimetria ao trocar para “Ciclo Dirigido” e aplicar “Fecho transitivo (Warshall)”.'
+    instructions: 'Alterne entre “Relação original”, “Fecho reflexivo”, “Fecho simétrico” e “Fecho transitivo (Warshall)” nos cenários “Quase Transitiva”, “Ciclo Dirigido”, “Equivalência (Partição)” e “Ordem Parcial (Divisibilidade)”. Use “Restaurar padrão” para reiniciar.'
+    fallback_summary: 'Mostra dígrafo e matriz booleana de uma relação finita com alternância entre relação original e fechos reflexivo, simétrico e transitivo (Warshall).'
+
+  - type: paragraph
+    text: 'O experimento revela o contraste: em “Quase Transitiva”, “Fecho transitivo (Warshall)” apenas fecha atalhos sem ciclos; em “Ciclo Dirigido”, ele cria setas nos dois sentidos entre nós do ciclo e quebra a antissimetria. Sistematizamos o processo em três submetas.'
+
+  - type: worked_example
+    id: cap05-we-warshall
+    kind: worked_example
+    title: 'Exemplo 5.1: Warshall em um roteamento com ciclo'
+    setup: 'Em $A = \{1, 2, 3, 4\}$, tome $R = \{(1, 2), (2, 3), (3, 4), (4, 2)\}$. Calcule $R^+$ via Warshall e audite suas propriedades.'
+    verified_by: 'verification/cap05_verify.py::verify_we_5_1'
+    steps:
+      - label: 'Passo 1 — Matriz inicial'
+        subgoal: '1. Montar matriz booleana'
+        text: 'Montamos $W^{(0)} = M_R$. A coluna $1$ é nula; $\{2, 3, 4\}$ formam o ciclo $2 \to 3 \to 4 \to 2$.'
+        formula: |
+          W^{(0)} = \begin{bmatrix}
+            0 & 1 & 0 & 0 \\
+            0 & 0 & 1 & 0 \\
+            0 & 0 & 0 & 1 \\
+            0 & 1 & 0 & 0
+          \end{bmatrix}
+      - label: 'Passo 2 — Pivôs $k = 1$ e $k = 2$'
+        subgoal: '2. Iterar pivôs k em Warshall'
+        text: 'Para $k = 1$, a coluna $1$ é nula, logo $W^{(1)} = W^{(0)}$. Para $k = 2$, linhas $\{1, 4\}$ atingem $2$ e $2 \to 3$; por [(5.3)](#cap05-eq-warshall), entram $(1, 3)$ e $(4, 3)$.'
+        formula: |
+          W^{(2)} = \begin{bmatrix}
+            0 & 1 & 1 & 0 \\
+            0 & 0 & 1 & 0 \\
+            0 & 0 & 0 & 1 \\
+            0 & 1 & 1 & 0
+          \end{bmatrix}
+      - label: 'Passo 3 — Pivôs $k = 3$ e $k = 4$'
+        subgoal: '2. Iterar pivôs k em Warshall'
+        text: 'Para $k = 3$, linhas $\{1, 2, 4\}$ atingem $3$ e $3 \to 4$, ativando $(1, 4), (2, 4), (4, 4)$. Para $k = 4$, todas as linhas atingem $4$ e $4$ alcança $\{2, 3, 4\}$, completando $(2, 2), (3, 2), (3, 3)$.'
+        formula: |
+          W^{(4)} = M_{R^+} = \begin{bmatrix}
+            0 & 1 & 1 & 1 \\
+            0 & 1 & 1 & 1 \\
+            0 & 1 & 1 & 1 \\
+            0 & 1 & 1 & 1
+          \end{bmatrix}
+      - label: 'Passo 4 — Auditoria de $R^+$'
+        subgoal: '3. Auditar propriedades do fecho'
+        faded: true
+        prompt: 'Quantos pares novos Warshall adicionou? $R^+$ é reflexiva, simétrica ou antissimétrica?'
+        text: 'Há $12$ pares em $R^+$ ($8$ novos além dos $4$ iniciais). $R^+$ é transitiva, mas não é reflexiva ($(1, 1) \notin R^+$), simétrica ($(2, 1) \notin R^+$) nem antissimétrica ($(2, 3), (3, 2) \in R^+$).'
+    takeaway: 'Qualquer ciclo em $R$ acende pares bidirecionais $(u, v), (v, u)$ e laços $(u, u), (v, v)$ em $W^{(n)}$.'
+
+  - type: heading
+    id: cap05-equivalencia-particoes
+    level: 2
+    text: 'Relações de equivalência e partições'
+
+  - type: paragraph
+    text: 'Agrupar servidores que compartilham chave de sessão exige uma relação **reflexiva, simétrica e transitiva**, chamada **relação de equivalência** [@halmos1960naive, § 7]. Para cada $a \in A$, sua **classe de equivalência** $[a]_R$ reúne todos os equivalentes a $a$, e o **conjunto quociente** $A/R$ coleciona as classes distintas.'
+
+  - type: formula
+    id: cap05-eq-classe-equivalencia
+    label: "(5.4)"
+    latex: |
+      [a]_R = \{\, x \in A \mid (a, x) \in R \,\},
+      \qquad
+      A/R = \{\, [a]_R \mid a \in A \,\}
+    intuition: 'Cada classe $[a]_R$ é o bloco completo de elementos indistinguíveis de $a$, e $A/R$ é o conjunto desses blocos.'
+    annotations:
+      - symbol: '[a]_R'
+        meaning: 'Classe de equivalência de $a$; qualquer elemento do bloco serve de representante.'
+      - symbol: 'A/R'
+        meaning: 'Conjunto quociente formado pelas classes distintas de $R$ em $A$.'
+
+  - type: paragraph
+    text: 'Testando [(5.4)](#cap05-eq-classe-equivalencia) em $\mathbb{Z}$, a relação $a \sim_3 b \iff 3 \mid (a - b)$ ([Capítulo 03](cap03#cap03-eq-divisibilidade)) é reflexiva ($3 \mid 0$), simétrica ($3 \mid (a - b) \implies 3 \mid (b - a)$) e transitiva (somando diferenças). O quociente $\mathbb{Z}/\!\sim_3$ tem exatamente três blocos disjuntos: $[0]$, $[1]$ e $[2]$.'
+
+  - type: paragraph
+    text: 'Uma família $\Pi$ de subconjuntos de $A \ne \emptyset$ é uma **partição** de $A$ quando: (i) todo $B \in \Pi$ é não vazio; (ii) $\bigcup_{B \in \Pi} B = A$; e (iii) $B_1 \ne B_2 \implies B_1 \cap B_2 = \emptyset$. Equivalências e partições correspondem-se exatamente.'
+
+  - type: callout
+    variant: theorem
+    id: cap05-teo-equivalencia-particao
+    title: 'Teorema Fundamental da Equivalência e Partições'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Se $R$ é relação de equivalência em $A \ne \emptyset$, então $[a]_R = [b]_R \iff (a, b) \in R$, e $A/R$ é uma partição de $A$.'
+          - text: 'Se $\Pi$ é partição de $A$, então $R_\Pi = \{(a, b) \in A \times A \mid \exists B \in \Pi,\; a, b \in B\}$ é equivalência em $A$ com $A/R_\Pi = \Pi$.'
+          - text: 'As associações $R \mapsto A/R$ e $\Pi \mapsto R_\Pi$ são inversas ($A/R_\Pi = \Pi$ e $R_{A/R} = R$), estabelecendo correspondência unívoca entre equivalências e partições de $A$.'
+    proof:
+      idea: 'Na ida, reflexividade garante cobertura não vazia, enquanto simetria e transitividade forçam duas classes com interseção não vazia a coincidirem por dupla inclusão. Na volta, os axiomas de partição provam as três propriedades de $R_\Pi$ e identificam $[a]_{R_\Pi}$ com seu único bloco.'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**(1)** Por reflexividade, $a \in [a]_R$, logo toda classe é não vazia e $\bigcup_{a \in A} [a]_R = A$. Se $[a]_R = [b]_R$, então $b \in [b]_R = [a]_R$, donde $(a, b) \in R$. Reciprocamente, suponha $(a, b) \in R$: se $x \in [b]_R$, transitividade com $(b, x) \in R$ dá $(a, x) \in R$, logo $[b]_R \subseteq [a]_R$; por simetria, $(b, a) \in R$ e o mesmo passo dá $[a]_R \subseteq [b]_R$, fechando $[a]_R = [b]_R$ ([Capítulo 04](cap04#cap04-def-conjuntos)). Se $c \in [a]_R \cap [b]_R$, então $(a, c), (b, c) \in R$; simetria e transitividade dão $(a, b) \in R$, logo $[a]_R = [b]_R$. Pela contrapositiva, classes distintas são disjuntas.'
+        - type: paragraph
+          text: '**(2)** Pela cobertura de $\Pi$, todo $a \in A$ está em algum $B \in \Pi$, dando $(a, a) \in R_\Pi$. Simetria é imediata ($a, b \in B \implies b, a \in B$). Se $a, b \in B_1$ e $b, c \in B_2$, então $b \in B_1 \cap B_2$, forçando $B_1 = B_2$ por disjunção, logo $(a, c) \in R_\Pi$. Dado $a \in B \in \Pi$, $B$ é o único bloco contendo $a$, donde $[a]_{R_\Pi} = B$; como todo $B \in \Pi$ é não vazio, $A/R_\Pi = \Pi$.'
+        - type: paragraph
+          text: '**(3)** Já temos $A/R_\Pi = \Pi$. Além disso, $(a, b) \in R_{A/R} \iff \exists c \in A,\; a, b \in [c]_R \iff [a]_R = [c]_R = [b]_R \iff (a, b) \in R$, provando $R_{A/R} = R$.'
+
+  - type: paragraph
+    text: 'Na Rede de Comunicação Confiável, esse teorema reduz uma matriz quadrática de pares equivalentes a um único rótulo de bloco por servidor: checar se $u$ e $v$ compartilham chave vira comparar dois identificadores.'
+
+  - type: heading
+    id: cap05-ordens-hasse-topologica
+    level: 2
+    text: 'Ordens parciais, Hasse e ordenação topológica'
+
+  - type: paragraph
+    text: 'Substituindo simetria por antissimetria, passamos de grupos planos para hierarquias acíclicas. Uma relação $\preceq$ reflexiva, antissimétrica e transitiva define um **conjunto parcialmente ordenado** (*poset*, de *partially ordered set*) $(A, \preceq)$ [@epp2019discrete, § 8.5; @lehman2018mcs, cap. 10].'
+
+  - type: callout
+    variant: definition
+    id: cap05-def-poset-hasse
+    title: 'Ordem parcial (*poset*), extremos e diagrama de Hasse'
+    blocks:
+      - type: list
+        style: definition
+        items:
+          - title: 'Ordem parcial e estrita'
+            text: '$\preceq$ é reflexiva, antissimétrica e transitiva; a ordem estrita $a \prec b$ significa $a \preceq b \land a \ne b$. $a, b$ são **comparáveis** se $a \preceq b$ ou $b \preceq a$; senão, **incomparáveis**.'
+          - title: 'Ordem total'
+            text: 'Ordem parcial em que todos os pares de $A$ são comparáveis.'
+          - title: 'Cobertura e diagrama de Hasse'
+            text: '$b$ **cobre** $a$ ($a \lessdot b$) se $a \prec b$ sem intermediário $c$ com $a \prec c \prec b$. Em *posets* finitos, o **diagrama de Hasse** desenha só arestas de cobertura, de baixo para cima, omitindo laços e atalhos transitivos.'
+          - title: 'Extremos, cadeias e anticadeias'
+            text: '$m$ é **minimal** se $\neg \exists x,\; x \prec m$, e **mínimo** se $\forall x,\; m \preceq x$ (analogamente, **maximal** e **máximo**). **Cadeia**: subconjunto dois a dois comparável; **anticadeia**: dois a dois incomparável.'
+
+  - type: paragraph
+    text: 'Todo mínimo é minimal e único (se $m_1, m_2$ são mínimos, $m_1 \preceq m_2 \preceq m_1 \implies m_1 = m_2$). A volta falha: em $(\{2, 3, 4, 6\}, \mid)$, tanto $2$ quanto $3$ são minimais, mas não há mínimo. A tabela seguinte resume as três estruturas.'
+
+  - type: table
+    id: cap05-tab-comparacao
+    variant: comparison
+    row_headers: true
+    caption: 'Contraste entre relação de equivalência, ordem parcial e ordem total em $A$ finito.'
+    columns: ['Critério', 'Equivalência', 'Ordem parcial (*poset*)', 'Ordem total']
+    align: [left, left, left, left]
+    rows:
+      - ['Propriedades', 'Reflexiva, simétrica, transitiva', 'Reflexiva, antissimétrica, transitiva', 'Ordem parcial + comparabilidade total']
+      - ['Incomparáveis', 'Entre blocos distintos', 'Permitidos (ramos paralelos)', 'Proibidos']
+      - ['Estrutura', 'Partição em classes $A/R$', 'Diagrama de Hasse acíclico', 'Cadeia linear única']
+      - ['Exemplo', 'Congruência módulo $3$ em $\mathbb{Z}$', 'Divisibilidade ou $(\mathcal{P}(S), \subseteq)$', 'Ordem usual $(\mathbb{Z}, \le)$']
+      - ['Na rede', 'Zonas de mesma chave', 'Dependências entre módulos (DAG)', 'Ordem linear de subida']
+
+  - type: paragraph
+    text: 'Compare no diagrama abaixo como simetria e antissimetria organizam um mesmo conjunto: à esquerda surgem blocos disjuntos de equivalência; à direita, a hierarquia de Hasse reduzida às arestas de cobertura.'
+
+  - type: diagram
+    id: cap05-diag-hasse-particao
+    title: 'Partição por equivalência versus diagrama de Hasse'
+    engine: svg_asset
+    src: 'assets/diagrams/hasse-particao.svg'
+    caption: 'À esquerda, a equivalência agrupa elementos em blocos simétricos disjuntos; à direita, o diagrama de Hasse exibe apenas coberturas ascendentes sem ciclos.'
+    alt: 'Comparação lado a lado: à esquerda, classes de equivalência disjuntas de um conjunto finito; à direita, diagrama de Hasse de uma ordem parcial com minimais na base e arestas de cobertura ascendentes.'
+
+  - type: paragraph
+    text: 'Enquanto na partição qualquer ligação é bidirecional dentro do bloco, no diagrama de Hasse toda aresta sobe de nível sem retorno. Teste minimais, maximais e cadeias no *poset* de divisibilidade a seguir.'
+
+  - type: checkpoint
+    id: cap05-chk-minimal-minimo
+    title: 'Minimais, maximais e cadeia máxima'
+    prompt: 'No *poset* $(\{2, 3, 4, 6, 8, 12\}, \mid)$, indique os minimais, os maximais, se há mínimo ou máximo, e o número de elementos da maior cadeia.'
+    numeric_check:
+      expected: 3
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 2
+          tol_abs: 0.000001
+          feedback: '$2$ é o número de arestas na cadeia máxima, não de elementos.'
+        - value: 4
+          tol_abs: 0.000001
+          feedback: 'O elemento $1$ não pertence ao conjunto dado.'
+        - value: 6
+          tol_abs: 0.000001
+          feedback: '$2$ e $3$ são incomparáveis, logo não cabem na mesma cadeia.'
+    verified_by: 'verification/cap05_verify.py::verify_chk_minimal_minimo'
+    answer:
+      - type: paragraph
+        text: 'A maior cadeia tem **$3$** elementos (ex.: $\{2, 4, 8\}$ ou $\{3, 6, 12\}$). Minimais: $2, 3$ (sem mínimo); maximais: $8, 12$ (sem máximo). Critério: acertou se separou minimal de mínimo e contou $3$ elementos.'
+
+  - type: paragraph
+    text: 'As dependências dos microsserviços da rede formam um **DAG** (*Directed Acyclic Graph*, grafo direcionado acíclico), cujo fecho reflexivo-transitivo é uma ordem parcial $(A, \preceq)$. Uma **ordenação topológica** de um *poset* finito lista todos os elementos como $(a_1, \dots, a_n)$ respeitando $a_i \preceq a_j \implies i \le j$ [@cormen2022clrs, § 20.4].'
+
+  - type: callout
+    variant: theorem
+    id: cap05-teo-ordenacao-topologica
+    title: 'Existência construtiva de ordenação topológica'
+    blocks:
+      - type: paragraph
+        text: 'Todo *poset* finito e não vazio $(A, \preceq)$ possui ao menos um elemento minimal e admite ao menos uma ordenação topológica.'
+    proof:
+      idea: 'Descer por uma cadeia estrita em $A$ finito não pode repetir elementos, logo para em um minimal; extrair um minimal por vez constrói a ordenação.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1) Existência de minimal.** Parta de $x_1 \in A$. Enquanto $x_t$ não for minimal, escolha $x_{t+1} \prec x_t$. Por transitividade, $i < j \implies x_j \prec x_i$; uma repetição $x_i = x_j$ daria $x_i \prec x_i$, contradizendo a irreflexividade de $\prec$. Como $|A| = n$ é finito, a descida termina em até $n$ passos em um minimal $m \in A$.'
+        - type: paragraph
+          text: '**(2) Construção da ordem.** Faça $A_1 = A$. Para $t = 1, \dots, n$, aplique (1) ao sub-*poset* finito $(A_t, \preceq)$ para escolher um minimal $a_t \in A_t$ e defina $A_{t+1} = A_t \setminus \{a_t\}$. Se $a_i \prec a_j$, então $a_j$ não pode ser minimal enquanto $a_i$ permanece no conjunto restante; logo $a_i$ sai antes de $a_j$, garantindo $i < j$.'
+
+  - type: paragraph
+    text: 'O módulo Python abaixo reúne as três submetas: calcula Warshall [(5.3)](#cap05-eq-warshall), audita propriedades e aplica a construção do teorema para ordenar seis serviços da Rede de Comunicação Confiável.'
+
+  - type: codewalk
+    id: cap05-code-warshall-topo
+    title: 'Warshall, auditoria e ordenação topológica em Python'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+
+      def warshall(mat: list[list[int]]) -> list[list[int]]:
+          n = len(mat)
+          w = [row[:] for row in mat]
+          for k in range(n):
+              for i in range(n):
+                  if w[i][k]:
+                      for j in range(n):
+                          w[i][j] = w[i][j] | w[k][j]
+          return w
+
+      def audit_properties(mat: list[list[int]]) -> dict[str, bool]:
+          n = len(mat)
+          return {
+              "reflexiva": all(mat[i][i] == 1 for i in range(n)),
+              "simetrica": all(mat[i][j] == mat[j][i] for i in range(n) for j in range(n)),
+              "antissimetrica": all(not (mat[i][j] and mat[j][i]) for i in range(n) for j in range(n) if i != j),
+              "transitiva": all((not (mat[i][k] and mat[k][j])) or bool(mat[i][j]) for i in range(n) for k in range(n) for j in range(n)),
+          }
+
+      def topological_sort(nodes: list[str], poset: list[list[int]]) -> list[str]:
+          remaining, order = list(range(len(nodes))), []
+          while remaining:
+              minimals = [v for v in remaining if not any(poset[u][v] == 1 for u in remaining if u != v)]
+              if not minimals:
+                  raise ValueError("Ciclo detectado.")
+              chosen = minimals[0]
+              order.append(chosen)
+              remaining.remove(chosen)
+          return [nodes[i] for i in order]
+
+      nodes = ["config", "chaves", "autenticacao", "log", "roteador", "painel"]
+      edges = [(0, 1), (0, 3), (1, 2), (2, 4), (3, 4), (3, 5), (4, 5)]
+      n = len(nodes)
+      m_rel = [[1 if (i, j) in edges else 0 for j in range(n)] for i in range(n)]
+      w_plus = warshall(m_rel)
+      w_star = [[1 if (i == j or w_plus[i][j]) else 0 for j in range(n)] for i in range(n)]
+      assert audit_properties(w_star) == {"reflexiva": True, "simetrica": False, "antissimetrica": True, "transitiva": True}
+      order = topological_sort(nodes, w_star)
+      pos = {name: idx for idx, name in enumerate(order)}
+      assert all(pos[nodes[u]] < pos[nodes[v]] for u, v in edges)
+      print("Ordem valida:", " -> ".join(order))
+    annotations:
+      - lines: "3-11"
+        note: '**2. Iterar pivôs $k$ em Warshall:** aplica a atualização booleana $O(n^3)$.'
+        shape: '(n, n) -> (n, n)'
+        eq_ref: '#cap05-eq-warshall'
+      - lines: "13-20"
+        note: '**3. Auditar propriedades do fecho:** verifica os quatro quantificadores sobre $M_R$.'
+        shape: '(n, n) -> dict[str, bool]'
+      - lines: "22-31"
+        note: '**Ordenação construtiva:** extrai um minimal de `remaining` a cada passo e detecta ciclos se a lista esvaziar.'
+      - lines: "33-43"
+        note: '**1. Montar matriz booleana** do DAG da rede, fechar $W^*$ e checar todas as dependências.'
+
+  - type: paragraph
+    text: 'Duas fronteiras limitam esse resultado: havendo ciclo, Warshall gera $W_{uv} = W_{vu} = 1$ ($u \ne v$), quebrando a antissimetria e impedindo ordenação topológica; sem finitude, um *poset* como $(\mathbb{Z}, \le)$ nem sequer possui elemento minimal.'
+
+  - type: heading
+    id: cap05-exercicios
+    level: 2
+    text: 'Exercícios de fixação e demonstração'
+
+  - type: paragraph
+    text: 'Resolva os cinco problemas no papel antes de abrir as dicas ou o gabarito auditável.'
+
+  - type: exercise
+    id: cap05-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap05
+    title: 'Propriedades e composição de relações'
+    prompt:
+      - type: paragraph
+        text: 'Em $A = \{1, 2, 3, 4\}$, tome $R = \{(1, 2), (2, 3), (3, 1), (4, 4)\}$ e $S = \{(1, 3), (2, 4), (3, 2), (4, 1)\}$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Classifique $R$ nas seis propriedades ([Definição](#cap05-def-relacao-propriedades)).'
+          - title: '(b)'
+            text: 'Calcule $S \circ R$ e $R \circ S$ e decida se comutam.'
+          - title: '(c)'
+            text: 'Calcule $|(S \circ R) \cup (R \circ S)|$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cheque diagonal e pares espelhados de $R$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em [(5.1)](#cap05-eq-composicao), $R$ age antes de $S$.'
+    numeric_check:
+      expected: 7
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 6'
+      traps:
+        - value: 8
+          tol_abs: 0.000001
+          feedback: 'Desconte o par comum às duas composições.'
+        - value: 4
+          tol_abs: 0.000001
+          feedback: 'Conta apenas uma composição.'
+        - value: 1
+          tol_abs: 0.000001
+          feedback: 'Isso é a interseção, não a união.'
+    solution:
+      strategy: 'Auditar $R$, compor nos dois sentidos e contar a união.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $R$ falha reflexividade ($(1, 1) \notin R$), irreflexividade ($(4, 4) \in R$), simetria ($(2, 1) \notin R$), assimetria (laço $(4, 4)$) e transitividade ($(1, 3) \notin R$); é apenas **antissimétrica**.'
+        - type: paragraph
+          text: '**(b)** $S \circ R = \{(1, 4), (2, 2), (3, 3), (4, 1)\}$ e $R \circ S = \{(1, 1), (2, 4), (3, 3), (4, 2)\}$, logo não comutam.'
+        - type: paragraph
+          text: '**(c)** Compartilham só $(3, 3)$, dando $4 + 4 - 1 = 7$.'
+      audit_points:
+        - 'Separou antissimetria de assimetria via $(4, 4)$.'
+        - 'Aplicou $R$ antes de $S$ em $S \circ R$.'
+        - 'Descontou $(3, 3)$ obtendo $7$.'
+      common_pitfall: 'Inverter $S \circ R$ com $R \circ S$ ou confundir antissimetria com assimetria.'
+      sanity_check: '$M_R \odot M_S$ e $M_S \odot M_R$ coincidem só em $(3, 3)$.'
+      insight: 'O laço $(4, 4)$ separa antissimetria de assimetria.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap05-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap05
+    title: 'Rastreamento de Warshall e conectividade'
+    prompt:
+      - type: paragraph
+        text: 'Em $A = \{1, 2, 3, 4\}$, seja $R = \{(1, 2), (1, 4), (2, 3), (3, 4), (4, 3)\}$ ([Exemplo 5.1](#cap05-we-warshall)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $W^{(1)}, W^{(2)}, W^{(3)}, W^{(4)} = M_{R^+}$.'
+          - title: '(b)'
+            text: 'Liste os pares novos em $R^+$ e calcule $|R^*|$.'
+          - title: '(c)'
+            text: 'Explique por que $R^*$ não é ordem parcial.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Combine entradas e saídas em cada pivô $k$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cheque em [(5.2)](#cap05-eq-fechos) quais laços já existem.'
+    numeric_check:
+      expected: 11
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 10'
+      traps:
+        - value: 9
+          tol_abs: 0.000001
+          feedback: '$9$ é $|R^+|$; falta unir $\Delta_A$.'
+        - value: 13
+          tol_abs: 0.000001
+          feedback: '$(3, 3)$ e $(4, 4)$ já estão em $R^+$.'
+        - value: 4
+          tol_abs: 0.000001
+          feedback: '$4$ conta só pares novos em $R^+$.'
+    solution:
+      strategy: 'Iterar $k = 1 \dots 4$, unir $\Delta_A$ sem duplicidade e apontar $3 \leftrightarrow 4$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Para $k = 1$, nada muda ($W^{(1)} = W^{(0)}$). Em $k = 2$, surge $(1, 3)$; em $k = 3$, surgem $(2, 4)$ e $(4, 4)$; em $k = 4$, surge $(3, 3)$, totalizando $|R^+| = 9$.'
+        - type: paragraph
+          text: '**(b)** Os $4$ pares novos em $R^+$ são $(1, 3), (2, 4), (4, 4)$ e $(3, 3)$. Como os laços $(3, 3)$ e $(4, 4)$ já pertencem a $R^+$, unir $\Delta_A$ acrescenta apenas $(1, 1)$ e $(2, 2)$, resultando em $|R^*| = 9 + 2 = 11$.'
+        - type: paragraph
+          text: '**(c)** Falha a antissimetria porque $(3, 4)$ e $(4, 3)$ pertencem a $R^*$ com $3 \ne 4$.'
+      audit_points:
+        - 'Obteve os $4$ pares novos nos pivôs corretos.'
+        - 'Evitou duplicidade em $(3, 3), (4, 4)$ achando $11$.'
+        - 'Citou $(3, 4), (4, 3)$ contra a antissimetria.'
+      common_pitfall: 'Somar $|R^+| + 4 = 13$ ignorando laços do ciclo.'
+      sanity_check: 'Linhas de $M_{R^*}$ somam $4 + 3 + 2 + 2 = 11$, e $M_{R^*} \odot M_{R^*} = M_{R^*}$.'
+      insight: '$R^*$ só é ordem parcial quando $R$ é acíclica.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap05-ex-03
+    number: 3
+    level: application
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap05
+    title: 'Diagrama de Hasse e ordenações topológicas'
+    prompt:
+      - type: paragraph
+        text: 'Em $M = \{a, b, c, d, e\}$, tome $\preceq$ como o fecho reflexivo-transitivo de $a \prec b$, $a \prec c$, $b \prec d$, $c \prec d$, $c \prec e$ e $a \prec d$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Obtenha as arestas de cobertura do diagrama de Hasse.'
+          - title: '(b)'
+            text: 'Ache minimais, mínimo, maximais, máximo, cadeia e anticadeia máximas.'
+          - title: '(c)'
+            text: 'Liste todas as ordenações topológicas e informe o total.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Elimine dependências implicadas por duas outras.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Fixe o início e separe $b$ antes/depois de $c$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Após $(a, c)$, o que restringe $e$?'
+    numeric_check:
+      expected: 5
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 4
+          tol_abs: 0.000001
+          feedback: 'Em $(a, c, \dots)$, $e$ pode vir antes de $b$.'
+        - value: 6
+          tol_abs: 0.000001
+          feedback: 'Confira $b \prec d$ e $c \prec d$.'
+        - value: 2
+          tol_abs: 0.000001
+          feedback: 'Há permutações entre $b$ e $\{c, e\}$.'
+    solution:
+      strategy: 'Cortar $a \prec d$, ler extremos e contar extensões em dois ramos.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Apenas $a \prec d$ é redundante ($a \prec b \prec d$). Coberturas ($5$): $a \lessdot b$, $a \lessdot c$, $b \lessdot d$, $c \lessdot d$, $c \lessdot e$.'
+        - type: paragraph
+          text: '**(b)** Minimal e mínimo: $a$. Maximais: $d, e$ (sem máximo). Cadeia máxima: tamanho $3$ ($\{a, b, d\}$); anticadeia máxima: tamanho $2$ ($\{b, c\}$).'
+        - type: paragraph
+          text: '**(c)** Começando em $a$: com $b$ antes de $c$, temos $(a, b, c, d, e)$ e $(a, b, c, e, d)$; com $c$ antes de $b$, $b \prec d$ dá $(a, c, b, d, e)$, $(a, c, b, e, d)$ e $(a, c, e, b, d)$. Total: **$5$**.'
+      audit_points:
+        - 'Eliminou só $a \prec d$, mantendo as $5$ coberturas.'
+        - 'Distinguiu $a$ mínimo de $d, e$ maximais sem máximo.'
+        - 'Incluiu $(a, c, e, b, d)$ nas $5$ ordenações.'
+      common_pitfall: 'Omitir $(a, c, e, b, d)$ supondo $b \prec e$.'
+      sanity_check: 'Das $120$ permutações, exatamente $5$ cumprem as $5$ coberturas.'
+      insight: 'Múltiplas ordenações refletem paralelismo entre módulos incomparáveis.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap05-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap02
+      - cap03
+      - cap05
+    title: 'Avaliação de afirmações sobre equivalências'
+    prompt:
+      - type: paragraph
+        text: 'Em $A \ne \emptyset$, classifique como **verdadeira** (prove) ou **falsa** (contraexemplo mínimo):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Se $R$ é simétrica e transitiva em $A$, então $R$ é reflexiva.'
+          - title: '(b)'
+            text: 'Se $R_1, R_2$ são equivalências em $A$, então $R_1 \cap R_2$ é equivalência.'
+          - title: '(c)'
+            text: 'Se $R_1, R_2$ são equivalências em $A$, então $R_1 \cup R_2$ é equivalência.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste em $|A| = 1, 2, 3$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (a), audite os quantificadores ([Capítulo 02](cap02#cap02-def-quantificadores)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), todo $a$ tem algum $b$ ligado? Compare $\land$ e $\lor$ na transitividade.'
+    solution:
+      verdict: 'Falso em (a), verdadeiro em (b) e falso em (c).'
+      strategy: 'Usar elemento isolado em (a), provar (b) diretamente e refutar (c) em $3$ elementos.'
+      steps:
+        - type: paragraph
+          text: '**(a) Falso.** $A = \{1\}, R = \emptyset$ é simétrica e transitiva por vacuidade, mas não reflexiva (para $R \ne \emptyset$, use $A = \{1, 2\}, R = \{(1, 1)\}$). A “prova” usual pressupõe sem garantia que todo $a \in A$ tem algum $b$ com $(a, b) \in R$.'
+        - type: paragraph
+          text: '**(b) Verdadeiro.** Para todo $a$, $(a, a) \in R_1 \cap R_2$. Simetria e transitividade em ambas implicam simetria e transitividade em $R_1 \cap R_2$.'
+        - type: paragraph
+          text: '**(c) Falso.** Em $A = \{1, 2, 3\}$, tome $R_1$ de $\{\{1, 2\}, \{3\}\}$ e $R_2$ de $\{\{1\}, \{2, 3\}\}$: $(1, 2), (2, 3) \in R_1 \cup R_2$, mas $(1, 3) \notin R_1 \cup R_2$.'
+      audit_points:
+        - 'Exibiu elemento isolado em (a) e a falha existencial.'
+        - 'Provou as três propriedades de $R_1 \cap R_2$ em (b).'
+        - 'Quebrou transitividade em $3$ elementos em (c).'
+      common_pitfall: 'Aceitar $(a, b) \implies (a, a)$ sem existência de $b$, ou testar só $|A| = 2$ em (c).'
+      sanity_check: 'Em $|A| = 4$ ($15$ equivalências), toda interseção é equivalência; em $|A| = 2$, toda união ainda é equivalência.'
+      insight: 'Interseção refina partições; união requer fecho transitivo $(R_1 \cup R_2)^+$.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap05-ex-05
+    number: 5
+    level: interleaved
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Auditoria no conjunto das partes e arestas de Hasse'
+    prompt:
+      - type: paragraph
+        text: 'Dado $S$ finito ($|S| \ge 2$) e $P = \mathcal{P}(S) \setminus \{\emptyset\}$ ([Capítulo 04](cap04#cap04-def-partes-cartesiano)), um engenheiro afirma que $(P, \subseteq)$ tem mínimo: **(1)** existe $M \in P$ minimal; **(2)** se $X \in P$ tem $M \nsubseteq X$, então $M \cap X \subsetneq M$; **(3)** logo $M \cap X$ contradiz a minimalidade de $M$ em $P$, forçando $M$ mínimo.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Aponte o passo falho e a condição violada ([Capítulo 04](cap04#cap04-def-conjuntos)).'
+          - title: '(b)'
+            text: 'Ache minimais e máximo de $(P, \subseteq)$ e prove: *poset* finito não vazio tem mínimo $\iff$ tem único minimal.'
+          - title: '(c)'
+            text: 'Para $|S| = 4$, conte as arestas de cobertura de $Q = \mathcal{P}(S) \setminus \{\emptyset, S\}$ sob $\subseteq$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste $S = \{1, 2\}, M = \{1\}, X = \{2\}$; em (c), agrupe por tamanho.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (b), use a descida finita de [Teorema](#cap05-teo-ordenacao-topologica).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (3), $M \cap X \in P$ sempre? Em (c), $|B| = |A| + 1$.'
+    numeric_check:
+      expected: 24
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 28'
+      traps:
+        - value: 32
+          tol_abs: 0.000001
+          feedback: '$32$ inclui arestas de $\emptyset$ e $S$.'
+        - value: 28
+          tol_abs: 0.000001
+          feedback: 'Removeu apenas um dos extremos.'
+        - value: 14
+          tol_abs: 0.000001
+          feedback: '$14$ é $|Q|$, não o total de arestas.'
+        - value: 12
+          tol_abs: 0.000001
+          feedback: '$12$ conta só uma camada.'
+    solution:
+      strategy: 'Expor $M \cap X = \emptyset \notin P$, provar minimal único por descida finita e somar coberturas em $Q$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Falha o **passo (3)**: $M \cap X \subsetneq M$ vale em (2), mas $M \cap X$ pode ser $\emptyset \notin P$ (ex.: $M = \{1\}, X = \{2\}$), sem violar minimalidade em $P$.'
+        - type: paragraph
+          text: '**(b)** Minimais: os $|S|$ unitários $\{s\}$; máximo: $S$. Em $(A, \preceq)$ finito não vazio: ($\Rightarrow$) mínimo $m$ cumpre $m \preceq m''$ para todo minimal $m''$, logo $m'' = m$; ($\Leftarrow$) com $m$ único minimal, qualquer $x \in A$ desce por cadeia finita até um minimal, necessariamente $m$, dando $m \preceq x$.'
+        - type: paragraph
+          text: '**(c)** Em $Q$ ($|S| = 4$), há $4$ unitários, $6$ pares e $4$ triplas: $4 \times 3 = 12$ coberturas ($1 \to 2$) e $6 \times 2 = 12$ ($2 \to 3$), total **$24$**.'
+      audit_points:
+        - 'Apontou (3) com $M \cap X = \emptyset \notin P$.'
+        - 'Provou ida e volta do minimal único.'
+        - 'Somou $12 + 12 = 24$ arestas em $Q$.'
+      common_pitfall: 'Culpar (2) ou estender (b) a *posets* infinitos.'
+      sanity_check: '$\mathcal{P}(S)$ tem $32$ arestas; sem as $4$ de $\emptyset$ e $4$ de $S$, restam $24$.'
+      insight: 'Excluir $\emptyset$ quebra o fechamento sob interseção.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com equivalências particionando conjuntos e ordens parciais organizando dependências acíclicas, passamos agora ao caso mais fértil das relações: aquelas que associam a cada entrada uma única saída. No [Capítulo 06](cap06), estudamos funções, composição, invertibilidade e o princípio da bijeção.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: epp2019discrete
+        context: 'Capítulo 8 trata relações binárias, propriedades, classes de equivalência, partições e ordens parciais.'
+      - cite: rosen2019discrete
+        context: 'Capítulo 9 cobre matrizes booleanas, fechos, algoritmo de Warshall, diagramas de Hasse e ordenação topológica.'
+      - cite: halmos1960naive
+        context: 'Seções 7 e 14 oferecem abordagem concisa de equivalências, partições e conjuntos parcialmente ordenados.'
+      - cite: lehman2018mcs
+        context: 'Capítulo 10 desenvolve ordens parciais, DAGs, cadeias, anticadeias e escalonamento paralelo.'
+      - cite: cormen2022clrs
+        context: 'Seção 20.4 analisa ordenação topológica em grafos direcionados acíclicos.'
