@@ -230,6 +230,24 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.macroPolicyCockpitWidget,
       ),
   },
+  'sentence-surgery-lab': {
+    id: 'sentence-surgery-lab',
+    bookSlug: 'escrita-argumentacao',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./escrita-argumentacao/sentence-surgery-lab').then(
+        (m) => m.sentenceSurgeryLabWidget,
+      ),
+  },
+  'cohesion-flow-lab': {
+    id: 'cohesion-flow-lab',
+    bookSlug: 'escrita-argumentacao',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./escrita-argumentacao/cohesion-flow-lab').then(
+        (m) => m.cohesionFlowLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
