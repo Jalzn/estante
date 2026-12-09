@@ -1,0 +1,737 @@
+id: cap05
+kind: chapter
+number: "05"
+title: 'Atenção Multicabeças, MQA e GQA'
+summary: 'Por que uma única distribuição de atenção gera gargalo de foco, como a atenção multicabeças equivale à soma de subespaços de baixo posto no fluxo residual e como MQA e GQA comprimem o estado $K, V$ na geração.'
+status: rascunho
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Em “O médico disse ao paciente que ele precisava repousar”, o pronome “ele” precisa checar concordância de gênero, o sujeito da oração anterior e a ligação com “repousar”. Uma única *softmax* por posição só foca um padrão de mistura por vez; dividir pesos entre sintaxe local e correferência distante borra ambos. Multiplicar cópias paralelas dessa atenção resolve o foco, mas infla as chaves e valores retidos na geração até sufocar a memória.'
+
+  - type: chapter_contract
+    context: 'Estende a atenção escalada do [Capítulo 04](cap04) para múltiplas cabeças sobre o fluxo residual do [Capítulo 03](cap03), definindo o módulo de atenção do *Lumen-LM*.'
+    prerequisites:
+      - 'Fluxo residual aditivo e tensores `(B, T, d)` ([Capítulo 03](cap03)).'
+      - 'Atenção por produto escalar escalado e máscara causal ([Capítulo 04](cap04)).'
+      - 'Multiplicação matricial em blocos e cota $\operatorname{posto}(AB) \le \min(\operatorname{posto}(A), \operatorname{posto}(B))$.'
+    objectives:
+      - 'Demonstrar que concatenar $h$ cabeças e projetar por $W_O$ equivale exatamente à soma de $h$ subespaços de baixo posto no fluxo residual.'
+      - 'Contabilizar parâmetros ($2d^2 + 2d\,n_{\text{kv}}d_k$) e memória de estado $K, V$ entre MHA, GQA e MQA.'
+      - 'Implementar e verificar em PyTorch o módulo `GroupedQueryAttention` para o *Lumen-Nano*.'
+    key_terms:
+      - term: 'MHA (*Multi-Head Attention*)'
+        role: '$h$ cabeças paralelas de dimensão $d_k = d/h$ com projeções próprias $Q, K, V$.'
+      - term: 'Circuitos $QK$ e $OV$'
+        role: 'Operadores $W_Q^{(i)}(W_K^{(i)})^\top$ e $W_V^{(i)}W_O^{(i)}$ (posto $\le d_k$) que controlam leitura e escrita.'
+      - term: 'MQA e GQA'
+        role: 'Compartilhamento de $K, V$ em $n_{\text{kv}}=1$ cabeça ou em $n_{\text{kv}}$ grupos de $g = h/n_{\text{kv}}$ consultas.'
+
+  - type: heading
+    id: cap05-gargalo-cabeca-unica
+    level: 2
+    text: 'O gargalo de uma cabeça'
+
+  - type: paragraph
+    text: 'No [Capítulo 04](cap04), uma camada de autoatenção gera uma única matriz de pesos $P \in \mathbb{R}^{T \times T}$. Na posição $t$, a linha $P_{t,:}$ aplica a mesma distribuição *softmax* a todas as $d$ coordenadas dos vetores de valor $V$.'
+
+  - type: paragraph
+    text: 'Esse acoplamento cria um gargalo de foco. Se o *token* $t$ precisa recuperar simultaneamente o artigo vizinho (sintaxe local) e um substantivo distante (correferência), uma única *softmax* precisa sacrificar um dos alvos ou fundi-los em uma média difusa.'
+
+  - type: paragraph
+    text: 'Para sustentar múltiplos padrões de mistura em paralelo, Vaswani et al. [@vaswani2017attention] propuseram a **atenção multicabeças** (*Multi-Head Attention*, MHA). Particionamos a largura $d$ em $h$ cabeças de dimensão $d_k = d/h$, concatenamos suas saídas e projetamos o conjunto de volta por $W_O \in \mathbb{R}^{d \times d}$.'
+
+  - type: formula
+    id: cap05-eq-mha-concat
+    label: "(5.1)"
+    latex: |
+      \begin{aligned}
+      H^{(i)} &= \operatorname{softmax}\!\left(\frac{(X W_Q^{(i)})(X W_K^{(i)})^\top}{\sqrt{d_k}} + M\right) X W_V^{(i)} \in \mathbb{R}^{T \times d_k}, \qquad i = 1, \dots, h, \\
+      \operatorname{MHA}(X) &= \operatorname{Concat}\!\bigl(H^{(1)}, \dots, H^{(h)}\bigr)\, W_O \in \mathbb{R}^{T \times d}
+      \end{aligned}
+    intuition: 'Cada cabeça calcula seu próprio mapa *softmax* $P^{(i)}$ em dimensão $d_k$, e $W_O$ remapeia as $h$ saídas concatenadas para $\mathbb{R}^d$.'
+    annotations:
+      - symbol: 'W_Q^{(i)}, W_K^{(i)}, W_V^{(i)} \in \mathbb{R}^{d \times d_k}'
+        meaning: 'Projeções da cabeça $i$ (sem vetores de viés, convenção moderna).'
+      - symbol: 'd_k = d / h'
+        meaning: 'Largura por cabeça que mantém a concatenação com $h \cdot d_k = d$ colunas.'
+      - symbol: 'W_O \in \mathbb{R}^{d \times d}'
+        meaning: 'Projeção de saída no espaço do fluxo residual.'
+
+  - type: paragraph
+    text: 'Em dois casos extremos da [Equação (5.1)](#cap05-eq-mha-concat): com $h = 1$ ($d_k = d$), recuperamos a atenção causal de cabeça única seguida de $W_O$; com $h = d$ ($d_k = 1$), cada cabeça compara apenas escalares 1D, perdendo riqueza relacional.'
+
+  - type: callout
+    variant: pitfall
+    id: cap05-pitfall-fatiamento
+    title: 'Armadilha: cabeças não fatiam $X$ nem multiplicam pesos por $h$'
+    blocks:
+      - type: paragraph
+        text: 'Cada projeção $W_Q^{(i)}, W_K^{(i)}, W_V^{(i)} \in \mathbb{R}^{d \times d_k}$ lê **todas** as $d$ coordenadas de $\mathbf{x}_t$, não uma fatia isolada. Empilhando as $h$ cabeças em $W_Q, W_K, W_V \in \mathbb{R}^{d \times d}$ junto de $W_O$, o custo em MHA sem viés permanece fixo em $4 d^2$ parâmetros, independente de $h$.'
+
+  - type: heading
+    id: cap05-soma-subespacos
+    level: 2
+    text: 'Equivalência como soma de subespaços'
+
+  - type: paragraph
+    text: 'A forma $\operatorname{Concat}(\dots)\, W_O$ sugere um acoplamento inseparável entre cabeças. Porém, fatiando $W_O$ em blocos horizontais de $d_k$ linhas, a multiplicação por blocos revela que MHA é uma soma aditiva direta no fluxo residual ([Capítulo 03](cap03#cap03-eq-fluxo-residual)).'
+
+  - type: callout
+    variant: proposition
+    id: cap05-prop-equivalencia-soma
+    title: 'Decomposição aditiva de MHA em circuitos $QK$ e $OV$'
+    blocks:
+      - type: paragraph
+        text: 'Particione $W_O \in \mathbb{R}^{d \times d}$ em $h$ blocos horizontais $W_O^{(i)} \in \mathbb{R}^{d_k \times d}$ ($W_O^\top = [(W_O^{(1)})^\top \;\cdots\; (W_O^{(h)})^\top]$). Para toda entrada $X \in \mathbb{R}^{T \times d}$:'
+      - type: formula
+        id: cap05-eq-mha-soma
+        label: "(5.2)"
+        latex: |
+          \operatorname{MHA}(X) = \sum_{i=1}^{h} P^{(i)} X\, \underbrace{W_V^{(i)} W_O^{(i)}}_{W_{OV}^{(i)}},
+          \qquad
+          P^{(i)} = \operatorname{softmax}\!\left(\frac{X\, \overbrace{W_Q^{(i)} (W_K^{(i)})^\top}^{W_{QK}^{(i)}}\, X^\top}{\sqrt{d_k}} + M\right)
+        intuition: 'Concatenar cabeças e projetar por $W_O$ equivale exatamente a somar no fluxo residual $h$ operadores independentes de posto no máximo $d_k$.'
+        annotations:
+          - symbol: 'W_{QK}^{(i)} = W_Q^{(i)} (W_K^{(i)})^\top'
+            meaning: 'Circuito $QK$ ($d \times d$, posto $\le d_k$) que define quem atende a quem.'
+          - symbol: 'W_{OV}^{(i)} = W_V^{(i)} W_O^{(i)}'
+            meaning: 'Circuito $OV$ ($d \times d$, posto $\le d_k$) que define o que é escrito em $\mathbb{R}^d$.'
+    proof:
+      idea: 'Particionamos $W_O$ em $h$ faixas de $d_k$ linhas para converter $\operatorname{Concat}(H^{(1)}, \dots, H^{(h)}) W_O$ na soma $\sum_{i=1}^h H^{(i)} W_O^{(i)}$; as cotas de posto seguem da fatoração por $\mathbb{R}^{d_k}$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 (Partição):** como $H^{(i)} \in \mathbb{R}^{T \times d_k}$ e $h d_k = d$, particionamos $W_O \in \mathbb{R}^{d \times d}$ em $h$ blocos $W_O^{(i)} \in \mathbb{R}^{d_k \times d}$.'
+        - type: paragraph
+          text: '**Passo 2 (Produto em blocos):** pela multiplicação matricial por blocos, a concatenação horizontal multiplicada pela pilha vertical vira soma:'
+        - type: formula
+          latex: |
+            \operatorname{Concat}\!\bigl(H^{(1)}, \dots, H^{(h)}\bigr)\, W_O
+            = \begin{bmatrix} H^{(1)} & \cdots & H^{(h)} \end{bmatrix}
+              \begin{bmatrix} W_O^{(1)} \\ \vdots \\ W_O^{(h)} \end{bmatrix}
+            = \sum_{i=1}^{h} H^{(i)} W_O^{(i)}.
+        - type: paragraph
+          text: '**Passo 3 (Circuitos e posto):** substituindo $H^{(i)} = P^{(i)} X W_V^{(i)}$ e associando os fatores, obtemos $\sum_{i=1}^h P^{(i)} X (W_V^{(i)} W_O^{(i)})$ e $(X W_Q^{(i)})(X W_K^{(i)})^\top = X (W_Q^{(i)}(W_K^{(i)})^\top) X^\top$. Como cada fator tem largura ou altura $d_k$, ambos $W_{QK}^{(i)}$ e $W_{OV}^{(i)}$ têm posto $\le d_k$.'
+
+  - type: paragraph
+    text: 'Pela [Equação (5.2)](#cap05-eq-mha-soma), as $h$ cabeças de uma camada operam em paralelo sobre o barramento residual sem depender umas das outras. Com $W_O = I_d$, $W_O^{(i)}$ escreve $H^{(i)}$ em coordenadas disjuntas; com $W_O$ treinável, cada cabeça gira seu subespaço de escrita livremente em $\mathbb{R}^d$.'
+
+  - type: checkpoint
+    id: cap05-chk-posto-circuitos
+    title: 'Compressão paramétrica do circuito $OV$'
+    prompt: 'No *Lumen-Nano* ($d = 128, h = 4, d_k = 32$), $W_{OV}^{(1)} = W_V^{(1)} W_O^{(1)}$ mede $128 \times 128$. Qual é a razão entre as entradas de uma matriz densa $128 \times 128$ e o total de parâmetros do par fatorado $(W_V^{(1)}, W_O^{(1)})$?'
+    numeric_check:
+      expected: 2
+      tol_abs: 0.001
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 4
+          tol_abs: 0.001
+          feedback: 'Contou só $W_V^{(1)}$; some também $W_O^{(1)}$.'
+        - value: 0.5
+          tol_abs: 0.001
+          feedback: 'Razão invertida (fatorada sobre densa).'
+        - value: 32
+          tol_abs: 0.001
+          feedback: '$32$ é o teto de posto $d_k$, não a razão paramétrica.'
+    verified_by: 'verification/cap05_verify.py::verify_checkpoint_circuitos'
+    answer:
+      - type: paragraph
+        text: 'Densa: $128^2 = 16\,384$. Par fatorado: $2 \cdot d \cdot d_k = 8\,192$. Razão: $d^2 / (2 d d_k) = h / 2 = 2$. Critério: acertou se somou os dois fatores e obteve $2$.'
+
+  - type: heading
+    id: cap05-mqa-gqa-estado-kv
+    level: 2
+    text: 'Do MHA ao MQA e GQA'
+
+  - type: paragraph
+    text: 'Na geração autorregressiva, o passo $t$ recebe apenas o novo *token* $\mathbf{x}_t$, mas $\mathbf{q}_t$ precisa consultar todas as chaves $\mathbf{k}_1, \dots, \mathbf{k}_t$ e ponderar todos os valores $\mathbf{v}_1, \dots, \mathbf{v}_t$ anteriores. Para evitar recomputá-los a cada passo, mantemos em memória o estado acumulado de chaves e valores (o ***KV cache***).'
+
+  - type: paragraph
+    text: 'Em MHA, cada *token* armazena $h$ chaves e $h$ valores por camada ($2 h d_k = 2 d$ escalares). Em contextos longos com dezenas de camadas, ler e reter esse estado torna-se o principal gargalo de memória na geração.'
+
+  - type: paragraph
+    text: 'Shazeer [@shazeer2019fast] introduziu a **atenção multiconsulta** (*Multi-Query Attention*, MQA): mantemos $h$ cabeças de consulta $Q$, mas compartilhamos apenas **uma** chave e **um** valor ($n_{\text{kv}} = 1$). Isso comprime o estado $K, V$ em $h\times$, ao custo de possível queda de qualidade em escala.'
+
+  - type: paragraph
+    text: 'Ainslie et al. [@ainslie2023gqa] interpolaram os dois extremos na **atenção com consultas agrupadas** (*Grouped-Query Attention*, GQA). Dividimos as $h$ consultas em $n_{\text{kv}}$ grupos (divisor de $h$), cada grupo de $g = h / n_{\text{kv}}$ consultas compartilhando um par $(K^{(j)}, V^{(j)})$.'
+
+  - type: formula
+    id: cap05-eq-gqa
+    label: "(5.3)"
+    latex: |
+      \begin{aligned}
+      H^{(i)} &= \operatorname{softmax}\!\left(\frac{(X W_Q^{(i)})(X W_K^{(j(i))})^\top}{\sqrt{d_k}} + M\right) X W_V^{(j(i))}, \qquad j(i) = \left\lceil \frac{i}{g} \right\rceil, \\
+      \operatorname{GQA}(X) &= \operatorname{Concat}\!\bigl(H^{(1)}, \dots, H^{(h)}\bigr)\, W_O, \qquad g = \frac{h}{n_{\text{kv}}}
+      \end{aligned}
+    intuition: 'Cada grupo de $g$ consultas compartilha um único par $(K^{(j)}, V^{(j)})$, preservando $h$ distribuições *softmax* com apenas $n_{\text{kv}}$ conjuntos de chaves e valores.'
+    annotations:
+      - symbol: 'n_{\text{kv}}'
+        meaning: 'Número de cabeças $K, V$ por camada ($1 \le n_{\text{kv}} \le h$, divisor de $h$).'
+      - symbol: 'g = h / n_{\text{kv}}'
+        meaning: 'Número de consultas por grupo compartilhado.'
+      - symbol: 'j(i)'
+        meaning: 'Índice do par $(K^{(j)}, V^{(j)})$ associado à consulta $i$.'
+
+  - type: paragraph
+    text: 'Com $n_{\text{kv}} = h$ ($g = 1$), a [Equação (5.3)](#cap05-eq-gqa) recupera MHA; com $n_{\text{kv}} = 1$ ($g = h$), recupera MQA [@shazeer2019fast]. Ainslie et al. [@ainslie2023gqa] mostraram ainda ser possível converter um modelo MHA pronto em GQA tomando a média das projeções $K, V$ de cada grupo com breve reajuste (*uptraining*).'
+
+  - type: paragraph
+    text: 'Compare no diagrama abaixo como as cabeças de consulta $Q$ conectam-se aos pares $(K, V)$ nos três regimes e verifique na base o fator de redução do estado acumulado.'
+
+  - type: diagram
+    id: cap05-diag-mha-gqa-mqa
+    title: 'MHA, GQA e MQA: compartilhamento de chaves e valores'
+    engine: svg_asset
+    src: assets/diagrams/mha-gqa-mqa.svg
+    caption: 'Esquema lado a lado de MHA ($n_{\text{kv}} = h$), GQA ($1 < n_{\text{kv}} < h$, grupos de tamanho $g = h/n_{\text{kv}}$) e MQA ($n_{\text{kv}} = 1$). Todas mantêm $h$ cabeças de consulta e reduzem o estado $K, V$ exatamente por $n_{\text{kv}} / h$.'
+    alt: 'Diagrama comparativo em três colunas: à esquerda, MHA com cada cabeça de consulta conectada ao seu próprio par K e V; ao centro, GQA com grupos de consultas compartilhando um par K e V por grupo; à direita, MQA com todas as consultas compartilhando um único par K e V, indicando na base a redução proporcional do estado K e V.'
+
+  - type: paragraph
+    text: 'O diagrama destaca a preservação de $h$ consultas e da projeção $W_O$ em todos os regimes: cada camada continua gerando $h$ mapas *softmax* distintos, enquanto encolhem apenas $W_K, W_V \in \mathbb{R}^{d \times (n_{\text{kv}} d_k)}$ e a memória de contexto.'
+
+  - type: heading
+    id: cap05-contabilidade-exata
+    level: 3
+    text: 'Contabilidade de parâmetros e estado $K, V$'
+
+  - type: paragraph
+    text: 'Somando $W_Q, W_O \in \mathbb{R}^{d \times d}$ e $W_K, W_V \in \mathbb{R}^{d \times (n_{\text{kv}} d_k)}$ (sem vieses), obtemos a contabilidade exata de parâmetros por camada e do estado $K, V$ por *token* em $L$ camadas com $b$ bytes por elemento.'
+
+  - type: formula
+    id: cap05-eq-contabilidade-gqa
+    label: "(5.4)"
+    latex: |
+      \begin{aligned}
+      P_{\text{attn}} &= 2 d^2 + 2 d\, n_{\text{kv}} d_k = 2 d^2 \!\left(1 + \frac{n_{\text{kv}}}{h}\right), \\
+      M_{\text{KV/tok}} &= 2\, L\, n_{\text{kv}}\, d_k\, b = 2\, L\, d\, b \cdot \frac{n_{\text{kv}}}{h}
+      \end{aligned}
+    intuition: 'O estado $K, V$ encolhe linearmente por $n_{\text{kv}} / h$, enquanto os parâmetros de atenção esbarram no piso $2 d^2$ imposto por $W_Q$ e $W_O$.'
+    annotations:
+      - symbol: 'P_{\text{attn}}'
+        meaning: 'Parâmetros da subcamada de atenção em uma camada (sem vieses).'
+      - symbol: 'M_{\text{KV/tok}}'
+        meaning: 'Memória do estado $K, V$ por *token* somando todas as $L$ camadas.'
+      - symbol: 'b'
+        meaning: 'Bytes por elemento (`BF16`: $b = 2$; `FP32`: $b = 4$).'
+
+  - type: paragraph
+    text: 'Para $n_{\text{kv}} = h$, recuperamos $P_{\text{attn}} = 4 d^2$ e $M_{\text{KV/tok}} = 2 L d b$; já para $n_{\text{kv}} \ll h$, o estado $K, V$ cai $g\times$ enquanto $P_{\text{attn}}$ nunca cai abaixo de metade de MHA. A tabela seguinte avalia a [Equação (5.4)](#cap05-eq-contabilidade-gqa) nas três escalas congeladas do *Lumen-LM* ([Tabela 0.1](cap00#cap00-tab-lumen-lm)).'
+
+  - type: table
+    id: cap05-tab-lumen-mha-gqa-mqa
+    variant: comparison
+    row_headers: true
+    caption: 'Parâmetros por camada ($P_{\text{attn}}$) e estado $K, V$ em `BF16` ($b = 2$, base binária $1\text{ KiB} = 2^{10}\text{ B}$, $1\text{ GiB} = 2^{30}\text{ B}$) no *Lumen-LM*.'
+    columns:
+      - 'Escala e regime'
+      - '$h / n_{\text{kv}}$'
+      - '$P_{\text{attn}}$ / camada'
+      - '$M_{\text{KV/tok}}$'
+      - 'Em $T_{\max}$'
+      - 'Fator $K, V$'
+    align: [left, right, right, right, right, right]
+    rows:
+      - ['*Lumen-Nano* MHA ($T_{\max}=256$)', '$4 / 4$', '$65\,536$', '$2\text{ KiB}$', '$512\text{ KiB}$', '$1\times$']
+      - ['***Lumen-Nano* GQA** (congelado)', '$4 / 2$', '$49\,152$', '$1\text{ KiB}$', '$256\text{ KiB}$', '$2\times$']
+      - ['*Lumen-Nano* MQA', '$4 / 1$', '$40\,960$', '$0{,}5\text{ KiB}$', '$128\text{ KiB}$', '$4\times$']
+      - ['*Lumen-7B* MHA ($T_{\max}=8\,192$)', '$32 / 32$', '$67\,108\,864$', '$512\text{ KiB}$', '$4\text{ GiB}$', '$1\times$']
+      - ['***Lumen-7B* GQA** (congelado)', '$32 / 8$', '$41\,943\,040$', '$128\text{ KiB}$', '$1\text{ GiB}$', '$4\times$']
+      - ['*Lumen-7B* MQA', '$32 / 1$', '$34\,603\,008$', '$16\text{ KiB}$', '$128\text{ MiB}$', '$32\times$']
+      - ['*Lumen-70B* MHA ($T_{\max}=8\,192$)', '$64 / 64$', '$268\,435\,456$', '$2{,}5\text{ MiB}$', '$20\text{ GiB}$', '$1\times$']
+      - ['***Lumen-70B* GQA** (congelado)', '$64 / 8$', '$150\,994\,944$', '$320\text{ KiB}$', '$2{,}5\text{ GiB}$', '$8\times$']
+      - ['*Lumen-70B* MQA', '$64 / 1$', '$136\,314\,880$', '$40\text{ KiB}$', '$320\text{ MiB}$', '$64\times$']
+
+  - type: paragraph
+    text: 'Pela [Tabela 5.1](#cap05-tab-lumen-mha-gqa-mqa), em $T_{\max} = 8\,192$ (`BF16`) a GQA corta o estado $K, V$ de uma sequência de $4\text{ GiB}$ para $1\text{ GiB}$ no *Lumen-7B* ($4\times$) e de $20\text{ GiB}$ para $2{,}5\text{ GiB}$ no *Lumen-70B* ($8\times$).'
+
+  - type: checkpoint
+    id: cap05-chk-gqa-param-ratio
+    title: 'Parâmetros remanescentes em GQA'
+    prompt: 'Convertendo uma camada MHA ($h = 32$) para GQA ($n_{\text{kv}} = 8$), o estado $K, V$ cai para $25\%$. Qual porcentagem exata dos parâmetros de atenção da camada ($P_{\text{GQA}} / P_{\text{MHA}}$) **permanece**?'
+    numeric_check:
+      expected: 62.5
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 50.0'
+      traps:
+        - value: 25.0
+          tol_abs: 0.05
+          feedback: 'Fração do estado $K, V$; $W_Q$ e $W_O$ permanecem intactas.'
+        - value: 37.5
+          tol_abs: 0.05
+          feedback: 'Fração removida; a pergunta pede a fração remanescente.'
+        - value: 81.25
+          tol_abs: 0.05
+          feedback: 'Reduziu apenas $W_K$ ou $W_V$, não ambos.'
+    verified_by: 'verification/cap05_verify.py::verify_checkpoint_gqa_ratio'
+    answer:
+      - type: paragraph
+        text: 'Pela [Equação (5.4)](#cap05-eq-contabilidade-gqa), $(1 + 8/32)/2 = 0{,}625$, logo permanecem **$62{,}5\%$**. Critério: acertou se manteve $W_Q$ e $W_O$ fixas e reduziu apenas $W_K$ e $W_V$.'
+
+  - type: heading
+    id: cap05-exemplo-implementacao
+    level: 2
+    text: 'Decomposição numérica e implementação GQA'
+
+  - type: paragraph
+    text: 'Organizamos o cálculo à mão e o código em PyTorch em quatro submetas: projetar e particionar cabeças, calcular atenção causal por grupo, recompor a saída no fluxo residual e contabilizar parâmetros e estado $K, V$.'
+
+  - type: worked_example
+    id: cap05-we-equivalencia-lumen7b
+    kind: worked_example
+    title: 'Exemplo 5.1: Soma de cabeças e orçamento do Lumen-7B'
+    setup: 'Parte A: com $T = 2, d = 4, h = 2, d_k = 2$ e $X = \begin{bmatrix} 1 & 0 & 1 & 0 \\ 0 & 1 & 0 & 1 \end{bmatrix}$, verifique a [Equação (5.2)](#cap05-eq-mha-soma). Parte B: calcule $P_{\text{attn}}$ e a memória $K, V$ em `BF16` para $T = 8\,192$ no *Lumen-7B* ($L=32, d=4\,096, h=32, n_{\text{kv}}=8$).'
+    verified_by: 'verification/cap05_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 (Parte A)'
+        subgoal: '1. Projetar e particionar cabeças'
+        text: 'Escolha $W_Q^{(1)} = W_V^{(1)} = \begin{bmatrix} I_2 \\ 0_2 \end{bmatrix}$, $W_K^{(1)} = \begin{bmatrix} 0 & 1 \\ 1 & 0 \\ 0 & 0 \\ 0 & 0 \end{bmatrix}$, $W_Q^{(2)} = W_K^{(2)} = 0_{4\times 2}$ e $W_V^{(2)} = \begin{bmatrix} 0_2 \\ 2 I_2 \end{bmatrix}$. Resultam $Q^{(1)} = V^{(1)} = I_2$, $K^{(1)} = \begin{bmatrix} 0 & 1 \\ 1 & 0 \end{bmatrix}$ e $V^{(2)} = 2 I_2$.'
+      - label: 'Passo 2 (Parte A)'
+        subgoal: '2. Calcular atenção causal por grupo'
+        text: 'Com escala $1/\sqrt{2}$ e máscara causal ($s_{0,1} = -\infty$), a linha $0$ dá $[1, 0]$ nas duas cabeças. Na linha $1$, a Cabeça $1$ recebe $[1/\sqrt{2}, 0]$, gerando $[0{,}6698,\, 0{,}3302]$; a Cabeça $2$ recebe $[0, 0]$, gerando $[0{,}5,\, 0{,}5]$:'
+        formula: |
+          H^{(1)} \approx \begin{bmatrix} 1 & 0 \\ 0{,}6698 & 0{,}3302 \end{bmatrix},
+          \qquad
+          H^{(2)} = \begin{bmatrix} 2 & 0 \\ 1 & 1 \end{bmatrix}
+      - label: 'Passo 3 (Parte A)'
+        subgoal: '3. Recompor saída no fluxo residual'
+        text: 'Com $W_O^{(1)} = \begin{bmatrix} 1 & 0 & 1 & 0 \\ 0 & 1 & 0 & -1 \end{bmatrix}$ e $W_O^{(2)} = \begin{bmatrix} 0 & 1 & 0 & 1 \\ 1 & 0 & -1 & 0 \end{bmatrix}$, somar $H^{(1)}W_O^{(1)} + H^{(2)}W_O^{(2)}$ reproduz exatamente $\operatorname{Concat}(H^{(1)}, H^{(2)}) W_O$:'
+        formula: |
+          Y = H^{(1)}W_O^{(1)} + H^{(2)}W_O^{(2)} \approx \begin{bmatrix} 1 & 2 & 1 & 2 \\ 1{,}6698 & 1{,}3302 & -0{,}3302 & 0{,}6698 \end{bmatrix}
+      - label: 'Passo 4 (Parte B)'
+        subgoal: '4. Contabilizar parâmetros e estado K,V'
+        faded: true
+        prompt: 'No *Lumen-7B* (`BF16`, $T = 8\,192$), calcule $P_{\text{attn}}$ por camada em MHA e GQA ($n_{\text{kv}} = 8$) e a economia em $\text{GiB}$ no estado $K, V$ por sequência.'
+        text: 'Por camada, $P_{\text{attn}}$ cai de $67\,108\,864$ (MHA) para $41\,943\,040$ (GQA, $-25\,165\,824$ pesos). O estado $K, V$ em $T = 8\,192$ cai de $4\text{ GiB}$ para $1\text{ GiB}$, economizando **$3\text{ GiB}$** por sequência.'
+    takeaway: 'Cada cabeça aplica um padrão distinto somado no fluxo residual, enquanto GQA reduz o estado $K, V$ exatamente por $h / n_{\text{kv}}$.'
+
+  - type: paragraph
+    text: 'O módulo em PyTorch [@paszke2019pytorch] abaixo implementa `GroupedQueryAttention` para o *Lumen-Nano* ($d = 128, h = 4, n_{\text{kv}} = 2$) seguindo as submetas do [Exemplo 5.1](#cap05-we-equivalencia-lumen7b) e testa a identidade da [Equação (5.2)](#cap05-eq-mha-soma) (verificada também em NumPy [@numpy2020harris]).'
+
+  - type: codewalk
+    id: cap05-code-gqa-lumen-nano
+    title: 'GroupedQueryAttention no Lumen-Nano e equivalência soma-de-cabeças'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import math
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      class GroupedQueryAttention(nn.Module):
+          def __init__(self, d_model: int, n_heads: int, n_kv_heads: int) -> None:
+              super().__init__()
+              assert d_model % n_heads == 0 and n_heads % n_kv_heads == 0
+              self.n_heads = n_heads
+              self.n_kv_heads = n_kv_heads
+              self.group_size = n_heads // n_kv_heads
+              self.d_k = d_model // n_heads
+              self.w_q = nn.Linear(d_model, n_heads * self.d_k, bias=False)
+              self.w_k = nn.Linear(d_model, n_kv_heads * self.d_k, bias=False)
+              self.w_v = nn.Linear(d_model, n_kv_heads * self.d_k, bias=False)
+              self.w_o = nn.Linear(n_heads * self.d_k, d_model, bias=False)
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              B, T, d = x.shape
+              q = self.w_q(x).view(B, T, self.n_heads, self.d_k).transpose(1, 2)
+              k = self.w_k(x).view(B, T, self.n_kv_heads, self.d_k).transpose(1, 2)
+              v = self.w_v(x).view(B, T, self.n_kv_heads, self.d_k).transpose(1, 2)
+              k = k.repeat_interleave(self.group_size, dim=1)
+              v = v.repeat_interleave(self.group_size, dim=1)
+              scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.d_k)
+              mask = torch.triu(torch.full((T, T), float("-inf"), device=x.device), diagonal=1)
+              weights = F.softmax(scores + mask, dim=-1)
+              out = (weights @ v).transpose(1, 2).contiguous().view(B, T, d)
+              return self.w_o(out)
+
+
+      def sum_of_heads_reference(attn: GroupedQueryAttention, x: torch.Tensor) -> torch.Tensor:
+          _, T, _ = x.shape
+          mask = torch.triu(torch.full((T, T), float("-inf"), device=x.device), diagonal=1)
+          y_sum = torch.zeros_like(x)
+          wq, wk, wv, wo = attn.w_q.weight.T, attn.w_k.weight.T, attn.w_v.weight.T, attn.w_o.weight.T
+          for i in range(attn.n_heads):
+              j = i // attn.group_size
+              sq = slice(i * attn.d_k, (i + 1) * attn.d_k)
+              skv = slice(j * attn.d_k, (j + 1) * attn.d_k)
+              q_i, k_j, v_j = x @ wq[:, sq], x @ wk[:, skv], x @ wv[:, skv]
+              p_i = F.softmax((q_i @ k_j.transpose(-2, -1)) / math.sqrt(attn.d_k) + mask, dim=-1)
+              y_sum = y_sum + (p_i @ v_j) @ wo[sq, :]
+          return y_sum
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(0)
+          gqa = GroupedQueryAttention(d_model=128, n_heads=4, n_kv_heads=2)
+          x = torch.randn(2, 8, 128)
+          y_concat = gqa(x)
+          y_sum = sum_of_heads_reference(gqa, x)
+          max_diff = (y_concat - y_sum).abs().max().item()
+          n_params = sum(p.numel() for p in gqa.parameters())
+          assert y_concat.shape == (2, 8, 128) and n_params == 49_152 and max_diff < 1e-6
+          print(f"params={n_params} | shape={tuple(y_concat.shape)} | max_diff={max_diff:.2e}")
+    annotations:
+      - lines: "16-19"
+        note: '**1. Projeções GQA:** define $W_Q, W_O$ ($128\times 128$) e $W_K, W_V$ ($128\times 64$), somando $49\,152$ pesos.'
+        shape: '(B, T, d) -> (B, T, n_kv * d_k)'
+        eq_ref: '#cap05-eq-contabilidade-gqa'
+      - lines: "23-27"
+        note: '**1. Particionar grupos:** transpõe cabeças antes de $T$ e expande cada par $(K, V)$ para $g = 2$ consultas.'
+        shape: '(B, n_kv, T, d_k) -> (B, h, T, d_k)'
+        eq_ref: '#cap05-eq-gqa'
+      - lines: "28-32"
+        note: '**2 e 3. Atenção causal e $W_O$:** aplica máscara superior, concatena cabeças e projeta em $\mathbb{R}^d$.'
+        shape: '(B, h, T, d_k) -> (B, T, d)'
+        eq_ref: '#cap05-eq-mha-concat'
+      - lines: "40-46"
+        note: '**3. Soma de subespaços:** acumula $(P^{(i)}V^{(j(i))})W_O^{(i)}$ cabeça a cabeça para validar a identidade.'
+        shape: '(B, T, d_k) -> (B, T, d)'
+        eq_ref: '#cap05-eq-mha-soma'
+
+  - type: paragraph
+    text: 'Na execução, `GroupedQueryAttention` devolve `(2, 8, 128)` com $49\,152$ pesos e erro máximo $2{,}68 \times 10^{-7}$ frente à soma explícita. Em servidores de inferência, evita-se copiar `k` e `v` com `repeat_interleave` usando indexação por grupo sem alocação extra.'
+
+  - type: paragraph
+    text: 'Um limite estrutural permanece: sem máscara causal, MHA e GQA são completamente insensíveis à ordem dos *tokens*, e mesmo com máscara os produtos escalares não distinguem distâncias $t - s$ entre chaves.'
+
+  - type: heading
+    id: cap05-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap05-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    title: 'Parâmetros e estado $K, V$ em GQA'
+    prompt:
+      - type: paragraph
+        text: 'Em $L = 24, d = 2\,048, h = 16, n_{\text{kv}} = 4$ (`BF16`, $b = 2$): **(a)** ache $d_k$ e $g$; **(b)** calcule $P_{\text{attn}}$ por camada; **(c)** calcule $M_{\text{KV/tok}}$ total em $\text{KiB}$ ($1\,024\text{ B}$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Ache $d_k = d/h$ e $g = h/n_{\text{kv}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (5.4)](#cap05-eq-contabilidade-gqa) com $b = 2$.'
+    numeric_check:
+      expected: 48
+      tol_abs: 0.01
+      unit: 'KiB'
+      placeholder: 'Ex.: 64'
+      traps:
+        - value: 192
+          tol_abs: 0.01
+          feedback: 'Usou $h = 16$ (MHA) em vez de $n_{\text{kv}} = 4$.'
+        - value: 24
+          tol_abs: 0.01
+          feedback: 'Faltou fator $2$ ($K, V$ ou `BF16`).'
+        - value: 2
+          tol_abs: 0.01
+          feedback: 'Apenas $1$ camada; multiplique por $L = 24$.'
+    solution:
+      strategy: 'Calcular $d_k, g$ e aplicar a [Equação (5.4)](#cap05-eq-contabilidade-gqa).'
+      steps:
+        - type: paragraph
+          text: '**(a)** $d_k = 2\,048 / 16 = 128$ dimensões e $g = 16 / 4 = 4$ consultas por grupo.'
+        - type: paragraph
+          text: '**(b)** $P_{\text{attn}} = 2 \cdot 2\,048^2 (1 + 4/16) = 10\,485\,760$ pesos por camada.'
+        - type: paragraph
+          text: '**(c)** $M_{\text{KV/tok}} = 2 \cdot 24 \cdot 4 \cdot 128 \cdot 2 = 49\,152\text{ B} = \mathbf{48\text{ KiB}}$.'
+      audit_points:
+        - 'Obteve $d_k = 128$ e $g = 4$.'
+        - 'Calculou $P_{\text{attn}} = 10\,485\,760$.'
+        - 'Incluiu $L = 24$, par $(K, V)$ e $b = 2$ ($48\text{ KiB}$).'
+      common_pitfall: 'Omitir um fator $2$ ou usar $h = 16$ em $M_{\text{KV/tok}}$.'
+      sanity_check: 'MHA daria $192\text{ KiB}$; dividindo por $g = 4$ dá $48\text{ KiB}$.'
+      insight: 'Potências de $2$ simplificam contas de memória em `KiB` e `GiB`.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap05-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    title: 'Circuitos $OV$ e soma de duas cabeças'
+    prompt:
+      - type: paragraph
+        text: 'Com $T = 2, d = 4, h = 2, d_k = 2$, $X = \begin{bmatrix} 1 & 2 & 0 & -1 \\ 0 & 1 & 1 & 0 \end{bmatrix}$, $P^{(1)} = \begin{bmatrix} 1 & 0 \\ 0{,}25 & 0{,}75 \end{bmatrix}$ e $P^{(2)} = \begin{bmatrix} 1 & 0 \\ 0{,}5 & 0{,}5 \end{bmatrix}$:'
+      - type: formula
+        latex: |
+          W_V^{(1)} = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 0 & 0 \\ 0 & 0 \end{bmatrix},
+          \quad
+          W_O^{(1)} = \begin{bmatrix} 3 & 0 & 1 & 0 \\ 0 & 1 & 0 & 1 \end{bmatrix},
+          \quad
+          W_V^{(2)} = \begin{bmatrix} 0 & 0 \\ 0 & 0 \\ 1 & 0 \\ 0 & 1 \end{bmatrix},
+          \quad
+          W_O^{(2)} = \begin{bmatrix} 1 & 1 & 0 & 0 \\ 0 & 0 & 1 & -1 \end{bmatrix}.
+      - type: paragraph
+        text: '**(a)** Monte $W_{OV}^{(1)}, W_{OV}^{(2)}$ e ache seus postos; **(b)** calcule a linha $t = 2$ via $P^{(1)}_{1,:} X W_{OV}^{(1)} + P^{(2)}_{1,:} X W_{OV}^{(2)}$; **(c)** confirme contra $\operatorname{Concat}(H^{(1)}, H^{(2)})W_O$ e informe a primeira coordenada.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro $P^{(1)}_{1,:} X$ e $P^{(2)}_{1,:} X$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (5.2)](#cap05-eq-mha-soma) e o [Exemplo 5.1](#cap05-we-equivalencia-lumen7b).'
+    numeric_check:
+      expected: 1.25
+      tol_abs: 0.001
+      placeholder: 'Ex.: 1.00'
+      traps:
+        - value: 0.75
+          tol_abs: 0.001
+          feedback: 'Só a Cabeça $1$; some a Cabeça $2$.'
+        - value: 0.5
+          tol_abs: 0.001
+          feedback: 'Só a Cabeça $2$; some a Cabeça $1$.'
+        - value: 0.25
+          tol_abs: 0.001
+          feedback: 'Entrada de $H^{(1)}$ antes de $W_O$.'
+        - value: 2.0
+          tol_abs: 0.001
+          feedback: 'Aplicou $[0{,}5,\, 0{,}5]$ na Cabeça $1$.'
+    solution:
+      strategy: 'Formar $W_{OV}^{(i)}$, aplicar às misturas de $X$ e conferir com a concatenação.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $W_{OV}^{(1)}$ tem linhas $[3,0,1,0]$ e $[0,1,0,1]$ (posições $1, 2$); $W_{OV}^{(2)}$ tem $[1,1,0,0]$ e $[0,0,1,-1]$ (posições $3, 4$), ambos de posto $2$.'
+        - type: paragraph
+          text: '**(b)** $P^{(1)}_{1,:} X = [0{,}25,\, 1{,}25,\, 0{,}75,\, -0{,}25]$ e $P^{(2)}_{1,:} X = [0{,}5,\, 1{,}5,\, 0{,}5,\, -0{,}5]$. Somando os circuitos: $[0{,}75,\, 1{,}25,\, 0{,}25,\, 1{,}25] + [0{,}5,\, 0{,}5,\, -0{,}5,\, 0{,}5] = [1{,}25,\, 1{,}75,\, -0{,}25,\, 1{,}75]$.'
+        - type: paragraph
+          text: '**(c)** $[0{,}25,\, 1{,}25,\, 0{,}5,\, -0{,}5] W_O = [1{,}25,\, 1{,}75,\, -0{,}25,\, 1{,}75]$; primeira coordenada **$1{,}25$**.'
+      audit_points:
+        - 'Montou $W_{OV}^{(1)}, W_{OV}^{(2)}$ de posto $2$.'
+        - 'Separou $P^{(1)}_{1,:} X$ e $P^{(2)}_{1,:} X$.'
+        - 'Validou $[1{,}25,\, 1{,}75,\, -0{,}25,\, 1{,}75]$ nas duas formas.'
+      common_pitfall: 'Usar o mesmo $P^{(1)}$ nas duas cabeças ou omitir $W_O^{(i)}$.'
+      sanity_check: 'Em $t = 1$, ambos os métodos devolvem $[3, 2, 0, 3]$.'
+      insight: 'Cabeças de leitura disjunta podem escrever sobrepostas na mesma coordenada residual.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap05-ex-03
+    number: 3
+    level: application
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 14
+    title: 'Variação: capacidade de lote do Lumen-70B'
+    prompt:
+      - type: paragraph
+        text: 'Um servidor dedica $80\text{ GiB}$ ao estado $K, V$ do *Lumen-70B* ($L = 80, d = 8\,192, h = 64, d_k = 128$, `BF16`) com $T = 8\,192$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Quantas sequências cabem em **MHA** ($n_{\text{kv}} = 64$)?'
+          - title: '(b)'
+            text: 'Quantas cabem em **GQA** ($n_{\text{kv}} = 8$)?'
+          - title: '(c)'
+            text: 'Quantas cabem em **MQA** ($n_{\text{kv}} = 1$)?'
+          - title: '(d)'
+            text: 'De MHA para GQA ($n_{\text{kv}} = 8$), qual porcentagem de $P_{\text{attn}}$ é removida e por que é menor que o ganho no lote?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Ache $\text{GiB/seq}$ em MHA e escale por $g = h/n_{\text{kv}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (5.4)](#cap05-eq-contabilidade-gqa) multiplicada por $T$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), separe $W_Q, W_O$ (fixas) de $W_K, W_V$.'
+    numeric_check:
+      expected: 32
+      tol_abs: 0.001
+      unit: 'sequências'
+      placeholder: 'Ex.: 16'
+      traps:
+        - value: 4
+          tol_abs: 0.001
+          feedback: 'Capacidade em MHA ($n_{\text{kv}} = 64$).'
+        - value: 256
+          tol_abs: 0.001
+          feedback: 'Capacidade em MQA ($n_{\text{kv}} = 1$).'
+        - value: 64
+          tol_abs: 0.001
+          feedback: 'Faltou fator $2$ ($K, V$ ou `BF16`).'
+        - value: 16
+          tol_abs: 0.001
+          feedback: 'Supôs `FP32` ($b = 4$) em vez de `BF16`.'
+    solution:
+      strategy: 'Medir $\text{GiB/seq}$ em MHA, escalar por $h/n_{\text{kv}}$ e comparar com o piso $2d^2$.'
+      steps:
+        - type: paragraph
+          text: '**(a) MHA:** $2 \cdot 80 \cdot 64 \cdot 128 \cdot 2 \cdot 8\,192 = 20\text{ GiB/seq}$, cabendo $80 / 20 = 4$ sequências.'
+        - type: paragraph
+          text: '**(b) GQA ($g = 8$):** cai para $2{,}5\text{ GiB/seq}$, cabendo $80 / 2{,}5 = \mathbf{32}$ sequências.'
+        - type: paragraph
+          text: '**(c) MQA ($g = 64$):** cai para $320\text{ MiB} = 0{,}3125\text{ GiB/seq}$, cabendo $256$ sequências.'
+        - type: paragraph
+          text: '**(d) Pesos vs. lote:** cortam-se $1 - (1 + 8/64)/2 = 43{,}75\%$ de $P_{\text{attn}}$ porque $W_Q, W_O$ fixam $2d^2$, enquanto o estado $K, V$ escala só com $n_{\text{kv}}$ ($8\times$).'
+      audit_points:
+        - 'Obteve $4$ seq. (MHA), $32$ (GQA) e $256$ (MQA).'
+        - 'Calculou $43{,}75\%$ e explicou pelo piso $2d^2$.'
+      common_pitfall: 'Achar que cortar $K, V$ em $8\times$ corta $P_{\text{attn}}$ em $8\times$.'
+      sanity_check: '$(4, 32, 256)$ segue as razões exatas $1 : 8 : 64$.'
+      insight: 'Em contextos longos, GQA multiplica o lote muito mais do que corta pesos.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap05-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 15
+    title: 'Cabeças sobre o mesmo $(K, V)$ podem ser fundidas?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a tese: *“Em MQA ($n_{\text{kv}} = 1$) ou num grupo GQA, todas as cabeças que compartilham $(K^{(j)}, V^{(j)})$ podem ser fundidas numa única cabeça de dimensão $d_k$ sem perda de expressividade.”*'
+      - type: paragraph
+        text: 'Classifique a tese, prove ou construa contraexemplo com $h = 2, n_{\text{kv}} = 1, T = 2, d = 2, d_k = 1$, e formule uma condição suficiente sobre $P^{(1)}$ e $P^{(2)}$ que permita a fusão exata.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escreva $P^{(1)} V W_O^{(1)} + P^{(2)} V W_O^{(2)}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare o posto máximo de $d_k = 1$ com a soma.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare os casos $P^{(1)} \ne P^{(2)}$ e $P^{(1)} = P^{(2)}$.'
+    solution:
+      verdict: 'Falsa em geral; a fusão exata em $d_k$ só ocorre sob restrições como $P^{(1)} = P^{(2)}$ para toda entrada.'
+      strategy: 'Exibir saída MQA de posto $2$ contra o teto de posto $1$ ($d_k = 1$) e fatorar sob $P^{(1)} = P^{(2)}$.'
+      steps:
+        - type: paragraph
+          text: '**1. Teto de posto:** uma cabeça com $d_k = 1$ produz $(P V_{\text{única}}) W_O^{\text{única}}$, produto $(2\times 1)(1\times 2)$ de posto $\le 1$.'
+        - type: paragraph
+          text: '**2. Contraexemplo ($h=2, n_{\text{kv}}=1, d_k=1$):** com $X = \begin{bmatrix} 1 & 0 \\ 0 & 2 \end{bmatrix}$, $W_K = [1, -1]^\top$, $W_V = [1, 1]^\top$, $W_Q^{(1)} = [2, 2]^\top$, $W_Q^{(2)} = [-2, -2]^\top$, $W_O^{(1)} = [1, 0]$ e $W_O^{(2)} = [0, 1]$, temos $K = [1, -2]^\top$ e $V = [1, 2]^\top$.'
+        - type: paragraph
+          text: '**3. Posto $2$:** sob máscara causal, $y_0 = [1, 1]$. Na linha $1$, *scores* $[4, -8]$ e $[-4, 8]$ dão $P^{(1)}_{1,:} \approx [1, 0]$ e $P^{(2)}_{1,:} \approx [0, 1]$, logo $y_1 \approx [1, 2]$ e $Y_{\text{MQA}} \approx \begin{bmatrix} 1 & 1 \\ 1 & 2 \end{bmatrix}$ tem posto $2$.'
+        - type: paragraph
+          text: '**4. Condição suficiente:** se $P^{(1)} = P^{(2)} = P$, então $P V W_O^{(1)} + P V W_O^{(2)} = P V (W_O^{(1)} + W_O^{(2)})$.'
+      audit_points:
+        - 'Classificou como falsa em geral (ou condicional).'
+        - 'Provou $\operatorname{posto}(Y_{\text{única}}) \le 1$ e exibiu saída MQA de posto $2$.'
+        - 'Fatorou $P V (W_O^{(1)} + W_O^{(2)})$ sob $P^{(1)} = P^{(2)}$.'
+      common_pitfall: 'Supor que mesmo $V$ força mesma saída, ignorando $W_Q^{(i)}$ e $W_O^{(i)}$.'
+      alternative_approach:
+        title: 'Via número de distribuições *softmax*'
+        steps:
+          - type: paragraph
+            text: 'Em $t = 2$, $W_Q^{(1)}$ e $W_Q^{(2)}$ focam posições opostas simultaneamente, impossível para uma única *softmax*.'
+      sanity_check: 'Com $P^{(2)} = P^{(1)}$, ambas as linhas de $Y$ viram $[1, 1]$ (posto $1$).'
+      insight: '$W_Q^{(i)}$ e $W_O^{(i)}$ independentes permitem à GQA comprimir $K, V$ preservando foco paralelo.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap05-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap03
+      - cap04
+      - cap05
+    title: 'Escala $1/\sqrt{d_k}$, variância residual e Lumen-Nano'
+    prompt:
+      - type: paragraph
+        text: 'Compare o *Lumen-Nano* ($L = 4, d = 128, h = 4, n_{\text{kv}} = 2, d_k = 32, |V| = 512$, *weight tying*) a uma alternativa de cabeça única ($h'' = 1, d_k'' = 128$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com coordenadas i.i.d. de média $0$ e variância $1$ ([Capítulo 04](cap04)), compare $1/\sqrt{d_k}$ nos dois projetos.'
+          - title: '(b)'
+            text: 'Em $\mathbf{x}^{(l+1)} = \mathbf{x}^{(l)} + \sum_{i=1}^4 H^{(i)} W_O^{(i)}$ ([Capítulo 03](cap03#cap03-eq-fluxo-residual)), com parcelas independentes de variância $1$ em $\mathbf{x}^{(l)}$ e $0{,}25$ por cabeça, qual a variância por coordenada de $\mathbf{x}^{(l+1)}$?'
+          - title: '(c)'
+            text: 'Calcule a razão exata entre o total de pesos de atenção nas $4$ camadas GQA e os pesos de $W_E$ ([Capítulo 03](cap03#cap03-tab-emb-custos)).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Trate escala, variância e contagem separadamente.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use aditividade de variâncias e a [Equação (5.4)](#cap05-eq-contabilidade-gqa).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Multiplique por $L = 4$ e lembre *weight tying*.'
+    numeric_check:
+      expected: 3
+      tol_abs: 0.001
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 4
+          tol_abs: 0.001
+          feedback: 'Usou MHA ($65\,536$) em vez de GQA ($49\,152$).'
+        - value: 0.75
+          tol_abs: 0.001
+          feedback: 'Contou só $1$ camada em vez de $L = 4$.'
+        - value: 1.5
+          tol_abs: 0.001
+          feedback: 'Supôs $W_E, W_U$ desamarradas ($2|V|d$).'
+    solution:
+      strategy: 'Conectar escala por $\sqrt{d_k}$, variância residual e contagem GQA versus $W_E$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Escala por cabeça:** em cabeça única ($d_k'' = 128$), o fator vale $1/\sqrt{128} \approx 0{,}0884$; com quatro cabeças ($d_k = 32$), dobra para $1/\sqrt{32} \approx 0{,}1768$. Dividir por $\sqrt{128}$ em cabeças de dimensão $32$ comprimiria a variância dos *scores* para $0{,}25$, achatando a *softmax*.'
+        - type: paragraph
+          text: '**(b) Variância no fluxo residual:** somando quatro parcelas independentes de variância $0{,}25$ obtemos variância $1{,}0$ na saída da atenção; adicionada ao estado residual $\mathbf{x}^{(l)}$ de variância $1{,}0$, resulta variância total $2{,}0$ ($\sigma = \sqrt{2} \approx 1{,}414$).'
+        - type: paragraph
+          text: '**(c) Razão de parâmetros:** nas $L = 4$ camadas GQA do *Lumen-Nano*, somam-se $4 \times 49\,152 = 196\,608$ pesos de atenção; dividindo pelos $|V|\cdot d = 65\,536$ pesos da tabela amarrada $W_E$, obtemos a razão exata **$3$**.'
+      audit_points:
+        - 'Obteve escala $1/\sqrt{32}$ ($2\times$ maior que $1/\sqrt{128}$).'
+        - 'Somou as variâncias independentes chegando a $2{,}0$.'
+        - 'Dividiu $196\,608$ por $65\,536$ obtendo $3$.'
+      common_pitfall: 'Usar $\sqrt{d}$ em vez de $\sqrt{d_k}$ ou $4d^2$ no *Lumen-Nano*.'
+      sanity_check: '$L \cdot 2 d^2 (1 + n_{\text{kv}}/h) / (|V|d) = 4 \cdot 2 \cdot 128 \cdot 1{,}5 / 512 = 3$.'
+      insight: 'A variância dobrando em (b) motiva normalização e escala residual nas etapas seguintes.'
+      verified_by: 'verification/cap05_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'A atenção multicabeças resolve o gargalo de foco com $h$ circuitos paralelos no fluxo residual, enquanto a GQA reduz o estado $K, V$ em $4\times$ no *Lumen-7B* e $8\times$ no *Lumen-70B*. Contudo, a atenção permanece cega à distância relativa entre *tokens*: no [Capítulo 06](cap06), quebramos essa simetria de permutação com codificações sinusoidais, vieses lineares e rotações em pares bidimensionais.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Introduz a atenção multicabeças (MHA), particionando $d$ em $h$ cabeças de dimensão $d_k = d/h$ combinadas por $W_O$.'
+      - cite: shazeer2019fast
+        context: 'Propõe a atenção multiconsulta (MQA, $n_{\text{kv}} = 1$) para comprimir o estado $K, V$ na geração.'
+      - cite: ainslie2023gqa
+        context: 'Introduz a atenção com consultas agrupadas (GQA) e a conversão de *checkpoints* MHA por *uptraining*.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca de tensores usada na implementação executável de `GroupedQueryAttention` para o *Lumen-Nano*.'
+      - cite: numpy2020harris
+        context: 'Biblioteca de álgebra linear empregada na verificação numérica dos exemplos, da tabela e dos exercícios.'

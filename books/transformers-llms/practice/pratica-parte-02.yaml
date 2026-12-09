@@ -1,0 +1,1101 @@
+id: pratica-parte-02
+kind: practice
+number: "P2"
+title: 'Caderno de Problemas — Parte II: A Arquitetura Transformer Moderna'
+summary: 'Quatorze problemas *Paper-First* intercalando atenção escalada causal, MHA/MQA/GQA, circuitos $QK$/$OV$, ALiBi, RoPE com escalonamento NTK/YaRN, Pré-RMSNorm, SwiGLU e Mistura de Especialistas (MoE).'
+status: rascunho
+practice_time_min: 210
+covers_chapters:
+  - cap04
+  - cap05
+  - cap06
+  - cap07
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este caderno reúne quatorze problemas para resolver integralmente no papel, com lápis e borracha, articulando os mecanismos arquiteturais do [Capítulo 04](cap04), do [Capítulo 05](cap05), do [Capítulo 06](cap06) e do [Capítulo 07](cap07). O orçamento estimado de três horas e meia foi calibrado para três ou quatro sessões separadas, e não para uma única sentada: abra cada camada de dica somente quando travar de fato, utilize o verificador numérico silencioso onde houver resposta escalar única e audite sua folha item por item contra o gabarito.'
+
+  - type: heading
+    id: pratica-parte-02-aquecimento-escala
+    level: 2
+    text: 'Aquecimento e calibração arquitetural'
+
+  - type: exercise
+    id: pratica-parte-02-ex-01
+    number: 1
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Escala por cabeça, parâmetros e estado $K, V$ sob troca de $h$'
+    prompt:
+      - type: paragraph
+        text: 'Um arquiteto compara duas configurações de atenção causal (sem vieses) para um modelo de $L = 12$ camadas e largura $d = 512$, operando em `BF16` ($b = 2\text{ bytes/elemento}$, base binária $1\text{ KiB} = 2^{10}\text{ B}$, $1\text{ MiB} = 2^{20}\text{ B}$): **Variante A** em MHA ($h = 8$) e **Variante B** em GQA ($h = 16$, $n_{\text{kv}} = 4$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Determine a dimensão por cabeça $d_k$ e o divisor de escala $\sqrt{d_k}$ da atenção por produto escalar escalado (SDPA) em cada variante.'
+          - title: '(b)'
+            text: 'Calcule o número exato de parâmetros de atenção por camada ($P_{\text{attn}}$) nas duas variantes e indique quantos pesos a Variante B poupa por camada.'
+          - title: '(c)'
+            text: 'Para uma sequência de $T = 1\,024$ *tokens*, calcule a memória total do estado $K, V$ (somando todas as $L = 12$ camadas, em $\text{MiB}$) nas duas variantes e informe no verificador abaixo a **economia** em $\text{MiB}$ obtida pela Variante B.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Comece encontrando $d_k = d/h$ em cada configuração; depois separe o que depende de $h$ (consultas e saída) do que depende apenas de $n_{\text{kv}}$ (chaves e valores).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine o fator $1/\sqrt{d_k}$ da [Equação (4.2)](cap04#cap04-eq-sdpa) com as fórmulas de $P_{\text{attn}}$ e $M_{\text{KV/tok}}$ da [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa), multiplicando $M_{\text{KV/tok}}$ por $T$.'
+    numeric_check:
+      expected: 18
+      tol_abs: 0.01
+      unit: 'MiB'
+      placeholder: 'Ex.: 12'
+      traps:
+        - value: 6
+          tol_abs: 0.01
+          feedback: 'Esse valor é o consumo final da Variante B; o item (c) pede a diferença economizada em relação à Variante A.'
+        - value: 24
+          tol_abs: 0.01
+          feedback: 'Esse valor corresponde ao consumo da Variante A (MHA), não à economia obtida ao migrar para GQA.'
+        - value: 9
+          tol_abs: 0.01
+          feedback: 'Faltou um fator $2$ na contabilidade do estado acumulado (verifique o par $K, V$ e os bytes por elemento de `BF16`).'
+        - value: 1.5
+          tol_abs: 0.01
+          feedback: 'Você contabilizou apenas uma camada em vez de somar todas as $L$ camadas do modelo.'
+    solution:
+      strategy: 'Calcular $d_k = d/h$ para cada variante e aplicar a [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa) em potências de $2$ para obter parâmetros e estado $K, V$ em $\text{MiB}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Dimensão e escala SDPA:** na Variante A ($h = 8$), temos $d_k = 512 / 8 = 64$ e divisor $\sqrt{d_k} = 8$. Na Variante B ($h = 16$), $d_k = 512 / 16 = 32$ e divisor $\sqrt{d_k} = 4\sqrt{2} \approx 5{,}6569$. Dividir pela raiz menor na Variante B evita comprimir a variância dos escores pela metade ([Equação (4.3)](cap04#cap04-eq-variancia-dk)).'
+        - type: paragraph
+          text: '**(b) Parâmetros por camada:** pela [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa), $P_{\text{attn}} = 2d^2(1 + n_{\text{kv}}/h)$. Como $d^2 = 512^2 = 262\,144$:'
+        - type: formula
+          latex: |
+            P_{\text{attn}}^{(A)} = 4 d^2 = 1\,048\,576,
+            \qquad
+            P_{\text{attn}}^{(B)} = 2 d^2 \!\left(1 + \frac{4}{16}\right) = 2{,}5\, d^2 = 655\,360.
+        - type: paragraph
+          text: 'A Variante B poupa $1\,048\,576 - 655\,360 = 393\,216$ pesos por camada ($37{,}5\%$ de $P_{\text{attn}}$).'
+        - type: paragraph
+          text: '**(c) Estado $K, V$ em $T = 1\,024$ (`BF16`):** por *token*, $M_{\text{KV/tok}} = 2 L\, n_{\text{kv}} d_k b$. Na Variante A ($n_{\text{kv}} d_k = 512$), temos $2 \cdot 12 \cdot 512 \cdot 2 = 24\,576\text{ B} = 24\text{ KiB/token}$, somando $24 \times 1\,024\text{ KiB} = 24\text{ MiB}$. Na Variante B ($n_{\text{kv}} d_k = 128$), o fator $n_{\text{kv}} / h = 1/4$ reduz o custo para $6\text{ KiB/token}$ e $6\text{ MiB}$ na sequência. A economia exata é $24 - 6 = \mathbf{18\text{ MiB}}$.'
+      audit_points:
+        - 'Encontrou $d_k = 64$ ($\sqrt{d_k} = 8$) em A e $d_k = 32$ ($\sqrt{d_k} = 4\sqrt{2}$) em B.'
+        - 'Calculou $P_{\text{attn}}^{(A)} = 1\,048\,576$, $P_{\text{attn}}^{(B)} = 655\,360$ e a diferença de $393\,216$ pesos.'
+        - 'Obteve $24\text{ MiB}$ (A), $6\text{ MiB}$ (B) e economia de $18\text{ MiB}$ somando as $12$ camadas em `BF16`.'
+      common_pitfall: 'Esquecer que dobrar $h$ na Variante B reduz $d_k$ à metade, ou subtrair apenas o consumo de uma camada sem multiplicar por $L = 12$.'
+      sanity_check: 'Na Variante B, $g = h / n_{\text{kv}} = 4$ comprime o estado $K, V$ em exatamente $4\times$ ($24 / 4 = 6\text{ MiB}$), economizando $3/4$ de $24\text{ MiB}$, isto é, $18\text{ MiB}$.'
+      insight: 'Aumentar $h$ simultaneamente à adoção de GQA multiplica o número de mapas *softmax* paralelos enquanto ainda corta $75\%$ do estado $K, V$ e $37{,}5\%$ dos pesos de atenção.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: pratica-parte-02-ex-02
+    number: 2
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap06
+      - cap07
+    title: 'RMSNorm, rotação RoPE 2D e preservação conjunta da norma'
+    prompt:
+      - type: paragraph
+        text: 'Considere o vetor de ativação $\mathbf{x} = [2,\; 4,\; 4,\; 8]^\top \in \mathbb{R}^4$ que passa por uma camada $\operatorname{RMSNorm}$ ($\varepsilon = 0$, ganho unitário $\boldsymbol{\gamma} = [1, 1, 1, 1]^\top$), depois por uma projeção identidade ($W_Q = I_4$) e, por fim, pelo RoPE ($d_k = 4$, $\theta = 10\,000$) na posição $m = 50$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $\operatorname{RMS}(\mathbf{x})$ e as quatro entradas exatas de $\tilde{\mathbf{x}} = \operatorname{RMSNorm}(\mathbf{x})$.'
+          - title: '(b)'
+            text: 'Sem avaliar $\sin(50\omega_i)$ nem $\cos(50\omega_i)$, determine $\|R_{\Theta, 50}\tilde{\mathbf{x}}\|_2$ e explique por que esse valor independe tanto da direção de $\mathbf{x}$ quanto da posição $m$.'
+          - title: '(c)'
+            text: 'Substitua agora a entrada por $\mathbf{x}'' = 3\mathbf{x}$ e altere o ganho da $\operatorname{RMSNorm}$ para $\boldsymbol{\gamma}'' = [4, 4, 1, 1]^\top$. Calcule $\|R_{\Theta, 50}\operatorname{RMSNorm}_{\boldsymbol{\gamma}''}(\mathbf{x}'')\|_2$ e informe esse escalar no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), compute primeiro a média dos quadrados das coordenadas; em (b) e (c), identifique quais operações preservam ou alteram a norma euclidiana antes de fazer contas trigonométricas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule a definição e a invariância de escala da $\operatorname{RMSNorm}$ na [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm) com a ortogonalidade de $R_{\Theta, m}$ no [Teorema do Capítulo 06](cap06#cap06-thm-rope-invariancia).'
+    numeric_check:
+      expected: 4
+      tol_abs: 0.001
+      placeholder: 'Ex.: 6'
+      traps:
+        - value: 16
+          tol_abs: 0.01
+          feedback: 'Esse valor é a norma euclidiana ao quadrado ($\|\cdot\|_2^2$); falta extrair a raiz quadrada.'
+        - value: 12
+          tol_abs: 0.01
+          feedback: 'O fator escalar positivo em $\mathbf{x}''$ é cancelado pela $\operatorname{RMSNorm}$ antes da aplicação do ganho.'
+        - value: 2
+          tol_abs: 0.01
+          feedback: 'Verifique se você aplicou o vetor de ganho $\boldsymbol{\gamma}''$ (ou se dividiu a norma por $\sqrt{d}$).'
+    solution:
+      strategy: 'Usar a invariância de escala da $\operatorname{RMSNorm}$ e a ortogonalidade bloco-diagonal do RoPE para calcular a norma diretamente sem trigonometria.'
+      steps:
+        - type: paragraph
+          text: '**(a) $\operatorname{RMSNorm}$ de $\mathbf{x}$:** somando os quadrados, temos $2^2 + 4^2 + 4^2 + 8^2 = 4 + 16 + 16 + 64 = 100$. Pela [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm) com $d = 4$ e $\varepsilon = 0$, $\operatorname{RMS}(\mathbf{x}) = \sqrt{100 / 4} = 5$, logo $\tilde{\mathbf{x}} = \mathbf{x} / 5 = [0{,}4,\; 0{,}8,\; 0{,}8,\; 1{,}6]^\top$.'
+        - type: paragraph
+          text: '**(b) Norma após RoPE:** todo vetor normalizado por $\operatorname{RMSNorm}$ com $\boldsymbol{\gamma} = \mathbf{1}$ tem norma fixa $\|\tilde{\mathbf{x}}\|_2 = \|\mathbf{x}\|_2 / (\|\mathbf{x}\|_2 / \sqrt{d}) = \sqrt{d} = 2$. Como $R_{\Theta, 50}$ é ortogonal ([Teorema do Capítulo 06](cap06#cap06-thm-rope-invariancia)), $\|R_{\Theta, 50}\tilde{\mathbf{x}}\|_2 = \|\tilde{\mathbf{x}}\|_2 = 2$, independentemente da direção de $\mathbf{x} \ne \mathbf{0}$ e de $m$.'
+        - type: paragraph
+          text: '**(c) Escala $3\mathbf{x}$ e ganho $\boldsymbol{\gamma}'' = [4, 4, 1, 1]^\top$:** pela invariância a reescalonamento positivo da $\operatorname{RMSNorm}$, o fator $3$ cancela-se entre numerador e denominador, devolvendo o mesmo $\tilde{\mathbf{x}}$. Multiplicando elemento a elemento por $\boldsymbol{\gamma}''$, obtemos $\mathbf{u} = [1{,}6,\; 3{,}2,\; 0{,}8,\; 1{,}6]^\top$, cuja norma quadrada vale:'
+        - type: formula
+          latex: |
+            \|R_{\Theta, 50}\mathbf{u}\|_2^2 = \|\mathbf{u}\|_2^2
+            = 1{,}6^2 + 3{,}2^2 + 0{,}8^2 + 1{,}6^2
+            = 2{,}56 + 10{,}24 + 0{,}64 + 2{,}56
+            = 16
+            \implies
+            \|R_{\Theta, 50}\mathbf{u}\|_2 = \mathbf{4}.
+      audit_points:
+        - 'Obteve $\operatorname{RMS}(\mathbf{x}) = 5$ e $\tilde{\mathbf{x}} = [0{,}4,\, 0{,}8,\, 0{,}8,\, 1{,}6]^\top$.'
+        - 'Justificou $\|R_{\Theta, 50}\tilde{\mathbf{x}}\|_2 = \sqrt{d} = 2$ via esfera de raio $\sqrt{d}$ e ortogonalidade de $R_{\Theta, 50}$.'
+        - 'Cancelou o fator $3$ em $\mathbf{x}''$, aplicou $\boldsymbol{\gamma}''$ e encontrou norma exata $4$.'
+      common_pitfall: 'Multiplicar o resultado final por $3$ (esquecendo a invariância de escala da $\operatorname{RMSNorm}$) ou esquecer de extrair a raiz quadrada de $16$.'
+      alternative_approach:
+        title: 'Por decomposição nos dois planos 2D'
+        steps:
+          - type: paragraph
+            text: 'Separando $\tilde{\mathbf{x}}$ nos pares $\tilde{\mathbf{x}}^{(0)} = [0{,}4, 0{,}8]^\top$ ($\|\cdot\|_2^2 = 0{,}8$) e $\tilde{\mathbf{x}}^{(1)} = [0{,}8, 1{,}6]^\top$ ($\|\cdot\|_2^2 = 3{,}2$), os ganhos escalares $4$ e $1$ atuam uniformemente em cada plano 2D e comutam com $R_2(50\omega_i)$, dando $\|\mathbf{u}\|_2^2 = 4^2(0{,}8) + 1^2(3{,}2) = 12{,}8 + 3{,}2 = 16$ e norma $4$.'
+      sanity_check: 'Como $\boldsymbol{\gamma}''$ tem entradas entre $1$ e $4$ e $\|\tilde{\mathbf{x}}\|_2 = 2$, a norma final deve cair estritamente em $[2,\, 8]$, e $4$ satisfaz a cota.'
+      insight: 'No encadeamento Pré-RMSNorm $\to$ projeções $\to$ RoPE, a $\operatorname{RMSNorm}$ fixa a norma de entrada em $\sqrt{d}$ (modulada por $\boldsymbol{\gamma}$) e o RoPE gira os planos sem perturbar essa escala.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_02'
+
+  - type: heading
+    id: pratica-parte-02-atencao-cabecas-posicao
+    level: 2
+    text: 'Atenção causal, cabeças e posição'
+
+  - type: exercise
+    id: pratica-parte-02-ex-03
+    number: 3
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap06
+    title: 'Atenção causal em $T = 3$: sem posição, com ALiBi e com RoPE 2D'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma cabeça de atenção causal com $T = 3$ (posições $m, n \in \{0, 1, 2\}$), $d_k = 2$, três *tokens* idênticos nas consultas e chaves ($Q = K = \begin{bmatrix} 2 & 0 \\ 2 & 0 \\ 2 & 0 \end{bmatrix}$) e matriz de valores $V = \begin{bmatrix} 0 & 4 \\ 4 & 0 \\ 8 & 4 \end{bmatrix}$. Avalie a linha final ($m = 2$, que enxerga $n \in \{0, 1, 2\}$) em quatro regimes:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '**Sem codificação posicional:** calcule os pesos $P_{2,:}$ e o vetor de saída $\mathbf{o}_2$.'
+          - title: '(b)'
+            text: '**Com ALiBi:** mantendo $Q, K, V$, adicione o viés linear da cabeça $r = 1$ em um modelo de $h = 8$ cabeças ($m_r = 2^{-8r/h}$). Calcule $P_{2,:}$ e a 1.ª coordenada $O_{2,0}$ ($4$ casas decimais).'
+          - title: '(c)'
+            text: '**Com RoPE 2D:** remova o ALiBi e aplique RoPE em $Q$ e $K$ com velocidade angular $\omega_0 = \pi/2$ rad/*token*. Calcule os escores escalados $S_{2,:}$, os pesos $P_{2,:}$ e a 1.ª coordenada $O_{2,0}$ ($4$ casas decimais).'
+          - title: '(d)'
+            text: 'Se deslocarmos toda a sequência para posições $(10, 11, 12)$, quais dentre (a), (b) e (c) preservam exatamente $P_{2,:}$ e $\mathbf{o}_2$? Informe no verificador o valor de $O_{2,0}$ no regime **RoPE** do item **(c)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Subtraia qualquer termo constante da linha de *logits* antes da *softmax* para simplificar as exponenciais; em (c), escreva cada produto interno em função do ângulo relativo $(n - m)\omega_0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique sucessivamente a [Equação (4.2)](cap04#cap04-eq-sdpa), a penalidade ALiBi da [Equação (6.3)](cap06#cap06-eq-alibi) e a identidade relativa do RoPE na [Equação (6.6)](cap06#cap06-eq-rope-relativo), lembrando de manter o divisor $\sqrt{d_k}$ em todos os regimes.'
+    numeric_check:
+      expected: 7.7512
+      tol_abs: 0.002
+      placeholder: 'Ex.: 6,1500'
+      traps:
+        - value: 7.9254
+          tol_abs: 0.005
+          feedback: 'Faltou dividir o produto interno rotacionado pelo fator de escala $\sqrt{d_k}$ antes da *softmax*.'
+        - value: 5.2806
+          tol_abs: 0.005
+          feedback: 'Esse valor corresponde ao regime ALiBi do item (b); o verificador pede o resultado com RoPE do item (c).'
+        - value: 4.0
+          tol_abs: 0.005
+          feedback: 'Esse valor é a média uniforme sem codificação posicional do item (a).'
+        - value: 3.7775
+          tol_abs: 0.005
+          feedback: 'Você informou a segunda coordenada de $\mathbf{o}_2$ em vez da primeira coordenada ($O_{2,0}$).'
+    solution:
+      strategy: 'Calcular $S_{2,:}$ nos três regimes usando invariância translacional da *softmax* e a identidade relativa $R_2((n-m)\omega_0)$, ponderando em seguida a primeira coluna de $V$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Sem codificação posicional:** como todas as linhas de $Q$ e $K$ são $[2, 0]$, temos $S_{2,:} = [4/\sqrt{2},\; 4/\sqrt{2},\; 4/\sqrt{2}]$. Pela simetria, $P_{2,:} = [\tfrac{1}{3},\; \tfrac{1}{3},\; \tfrac{1}{3}]$ e $\mathbf{o}_2 = \tfrac{1}{3}([0, 4] + [4, 0] + [8, 4]) = [4,\; \tfrac{8}{3}]$.'
+        - type: paragraph
+          text: '**(b) Com ALiBi ($h = 8, r = 1$):** pela [Equação (6.3)](cap06#cap06-eq-alibi), $m_1 = 2^{-8\cdot 1/8} = 0{,}5$. As distâncias $2 - n$ para $n \in \{0, 1, 2\}$ são $[2, 1, 0]$; descontando a constante comum $2\sqrt{2}$, os *logits* deslocados são $[-1,\; -0{,}5,\; 0]$. As exponenciais valem $[e^{-1},\; e^{-0{,}5},\; 1] \approx [0{,}3679,\; 0{,}6065,\; 1{,}0000]$ (soma $1{,}9744$), dando $P_{2,:} \approx [0{,}1863,\; 0{,}3072,\; 0{,}5065]$ e $O_{2,0} = P_{2,0}(0) + P_{2,1}(4) + P_{2,2}(8) \approx 5{,}2806$.'
+        - type: paragraph
+          text: '**(c) Com RoPE ($\omega_0 = \pi/2$):** pela [Equação (6.6)](cap06#cap06-eq-rope-relativo), para $\mathbf{q} = \mathbf{k} = [2, 0]^\top$, $\mathbf{q}^\top R_2((n - 2)\pi/2)\mathbf{k} = 4\cos((n - 2)\pi/2)$. Para $n = 0, 1, 2$, os cossenos são $\cos(-\pi) = -1$, $\cos(-\pi/2) = 0$ e $\cos(0) = 1$, donde:'
+        - type: formula
+          latex: |
+            S_{2,:}^{\text{RoPE}} = \frac{[-4,\; 0,\; 4]}{\sqrt{2}} = \bigl[-2\sqrt{2},\; 0,\; 2\sqrt{2}\bigr] \approx [-2{,}8284,\; 0,\; 2{,}8284].
+        - type: paragraph
+          text: 'Exponenciando, $[e^{-2\sqrt{2}},\; 1,\; e^{2\sqrt{2}}] \approx [0{,}0591,\; 1{,}0000,\; 16{,}9188]$ (soma $17{,}9779$), gerando $P_{2,:}^{\text{RoPE}} \approx [0{,}0033,\; 0{,}0556,\; 0{,}9411]$. Portanto $O_{2,0}^{\text{RoPE}} = 0{,}0033(0) + 0{,}0556(4) + 0{,}9411(8) \approx \mathbf{7{,}7512}$ (e $O_{2,1}^{\text{RoPE}} \approx 3{,}7775$).'
+        - type: paragraph
+          text: '**(d) Translação para $(10, 11, 12)$:** **todos os três** regimes preservam exatamente $P_{2,:}$ e $\mathbf{o}_2$: (a) independe de índices, (b) depende apenas de $i - j \in \{2, 1, 0\}$ e (c) depende apenas da diferença $n - m \in \{-2, -1, 0\}$ pelo [Teorema do Capítulo 06](cap06#cap06-thm-rope-invariancia).'
+      audit_points:
+        - 'Obteve $P_{2,:} = [\frac{1}{3}, \frac{1}{3}, \frac{1}{3}]$ e $O_{2,0} = 4$ sem codificação posicional.'
+        - 'Calculou $m_1 = 0{,}5$, $P_{2,:}^{\text{ALiBi}} \approx [0{,}1863, 0{,}3072, 0{,}5065]$ e $O_{2,0}^{\text{ALiBi}} \approx 5{,}2806$.'
+        - 'Aplicou $1/\sqrt{2}$ sobre $[-4, 0, 4]$ no RoPE, chegando a $P_{2,:}^{\text{RoPE}} \approx [0{,}0033, 0{,}0556, 0{,}9411]$ e $O_{2,0}^{\text{RoPE}} \approx 7{,}7512$.'
+        - 'Justificou por que todos os três regimes permanecem invariantes sob translação global $+10$.'
+      common_pitfall: 'Omitir o divisor $\sqrt{2}$ ao passar para o RoPE (gerando $7{,}9254$) ou supor que o ALiBi depende da posição absoluta $i$ em vez de $i - j$.'
+      sanity_check: 'Nos três regimes, $O_{2,0}$ pertence ao fecho convexo $[0, 8]$ das entradas de $V_{:,0}$, subindo de $4{,}00$ (uniforme) para $5{,}28$ (ALiBi moderado) e $7{,}75$ (RoPE fortemente concentrado em $n = 2$).'
+      insight: 'Mesmo com consultas e chaves idênticas em conteúdo, ALiBi e RoPE quebram o colapso uniforme de maneiras geometricamente distintas preservando invariância a translações.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: pratica-parte-02-ex-04
+    number: 4
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap05
+      - cap06
+    title: 'Extensão de contexto *NTK-aware*, bandas lentas e orçamento GQA no *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *Lumen-7B* congelado ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, $\theta = 10\,000$, $T_{\text{treino}} = 8\,192$). Um engenheiro estende a janela de contexto por um fator $s = 8$ até $T_{\text{novo}} = 65\,536$ *tokens*, mantendo ativações em `BF16` ($b = 2\text{ B}$) e a tabela compartilhada de $(\cos, \sin)$ do RoPE em `FP32` ($4\text{ B}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule a base *NTK-aware* $\theta'' = \theta \cdot s^{d_k / (d_k - 2)}$ (arredondada ao inteiro mais próximo) e verifique algebricamente que a frequência mais lenta $\omega''_{63}$ encolhe exatamente pelo fator $1/s$.'
+          - title: '(b)'
+            text: 'Antes da extensão ($\theta = 10\,000$, $T_{\text{treino}} = 8\,192$), determine quantos dos $64$ pares de coordenadas ($i \in \{0, \dots, 63\}$) completaram estritamente menos de $1$ volta durante o pré-treino ($r_i = T_{\text{treino}} / \lambda_i < 1$).'
+          - title: '(c)'
+            text: 'Na nova janela $T_{\text{novo}} = 65\,536$, calcule o estado $K, V$ por sequência (em $\text{GiB}$, $2^{30}\text{ B}$) do *Lumen-7B* em GQA ($n_{\text{kv}} = 8$) versus MHA ($n_{\text{kv}} = 32$), e compare com o tamanho (em $\text{MiB}$) da tabela RoPE compartilhada. Informe no verificador o estado $K, V$ por sequência (em $\text{GiB}$) do *Lumen-7B* GQA em $T_{\text{novo}}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (b), isole o índice $i$ na desigualdade $\lambda_i > T_{\text{treino}}$ tomando logaritmo na base $10$; em (c), escale a contabilidade de $K, V$ linearmente com o fator $s$ e lembre que a tabela RoPE guarda apenas $d_k / 2$ pares compartilhados.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (6.7)](cap06#cap06-eq-comprimento-onda) e a regra *NTK-aware* do [Capítulo 06](cap06#cap06-escalonamento-contexto) com a [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa) e a [Tabela 5.1](cap05#cap05-tab-lumen-mha-gqa-mqa).'
+    numeric_check:
+      expected: 8
+      tol_abs: 0.01
+      unit: 'GiB'
+      placeholder: 'Ex.: 4'
+      traps:
+        - value: 32
+          tol_abs: 0.05
+          feedback: 'Esse valor corresponde ao regime MHA sem agrupamento; o *Lumen-7B* utiliza GQA com $n_{\text{kv}} < h$.'
+        - value: 4
+          tol_abs: 0.01
+          feedback: 'Faltou um fator $2$ na fórmula de $M_{\text{KV/tok}}$ (verifique o par $K, V$ e a largura em bytes de `BF16`).'
+        - value: 16
+          tol_abs: 0.05
+          feedback: 'Você contabilizou o estado $K, V$ em `FP32` em vez de `BF16`.'
+        - value: 1
+          tol_abs: 0.01
+          feedback: 'Esse é o custo na janela original $T_{\text{treino}}$; falta escalar para a janela estendida $T_{\text{novo}}$.'
+    solution:
+      strategy: 'Calcular a nova base *NTK-aware*, resolver o limiar logarítmico para $r_i < 1$ e confrontar o crescimento linear do estado $K, V$ em GQA/MHA contra a tabela RoPE.'
+      steps:
+        - type: paragraph
+          text: '**(a) Base *NTK-aware* ($s = 8$):** com $d_k / (d_k - 2) = 128 / 126 = 64 / 63$, obtemos $\theta'' = 10\,000 \cdot 8^{64/63} \approx 82\,684{,}62 \approx \mathbf{82\,685}$. No par mais lento ($i = 63$), a razão de frequências simplifica exatamente:'
+        - type: formula
+          latex: |
+            \frac{\omega''_{63}}{\omega_{63}}
+            = \left(\frac{\theta''}{\theta}\right)^{-2\cdot 63 / 128}
+            = \left(s^{64/63}\right)^{-63/64}
+            = s^{-1}
+            = \frac{1}{8}.
+        - type: paragraph
+          text: '**(b) Contagem de bandas com $r_i < 1$:** pela [Equação (6.7)](cap06#cap06-eq-comprimento-onda), $r_i < 1 \iff 2\pi \cdot 10\,000^{2i/128} > 8\,192 \iff 10^{i/16} > 8\,192 / (2\pi) \approx 1\,303{,}797$. Aplicando $\log_{10}$, obtemos $i / 16 > 3{,}11521 \implies i > 49{,}84$. Assim, $r_{49} \approx 1{,}1290 > 1$ e $r_{50} \approx 0{,}9777 < 1$: exatamente **$14$ pares** ($i \in \{50, \dots, 63\}$) ficaram abaixo de uma volta completa.'
+        - type: paragraph
+          text: '**(c) Estado $K, V$ versus tabela RoPE em $T_{\text{novo}} = 65\,536$:** pela [Tabela 5.1](cap05#cap05-tab-lumen-mha-gqa-mqa), em $T_{\text{treino}} = 8\,192$ (`BF16`) o *Lumen-7B* consome $1\text{ GiB}$ (GQA) ou $4\text{ GiB}$ (MHA). Multiplicando por $s = 8$, o estado $K, V$ sobe para **$8\text{ GiB}$** em GQA e **$32\text{ GiB}$** em MHA. Já a tabela compartilhada de $(\cos, \sin)$ em `FP32` ocupa $2 \times 65\,536 \times 64 \times 4\text{ B} = 33\,554\,432\text{ B} = \mathbf{32\text{ MiB}}$ ($256\times$ menor que o estado $K, V$ em GQA).'
+      audit_points:
+        - 'Obteve $\theta'' \approx 82\,685$ e provou o cancelamento exato $\omega''_{63}/\omega_{63} = 1/8$.'
+        - 'Identificou a fronteira entre $i = 49$ ($r_{49} > 1$) e $i = 50$ ($r_{50} < 1$), totalizando $14$ pares lentos.'
+        - 'Calculou $8\text{ GiB}$ (GQA), $32\text{ GiB}$ (MHA) e $32\text{ MiB}$ para a tabela RoPE em `FP32`.'
+      common_pitfall: 'Contar $63 - 50 = 13$ pares esquecendo de incluir ambas as extremidades do conjunto $\{50, \dots, 63\}$, ou usar $d_k = 128$ em vez de $d_k / 2 = 64$ na tabela RoPE.'
+      sanity_check: 'Em GQA, $M_{\text{KV/tok}} = 128\text{ KiB/token}$; para $65\,536 = 2^{16}$ *tokens*, $2^7 \cdot 2^{10} \cdot 2^{16} = 2^{33}\text{ B} = 8\text{ GiB}$ exatos.'
+      insight: 'Embora o ajuste *NTK-aware* estenda o alcance posicional com apenas $32\text{ MiB}$ de tabela trigonométrica, o custo físico real de contextos de $64\text{k}$ recai sobre o estado $K, V$ — exatamente onde a GQA poupa $24\text{ GiB}$ por sequência.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: pratica-parte-02-ex-05
+    number: 5
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap05
+      - cap07
+    title: 'Avaliação de tese: invariância de escala em um bloco Pré-RMSNorm + GQA + SwiGLU'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a afirmação composta a seguir para um bloco Transformer Pré-RMSNorm ($\varepsilon = 0$, sem vieses lineares):'
+      - type: paragraph
+        text: '*“Multiplicar as ativações de entrada por um escalar positivo $c > 0$ ($\mathbf{x}^{(l)} \mapsto c\,\mathbf{x}^{(l)}$) deixa invariante a saída de cada ramo normalizado individualmente ($\operatorname{GQA}(\operatorname{RMSNorm}_1(\mathbf{x}))$ e $\operatorname{SwiGLU}(\operatorname{RMSNorm}_2(\mathbf{x}))$), o que garante que (I) a saída completa do bloco $\mathbf{x}^{(l+1)}$ também permaneça invariante a $\mathbf{x}^{(l)} \mapsto c\,\mathbf{x}^{(l)}$ e que (II) dobrar o ganho treinável $\boldsymbol{\gamma}_2 \mapsto 2\boldsymbol{\gamma}_2$ da $\operatorname{RMSNorm}_2$ dobre exatamente a saída da subcamada $\operatorname{SwiGLU}$ (e, analogamente, dobrar $\boldsymbol{\gamma}_1 \mapsto 2\boldsymbol{\gamma}_1$ dobre exatamente a saída da $\operatorname{GQA}$).”*'
+      - type: paragraph
+        text: 'Classifique cada parte da afirmação (premissa inicial, cláusula I e cláusula II), demonstrando o que se sustenta e exibindo um contraexemplo numérico explícito para qualquer parte que falhe.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste separadamente a ação de $c > 0$ na entrada $\mathbf{x}^{(l)}$ (antes e depois da soma residual) e a ação de um fator $2$ no vetor de ganho $\boldsymbol{\gamma}$ dentro das expressões da $\operatorname{SwiGLU}$ e da $\operatorname{GQA}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Substitua diretamente na [Equação (7.1)](cap07#cap07-eq-ln-rmsnorm), na [Equação (7.2)](cap07#cap07-eq-pre-norm-bloco), na [Equação (7.4)](cap07#cap07-eq-swiglu) e na [Equação (4.2)](cap04#cap04-eq-sdpa) para conferir homogeneidade de cada subcamada.'
+    solution:
+      verdict: 'Falsa nas cláusulas (I) e (II): a premissa inicial é verdadeira para $\varepsilon = 0$, mas o atalho residual impede invariância do bloco inteiro em (I), e nem SwiGLU nem GQA são homogêneas de grau $1$ no ganho $\boldsymbol{\gamma}$ em (II).'
+      strategy: 'Verificar $\operatorname{RMSNorm}(c\mathbf{x}) = \operatorname{RMSNorm}(\mathbf{x})$ na premissa e testar $\mathbf{x}^{(l+1)}$, $\operatorname{SwiGLU}(2\mathbf{u})$ e $\operatorname{GQA}(2\mathbf{u})$ diretamente em exemplos mínimos.'
+      steps:
+        - type: paragraph
+          text: '**1. Premissa inicial (verdadeira para $\varepsilon = 0$):** como $\operatorname{RMS}(c\mathbf{x}) = c\operatorname{RMS}(\mathbf{x})$ para $c > 0$ ([Equação (7.1)](cap07#cap07-eq-ln-rmsnorm)), temos $\operatorname{RMSNorm}(c\mathbf{x}) = \operatorname{RMSNorm}(\mathbf{x})$, mantendo idêntica a saída de qualquer ramo isolado alimentado por ela.'
+        - type: paragraph
+          text: '**2. Cláusula (I) (falsa):** pela [Equação (7.2)](cap07#cap07-eq-pre-norm-bloco), $\mathbf{h}^{(l)} = \mathbf{x}^{(l)} + \Delta_{\text{attn}}$ soma o ramo normalizado ao barramento **não normalizado**. Substituindo $\mathbf{x}^{(l)} \mapsto c\mathbf{x}^{(l)}$, obtemos $\mathbf{h}^{(l)}_c = c\mathbf{x}^{(l)} + \Delta_{\text{attn}} \ne \mathbf{h}^{(l)}$. **Contraexemplo:** com $\mathbf{x}^{(l)} = [1, 3]$, $\Delta_{\text{attn}} = [1, 0]$ e $c = 3$, temos $\mathbf{h}^{(l)}_1 = [2, 3]$ e $\mathbf{h}^{(l)}_3 = [4, 9]$, vetores nem sequer colineares — portanto $\operatorname{RMSNorm}_2(\mathbf{h}^{(l)}_3) \ne \operatorname{RMSNorm}_2(\mathbf{h}^{(l)}_1)$ e $\mathbf{x}^{(l+1)}$ muda tanto em norma quanto em direção.'
+        - type: paragraph
+          text: '**3. Cláusula (II) (falsa para SwiGLU e GQA):** dobrar $\boldsymbol{\gamma}_2$ troca a entrada normalizada $\mathbf{u}$ por $2\mathbf{u}$. Na $\operatorname{SwiGLU}$ ([Equação (7.4)](cap07#cap07-eq-swiglu)), o produto bilinear $\operatorname{SiLU}(2z)\cdot (2v) = 4 z v\,\sigma(2z)$ não iguala $2 z v\,\sigma(z)$. **Contraexemplo ($W_{\text{gate}} = W_{\text{up}} = W_{\text{down}} = I_2$, $\mathbf{u} = [1, 1]$):** para $\boldsymbol{\gamma}_2 = \mathbf{1}$, cada coordenada vale $\operatorname{SiLU}(1)\cdot 1 \approx 0{,}7311$; para $2\boldsymbol{\gamma}_2$, sobe para $\operatorname{SiLU}(2)\cdot 2 = 4\sigma(2) \approx 3{,}5232$ (fator **$4{,}82\times$**, não $2\times$). Na $\operatorname{GQA}$, dobrar $\boldsymbol{\gamma}_1$ dobra $Q, K, V$, o que **quadruplica** os escores $QK^\top / \sqrt{d_k}$ dentro da *softmax* ([Equação (4.2)](cap04#cap04-eq-sdpa)), alterando os pesos $P^{(i)}$ além de dobrar $V$.'
+      audit_points:
+        - 'Confirmou a invariância de $\operatorname{RMSNorm}(c\mathbf{x})$ ($c > 0$) na premissa inicial.'
+        - 'Refutou (I) via soma residual $c\mathbf{x}^{(l)} + \Delta_{\text{attn}}$ com exemplo numérico mostrando mudança de direção.'
+        - 'Refutou (II) para a $\operatorname{SwiGLU}$ (fator $4\sigma(2z)/\sigma(z) \ne 2$, superando $4\times$ para $z > 0$, pelo produto bilinear $\operatorname{SiLU}(2z)\cdot 2v$) e para a $\operatorname{GQA}$ (quadruplicação dos escores na *softmax*).'
+      common_pitfall: 'Tratar a $\operatorname{SwiGLU}$ como uma rede homogênea (como ReLU puro sem portão) ou esquecer que $Q$ e $K$ são ambos multiplicados pelo fator de escala de $\boldsymbol{\gamma}_1$.'
+      alternative_approach:
+        title: 'Análise assintótica para $z \gg 0$ na SwiGLU'
+        steps:
+          - type: paragraph
+            text: 'Para pré-ativações grandes positivas, $\sigma(z) \to 1$ e $\operatorname{SiLU}(z) \approx z$, logo $\operatorname{SwiGLU}(\alpha \mathbf{u}) \approx \alpha^2 \operatorname{SwiGLU}(\mathbf{u})$: a subcamada comporta-se assintoticamente como função homogênea de grau **$2$** (quadrática), nunca de grau $1$.'
+      sanity_check: 'No contraexemplo da $\operatorname{SwiGLU}$ em $\mathbf{u} = [1, 1]$, $\sigma(2) / \sigma(1) = 0{,}8808 / 0{,}7311 \approx 1{,}2048$, e $4 \times 1{,}2048 \approx 4{,}8193$, explicando exatamente por que a razão supera $4\times$.'
+      insight: 'No bloco Pré-RMSNorm, os vetores $\boldsymbol{\gamma}_1$ e $\boldsymbol{\gamma}_2$ não são ganhos lineares inócuos: $\boldsymbol{\gamma}_1$ atua como temperatura inversa quadrática na atenção e $\boldsymbol{\gamma}_2$ modula quadraticamente o portão SwiGLU.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_05'
+
+  - type: heading
+    id: pratica-parte-02-circuitos-auditoria-construcao
+    level: 2
+    text: 'Circuitos, construção e diagnóstico'
+
+  - type: exercise
+    id: pratica-parte-02-ex-06
+    number: 6
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Construção de um circuito de duas cabeças sobre subespaços disjuntos'
+    prompt:
+      - type: paragraph
+        text: 'Em uma camada MHA causal sem vieses com $d = 4$, $h = 2$ e $d_k = 2$, construa explicitamente as matrizes $W_Q^{(i)}, W_K^{(i)}, W_V^{(i)} \in \mathbb{R}^{4\times 2}$ e os blocos de saída $W_O^{(i)} \in \mathbb{R}^{2\times 4}$ ($i \in \{1, 2\}$) satisfazendo simultaneamente para toda entrada $X \in \mathbb{R}^{T\times 4}$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'A **Cabeça 1** lê exclusivamente os canais $(x_0, x_1)$ e escreve a **média causal uniforme** do prefixo $\frac{1}{t+1}\sum_{s=0}^t (x_{s,0}, x_{s,1})$ nos canais de saída $(y_0, y_1)$, sem alterar $(y_2, y_3)$.'
+          - title: '(b)'
+            text: 'A **Cabeça 2** lê exclusivamente os canais $(x_2, x_3)$ com projeções canônicas de identidade nesse subespaço (de modo que, para vetores ortogonais de norma $\alpha > 0$ em $(x_2, x_3)$, o escore de autoatenção supere o cruzado por $\alpha^2 / \sqrt{2}$) e escreve sua saída apenas nos canais $(y_2, y_3)$.'
+          - title: '(c)'
+            text: 'Calcule os circuitos $W_{QK}^{(1)}, W_{OV}^{(1)}, W_{QK}^{(2)}, W_{OV}^{(2)} \in \mathbb{R}^{4\times 4}$, informe seus postos e valide numericamente que a soma de subespaços coincide com $\operatorname{Concat}(H^{(1)}, H^{(2)})W_O$ para $X = \begin{bmatrix} 2 & 0 & 2 & 0 \\ 4 & 2 & 0 & 2 \end{bmatrix}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe o que torna uma matriz de pesos $P^{(1)}$ uniforme em todas as linhas causais do que restringe leitura e escrita a pares de coordenadas específicas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a forma em soma de circuitos $QK$ e $OV$ da [Equação (5.2)](cap05#cap05-eq-mha-soma) e o comportamento da *softmax* causal sob escores constantes por linha da [Equação (4.5)](cap04#cap04-eq-mascara-causal).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quais blocos $2\times 2$ nulos ou identidade em $W_Q^{(i)}, W_K^{(i)}, W_V^{(i)}, W_O^{(i)}$ isolam cada par de canais sem acoplamento cruzado?'
+    solution:
+      strategy: 'Zerar $W_Q^{(1)}, W_K^{(1)}$ para gerar atenção causal uniforme na Cabeça 1 e usar projeções canônicas em blocos $I_2 / 0_2$ para isolar os subespaços $(0, 1)$ e $(2, 3)$ nas duas cabeças.'
+      steps:
+        - type: paragraph
+          text: '**(a)–(b) Construção das matrizes:** escolhemos $W_Q^{(1)} = W_K^{(1)} = 0_{4\times 2}$, $W_V^{(1)} = \begin{bmatrix} I_2 \\ 0_2 \end{bmatrix}$ e $W_O^{(1)} = \begin{bmatrix} I_2 & 0_2 \end{bmatrix}$ para a Cabeça 1; para a Cabeça 2, escolhemos $W_Q^{(2)} = W_K^{(2)} = W_V^{(2)} = \begin{bmatrix} 0_2 \\ I_2 \end{bmatrix}$ e $W_O^{(2)} = \begin{bmatrix} 0_2 & I_2 \end{bmatrix}$.'
+        - type: paragraph
+          text: 'Na Cabeça 1, $S^{(1)} = 0_{T\times T}$, logo a *softmax* causal ([Equação (4.5)](cap04#cap04-eq-mascara-causal)) produz $P^{(1)}_{t, s} = \frac{1}{t+1}$ para $s \le t$ e $0$ para $s > t$, calculando a média causal uniforme de $(x_0, x_1)$ e escrevendo-a em $(y_0, y_1)$. Na Cabeça 2, $Q^{(2)} = K^{(2)} = V^{(2)} = X_{:, 2:4}$; se duas posições têm vetores ortogonais de norma $\alpha$ em $(x_2, x_3)$, o produto consigo mesmo dá $\alpha^2 / \sqrt{2}$ e o cruzado dá $0$.'
+        - type: paragraph
+          text: '**(c) Circuitos, postos e teste numérico:** multiplicando os fatores pela [Equação (5.2)](cap05#cap05-eq-mha-soma):'
+        - type: formula
+          latex: |
+            W_{QK}^{(1)} = 0_4\;(\text{posto } 0),
+            \quad
+            W_{OV}^{(1)} = \operatorname{diag}(1,1,0,0)\;(\text{posto } 2),
+            \quad
+            W_{QK}^{(2)} = W_{OV}^{(2)} = \operatorname{diag}(0,0,1,1)\;(\text{posto } 2).
+        - type: paragraph
+          text: 'Para $X = \begin{bmatrix} 2 & 0 & 2 & 0 \\ 4 & 2 & 0 & 2 \end{bmatrix}$, temos $P^{(1)} = \begin{bmatrix} 1 & 0 \\ 0{,}5 & 0{,}5 \end{bmatrix}$, dando $H^{(1)} = \begin{bmatrix} 2 & 0 \\ 3 & 1 \end{bmatrix}$. Na Cabeça 2, $S^{(2)} + M = \begin{bmatrix} 2\sqrt{2} & -\infty \\ 0 & 2\sqrt{2} \end{bmatrix}$, donde $P^{(2)}_{0,:} = [1, 0]$ e $P^{(2)}_{1,1} = (1 + e^{-2\sqrt{2}})^{-1} \approx 0{,}9442$, $P^{(2)}_{1,0} \approx 0{,}0558$, gerando $H^{(2)} \approx \begin{bmatrix} 2 & 0 \\ 0{,}1116 & 1{,}8884 \end{bmatrix}$.'
+        - type: paragraph
+          text: 'Tanto $P^{(1)} X W_{OV}^{(1)} + P^{(2)} X W_{OV}^{(2)}$ quanto $\operatorname{Concat}(H^{(1)}, H^{(2)}) I_4$ resultam exatamente em:'
+        - type: formula
+          latex: |
+            Y \approx \begin{bmatrix} 2{,}0000 & 0{,}0000 & 2{,}0000 & 0{,}0000 \\ 3{,}0000 & 1{,}0000 & 0{,}1116 & 1{,}8884 \end{bmatrix}.
+      audit_points:
+        - 'Garantiu $S^{(1)} = 0$ na Cabeça 1 (ex.: $W_Q^{(1)} = 0$ ou $W_K^{(1)} = 0$) para obter média causal uniforme.'
+        - 'Isolou leitura e escrita da Cabeça 1 em $(0, 1)$ e da Cabeça 2 em $(2, 3)$ via blocos $I_2$ e $0_2$.'
+        - 'Calculou os quatro circuitos $W_{QK}^{(i)}, W_{OV}^{(i)}$ com postos $(0, 2, 2, 2)$.'
+        - 'Verificou a igualdade numérica de $Y$ na segunda linha ($t = 1$), aproximadamente $[3{,}0000,\; 1{,}0000,\; 0{,}1116,\; 1{,}8884]$.'
+      common_pitfall: 'Escolher $W_Q^{(1)} = W_K^{(1)} = [I_2; 0_2]$ na Cabeça 1 (o que produz atenção dependente de conteúdo em vez de média uniforme) ou esquecer o divisor $\sqrt{2}$ em $S^{(2)}$.'
+      sanity_check: 'Na linha $t = 0$, a máscara causal força $P_{0,:}^{(1)} = P_{0,:}^{(2)} = [1, 0]$, logo $\mathbf{y}_0 = \mathbf{x}_0 = [2, 0, 2, 0]$ exatos; na linha $t = 1$, a soma dos canais $(2, 3)$ preserva $0{,}1116 + 1{,}8884 = 2{,}0000$.'
+      insight: 'O fluxo residual funciona como barramento de canais paralelos: cabeças com circuitos $OV$ ortogonais executam algoritmos completamente distintos (agregação média e seleção por conteúdo) na mesma camada sem interferência.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: pratica-parte-02-ex-07
+    number: 7
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap05
+      - cap07
+    title: 'Reinvestimento de parâmetros da GQA na SwiGLU e transição para MoE'
+    prompt:
+      - type: paragraph
+        text: 'Considere um bloco Transformer Pré-RMSNorm (sem vieses lineares) com largura $d = 2\,048$, $h = 16$ cabeças ($d_k = 128$) e SwiGLU inicial alinhada a $256$ com $d_{\text{ff}} = 5\,632$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'No regime **MHA** ($n_{\text{kv}} = 16$), calcule os parâmetros de atenção $P_{\text{attn}}^{\text{MHA}}$, de SwiGLU $P_{\text{ffn}}$, das duas $\operatorname{RMSNorm}$ e o total do bloco $N_{\text{bloco}}^{\text{MHA}}$.'
+          - title: '(b)'
+            text: 'Migre a atenção para **GQA** ($n_{\text{kv}} = 4$). Calcule quantos parâmetros são liberados na atenção e determine o acréscimo $\Delta d_{\text{ff}}$ e a nova largura $d''_{\text{ff}}$ da SwiGLU que **reinvestem exatamente** toda essa folga mantendo $N_{\text{bloco}}$ idêntico ao de (a).'
+          - title: '(c)'
+            text: 'Partindo da GQA ($n_{\text{kv}} = 4$) com a largura original $d_{\text{ff}} = 5\,632$, troque a SwiGLU densa por um **MoE** com $E = 8$ especialistas, roteamento *top-2* ($k = 2$) e roteador $W_r \in \mathbb{R}^{d\times E}$. Calcule parâmetros totais e ativos por bloco e a razão totais/ativos.'
+          - title: '(d)'
+            text: 'Explique por que a transição (a)$\to$(b) e a transição (b)$\to$(c) atacam gargalos complementares. Informe a nova largura $d''_{\text{ff}}$ do item **(b)** no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (b), iguale os parâmetros liberados em $W_K$ e $W_V$ ao acréscimo de parâmetros na subcamada SwiGLU ao elevar sua largura interna em $\Delta d_{\text{ff}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a contabilidade GQA da [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa) com o custo de três matrizes da SwiGLU na [Equação (7.5)](cap07#cap07-eq-razao-8-3) e a anatomia do bloco da [Tabela 7.1](cap07#cap07-tab-anatomia-parametros).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Cancele um fator $d$ em ambos os lados da equação de reinvestimento para expressar $\Delta d_{\text{ff}}$ diretamente como fração exata de $d$.'
+    numeric_check:
+      expected: 6656
+      tol_abs: 0.5
+      placeholder: 'Ex.: 6400'
+      traps:
+        - value: 7168
+          tol_abs: 0.5
+          feedback: 'Você dividiu a folga por $2d$ (MLP clássico de duas matrizes) em vez de $3d$ (SwiGLU de três matrizes).'
+        - value: 1024
+          tol_abs: 0.5
+          feedback: 'Esse valor é apenas o acréscimo $\Delta d_{\text{ff}}$; o item (b) pede a nova largura total $d''_{\text{ff}}$.'
+        - value: 6144
+          tol_abs: 0.5
+          feedback: 'Você contabilizou a economia em apenas uma das matrizes ($W_K$ ou $W_V$) em vez de ambas.'
+        - value: 7680
+          tol_abs: 0.5
+          feedback: 'Você aplicou o fator de redução $1 - n_{\text{kv}}/h$ a toda a camada MHA ($4d^2$), esquecendo que $W_Q$ e $W_O$ permanecem inalteradas.'
+    solution:
+      strategy: 'Equacionar $3\,d\,\Delta d_{\text{ff}} = 2d^2(1 - n_{\text{kv}}/h)$ para obter $d''_{\text{ff}}$ exato e depois contabilizar totais e ativos no bloco MoE.'
+      steps:
+        - type: paragraph
+          text: '**(a) Bloco MHA + SwiGLU:** com $d = 2\,048$ e $d_{\text{ff}} = 5\,632$, temos $P_{\text{attn}}^{\text{MHA}} = 4d^2 = 16\,777\,216$, $P_{\text{ffn}} = 3 d d_{\text{ff}} = 34\,603\,008$ e $2\times\operatorname{RMSNorm} = 2d = 4\,096$. O total do bloco vale $N_{\text{bloco}}^{\text{MHA}} = 51\,384\,320$ pesos.'
+        - type: paragraph
+          text: '**(b) GQA ($n_{\text{kv}} = 4$) e reinvestimento na SwiGLU:** pela [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa), $P_{\text{attn}}^{\text{GQA}} = 2d^2(1 + 4/16) = 2{,}5 d^2 = 10\,485\,760$, liberando $\Delta P = 1{,}5 d^2 = 6\,291\,456$ pesos. Igualando a $3 d\,\Delta d_{\text{ff}}$:'
+        - type: formula
+          latex: |
+            3 d\,\Delta d_{\text{ff}} = 2 d^2 \!\left(1 - \frac{n_{\text{kv}}}{h}\right)
+            \implies
+            \Delta d_{\text{ff}} = \frac{2}{3}\!\left(1 - \frac{4}{16}\right) d = \frac{1}{2} d = 1\,024.
+        - type: paragraph
+          text: 'Portanto, $d''_{\text{ff}} = 5\,632 + 1\,024 = \mathbf{6\,656}$ (que permanece múltiplo exato de $256$, $26 \times 256$), preservando exatamente $N_{\text{bloco}} = 51\,384\,320$.'
+        - type: paragraph
+          text: '**(c) Bloco GQA + MoE ($E = 8, k = 2$, $d_{\text{ff}} = 5\,632$):** o roteador $W_r$ adiciona $d E = 16\,384$ pesos. Com $8$ especialistas armazenados e $2$ ativos por *token*:'
+        - type: formula
+          latex: |
+            N_{\text{bloco}}^{\text{MoE, tot}} = 10\,485\,760 + 4\,096 + 16\,384 + 8(34\,603\,008) = 287\,330\,304,
+            \qquad
+            N_{\text{bloco}}^{\text{MoE, ativo}} = 10\,485\,760 + 4\,096 + 16\,384 + 2(34\,603\,008) = 79\,712\,256.
+        - type: paragraph
+          text: 'A razão totais/ativos por bloco vale $287\,330\,304 / 79\,712\,256 \approx 3{,}6046\times$.'
+        - type: paragraph
+          text: '**(d) Gargalos complementares:** a GQA em (b) corta o estado $K, V$ em $4\times$ na geração autorregressiva e converte pesos de projeção $K, V$ em maior largura SwiGLU densa (mesmos pesos por bloco); já o MoE em (c) multiplica a capacidade paramétrica armazenada ($5{,}59\times$ o bloco denso) mantendo ativos apenas $2$ especialistas por *token*, desacoplando capacidade de FLOPs ao custo de maior VRAM.'
+      audit_points:
+        - 'Calculou $N_{\text{bloco}}^{\text{MHA}} = 51\,384\,320$ e folga de $6\,291\,456$ pesos na GQA.'
+        - 'Derivou $\Delta d_{\text{ff}} = \frac{1}{2}d = 1\,024$ e $d''_{\text{ff}} = 6\,656$ usando $3d\,\Delta d_{\text{ff}}$.'
+        - 'Contabilizou $287\,330\,304$ pesos totais, $79\,712\,256$ ativos e razão $3{,}6046\times$ (incluindo $W_r = 16\,384$).'
+        - 'Contrastou compressão de estado $K, V$ (GQA) versus desacoplamento de capacidade e FLOPs ativos (MoE).'
+      common_pitfall: 'Dividir a folga por $2d$ em vez de $3d$ (obtendo $7\,168$) ou omitir $W_r$ no bloco MoE.'
+      alternative_approach:
+        title: 'Via fração adimensional $d_{\text{ff}} / d$'
+        steps:
+          - type: paragraph
+            text: 'Dividindo o orçamento de matrizes por $d^2$, o bloco MHA + SwiGLU soma $4 + 3(d_{\text{ff}}/d)$ unidades de $d^2$, enquanto GQA soma $2{,}5 + 3(d''_{\text{ff}}/d)$. Igualando ambos, obtemos $d''_{\text{ff}}/d = d_{\text{ff}}/d + 0{,}5 = 2{,}75 + 0{,}5 = 3{,}25$, logo $d''_{\text{ff}} = 3{,}25 \times 2\,048 = 6\,656$.'
+      sanity_check: 'Recalculando o bloco (b): $10\,485\,760 + 3(2\,048)(6\,656) + 4\,096 = 10\,485\,760 + 40\,894\,464 + 4\,096 = 51\,384\,320$, fechamento ao último peso.'
+      insight: 'A relação $\Delta d_{\text{ff}} = \frac{2}{3}(1 - n_{\text{kv}}/h)d$ explica exatamente por que modelos GQA em grande escala (como o *Lumen-70B*) adotam $d_{\text{ff}} > \frac{8}{3}d$: os pesos poupados em $W_K, W_V$ migram diretamente para a SwiGLU.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: pratica-parte-02-ex-08
+    number: 8
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+      - cap07
+    title: 'Auditoria de três falhas silenciosas na montagem do bloco Transformer'
+    prompt:
+      - type: paragraph
+        text: 'Em uma revisão técnica de um protótipo derivado do *Lumen-Nano*, os três trechos abaixo executam sem erros de *shape*, mas contêm desvios arquiteturais ou matemáticos. Analise cada caso, identifique com exatidão o ponto de falha, apresente um contraexemplo ou cálculo corretivo e indique o reparo mínimo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I) RoPE aplicado após `repeat_interleave` e sobre $Q, K$ e $V$'
+            text: 'Na camada GQA, o autor executa `k = k.repeat_interleave(g, dim=1)`, `v = v.repeat_interleave(g, dim=1)` e depois aplica `apply_rope` em `q`, `k` e `v`, justificando que tratar $Q, K, V$ de forma simétrica mantém a invariância sob deslocamento global $+\Delta$ com diferença desprezível de custo.'
+          - title: '(II) Máscara causal preenchida com `0.0`'
+            text: 'Na atenção escalada, o código substitui `masked_fill(future, float("-inf"))` por `masked_fill(future, 0.0)`, argumentando que escore nulo impede o *token* presente de privilegiar posições futuras.'
+          - title: '(III) Switch MoE ($k = 1, E = 8$) com renormalização de peso e perda sem fator $E$'
+            text: 'Ao adaptar a camada MoE para $k = 1$, o engenheiro mantém $\tilde{g}_{e^*}(\mathbf{x}) = p_{e^*}(\mathbf{x}) / p_{e^*}(\mathbf{x})$ da [Equação (7.6)](cap07#cap07-eq-moe-roteamento) e escreve a perda auxiliar como $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \sum_{e=1}^{E} f_e P_e$, omitindo o fator $E$ por considerá-lo absorvível em $\alpha_{\text{aux}}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite cada caso testando um invariante fundamental e seu custo: simetria translacional e trabalho redundante em (I), pesos da *softmax* e fluxo de gradiente em (II), e sinal de gradiente em $W_r$ mais escala em $E$ em (III).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte (I) com o [Capítulo 06](cap06#cap06-code-rope-lumen), (II) com a [Equação (4.5)](cap04#cap04-eq-mascara-causal) e (III) com as [Equações (7.6)](cap07#cap07-eq-moe-roteamento) e [(7.7)](cap07#cap07-eq-perda-auxiliar-moe).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (I), compare $\mathbf{o}_{m+\Delta}$ com $\mathbf{o}_m$ quando $V$ carrega $R_{\Theta, n}$; em (III), verifique se o peso $\tilde{g}_{e^*}(\mathbf{x})$ varia efetivamente com $W_r$ quando $k = 1$ e compare o piso uniforme de $\mathcal{L}_{\text{aux}}$ para $E = 2$ versus $E = 8$.'
+    solution:
+      strategy: 'Expor a violação exata de contrato em cada um dos três trechos com prova ou conta mínima e propor a correção cirúrgica.'
+      steps:
+        - type: paragraph
+          text: '**(I) Erro matemático em $V$ e desperdício em $K$:** primeiro, rotacionar $V$ quebra a invariância a deslocamentos globais $+\Delta$: como os pesos $\alpha_{m, n}$ não mudam e $R_{\Theta, n+\Delta} = R_{\Theta, \Delta} R_{\Theta, n}$, a saída deslocada vira $\mathbf{o}_{m+\Delta} = R_{\Theta, \Delta}\mathbf{o}_m \ne \mathbf{o}_m$. Com $d_k = 2, \omega_0 = 1, m = 0, \mathbf{v}_0 = [1, 0]^\top$ e $\Delta = 1$, a saída gira de $[1, 0]^\top$ para $[\cos 1, \sin 1]^\top$, contaminando o fluxo residual com fase absoluta. Segundo, rotacionar $K$ após `repeat_interleave` executa $(g - 1)/g$ rotações redundantes ($50\%$ no *Lumen-Nano*, $75\%$ no *Lumen-7B*). **Reparo:** aplicar `apply_rope` apenas em `q` e `k` (jamais em `v`), rotacionando `k` **antes** da expansão GQA.'
+        - type: paragraph
+          text: '**(II) Vazamento causal via $e^0 = 1$:** zerar escores futuros não anula pesos na *softmax*, pois $\exp(0) = 1 > 0$. **Contraexemplo ($T = 2$):** se $S_{0, 0} = -2$ e mascaramos $S_{0, 1}$ para $0$, obtemos $P_{0, 1} = \frac{1}{e^{-2} + 1} \approx \mathbf{88{,}08\%}$ da atenção vazando para o *token* futuro, com $\partial \mathbf{o}_0 / \partial \mathbf{v}_1 \ne \mathbf{0}$ (confirmado no `autograd`). **Reparo:** preencher $j > i$ com `-inf` antes da *softmax* ([Equação (4.5)](cap04#cap04-eq-mascara-causal)).'
+        - type: paragraph
+          text: '**(III) Gradiente nulo no roteador e perda subescalada:** para $k = 1$, $\tilde{g}_{e^*} = p_{e^*} / p_{e^*} \equiv 1$ é identicamente constante; logo $\frac{\partial \mathbf{y}}{\partial W_r} = \mathbf{0}$ e o roteador deixa de receber sinal da perda principal de linguagem. Além disso, sem o fator $E$ na [Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe), o mínimo uniforme cai de $\alpha_{\text{aux}}$ para $\alpha_{\text{aux}} / E$ ($8\times$ menor em $E = 8$), exigindo recalibrar $\alpha_{\text{aux}}$ toda vez que $E$ muda. **Reparo:** em $k = 1$, ponderar diretamente pela probabilidade bruta $p_{e^*}(\mathbf{x})$ e restaurar o fator $E$ em $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} E \sum_e f_e P_e$.'
+      audit_points:
+        - 'Em (I), provou que rotacionar $V$ induz fator $R_{\Theta, \Delta}$ na saída e apontou o desperdício $(g - 1)/g$ de rotacionar $K$ após replicação.'
+        - 'Em (II), usou $e^0 = 1$ com contraexemplo numérico mostrando vazamento de peso e de gradiente futuro.'
+        - 'Em (III), mostrou que $p_{e^*}/p_{e^*} \equiv 1$ zera $\partial \mathbf{y}/\partial W_r$ e que omitir $E$ derruba o piso uniforme para $\alpha_{\text{aux}}/E$.'
+      common_pitfall: 'Em (I), reclamar apenas do custo extra em $K$ deixando passar o bug geométrico em $V$; em (III), aceitar que omitir $E$ é inofensivo sem perceber a quebra de invariância em $E$.'
+      sanity_check: 'No teste em PyTorch de `pratica_parte_02_verify.py`, o caso (II) gera $|\partial \mathbf{o}_0 / \partial \mathbf{v}_1| > 0{,}88$, e o caso (III) gera gradiente exatamente `0.0` nos *logits* do roteador.'
+      insight: 'Bugs de *shape* quebram o programa imediatamente; bugs de invariante (fase em $V$, $e^0 = 1$, derivada nula em $k = 1$) passam silenciosamente pelos testes de dimensão e degradam o treino de forma invisível.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_08'
+
+  - type: exercise
+    id: pratica-parte-02-ex-09
+    number: 9
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap04
+      - cap07
+    title: 'Jacobiano da RMSNorm, atenuação Pós-Norm e saturação sem RMSNorm final'
+    prompt:
+      - type: paragraph
+        text: 'Analise a propagação de gradientes e a escala de *logits* em uma pilha de $L = 12$ blocos Transformer (ou seja, $2L = 24$ subcamadas residuais somando atenção e FFN), com $\operatorname{RMSNorm}$ ($\varepsilon = 0$, $\boldsymbol{\gamma} = \mathbf{1}$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $\mathbf{z} = [2, 2, 2, 2]^\top \in \mathbb{R}^4$, calcule explicitamente o Jacobiano $J_{\text{Norm}}(\mathbf{z}) = \frac{\partial \operatorname{RMSNorm}(\mathbf{z})}{\partial \mathbf{z}} \in \mathbb{R}^{4\times 4}$, seus autovalores e sua norma espectral $\|J_{\text{Norm}}(\mathbf{z})\|_2$.'
+          - title: '(b)'
+            text: 'Para um vetor genérico $\mathbf{z} \in \mathbb{R}^d \setminus \{\mathbf{0}\}$ com $\operatorname{RMS}(\mathbf{z}) = r$, determine o núcleo $\ker(J_{\text{Norm}}(\mathbf{z}))$, a imagem e a norma espectral $\|J_{\text{Norm}}(\mathbf{z})\|_2$, explicando geometricamente qual componente do gradiente é aniquilada.'
+          - title: '(c)'
+            text: 'No esquema **Pós-Norm** com $2L = 24$ subcamadas, supondo na inicialização $\operatorname{RMS}(\mathbf{z}_l) = \sqrt{2}$ em cada soma e $J_{F_l} \approx 0$, calcule a cota espectral acumulada de atenuação do gradiente ([Equação (7.3)](cap07#cap07-eq-gradiente-prenorm-posnorm)) ao atravessar as $24$ subcamadas e compare com o termo identidade do **Pré-Norm**.'
+          - title: '(d)'
+            text: 'Agora, no esquema **Pré-Norm** ($L = 12$ blocos), suponha que $\mathbf{x}^{(0)}$ e cada um dos $2L$ incrementos residuais sejam independentes, de média nula e com variância unitária por coordenada, mas que a **RMSNorm final** antes de $W_U$ seja omitida. Calcule $\operatorname{RMS}(\mathbf{x}^{(12)})$ e a razão de queda $J_{11}(1) / J_{11}(\Delta)$ do elemento diagonal $J_{11} = p_1(1 - p_1)$ da *softmax* binária ([Equação (4.4)](cap04#cap04-eq-jacobiano-softmax)) quando uma diferença original de *logits* $\Delta_0 = 1$ é amplificada por $\operatorname{RMS}(\mathbf{x}^{(12)})$. Informe essa razão ($2$ casas decimais) no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a) e (b), após montar $J_{\text{Norm}}(\mathbf{z})$, teste sua ação sobre o próprio vetor $\mathbf{z}$ e sobre vetores ortogonais a $\mathbf{z}$; em (c) e (d), preste atenção à diferença entre o número de blocos $L$ e o número de subcamadas $2L$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine o Jacobiano da $\operatorname{RMSNorm}$ na [Proposição do Capítulo 07](cap07#cap07-prop-gradiente-prenorm) com o Jacobiano da *softmax* da [Equação (4.4)](cap04#cap04-eq-jacobiano-softmax).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), some as variâncias do estado inicial $\mathbf{x}^{(0)}$ e de todos os $2L$ incrementos residuais antes de avaliar $p_1 = (1 + e^{-\Delta})^{-1}$.'
+    numeric_check:
+      expected: 29.57
+      tol_abs: 0.05
+      placeholder: 'Ex.: 15,00'
+      traps:
+        - value: 7.63
+          tol_abs: 0.05
+          feedback: 'Você somou apenas $L$ incrementos em vez de $2L$ subcamadas (cada bloco soma atenção e FFN ao fluxo residual).'
+        - value: 150.42
+          tol_abs: 0.2
+          feedback: 'Esse valor é $1 / J_{11}(\Delta)$; o item (d) pede a razão $J_{11}(1) / J_{11}(\Delta)$ em relação à escala base.'
+        - value: 5.0
+          tol_abs: 0.05
+          feedback: 'Esse é o fator de amplificação da norma $\operatorname{RMS}(\mathbf{x}^{(12)})$; a sensibilidade da *softmax* decai exponencialmente com $\Delta$, não linearmente.'
+        - value: 26.77
+          tol_abs: 0.05
+          feedback: 'Faltou incluir a variância unitária do estado inicial $\mathbf{x}^{(0)}$ na soma do barramento residual.'
+    solution:
+      strategy: 'Usar a forma projetor ortogonal do Jacobiano da $\operatorname{RMSNorm}$, encadear $2L$ fatores no Pós-Norm e propagar a amplificação $\sqrt{1 + 2L}$ no Pré-Norm até $p_1(1 - p_1)$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Jacobiano em $\mathbf{z} = [2, 2, 2, 2]^\top$:** temos $r = \operatorname{RMS}(\mathbf{z}) = 2$ e $\|\mathbf{z}\|_2^2 = 16$. Pela demonstração da [Proposição do Capítulo 07](cap07#cap07-prop-gradiente-prenorm), $J_{\text{Norm}}(\mathbf{z}) = \frac{1}{r}\bigl(I_4 - \frac{\mathbf{z}\mathbf{z}^\top}{\|\mathbf{z}\|_2^2}\bigr)$:'
+        - type: formula
+          latex: |
+            J_{\text{Norm}}(\mathbf{z}) = \frac{1}{2}\!\left(I_4 - \frac{1}{4}\mathbf{1}\mathbf{1}^\top\right)
+            = \frac{1}{8}
+            \begin{bmatrix}
+              3 & -1 & -1 & -1 \\
+              -1 & 3 & -1 & -1 \\
+              -1 & -1 & 3 & -1 \\
+              -1 & -1 & -1 & 3
+            \end{bmatrix}.
+        - type: paragraph
+          text: 'Como $P_{\mathbf{z}^\perp} = I_4 - \frac{1}{4}\mathbf{1}\mathbf{1}^\top$ é projetor ortogonal de posto $3$, seus autovalores são $\{0, 1, 1, 1\}$. Multiplicando por $1/2$, os autovalores de $J_{\text{Norm}}(\mathbf{z})$ são $\{0,\; 0{,}5,\; 0{,}5,\; 0{,}5\}$ e $\|J_{\text{Norm}}(\mathbf{z})\|_2 = 0{,}5$.'
+        - type: paragraph
+          text: '**(b) Caso geral $\mathbf{z} \ne \mathbf{0}$:** $\ker(J_{\text{Norm}}(\mathbf{z})) = \operatorname{span}\{\mathbf{z}\}$, $\operatorname{Im}(J_{\text{Norm}}(\mathbf{z})) = \mathbf{z}^\perp$ (dimensão $d - 1$) e $\|J_{\text{Norm}}(\mathbf{z})\|_2 = 1 / r = 1 / \operatorname{RMS}(\mathbf{z})$. Geometricamente, a $\operatorname{RMSNorm}$ aniquila integralmente qualquer componente radial (paralela a $\mathbf{z}$) do gradiente, pois mudanças radiais não alteram $\operatorname{RMSNorm}(\mathbf{z})$.'
+        - type: paragraph
+          text: '**(c) Atenuação Pós-Norm em $2L = 24$ subcamadas:** com $\operatorname{RMS}(\mathbf{z}_l) = \sqrt{2}$, cada Jacobiano atenua o gradiente por $\|J_{\text{Norm}, l}\|_2 = 1/\sqrt{2}$. Através de $24$ subcamadas, o fator acumulado na [Equação (7.3)](cap07#cap07-eq-gradiente-prenorm-posnorm) cai para $(1/\sqrt{2})^{24} = 2^{-12} = \frac{1}{4\,096} \approx 2{,}4414 \times 10^{-4}$. No Pré-Norm, a via identidade $I_d$ preserva ganho $1$ até $\mathbf{x}^{(0)}$.'
+        - type: paragraph
+          text: '**(d) Pré-Norm sem RMSNorm final ($L = 12$):** somando $\mathbf{x}^{(0)}$ e $2L = 24$ incrementos independentes de variância $1$, obtemos $\operatorname{Var}(x_i^{(12)}) = 1 + 24 = 25$ e $\operatorname{RMS}(\mathbf{x}^{(12)}) = \sqrt{25} = \mathbf{5}$. A diferença de *logits* passa de $\Delta_0 = 1$ para $\Delta = 5$:'
+        - type: formula
+          latex: |
+            J_{11}(1) = \sigma(1)(1 - \sigma(1)) \approx 0{,}196612,
+            \qquad
+            J_{11}(5) = \sigma(5)(1 - \sigma(5)) \approx 0{,}006648,
+            \qquad
+            \frac{J_{11}(1)}{J_{11}(5)} \approx \mathbf{29{,}57}.
+      audit_points:
+        - 'Montou $J_{\text{Norm}}(\mathbf{z}) = \frac{1}{2}(I_4 - \frac{1}{4}\mathbf{1}\mathbf{1}^\top)$ com autovalores $\{0, 0{,}5, 0{,}5, 0{,}5\}$.'
+        - 'Caracterizou $\ker = \operatorname{span}\{\mathbf{z}\}$, $\operatorname{Im} = \mathbf{z}^\perp$ e norma espectral $1/r$.'
+        - 'Calculou atenuação Pós-Norm $2^{-12} = 1/4\,096$ em $2L = 24$ subcamadas.'
+        - 'Obteve $\operatorname{RMS}(\mathbf{x}^{(12)}) = 5$ e razão de queda $J_{11}(1)/J_{11}(5) \approx 29{,}57$.'
+      common_pitfall: 'Usar $L = 12$ no lugar de $2L = 24$ subcamadas (esquecendo que cada bloco tem atenção e FFN) ou omitir o termo $1$ referente a $\mathbf{x}^{(0)}$.'
+      alternative_approach:
+        title: 'Derivação de $J_{\text{Norm}}(\mathbf{z})$ via regra do quociente em coordenadas'
+        steps:
+          - type: paragraph
+            text: 'Escrevendo $y_i = z_i / r$ com $r = (\frac{1}{d}\sum_k z_k^2)^{1/2}$, temos $\frac{\partial r}{\partial z_j} = \frac{z_j}{d\,r}$. Pela regra do quociente, $\frac{\partial y_i}{\partial z_j} = \frac{\delta_{ij} r - z_i z_j / (d r)}{r^2} = \frac{1}{r}\bigl(\delta_{ij} - \frac{z_i z_j}{d r^2}\bigr)$; como $d r^2 = \|\mathbf{z}\|_2^2$, recuperamos exatamente $J_{\text{Norm}}(\mathbf{z})$.'
+      sanity_check: 'Para $\Delta = 5$, a aproximação assintótica $J_{11}(5) \approx e^{-5} \approx 0{,}006738$ difere de $0{,}006648$ por apenas $1{,}4\%$, confirmando a queda de $\approx 30\times$ sobre $J_{11}(1) \approx 0{,}1966$.'
+      insight: 'Pré-Norm evita a atenuação exponencial $2^{-L}$ do Pós-Norm, mas transfere o crescimento $O(\sqrt{L})$ da norma para o topo da pilha — razão pela qual a RMSNorm final antes de $W_U$ é indispensável para proteger o gradiente da *softmax*.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_09'
+
+  - type: heading
+    id: pratica-parte-02-desafios-fronteira
+    level: 2
+    text: 'Desafios formais e síntese arquitetural'
+
+  - type: exercise
+    id: pratica-parte-02-ex-10
+    number: 10
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap06
+    title: 'Avaliação de tese: deslocamentos cíclicos no RoPE e permutações sob PE sinusoidal'
+    prompt:
+      - type: paragraph
+        text: 'Avalie rigorosamente a seguinte afirmação de duas cláusulas sobre autoatenção sem máscara causal:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '*“Como o produto interno sob RoPE depende apenas da diferença de índices $n - m$, a atenção com RoPE (sem máscara causal) é equivariante a deslocamentos cíclicos das posições $m \mapsto (m + \Delta) \bmod T$ em qualquer sequência finita de comprimento $T$.”*'
+          - title: '(II)'
+            text: '*“Na codificação sinusoidal absoluta ($\mathbf{x}_m^{(0)} = \mathbf{e}_m + \mathrm{PE}_m$), como a autoatenção pura satisfaz $\operatorname{Attn}(\Pi(E + \mathrm{PE})) = \Pi\operatorname{Attn}(E + \mathrm{PE})$, permutar a ordem dos tokens na frase antes de somar $\mathrm{PE}$ apenas permuta de modo idêntico os vetores de saída da camada.”*'
+      - type: paragraph
+        text: 'Classifique cada cláusula, prove o que for verdadeiro e exiba um contraexemplo mínimo explícito para o que falhar.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (I), compare a diferença de posições $n'' - m''$ após um deslocamento módulo $T$ com a diferença original $n - m$; em (II), compare as duas matrizes $\Pi(E + \mathrm{PE})$ e $(\Pi E) + \mathrm{PE}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use o [Teorema da Equivariância](cap06#cap06-thm-equivariancia-permutacoes) e o [Teorema da Invariância do RoPE](cap06#cap06-thm-rope-invariancia) para verificar exatamente quais simetrias cada expressão satisfaz.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (I), analise um par $(m, n)$ em que um dos índices cruza a fronteira $T - 1 \to 0$; em (II), verifique se $\Pi\,\mathrm{PE}$ coincide com $\mathrm{PE}$ para permutações não triviais.'
+    solution:
+      verdict: 'Ambas as cláusulas são falsas: em (I), o RoPE é invariante a translações rígidas em $\mathbb{Z}$, mas não a deslocamentos cíclicos módulo $T$; em (II), embora $\operatorname{Attn}(\Pi(E + \mathrm{PE})) = \Pi\operatorname{Attn}(E + \mathrm{PE})$ seja verdadeira, permutar a frase antes de somar $\mathrm{PE}$ gera $(\Pi E) + \mathrm{PE} \ne \Pi(E + \mathrm{PE})$.'
+      strategy: 'Exibir a quebra de diferença $n'' - m'' \ne n - m$ no contorno módulo $T$ em (I) e separar permutação pós-soma versus pré-soma em (II).'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa (quebra no contorno cíclico):** sob deslocamento cíclico $m'' = (m + \Delta) \bmod T$, qualquer par que cruza o contorno $T - 1 \to 0$ sofre um salto de $\pm T$ na diferença: $n'' - m'' = (n - m) \pm T$. Pela [Equação (6.6)](cap06#cap06-eq-rope-relativo), o escore só permaneceria igual se $R_{\Theta, \pm T} = I_{d_k}$, isto é, se $T\omega_i \in 2\pi\mathbb{Z}$ para todo $i$ — o que falha para $\theta = 10\,000$ (onde $\omega_0 = 1$ é irracional em relação a $2\pi$).'
+        - type: paragraph
+          text: '**Contraexemplo mínimo ($T = 3$, $d_k = 2$, $\omega_0 = 1$, $\Delta = 1$):** tomando $\mathbf{q} = \mathbf{k} = [1, 0]^\top$, para o par $(m = 0, n = 2)$ temos $n - m = 2$ e produto $\cos(2) \approx -0{,}4161$. Após deslocamento cíclico $+1 \bmod 3$, o par move-se para $(m'' = 1, n'' = 0)$ com $n'' - m'' = -1$ e produto $\cos(-1) = \cos(1) \approx +0{,}5403 \ne -0{,}4161$.'
+        - type: paragraph
+          text: '**(II) Falsa na conclusão:** a identidade intermediária $\operatorname{Attn}(\Pi(E + \mathrm{PE})) = \Pi\operatorname{Attn}(E + \mathrm{PE})$ é realmente verdadeira pelo [Teorema](cap06#cap06-thm-equivariancia-permutacoes), pois aplica $\Pi$ sobre a matriz já pronta $X = E + \mathrm{PE}$ (carregando cada vetor $\mathrm{PE}_m$ junto com seu *token*). Contudo, permutar a frase **antes** de somar $\mathrm{PE}$ forma $X'' = (\Pi E) + \mathrm{PE} = \Pi(E + \Pi^\top\mathrm{PE})$. Como as linhas de $\mathrm{PE}$ são distintas por posição ([Equação (6.2)](cap06#cap06-eq-pe-sinusoidal)), $\Pi^\top\mathrm{PE} \ne \mathrm{PE}$ e os *tokens* recebem códigos posicionais diferentes.'
+        - type: paragraph
+          text: '**Contraexemplo mínimo ($T = 2$, $d = 2$, $W_Q = W_K = W_V = I_2$):** com $E = I_2$, $\mathrm{PE}_0 = [0, 1]$, $\mathrm{PE}_1 = [\sin 1, \cos 1]$ e $\Pi = \bigl[\begin{smallmatrix}0 & 1 \\ 1 & 0\end{smallmatrix}\bigr]$, temos $\mathbf{e}_0 + \mathrm{PE}_0 = [1, 1]$ e $\mathbf{e}_1 + \mathrm{PE}_1 = [\sin 1, 1 + \cos 1]$ em $E + \mathrm{PE}$, mas em $\Pi E + \mathrm{PE}$ a linha $0$ vira $[0, 2]$ e a linha $1$ vira $[1 + \sin 1, \cos 1]$, gerando normas, escores e saídas distintos ($\operatorname{Attn}(\Pi E + \mathrm{PE}) \ne \Pi\operatorname{Attn}(E + \mathrm{PE})$).'
+      audit_points:
+        - 'Refutou (I) identificando o salto $\pm T$ em $n'' - m''$ no contorno módulo $T$ e exibindo contraexemplo numérico.'
+        - 'Distinguiu em (II) $\Pi(E + \mathrm{PE})$ (verdadeiramente equivariante) de $(\Pi E) + \mathrm{PE}$ (que quebra a equivariância).'
+        - 'Apresentou contraexemplo concreto em $T = 2$ para (II) confirmando que as saídas diferem.'
+      common_pitfall: 'Confundir invariância à translação em $\mathbb{Z}$ com invariância cíclica em $\mathbb{Z}_T$, ou confundir o operador $\operatorname{Attn}$ isolado com a composição $\operatorname{Attn}(E + \mathrm{PE})$.'
+      sanity_check: 'Em (I), se escolhêssemos artificialmente $\omega_0 = 2\pi / T$, então $R_2(\pm T \omega_0) = R_2(\pm 2\pi) = I_2$ restauraria simetria cíclica — mas perderia distinção entre posições separadas por $T$.'
+      insight: 'Translação rígida (deslocar toda uma janela no tempo) e permutação cíclica (cortar o fim e colar no início) são simetrias diferentes; RoPE preserva apenas a primeira, exatamente o que sequências causais exigem.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_10'
+
+  - type: exercise
+    id: pratica-parte-02-ex-11
+    number: 11
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+    title: 'Cabeças detectoras de distância exata no mesmo grupo GQA com RoPE'
+    prompt:
+      - type: paragraph
+        text: 'Considere duas cabeças de consulta ($i = 1, 2$) pertencentes ao **mesmo grupo GQA** (compartilhando o mesmo par de chaves e valores) atuando em um plano 2D do RoPE ($d_k = 2$, velocidade angular $\omega_0 = \pi/4$ rad/*token*). Suponha que, antes do RoPE, todas as posições produzam a mesma chave base $\mathbf{k}_n = [r,\; 0]^\top$ ($r > 0$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Construa vetores de consulta $\mathbf{q}^{(1)}$ e $\mathbf{q}^{(2)}$ de mesma norma $\|\mathbf{q}^{(i)}\|_2 = r$ tais que, para todo $m$ com $2 \le m \le 7$ (ou seja, distâncias $m - n \in \{0, 1, \dots, 7\}$ dentro de um período $2\pi/\omega_0 = 8$), o escore causal escalado $S_{m, n}^{(1)} = \frac{(R_2(m\omega_0)\mathbf{q}^{(1)})^\top(R_2(n\omega_0)\mathbf{k}_n)}{\sqrt{2}}$ atinja seu máximo estrito na distância $m - n = 1$ (*token* imediatamente anterior) e $S_{m, n}^{(2)}$ atinja seu máximo estrito na distância $m - n = 2$ (dois passos atrás).'
+          - title: '(b)'
+            text: 'Explique o que essa construção demonstra sobre a expressividade posicional de cabeças que compartilham uma única chave $K^{(j)}$ na GQA.'
+          - title: '(c)'
+            text: 'Na posição $m = 2$ (chaves visíveis $n \in \{0, 1, 2\}$), calcule os pesos causais $P_{2,:}^{(1)}$ e $P_{2,:}^{(2)}$ quando $r = 2$, e determine o valor mínimo $r_{\min} > 0$ (com $4$ casas decimais) para que a Cabeça 1 concentre peso $P_{2, 1}^{(1)} \ge 0{,}90$ no vizinho imediato $n = 1$. Informe $r_{\min}$ no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Reescreva o escore em função da diferença $n - m = -d$ e use Cauchy–Schwarz para achar qual direção de $\mathbf{q}$ alinha perfeitamente com a chave rotacionada na distância alvo $d^*$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (6.6)](cap06#cap06-eq-rope-relativo) com o fator $1/\sqrt{d_k}$ da [Equação (4.2)](cap04#cap04-eq-sdpa), levando em conta que na [Equação (5.3)](cap05#cap05-eq-gqa) cada consulta do grupo mantém sua projeção $W_Q^{(i)}$ própria.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (c), explore a simetria dos escores da Cabeça 1 em $n = 0$ e $n = 2$ em torno do pico $n = 1$ para reduzir a inequação da *softmax* a uma única exponencial.'
+    numeric_check:
+      expected: 3.7358
+      tol_abs: 0.005
+      placeholder: 'Ex.: 2,8500'
+      traps:
+        - value: 13.9559
+          tol_abs: 0.02
+          feedback: 'Esse valor é $r_{\min}^2$; falta extrair a raiz quadrada para obter a norma $r_{\min}$.'
+        - value: 3.2572
+          tol_abs: 0.005
+          feedback: 'Você contou apenas uma chave competidora na *softmax*; na posição $m = 2$, duas posições ($n = 0$ e $n = 2$) competem contra $n = 1$.'
+        - value: 3.1414
+          tol_abs: 0.005
+          feedback: 'Faltou manter o fator de escala $1/\sqrt{d_k}$ da atenção escalada ao isolar $r_{\min}$.'
+    solution:
+      strategy: 'Escolher $\mathbf{q}^{(i)} = R_2(-d^*\omega_0)\mathbf{k}$ para alinhar exatamente o produto interno na distância $d^*$, e resolver a inequação da *softmax* simétrica em $m = 2$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Construção das consultas:** pela [Equação (6.6)](cap06#cap06-eq-rope-relativo), para distância $d = m - n \ge 0$, o produto interno vale $\mathbf{q}^\top R_2(-d\omega_0)\mathbf{k}$. Por Cauchy–Schwarz, entre todos os vetores de norma $r$, o máximo exato ($+r^2$) em $d = d^*$ é atingido escolhendo $\mathbf{q} = R_2(-d^*\omega_0)\mathbf{k} = r[\cos(d^*\omega_0),\; -\sin(d^*\omega_0)]^\top$. Para $\omega_0 = \pi/4$:'
+        - type: formula
+          latex: |
+            \mathbf{q}^{(1)} = R_2\!\left(-\frac{\pi}{4}\right)\begin{bmatrix} r \\ 0 \end{bmatrix}
+            = r\begin{bmatrix} \frac{\sqrt{2}}{2} \\[3pt] -\frac{\sqrt{2}}{2} \end{bmatrix},
+            \qquad
+            \mathbf{q}^{(2)} = R_2\!\left(-\frac{\pi}{2}\right)\begin{bmatrix} r \\ 0 \end{bmatrix}
+            = r\begin{bmatrix} 0 \\ -1 \end{bmatrix}.
+        - type: paragraph
+          text: 'Como $(R_2(-d^*\omega_0)\mathbf{k})^\top (R_2(-d\omega_0)\mathbf{k}) = r^2\cos((d - d^*)\pi/4)$, o escore escalado vale $S_{m, n}^{(i)} = \frac{r^2}{\sqrt{2}}\cos((d - d^*)\pi/4)$, que atinge máximo estrito em $d = d^*$ (para $d \in \{0, 1, \dots, 7\}$, antes do período completo $2\pi/\omega_0 = 8$).'
+        - type: paragraph
+          text: '**(b) Implicação na GQA:** mesmo compartilhando exatamente a mesma chave rotacionada $R_2(n\omega_0)\mathbf{k}_n$, consultas distintas no mesmo grupo GQA ($W_Q^{(1)} \ne W_Q^{(2)}$ na [Equação (5.3)](cap05#cap05-eq-gqa)) aplicam deslocamentos de fase próprios, especializando-se em distâncias relativas diferentes (ex.: $d^* = 1$ vs. $d^* = 2$) sem duplicar o estado $K, V$.'
+        - type: paragraph
+          text: '**(c) Pesos em $r = 2$ e limiar $r_{\min}$:** em $m = 2$, temos $d \in \{2, 1, 0\}$ para $n \in \{0, 1, 2\}$. Para a Cabeça 1 ($d^* = 1$), os ângulos de desalinhamento são $\{\pi/4, 0, -\pi/4\}$, dando $S_{2,:}^{(1)} = \bigl[\frac{r^2}{2},\; \frac{r^2}{\sqrt{2}},\; \frac{r^2}{2}\bigr]$. Para a Cabeça 2 ($d^* = 2$), os ângulos são $\{0, -\pi/4, -\pi/2\}$, dando $S_{2,:}^{(2)} = \bigl[\frac{r^2}{\sqrt{2}},\; \frac{r^2}{2},\; 0\bigr]$. Com $r = 2$, $S_{2,:}^{(1)} = [2,\; 2\sqrt{2},\; 2]$ gera $P_{2,:}^{(1)} \approx [0{,}2331,\; 0{,}5338,\; 0{,}2331]$ e $S_{2,:}^{(2)} = [2\sqrt{2},\; 2,\; 0]$ gera $P_{2,:}^{(2)} \approx [0{,}6685,\; 0{,}2920,\; 0{,}0395]$.'
+        - type: paragraph
+          text: 'Para a Cabeça 1 atingir $P_{2, 1}^{(1)} \ge 0{,}90$, subtraímos $r^2/\sqrt{2}$ de $S_{2,:}^{(1)}$ e impomos:'
+        - type: formula
+          latex: |
+            \frac{1}{1 + 2\exp\!\left(-r^2\!\left(\frac{1}{\sqrt{2}} - \frac{1}{2}\right)\right)} \ge \frac{9}{10}
+            \iff
+            \exp\!\left(r^2\,\frac{\sqrt{2} - 1}{2}\right) \ge 18
+            \iff
+            r \ge \sqrt{2(\sqrt{2} + 1)\ln 18} \approx \mathbf{3{,}7358}.
+      audit_points:
+        - 'Construiu $\mathbf{q}^{(1)} = r[\frac{\sqrt{2}}{2}, -\frac{\sqrt{2}}{2}]^\top$ e $\mathbf{q}^{(2)} = r[0, -1]^\top$ via rotação oposta $R_2(-d^*\omega_0)$.'
+        - 'Conectou a construção ao compartilhamento de $K^{(j)}$ na GQA (fases distintas via $W_Q^{(i)}$ independentes).'
+        - 'Obteve $P_{2,1}^{(1)} \approx 0{,}5338$ e $P_{2,0}^{(2)} \approx 0{,}6685$ em $r = 2$.'
+        - 'Isolou $r_{\min} = \sqrt{2(\sqrt{2}+1)\ln 18} \approx 3{,}7358$ mantendo o fator $2$ das duas chaves competidoras e o divisor $\sqrt{2}$.'
+      common_pitfall: 'Girar $\mathbf{q}^{(i)}$ pelo sinal errado ($+d^*\omega_0$ em vez de $-d^*\omega_0$, apontando para o futuro mascarado) ou esquecer o fator $2$ na *softmax* (resolvendo com $\ln 9$ em vez de $\ln 18$).'
+      alternative_approach:
+        title: 'Via números complexos'
+        steps:
+          - type: paragraph
+            text: 'Identificando $\mathbf{k} = r$ no plano complexo ([Equação (6.4)](cap06#cap06-eq-rope-complexo)), $\operatorname{Re}[q\,k^*\,e^{\mathrm{i}(m-n)\omega_0}] = r\operatorname{Re}[q\,e^{\mathrm{i}d\omega_0}]$ maximiza-se em $d = d^*$ tomando $q = r e^{-\mathrm{i}d^*\omega_0}$, o que devolve diretamente $\mathbf{q}^{(1)} = r e^{-\mathrm{i}\pi/4}$ e $\mathbf{q}^{(2)} = r e^{-\mathrm{i}\pi/2}$.'
+      sanity_check: 'Substituindo $r_{\min} = 3{,}7358$ em $S_{2,:}^{(1)}$, a diferença de *logit* vale $r_{\min}^2(\frac{1}{\sqrt{2}} - \frac{1}{2}) \approx 2{,}8904 = \ln 18$, logo $P_{2,1}^{(1)} = 1 / (1 + 2/18) = 9/10 = 0{,}9000$ exatos.'
+      insight: 'No RoPE, uma projeção $W_Q^{(i)}$ que gira o vetor de consulta por $-d^*\omega_0$ cria uma cabeça de deslocamento exato — o bloco construtivo básico de padrões posicionais relativos mesmo dentro de grupos GQA compartilhados.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_11'
+
+  - type: exercise
+    id: pratica-parte-02-ex-12
+    number: 12
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap07
+    title: 'Dinâmica da perda auxiliar MoE, gradiente do roteador e estouro de capacidade'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma camada MoE com $E = 8$ especialistas SwiGLU, roteamento *top-2* ($k = 2$), coeficiente de balanceamento $\alpha_{\text{aux}} = 0{,}01$ ([Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe)) e um lote de $N_{\text{tok}} = 960$ *tokens*.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Quantos despachos totais (pares *token*-especialista) ocorrem no lote? Em equilíbrio perfeito ($f_e = P_e = 1/8$), quantos *tokens* cada especialista processa e qual o valor de $\mathcal{L}_{\text{aux}}$?'
+          - title: '(b)'
+            text: 'Sob desequilíbrio parcial, os especialistas $1$ e $2$ capturam cada um $35\%$ dos despachos ($f_1 = f_2 = 0{,}35$) com probabilidade média $P_1 = P_2 = 0{,}30$, enquanto os outros seis dividem igualmente o restante ($f_e = 0{,}05$ e $P_e = 1/15$ para $e \in \{3, \dots, 8\}$). Calcule $\mathcal{L}_{\text{aux}}$ exato ($4$ casas decimais) e a razão sobre o equilíbrio uniforme.'
+          - title: '(c)'
+            text: 'Tratando $f = (f_1, \dots, f_E)$ como constante de derivada nula, derive $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial P_e}$ e compare sua magnitude nos especialistas sobrecarregados ($e \in \{1, 2\}$) versus subutilizados ($e \in \{3, \dots, 8\}$) no cenário (b).'
+          - title: '(d)'
+            text: 'Se cada especialista operar com capacidade fixa de $C_{\text{cap}} = \gamma \cdot \frac{k N_{\text{tok}}}{E}$ *tokens* usando fator de capacidade $\gamma = 1{,}25$, quantos despachos excedem $C_{\text{cap}}$ e são descartados (*token dropping*) no cenário (b)? Informe no verificador o valor de $\mathcal{L}_{\text{aux}}$ do item **(b)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a) e (d), trabalhe primeiro com o número total de despachos $k N_{\text{tok}}$; em (b), verifique que $\sum f_e = \sum P_e = 1$ antes de somar os oito produtos $f_e P_e$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique diretamente a [Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe), separando a contribuição dos dois especialistas sobrecarregados da dos seis restantes.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (c), derive $\mathcal{L}_{\text{aux}}$ apenas em relação às variáveis contínuas $P_e$, observando como $f_e$ age como peso multiplicativo do gradiente.'
+    numeric_check:
+      expected: 0.0184
+      tol_abs: 0.0001
+      placeholder: 'Ex.: 0,0125'
+      traps:
+        - value: 0.0023
+          tol_abs: 0.0001
+          feedback: 'Faltou multiplicar a soma pelo fator $E$ presente na definição de $\mathcal{L}_{\text{aux}}$.'
+        - value: 0.0208
+          tol_abs: 0.0002
+          feedback: 'Você calculou $\sum f_e^2$ em vez do produto cruzado $\sum f_e P_e$.'
+        - value: 0.0165
+          tol_abs: 0.0002
+          feedback: 'Você calculou $\sum P_e^2$ em vez de $\sum f_e P_e$.'
+        - value: 0.0168
+          tol_abs: 0.0002
+          feedback: 'Você somou apenas os dois especialistas sobrecarregados e omitiu as seis parcelas restantes.'
+    solution:
+      strategy: 'Contar despachos totais em *top-2*, avaliar $\alpha_{\text{aux}} E \sum f_e P_e$, derivar em $P_e$ e confrontar a carga de cada especialista com $C_{\text{cap}}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Equilíbrio uniforme:** com $k = 2$ e $N_{\text{tok}} = 960$, há $k N_{\text{tok}} = 1\,920$ despachos no lote. Em equilíbrio, cada um dos $8$ especialistas recebe $1\,920 / 8 = 240$ *tokens*, e $\mathcal{L}_{\text{aux}}^{\text{unif}} = 0{,}01 \cdot 8 \cdot 8(1/64) = 0{,}0100$.'
+        - type: paragraph
+          text: '**(b) Desequilíbrio parcial:** conferindo as somas, $2(0{,}35) + 6(0{,}05) = 1{,}00$ e $2(0{,}30) + 6(1/15) = 0{,}60 + 0{,}40 = 1{,}00$. Pela [Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe):'
+        - type: formula
+          latex: |
+            \sum_{e=1}^{8} f_e P_e
+            = 2(0{,}35 \cdot 0{,}30) + 6\!\left(0{,}05 \cdot \frac{1}{15}\right)
+            = 0{,}21 + 0{,}02 = 0{,}23
+            \implies
+            \mathcal{L}_{\text{aux}} = 0{,}01 \cdot 8 \cdot 0{,}23 = \mathbf{0{,}0184}.
+        - type: paragraph
+          text: 'Isso representa um aumento de $0{,}0184 / 0{,}0100 = 1{,}84\times$ em relação ao equilíbrio perfeito.'
+        - type: paragraph
+          text: '**(c) Gradiente no roteador:** como $f_e$ vem da função indicadora discreta (derivada nula quase em toda parte), $\frac{\partial \mathcal{L}_{\text{aux}}}{\partial P_e} = \alpha_{\text{aux}} E\, f_e$. Nos especialistas $1$ e $2$, vale $0{,}08 \times 0{,}35 = 0{,}028$; nos especialistas $3$ a $8$, vale $0{,}08 \times 0{,}05 = 0{,}004$. A força corretiva contra os sobrecarregados é **$7\times$ maior**, empurrando massa de probabilidade na *softmax* de $W_r$ para os especialistas ociosos.'
+        - type: paragraph
+          text: '**(d) Estouro de capacidade:** com $\gamma = 1{,}25$, cada especialista aceita no máximo $C_{\text{cap}} = 1{,}25 \times 240 = 300$ *tokens*. No cenário (b), os especialistas $1$ e $2$ recebem $0{,}35 \times 1\,920 = 672$ *tokens* cada (enquanto os demais recebem apenas $96$). Cada especialista sobrecarregado descarta $672 - 300 = 372$ despachos, totalizando **$744$ despachos descartados** ($38{,}75\%$ dos despachos do lote).'
+      audit_points:
+        - 'Calculou $1\,920$ despachos totais, $240$/especialista e $\mathcal{L}_{\text{aux}}^{\text{unif}} = 0{,}01$.'
+        - 'Obteve $\sum f_e P_e = 0{,}23$ e $\mathcal{L}_{\text{aux}} = 0{,}0184$ ($1{,}84\times$ acima do uniforme).'
+        - 'Derivou $\partial \mathcal{L}_{\text{aux}} / \partial P_e = \alpha_{\text{aux}} E f_e$, constatando razão $7\times$ ($0{,}028$ vs. $0{,}004$).'
+        - 'Determinou $C_{\text{cap}} = 300$, carga $672$ e total de $744$ despachos descartados.'
+      common_pitfall: 'Omitir o fator $E = 8$ na perda auxiliar, esquecer a parcela dos seis especialistas menos usados ($+0{,}02$ na soma) ou comparar $672$ contra $240$ em vez de $C_{\text{cap}} = 300$.'
+      sanity_check: 'A soma dos despachos no cenário (b) fecha exatamente: $2(672) + 6(96) = 1\,344 + 576 = 1\,920 = 2 \times 960$.'
+      insight: 'Mesmo um desequilíbrio moderado ($35\%$ em dois especialistas, elevando $\mathcal{L}_{\text{aux}}$ em apenas $1{,}84\times$) já provoca quase $40\%$ de *token dropping* sob capacidade fixa $\gamma = 1{,}25$ — daí a sensibilidade crítica de $\alpha_{\text{aux}}$.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_12'
+
+  - type: exercise
+    id: pratica-parte-02-ex-13
+    number: 13
+    archetype: claim_eval
+    difficulty: 5
+    paper_time_min: 20
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+      - cap07
+    title: 'Fronteira arquitetural: posto de saída em GQA/MQA e limites do escalonamento NTK'
+    prompt:
+      - type: paragraph
+        text: 'Avalie criticamente as duas teses de fronteira abaixo sobre o bloco Transformer moderno:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I)'
+            text: '*“Em uma camada GQA com $h$ cabeças de consulta, $n_{\text{kv}} < h$ cabeças de chave/valor e $d_k = d / h$, como cada grupo de consultas lê apenas uma matriz $V^{(j)} = X W_V^{(j)} \in \mathbb{R}^{T\times d_k}$ de posto no máximo $d_k$, a saída completa $Y = \operatorname{GQA}(X) \in \mathbb{R}^{T\times d}$ fica necessariamente restrita a um subespaço de $\mathbb{R}^d$ de dimensão no máximo $n_{\text{kv}} d_k < d$, sendo impossível atingir posto cheio $d$ em uma única camada.”*'
+          - title: '(II)'
+            text: '*“Em um bloco Pré-RMSNorm + GQA + RoPE + SwiGLU treinado em janela $T_{\text{treino}}$, aplicar escalonamento NTK-aware com fator $s > 1$ preserva exatamente a variância unitária $\operatorname{Var}\!\bigl((R_{\Theta'', m}\mathbf{q})^\top(R_{\Theta'', n}\mathbf{k})/\sqrt{d_k}\bigr) = 1$ para vetores i.i.d. $\mathcal{N}(\mathbf{0}, I_{d_k})$ e elimina o crescimento quadrático de memória $O(T^2)$ da matriz de atenção.”*'
+      - type: paragraph
+        text: 'Classifique cada tese, demonstre rigorosamente o que se sustenta e construa um contraexemplo completo e verificável à mão para o que falhar.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (I), escreva $Y = \sum_{i=1}^h (P^{(i)} V^{(j(i))}) W_O^{(i)}$ e examine separadamente o espaço de leitura ($W_V^{(j)}$) e o espaço de escrita ($W_O^{(i)}$) quando $P^{(i)}$ varia entre cabeças do mesmo grupo.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a decomposição aditiva da [Equação (5.2)](cap05#cap05-eq-mha-soma) e da [Equação (5.3)](cap05#cap05-eq-gqa) em (I), e combine a ortogonalidade do RoPE ([Capítulo 06](cap06#cap06-thm-rope-invariancia)) com o custo de $(S, P)$ da [Equação (4.6)](cap04#cap04-eq-complexidade) em (II).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (I), compare o posto de $Y$ quando todas as cabeças do grupo têm $P^{(i)}$ iguais versus quando têm $P^{(i)}$ distintos e $W_O^{(i)}$ escreve em coordenadas disjuntas; em (II), cheque separadamente as propriedades algébricas de $R_{\Theta'', m}$ e o tamanho da matriz $QK^\top$.'
+    solution:
+      verdict: 'Tese (I): falsa — a saída $Y$ de MQA/GQA pode atingir posto cheio $d > n_{\text{kv}} d_k$ graças a mapas $P^{(i)}$ e projeções $W_O^{(i)}$ distintos. Tese (II): condicional (parcialmente falsa) — a preservação de variância unitária é verdadeira por ortogonalidade de $R_{\Theta'', m}$, mas o crescimento $O(T^2)$ da memória de $(S, P)$ permanece intacto.'
+      strategy: 'Construir um contraexemplo causal $3\times 3$ em MQA ($d = 3, h = 3, n_{\text{kv}} = 1, d_k = 1$) com determinante positivo explícito para (I), e separar ortogonalidade de $R_{\Theta''}$ de complexidade $O(T^2)$ em (II).'
+      steps:
+        - type: paragraph
+          text: '**(I) Falsa — distinção entre leitura e escrita:** em GQA/MQA, embora todas as cabeças $i$ de um grupo $j$ leiam o mesmo $V^{(j)} = X W_V^{(j)}$ (restringindo o espaço de **leitura** em $X$ a dimensão $\le d_k$), cada cabeça aplica uma matriz **não linear** própria $P^{(i)}$ e escreve via seu próprio bloco $W_O^{(i)} \in \mathbb{R}^{d_k \times d}$. A soma $\sum_{i=1}^h (P^{(i)} V^{(j(i))}) W_O^{(i)}$ combina $h$ subespaços de escrita de dimensão $d_k$ cada, podendo alcançar posto cheio $\min(T, h d_k) = \min(T, d)$.'
+        - type: paragraph
+          text: '**Contraexemplo causal explícito ($T = 3, d = 3, h = 3, n_{\text{kv}} = 1, d_k = 1$):** aqui $n_{\text{kv}} d_k = 1 < d = 3$. Tome $X = I_3$, $W_K = [0, 1, 2]^\top$, $W_V = [1, 2, 4]^\top$ (logo $K = [0, 1, 2]^\top$ e $V = [1, 2, 4]^\top$), blocos de saída disjuntos $W_O^{(1)} = [1, 0, 0]$, $W_O^{(2)} = [0, 1, 0]$, $W_O^{(3)} = [0, 0, 1]$ e consultas $W_Q^{(1)} = [0, 0, 0]^\top$, $W_Q^{(2)} = [0, 4, 0]^\top$, $W_Q^{(3)} = [0, 0, 4]^\top$. Sob máscara causal ($1/\sqrt{1} = 1$), cada coluna $i$ de $Y$ vale $P^{(i)} V$:'
+        - type: formula
+          latex: |
+            Y = \begin{bmatrix}
+              1 & 1 & 1 \\
+              1{,}5 & 1{,}9820 & 1{,}5 \\
+              \frac{7}{3} & \frac{7}{3} & 3{,}9631
+            \end{bmatrix}
+            \xrightarrow[\;L_3 \leftarrow L_3 - \frac{7}{3}L_1\;]{\;L_2 \leftarrow L_2 - 1{,}5 L_1\;}
+            \begin{bmatrix}
+              1 & 1 & 1 \\
+              0 & 0{,}4820 & 0 \\
+              0 & 0 & 1{,}6297
+            \end{bmatrix}.
+        - type: paragraph
+          text: 'A matriz reduzida é triangular superior com diagonal estritamente positiva ($\det(Y) \approx 0{,}7855 > 0$), provando $\operatorname{posto}(Y) = 3 = d > n_{\text{kv}} d_k = 1$. O colapso de posto só ocorre sob a hipótese adicional degenerada $P^{(1)} = P^{(2)} = P^{(3)}$, quando $\sum_i P V W_O^{(i)} = P V (\sum_i W_O^{(i)})$ cai para posto $1$.'
+        - type: paragraph
+          text: '**(II) Primeira metade verdadeira, segunda metade falsa:** trocar $\theta \mapsto \theta''$ apenas altera as frequências $\omega''_i$ dentro dos blocos $R_2(m\omega''_i)$; portanto $R_{\Theta'', m}$ permanece bloco-diagonal **ortogonal**. Para $\mathbf{q}, \mathbf{k} \sim \mathcal{N}(\mathbf{0}, I_{d_k})$ independentes, $\tilde{\mathbf{k}} = R_{\Theta'', n-m}\mathbf{k}$ mantém média $\mathbf{0}$ e covariância $R_{\Theta'', n-m} I_{d_k} R_{\Theta'', n-m}^\top = I_{d_k}$, preservando exatamente $\operatorname{Var}(\mathbf{q}^\top\tilde{\mathbf{k}} / \sqrt{d_k}) = 1$ ([Capítulo 04](cap04#cap04-eq-variancia-dk)).'
+        - type: paragraph
+          text: 'Contudo, o escalonamento *NTK-aware* atua apenas nas fases de $Q$ e $K$ e não altera o algoritmo da SDPA ([Equação (4.6)](cap04#cap04-eq-complexidade)): materializar as matrizes $(S, P) \in \mathbb{R}^{T\times T}$ em $h$ cabeças continua custando $2 B h T^2 b = O(T^2)$ em memória (aumentar o contexto por $s = 4$ eleva essa memória em $s^2 = 16\times$).'
+      audit_points:
+        - 'Refutou (I) distinguindo o posto de leitura ($W_V^{(j)}$, $\le d_k$) do posto de escrita ($Y$, até $\min(T, d)$ graças a $P^{(i)}$ e $W_O^{(i)}$ distintos).'
+        - 'Apresentou contraexemplo MQA explícito ($d > n_{\text{kv}} d_k$) com prova limpa de posto cheio (ex.: eliminação triangular com $\det > 0$).'
+        - 'Provou a primeira metade de (II) via ortogonalidade de $R_{\Theta'', m}$ ($\operatorname{Cov}(\tilde{\mathbf{k}}) = I_{d_k}$).'
+        - 'Refutou a segunda metade de (II) pela persistência do custo $2 B h T^2 b = O(T^2)$ da SDPA.'
+      common_pitfall: 'Aplicar erroneamente $\operatorname{posto}(A + B) \le \max(\operatorname{posto}(A), \operatorname{posto}(B))$ em (I) (o correto é $\operatorname{posto}(A + B) \le \operatorname{posto}(A) + \operatorname{posto}(B)$) ou acreditar que reescalar $\theta$ no RoPE reduz complexidade assintótica.'
+      sanity_check: 'Na construção de (I), se trocarmos $W_Q^{(2)} = W_Q^{(3)} = W_Q^{(1)} = \mathbf{0}$, todas as três colunas de $Y$ ficam iguais a $[1,\; 1{,}5,\; 7/3]^\top$ e o posto cai imediatamente para $1$, confirmando o papel decisivo da diversidade de $P^{(i)}$.'
+      insight: 'A força da GQA está nessa assimetria: compartilhar $W_V^{(j)}$ comprime o estado $K, V$, mas manter consultas $W_Q^{(i)}$ e projeções de saída $W_O^{(i)}$ independentes preserva a capacidade de escrever no espaço completo $\mathbb{R}^d$.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: pratica-parte-02-ex-14
+    number: 14
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 24
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+      - cap07
+    title: 'Projeto ponta a ponta da Parte II: auditoria completa do *Lumen-Mid-MoE*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o projeto arquitetural de um modelo *decoder-only* intermediário, o ***Lumen-Mid-MoE***, com blocos Pré-RMSNorm + GQA + RoPE + SwiGLU-MoE, sem vieses lineares e com *embeddings* desamarrados ($W_U \ne W_E^\top$): $L = 24$ blocos, $d = 2\,048$, $h = 16$, $n_{\text{kv}} = 4$, $d_{\text{ff}} = 5\,632$, $|V| = 32\,768$, $E = 8$ especialistas por bloco, roteamento *top-2* ($k = 2$), $\theta = 10\,000$ pré-treinado em $T_{\text{treino}} = 4\,096$ e estendido via *NTK-aware* por $s = 4$ até $T_{\text{novo}} = 16\,384$, operando em `BF16` ($b = 2\text{ B}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '**Atenção, escala e memória quadrática:** determine $d_k$, o fator de escala $1/\sqrt{d_k}$, o limiar de cruzamento $T^* = \frac{3}{2}d$ de uma cabeça ([Equação (4.6)](cap04#cap04-eq-complexidade)) e a memória total (em $\text{GiB}$) para materializar $(S, P)$ das $h = 16$ cabeças de **uma** camada em $T_{\text{novo}} = 16\,384$ ($B = 1$, `BF16`).'
+          - title: '(b)'
+            text: '**RoPE *NTK-aware* e estado $K, V$:** calcule a nova base $\theta''$ para $s = 4$ (inteiro mais próximo), o novo período máximo $\lambda''_{63}$ e a memória total do estado $K, V$ por sequência (em $\text{MiB}$) somando todas as $L = 24$ camadas em $T_{\text{novo}} = 16\,384$ (`BF16`).'
+          - title: '(c)'
+            text: '**Anatomia paramétrica completa:** contabilize exatamente (i) $W_E$ e $W_U$ (*untied*), (ii) os componentes de $1$ bloco (GQA, $2\times\operatorname{RMSNorm}$, roteador $W_r$ e especialistas SwiGLU, totais e ativos), (iii) o total de parâmetros armazenados $N_{\text{tot}}$ e ativos por *token* $N_{\text{ativo}}$ do modelo completo (incluindo $\operatorname{RMSNorm}$ final) e (iv) a razão $N_{\text{tot}} / N_{\text{ativo}}$ ($3$ casas decimais).'
+          - title: '(d)'
+            text: '**Colapso MoE e VRAM de pesos:** com $\alpha_{\text{aux}} = 0{,}01$, calcule $\mathcal{L}_{\text{aux}}$ caso o roteador colapse totalmente sobre $2$ especialistas ($f_1 = f_2 = 0{,}5$, $P_1 = P_2 = 0{,}5$), e determine quantos $\text{GiB}$ (base $2^{30}\text{ B}$) de VRAM os pesos $N_{\text{tot}}$ exigem em `BF16`. Informe no verificador abaixo a razão $N_{\text{tot}} / N_{\text{ativo}}$ ($3$ casas decimais).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Resolva cada item como um módulo independente do bloco Transformer: (a) fecha a atenção densa por camada, (b) acopla RoPE e estado $K, V$, (c) monta a tabela paramétrica completa e (d) avalia estabilidade e memória de pesos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Articule a [Equação (4.6)](cap04#cap04-eq-complexidade), a [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa), a [Equação (6.7)](cap06#cap06-eq-comprimento-onda), a [Tabela 7.1](cap07#cap07-tab-anatomia-parametros) e a [Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na razão $N_{\text{tot}} / N_{\text{ativo}}$, lembre que $W_E$, $W_U$, GQA, $\operatorname{RMSNorm}$ e $W_r$ são compartilhados e entram integralmente tanto no numerador quanto no denominador.'
+    numeric_check:
+      expected: 3.434
+      tol_abs: 0.005
+      placeholder: 'Ex.: 3,750'
+      traps:
+        - value: 4.0
+          tol_abs: 0.005
+          feedback: 'Essa é apenas a razão bruta $E / k$ entre especialistas; atenção, normalizações, $W_r$, $W_E$ e $W_U$ permanecem ativos em todos os *tokens*.'
+        - value: 3.605
+          tol_abs: 0.005
+          feedback: 'Essa é a razão isolada de um bloco; faltou incluir $W_E$, $W_U$ e a $\operatorname{RMSNorm}$ final no modelo completo.'
+        - value: 3.516
+          tol_abs: 0.005
+          feedback: 'Você aplicou *weight tying* ($W_U = W_E^\top$); o enunciado especifica *embeddings* desamarrados (*untied*).'
+        - value: 3.267
+          tol_abs: 0.005
+          feedback: 'Você contabilizou atenção MHA no lugar de GQA nos parâmetros do bloco.'
+    solution:
+      strategy: 'Auditar sequencialmente SDPA, GQA + RoPE, anatomia completa *untied* de $24$ blocos MoE e impacto físico de VRAM e balanceamento.'
+      steps:
+        - type: paragraph
+          text: '**(a) Atenção e memória $(S, P)$:** temos $d_k = 2\,048 / 16 = 128$, fator de escala $1/\sqrt{128} \approx 0{,}0884$ e limiar $T^* = \frac{3}{2}(2\,048) = 3\,072$ *tokens* (já superado em $T_{\text{treino}} = 4\,096$). Em $T_{\text{novo}} = 16\,384 = 2^{14}$ (`BF16`, $b = 2$), uma cabeça ocupa $2 \cdot (2^{14})^2 \cdot 2 = 2^{30}\text{ B} = 1\text{ GiB}$ para $(S, P)$; somando as $h = 16$ cabeças de uma camada, resultam **$16\text{ GiB}$** por sequência.'
+        - type: paragraph
+          text: '**(b) RoPE *NTK-aware* e estado $K, V$:** com $d_k = 128$ e $s = 4$, temos $\theta'' = 10\,000 \cdot 4^{64/63} \approx \mathbf{40\,890}$ e o período máximo dobra duas vezes: $\lambda''_{63} = 4\lambda_{63} = 4 \cdot 2\pi \cdot 10\,000^{63/64} \approx 217\,640{,}6$ *tokens*. Pela [Equação (5.4)](cap05#cap05-eq-contabilidade-gqa), $M_{\text{KV/tok}} = 2 \cdot 24 \cdot 4 \cdot 128 \cdot 2 = 49\,152\text{ B} = 48\text{ KiB/token}$; em $T_{\text{novo}} = 16\,384$ ($16 \times 1\,024$), o estado $K, V$ total soma $48 \times 16 = \mathbf{768\text{ MiB}}$ ($0{,}75\text{ GiB}$).'
+        - type: paragraph
+          text: '**(c) Anatomia paramétrica completa (*untied*):**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Entrada e saída (*untied*)'
+              text: '$W_E$ e $W_U$ somam $2|V|d = 2 \cdot 32\,768 \cdot 2\,048 = 134\,217\,728$ pesos; $\operatorname{RMSNorm}$ final soma $d = 2\,048$ pesos.'
+            - title: 'Um bloco MoE ($E = 8, k = 2$)'
+              text: 'GQA $= 2d^2(1 + 4/16) = 10\,485\,760$; $2\times\operatorname{RMSNorm} = 4\,096$; roteador $W_r = 2\,048 \times 8 = 16\,384$; cada SwiGLU $= 3 \cdot 2\,048 \cdot 5\,632 = 34\,603\,008$. Logo $N_{\text{bloco}}^{\text{tot}} = 287\,330\,304$ e $N_{\text{bloco}}^{\text{ativo}} = 79\,712\,256$.'
+            - title: 'Modelo completo ($L = 24$)'
+              text: 'Multiplicando por $24$ e somando $W_E, W_U$ e $\operatorname{RMSNorm}$ final:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+              N_{\text{tot}} &= 134\,217\,728 + 24(287\,330\,304) + 2\,048 = 7\,030\,147\,072 \;\; (\approx 7{,}030\text{ B}), \\
+              N_{\text{ativo}} &= 134\,217\,728 + 24(79\,712\,256) + 2\,048 = 2\,047\,313\,920 \;\; (\approx 2{,}047\text{ B}), \\
+              \frac{N_{\text{tot}}}{N_{\text{ativo}}} &= \frac{7\,030\,147\,072}{2\,047\,313\,920} \approx \mathbf{3{,}434}.
+            \end{aligned}
+        - type: paragraph
+          text: '**(d) Colapso MoE e VRAM de pesos:** no colapso total sobre $2$ especialistas ($f_1 = f_2 = P_1 = P_2 = 0{,}5$), a [Equação (7.7)](cap07#cap07-eq-perda-auxiliar-moe) dá $\mathcal{L}_{\text{aux}} = 0{,}01 \cdot 8 \cdot (0{,}25 + 0{,}25) = \mathbf{0{,}040}$ ($4\times$ acima do uniforme $0{,}010$). Em `BF16` ($2\text{ B/peso}$), os $7{,}030$ bilhões de pesos armazenados ocupam $7\,030\,147\,072 \times 2 / 2^{30} \approx \mathbf{13{,}09\text{ GiB}}$ de VRAM (todos os $8$ especialistas devem residir em memória).'
+      audit_points:
+        - 'Obteve $d_k = 128$, $T^* = 3\,072$ e $16\text{ GiB}$ para $(S, P)$ de $16$ cabeças em $T_{\text{novo}} = 16\,384$.'
+        - 'Calculou $\theta'' \approx 40\,890$, $\lambda''_{63} \approx 217\,640{,}6$ e estado $K, V$ de $768\text{ MiB}$ em $24$ camadas.'
+        - 'Fechou $N_{\text{tot}} = 7\,030\,147\,072$, $N_{\text{ativo}} = 2\,047\,313\,920$ e razão $3{,}434$ (incluindo $W_E, W_U$ *untied*, $W_r$ e $\operatorname{RMSNorm}$ final).'
+        - 'Calculou $\mathcal{L}_{\text{aux}} = 0{,}040$ no colapso e $13{,}09\text{ GiB}$ de VRAM em `BF16`.'
+      common_pitfall: 'Reportar $E/k = 4{,}0$ como razão de esparsidade global, esquecer $W_E$ e $W_U$ na contagem total ou confundir a memória de $(S, P)$ em $1$ cabeça ($1\text{ GiB}$) com a camada inteira ($16\text{ GiB}$).'
+      sanity_check: 'A diferença $N_{\text{tot}} - N_{\text{ativo}} = 4\,982\,833\,152$ coincide exatamente com $L(E - k)P_{\text{ffn}} = 24 \times 6 \times 34\,603\,008 = 4\,982\,833\,152$.'
+      insight: 'O *Lumen-Mid-MoE* sintetiza a Parte II inteira: entrega capacidade de $7\text{ B}$ com custo ativo de $2\text{ B}$ (MoE), mantém o estado $K, V$ em $768\text{ MiB}$ para $16\text{k}$ *tokens* (GQA + RoPE *NTK-aware*) e expõe nos $16\text{ GiB}$ de $(S, P)$ por camada o próximo grande gargalo físico do Transformer.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_14'

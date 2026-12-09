@@ -1,0 +1,796 @@
+id: cap06
+kind: chapter
+number: "06"
+title: 'Codificação Posicional: Sinusoidal, ALiBi e RoPE'
+summary: 'Por que a autoatenção pura é equivariante a permutações, como codificações sinusoidais e vieses lineares ALiBi injetam posição, e como as rotações ortogonais do RoPE garantem invariância relativa e escalonamento de contexto.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Compare as frases “o cão mordeu o carteiro” e “o carteiro mordeu o cão”. Ambas têm os mesmos tokens e os mesmos vetores de entrada. Entregues a uma camada de autoatenção sem máscara nem sinal posicional, devolvem o mesmo multiconjunto de saídas, apenas reordenado. Mesmo a máscara causal indica só quem veio antes, sem dizer se um referente ocorreu há dois ou duzentos passos. Como injetar ordem e distância relativa no produto escalar sem poluir a semântica nem quebrar em contextos mais longos que o treino?'
+
+  - type: chapter_contract
+    context: 'Liga a atenção escalada causal ([Capítulo 04](cap04)) e a arquitetura GQA ([Capítulo 05](cap05)) à geometria posicional que antecede o bloco completo no [Capítulo 07](cap07).'
+    prerequisites:
+      - 'Atenção por produto escalar escalado e máscara causal ([Capítulo 04](cap04)).'
+      - 'Projeções $Q, K, V$ por cabeça em MHA, MQA e GQA com dimensão $d_k$ ([Capítulo 05](cap05)).'
+      - 'Matrizes ortogonais, rotações em $\mathbb{R}^2$ e números complexos básicos.'
+    objectives:
+      - 'Provar a equivariância a permutações da autoatenção pura e diagnosticar o limite da máscara causal.'
+      - 'Comparar codificação sinusoidal absoluta, vieses lineares ALiBi e rotações ortogonais RoPE.'
+      - 'Derivar a invariância relativa do RoPE, implementá-lo no *Lumen-Nano* e escalar o contexto via base $\theta$, NTK e YaRN.'
+    key_terms:
+      - term: 'Equivariância a permutações'
+        role: 'Propriedade $\operatorname{Attn}(\Pi X) = \Pi \operatorname{Attn}(X)$ da atenção sem máscara.'
+      - term: 'ALiBi (*Attention with Linear Biases*)'
+        role: 'Penalidade linear estática $-m_r(i - j)$ nos *logits*, sem parâmetros.'
+      - term: 'RoPE (*Rotary Position Embedding*)'
+        role: 'Rotações bloco-diagonais ortogonais $R_{\Theta, m}$ sobre $Q$ e $K$ com dependência exata em $m - n$.'
+
+  - type: heading
+    id: cap06-equivariancia-permutacoes
+    level: 2
+    text: 'Por que a atenção ignora a ordem'
+
+  - type: paragraph
+    text: 'Uma matriz de permutação $\Pi \in \{0, 1\}^{T \times T}$ contém um único $1$ por linha e por coluna, satisfazendo $\Pi^\top \Pi = I_T$. Multiplicar $\Pi X$ à esquerda reordena as linhas de $X \in \mathbb{R}^{T \times d}$ sem modificar seus valores.'
+
+  - type: paragraph
+    text: 'Na autoatenção escalada sem máscara do [Capítulo 04](cap04), $\operatorname{Attn}(X) = \operatorname{softmax}(QK^\top / \sqrt{d_k})V$ com $Q = XW_Q$, $K = XW_K$ e $V = XW_V$. Como projeções e *softmax* atuam de modo simétrico entre tokens, embaralhar a entrada apenas embaralha a saída.'
+
+  - type: callout
+    variant: theorem
+    id: cap06-thm-equivariancia-permutacoes
+    title: 'Equivariância a permutações da autoatenção pura'
+    blocks:
+      - type: paragraph
+        text: 'Para toda $X \in \mathbb{R}^{T \times d}$ e toda matriz de permutação $\Pi \in \{0, 1\}^{T \times T}$, a autoatenção sem máscara causal satisfaz:'
+      - type: formula
+        id: cap06-eq-equivariancia
+        label: "(6.1)"
+        latex: |
+          \operatorname{Attn}(\Pi X) = \Pi \operatorname{Attn}(X)
+        intuition: 'Reordenar tokens na entrada apenas reordena identicamente os vetores na saída.'
+        annotations:
+          - symbol: '\Pi \in \{0, 1\}^{T \times T}'
+            meaning: 'Matriz de permutação ortogonal ($\Pi^\top \Pi = I_T$).'
+          - symbol: '\operatorname{Attn}(X)'
+            meaning: 'Autoatenção escalada sem máscara causal nem codificação posicional.'
+    proof:
+      idea: 'As projeções comutam com $\Pi$ à esquerda; $Q''(K'')^\top$ conjuga os *scores* como $\Pi S \Pi^\top$; a *softmax* preserva permutações de linhas e colunas; por fim, $\Pi^\top \Pi = I_T$ simplifica o produto com $\Pi V$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Projeções:** por associatividade, $Q'' = (\Pi X)W_Q = \Pi Q$, $K'' = \Pi K$ e $V'' = \Pi V$.'
+        - type: paragraph
+          text: '**2. Scores e *softmax*:** $S'' = Q''(K'')^\top / \sqrt{d_k} = \Pi S \Pi^\top$. Como $\exp(\cdot)$ age elemento a elemento e a soma no denominador independe da ordem das colunas, $\operatorname{softmax}(\Pi S \Pi^\top) = \Pi \operatorname{softmax}(S) \Pi^\top$.'
+        - type: formula
+          numbered: false
+          latex: |
+            \operatorname{Attn}(\Pi X)
+            = \bigl(\Pi \operatorname{softmax}(S) \Pi^\top\bigr)(\Pi V)
+            = \Pi \operatorname{softmax}(S) V
+            = \Pi \operatorname{Attn}(X).
+            \quad \square
+
+  - type: paragraph
+    text: 'No caso mínimo $T = 2$ com $\Pi = \bigl[\begin{smallmatrix}0 & 1 \\ 1 & 0\end{smallmatrix}\bigr]$, trocar os dois tokens apenas troca as duas linhas da saída. Sem pista posicional, a atenção enxerga a frase como um saco de tokens (*bag of tokens*).'
+
+  - type: paragraph
+    text: 'Reintroduzir a máscara causal $M$ ([Capítulo 04](cap04)) quebra a equivariância global porque $\Pi M \Pi^\top \ne M$: o token $i$ enxerga exatamente $i + 1$ posições, injetando ordem indireta entre camadas. Contudo, qualquer permutação do prefixo estrito $\{0, \dots, i - 1\}$ deixa a saída de $i$ inalterada na primeira camada, insuficiente para medir distâncias relativas precisas.'
+
+  - type: heading
+    id: cap06-sinusoidal-e-alibi
+    level: 2
+    text: 'Codificação sinusoidal absoluta e ALiBi'
+
+  - type: paragraph
+    text: 'No Transformer original, Vaswani et al. [@vaswani2017attention] quebram a simetria na entrada somando uma codificação posicional (*Positional Encoding*, PE) determinística $\mathrm{PE}_m \in \mathbb{R}^d$ ao *embedding* do token: $\mathbf{x}_m^{(0)} = \mathbf{e}_m + \mathrm{PE}_m$.'
+
+  - type: formula
+    id: cap06-eq-pe-sinusoidal
+    label: "(6.2)"
+    latex: |
+      \mathrm{PE}_{(m,\, 2i)} = \sin\!\left(\frac{m}{\theta^{2i/d}}\right),
+      \qquad
+      \mathrm{PE}_{(m,\, 2i+1)} = \cos\!\left(\frac{m}{\theta^{2i/d}}\right),
+      \qquad
+      i = 0, \dots, \frac{d}{2} - 1
+    intuition: 'Cada par $(2i, 2i+1)$ age como um ponteiro em frequência própria: pares iniciais marcam vizinhos e pares finais acompanham escalas longas.'
+    annotations:
+      - symbol: '\theta = 10\,000'
+        meaning: 'Base que espaça geometricamente os períodos entre $2\pi$ e $2\pi\theta^{(d-2)/d}$.'
+      - symbol: '\omega_i = \theta^{-2i/d}'
+        meaning: 'Velocidade angular (rad/token) do par $i$.'
+
+  - type: paragraph
+    text: 'Na [Equação (6.2)](#cap06-eq-pe-sinusoidal), $\mathrm{PE}_0$ vale $(0, 1)$ em cada par e toda posição mantém norma fixa $\|\mathrm{PE}_m\|_2 = \sqrt{d/2}$. No *Lumen-Nano* ($d = 128$), o período varia de $2\pi \approx 6{,}28$ tokens ($i = 0$) até $\approx 54\,410$ tokens ($i = 63$). Pelas identidades de soma de arcos, $\mathrm{PE}_{m+\Delta}$ é transformação linear fixa de $\mathrm{PE}_m$.'
+
+  - type: paragraph
+    text: 'Somar $\mathrm{PE}_m$ ao *embedding* impõe dois custos estruturais. Ao expandir $((\mathbf{e}_m + \mathrm{PE}_m)W_Q)((\mathbf{e}_n + \mathrm{PE}_n)W_K)^\top$, posição e semântica misturam-se em quatro termos cruzados que se distorcem nas camadas profundas; além disso, acima de $T_{\text{treino}}$, combinações inéditas de fase e conteúdo degradam a extrapolação.'
+
+  - type: heading
+    id: cap06-alibi-vieses-lineares
+    level: 3
+    text: 'Penalidades lineares nos logits: ALiBi'
+
+  - type: paragraph
+    text: 'Press, Smith e Lewis [@press2021train] removeram a PE da entrada com o ALiBi (*Attention with Linear Biases*): cada cabeça $r \in \{1, \dots, h\}$ soma uma penalidade linear de distância diretamente aos *logits* pré-*softmax*.'
+
+  - type: formula
+    id: cap06-eq-alibi
+    label: "(6.3)"
+    latex: |
+      S^{(r)}_{i, j}
+      = \frac{\mathbf{q}_i^{(r)} (\mathbf{k}_j^{(r)})^\top}{\sqrt{d_k}}
+      - m_r \cdot (i - j) + M_{i, j},
+      \qquad
+      m_r = 2^{-8r/h},
+      \quad r \in \{1, \dots, h\}
+    intuition: 'Quanto mais distante está a chave $j$ da consulta $i$, maior o desconto linear aplicado ao *logit*.'
+    annotations:
+      - symbol: 'm_r = 2^{-8r/h}'
+        meaning: 'Inclinação fixa da cabeça $r$ (em [@press2021train], $m_h = 2^{-8h/H}$ para $H$ cabeças).'
+      - symbol: 'i - j'
+        meaning: 'Distância causal não negativa ($|i - j|$ no caso bidirecional).'
+
+  - type: paragraph
+    text: 'No *Lumen-Nano* ($h = 4$), as inclinações valem $\{1/4,\, 1/16,\, 1/64,\, 1/256\}$; no *Lumen-7B* ($h = 32$), vão de $2^{-1/4} \approx 0{,}841$ até $1/256$. Para $i = j$, o viés é nulo. O ALiBi custa **zero parâmetros** e extrapola suavemente além de $T_{\text{treino}}$, mas impõe um viés rígido de recência que dificulta recuperar tokens antigos com nitidez igual à de vizinhos.'
+
+  - type: checkpoint
+    id: cap06-chk-alibi-inclinacao
+    title: 'Penalidade do ALiBi em uma cabeça local'
+    prompt: 'No *Lumen-Nano* ($h = 4$, com $m_r = 2^{-8r/h}$), qual é o viés negativo $-m_1(i - j)$ somado ao *logit* pela cabeça $r = 1$ quando $i = 20$ atende a $j = 4$?'
+    numeric_check:
+      expected: -4.0
+      tol_abs: 0.0001
+      placeholder: 'Ex.: -2.5'
+      traps:
+        - value: 4.0
+          tol_abs: 0.0001
+          feedback: 'Faltou o sinal negativo: o ALiBi subtrai $m_r(i - j)$ do *logit*.'
+        - value: -8.0
+          tol_abs: 0.0001
+          feedback: 'Esse valor usa $m_1 = 0{,}5$ ($h = 8$); para $h = 4$, $m_1 = 2^{-2} = 0{,}25$.'
+        - value: -5.0
+          tol_abs: 0.0001
+          feedback: 'Multiplique pela distância $i - j = 16$, não por $i = 20$.'
+    verified_by: 'verification/cap06_verify.py::verify_checkpoint_alibi'
+    answer:
+      - type: paragraph
+        text: 'Para $h = 4$ e $r = 1$, $m_1 = 2^{-2} = 0{,}25$. Com $i - j = 16$, o viés é $-0{,}25 \times 16 = -4{,}0$. Critério: acertou se usou $m_1 = 0{,}25$, $i - j = 16$ e sinal negativo.'
+
+  - type: heading
+    id: cap06-rope-derivacao
+    level: 2
+    text: 'RoPE: posição relativa por rotações ortogonais'
+
+  - type: paragraph
+    text: 'Queremos codificar posição no produto interno $Q^\top K$ com dependência **estritamente relativa** em $m - n$, sem impor decaimento monotônico nem poluir $\mathbf{e}_m$. Su et al. [@su2021roformer] resolveram isso com o RoPE (*Rotary Position Embedding*).'
+
+  - type: paragraph
+    text: 'Em $\mathbb{R}^2$, identificando $(x_0, x_1)$ ao complexo $z = x_0 + \mathrm{i}x_1$, girar pelo ângulo $m\omega$ equivale a multiplicar por $e^{\mathrm{i}m\omega}$. No produto interno real, as fases absolutas cancelam-se:'
+
+  - type: formula
+    id: cap06-eq-rope-complexo
+    label: "(6.4)"
+    latex: |
+      \operatorname{Re}\!\left[\bigl(q\,e^{\mathrm{i}m\omega}\bigr)\bigl(k\,e^{\mathrm{i}n\omega}\bigr)^*\right]
+      = \operatorname{Re}\!\left[q\,k^*\,e^{\mathrm{i}(m - n)\omega}\right]
+    intuition: 'A conjugação inverte a fase da chave, deixando apenas a diferença $(m - n)\omega$.'
+    annotations:
+      - symbol: 'q, k \in \mathbb{C}'
+        meaning: 'Um par 2D de consulta e chave representado no plano complexo.'
+      - symbol: '(\cdot)^*'
+        meaning: 'Conjugado complexo, que transforma $e^{\mathrm{i}n\omega}$ em $e^{-\mathrm{i}n\omega}$.'
+
+  - type: paragraph
+    text: 'Para $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ ($d_k$ par), seguimos três submetas ao longo do capítulo: **(1) particionar em pares e frequências**, **(2) rotacionar $Q$ e $K$ por posição** e **(3) verificar invariância relativa e norma**. Agrupamos as coordenadas em $d_k / 2$ planos 2D com $\omega_i = \theta^{-2i/d_k}$ na matriz bloco-diagonal $R_{\Theta, m}$.'
+
+  - type: formula
+    id: cap06-eq-rope-matriz
+    label: "(6.5)"
+    latex: |
+      R_{\Theta, m}
+      = \operatorname{diag}\!\Bigl(R_2(m\omega_0),\, \dots,\, R_2(m\omega_{d_k/2 - 1})\Bigr),
+      \quad
+      R_2(\phi) = \begin{bmatrix} \cos\phi & -\sin\phi \\ \sin\phi & \cos\phi \end{bmatrix},
+      \quad
+      \omega_i = \theta^{-2i/d_k}
+    intuition: 'Cada par de coordenadas gira rigidamente em seu plano 2D à velocidade angular $\omega_i$, preservando comprimentos.'
+    annotations:
+      - symbol: 'R_{\Theta, m} \in \mathbb{R}^{d_k \times d_k}'
+        meaning: 'Matriz ortogonal bloco-diagonal de rotação na posição $m$.'
+      - symbol: '\omega_i = \theta^{-2i/d_k}'
+        meaning: 'Frequência do par $i$ ($\theta = 10\,000$ clássico ou $\theta = 500\,000$ em contextos longos).'
+
+  - type: paragraph
+    text: 'Em $m = 0$, $R_{\Theta, 0} = I_{d_k}$. Na prática nunca materializamos a matriz $d_k \times d_k$: girar cada par $(x_{2i}, x_{2i+1})$ por $\cos(m\omega_i)$ e $\sin(m\omega_i)$ custa apenas $O(d_k)$.'
+
+  - type: callout
+    variant: theorem
+    id: cap06-thm-rope-invariancia
+    title: 'Invariância relativa e preservação de norma do RoPE'
+    blocks:
+      - type: paragraph
+        text: 'Para quaisquer $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ e posições $m, n$, $R_{\Theta, m}$ é ortogonal ($\|R_{\Theta, m}\mathbf{q}\|_2 = \|\mathbf{q}\|_2$) e satisfaz:'
+      - type: formula
+        id: cap06-eq-rope-relativo
+        label: "(6.6)"
+        latex: |
+          \bigl(R_{\Theta, m}\mathbf{q}\bigr)^\top \bigl(R_{\Theta, n}\mathbf{k}\bigr)
+          = \mathbf{q}^\top R_{\Theta, m}^\top R_{\Theta, n}\mathbf{k}
+          = \mathbf{q}^\top R_{\Theta, n - m}\mathbf{k}
+        intuition: 'Girar consulta por $m$ e chave por $n$ equivale a girar apenas a chave pela distância relativa $n - m$.'
+        annotations:
+          - symbol: 'R_{\Theta, m}^\top = R_{\Theta, -m}'
+            meaning: 'Transpor cada bloco $2 \times 2$ inverte o sinal do ângulo.'
+          - symbol: 'R_{\Theta, n - m}'
+            meaning: 'Rotação líquida dependente apenas de $n - m$.'
+    proof:
+      idea: 'A estrutura bloco-diagonal permite transpor e multiplicar bloco a bloco; as identidades trigonométricas de diferença de arcos reduzem $R_2(m\omega_i)^\top R_2(n\omega_i)$ a $R_2((n - m)\omega_i)$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Transposta:** como $\cos(-\alpha) = \cos\alpha$ e $\sin(-\alpha) = -\sin\alpha$, temos $R_2(\alpha)^\top = R_2(-\alpha)$.'
+        - type: paragraph
+          text: '**2. Produto de blocos:** para $\alpha = m\omega_i$ e $\beta = n\omega_i$, expandindo $R_2(-\alpha)R_2(\beta)$:'
+        - type: formula
+          numbered: false
+          latex: |
+            R_2(-\alpha) R_2(\beta)
+            = \begin{bmatrix}
+                \cos\alpha\cos\beta + \sin\alpha\sin\beta & -\cos\alpha\sin\beta + \sin\alpha\cos\beta \\
+                -\sin\alpha\cos\beta + \cos\alpha\sin\beta & \sin\alpha\sin\beta + \cos\alpha\cos\beta
+              \end{bmatrix}
+            = R_2(\beta - \alpha) = R_2\bigl((n - m)\omega_i\bigr).
+        - type: paragraph
+          text: '**3. Consequências:** reunindo os $d_k / 2$ blocos, $R_{\Theta, m}^\top R_{\Theta, n} = R_{\Theta, n - m}$. Para $m = n$, $R_{\Theta, m}^\top R_{\Theta, m} = I_{d_k}$, preservando normas. Transladar $(m, n) \mapsto (m + \Delta, n + \Delta)$ mantém $n - m$ constante. $\square$'
+
+  - type: paragraph
+    text: 'Por que rotacionamos $Q$ e $K$, mas **não** $V$? Nos *scores*, $R_{\Theta, m}^\top$ cancela $R_{\Theta, n}$. Já os valores entram na soma linear $\mathbf{o}_m = \sum_n \alpha_{m, n}\mathbf{v}_n$: girar $\mathbf{v}_n$ por $R_{\Theta, n}$ injetaria fases absolutas não canceladas no fluxo residual, quebrando a invariância a translações.'
+
+  - type: paragraph
+    text: 'Na animação a seguir, acompanhe $\mathbf{q}_m$ e $\mathbf{k}_n$ nos planos 2D e observe o momento da translação $+\Delta$: o par gira junto sem alterar o ângulo relativo.'
+
+  - type: animation
+    id: cap06-anim-rope-relativo
+    title: 'Rotação relativa de $\mathbf{q}_m$ e $\mathbf{k}_n$ nos planos 2D do RoPE'
+    engine: manim_video
+    src: 'assets/animations/rope-rotacao-relativa.mp4'
+    poster: 'assets/animations/rope-rotacao-relativa-poster.png'
+    caption: 'Deslocar $(m, n)$ por $+\Delta$ gira ambos os vetores em bloco, preservando normas e produto interno.'
+    alt: 'Animação em planos 2D exibindo a rotação simultânea de q_m e k_n pelos ângulos m*omega e n*omega com preservação do ângulo relativo após translação +Delta.'
+    steps:
+      - time_s: 0
+        label: 'Vetores sem posição'
+        note: 'Consulta $\mathbf{q}$ e chave $\mathbf{k}$ antes da rotação.'
+      - time_s: 3.8
+        label: 'Rotações por $m$ e $n$'
+        note: 'Aplicação de $R_2(m\omega_i)$ e $R_2(n\omega_i)$ preservando normas e destacando $(m - n)\omega_i$.'
+      - time_s: 7.9
+        label: 'Translação global $+\Delta$'
+        note: 'Ambos os vetores giram juntos e o produto interno permanece invariante.'
+      - time_s: 12.2
+        label: 'Bandas de frequência'
+        note: 'Alta frequência discrimina vizinhos imediatos; baixa frequência sustenta longa distância.'
+
+  - type: paragraph
+    text: 'A animação expõe a divisão de escalas: planos de índice baixo giram rápido para resolver vizinhos imediatos, enquanto planos altos quase não se movem em distâncias curtas e sustentam horizontes longos.'
+
+  - type: paragraph
+    text: 'Verifique esse comportamento no laboratório interativo abaixo, formulando sua previsão para `shiftAll` e `baseTheta` antes de mover os controles.'
+
+  - type: interactive_lab
+    id: cap06-lab-rope
+    title: 'Laboratório de rotações 2D e invariância do RoPE'
+    widget: 'rope-rotation-lab'
+    props:
+      posQ: 6
+      posK: 2
+      baseTheta: 10000
+      shiftAll: 0
+      preset: 'vizinhos'
+    predict_prompt: 'Preveja o que muda em $\langle R_{\Theta, m}\mathbf{q}, R_{\Theta, n}\mathbf{k}\rangle$ e $\|R_{\Theta, m}\mathbf{q}\|_2$ ao subir `shiftAll` de $0$ para $+10$, e nos planos lentos ao elevar `baseTheta` para $500\,000$.'
+    instructions: 'Varie `shiftAll` e alterne entre `vizinhos`, `longa-distancia` e `base-alta`.'
+    fallback_summary: 'Com `posQ = 6`, `posK = 2` e `baseTheta = 10000`, variar `shiftAll` gira $\mathbf{q}$ e $\mathbf{k}$ juntos mantendo normas e produto interno idênticos. Elevar `baseTheta` para $500\,000$ desacelera os planos lentos.'
+
+  - type: paragraph
+    text: 'O experimento confirma o [Teorema](#cap06-thm-rope-invariancia): variar `shiftAll` muda todas as coordenadas rotacionadas sem alterar o produto interno. Executemos agora um cálculo numérico completo em $\mathbb{R}^4$.'
+
+  - type: worked_example
+    id: cap06-we-rope-4d
+    kind: worked_example
+    title: 'Exemplo 6.1: RoPE em $\mathbb{R}^4$ e translação exata'
+    setup: 'Com $d_k = 4$, $\theta = 10\,000$, $\mathbf{q} = [1, 0, 1, 0]^\top$ e $\mathbf{k} = [1, 1, 1, -1]^\top$, calcule $(R_{\Theta, m}\mathbf{q})^\top (R_{\Theta, n}\mathbf{k})$ em $(5, 2)$ e verifique a igualdade em $(15, 12)$.'
+    verified_by: 'verification/cap06_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Frequências e pares 2D'
+        subgoal: '1. Particionar em pares e frequências'
+        text: 'As frequências são $\omega_0 = 1\text{ rad/token}$ e $\omega_1 = 10\,000^{-2/4} = 0{,}01\text{ rad/token}$. Separamos $\mathbf{q}^{(0)} = [1, 0]^\top$, $\mathbf{q}^{(1)} = [1, 0]^\top$ ($\|\mathbf{q}\|_2 = \sqrt{2}$) e $\mathbf{k}^{(0)} = [1, 1]^\top$, $\mathbf{k}^{(1)} = [1, -1]^\top$ ($\|\mathbf{k}\|_2 = 2$).'
+      - label: 'Passo 2 — Rotacionar em $m = 5$ e $n = 2$'
+        subgoal: '2. Rotacionar Q e K por posição'
+        text: 'Aplicando $R_2(5\omega_i)$ em $\mathbf{q}$ e $R_2(2\omega_i)$ em $\mathbf{k}$ (em radianos):'
+        formula: |
+          \begin{aligned}
+            R_{\Theta, 5}\mathbf{q} &= [\cos 5,\; \sin 5,\; \cos 0{,}05,\; \sin 0{,}05]^\top
+            \approx [0{,}2837,\; -0{,}9589,\; 0{,}9988,\; 0{,}0500]^\top, \\
+            R_{\Theta, 2}\mathbf{k} &\approx [-1{,}3254,\; 0{,}4932,\; 1{,}0198,\; -0{,}9798]^\top.
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'As normas seguem intactas ($\sqrt{2}$ e $2$). Somando os dois planos: $-0{,}8489 + 0{,}9696 = 0{,}1207$.'
+      - label: 'Passo 3 — Conferir invariância em $(m'', n'') = (15, 12)$'
+        subgoal: '3. Verificar invariância relativa e norma'
+        faded: true
+        prompt: 'Use $\mathbf{q}^\top R_{\Theta, -3}\mathbf{k}$ para obter a soma exata das duas contribuições em $(15, 12)$ sem calcular $R_{\Theta, 15}\mathbf{q}$ e $R_{\Theta, 12}\mathbf{k}$ separadamente.'
+        text: 'Como $n'' - m'' = -3$, o plano $0$ contribui com $\cos 3 + \sin 3 \approx -0{,}8489$ e o plano $1$ com $\cos 0{,}03 - \sin 0{,}03 \approx 0{,}9696$. A soma é $0{,}1207$, igual ao Passo 2 mesmo com $R_{\Theta, 15}\mathbf{q} \approx [-0{,}7597,\, 0{,}6503,\, 0{,}9888,\, 0{,}1494]^\top$ distinto.'
+    takeaway: 'As coordenadas rotacionadas mudam sob translação absoluta, mas o produto interno conserva-se exatamente.'
+
+  - type: paragraph
+    text: 'Ao passar da [Equação (6.5)](#cap06-eq-rope-matriz) para o código, uma convenção de pareamento costuma gerar falhas silenciosas em modelos pré-treinados.'
+
+  - type: callout
+    variant: pitfall
+    id: cap06-pitfall-pareamento-rope
+    title: 'Pares intercalados vs. metades divididas'
+    blocks:
+      - type: paragraph
+        text: 'Su et al. [@su2021roformer] pareiam coordenadas adjacentes $(x_{2i}, x_{2i+1})$, enquanto várias bibliotecas pareiam metades $(x_i, x_{i + d_k/2})$. Ambas são equivalentes até uma permutação fixa de canais, **desde que** usadas com consistência entre treino e inferência; trocá-las ao carregar pesos destrói os *scores* sem erro de *shape*. Nunca rotacione $V$ nem aplique RoPE antes de $W_Q, W_K$.'
+
+  - type: paragraph
+    text: 'Implementemos `precompute_rope_freqs` e `apply_rope` em PyTorch [@paszke2019pytorch] para o *Lumen-Nano* ($d_k = 32, h = 4, n_{\text{kv}} = 2$), retomando as três submetas do [Exemplo 6.1](#cap06-we-rope-4d) e validando ortogonalidade e invariância até precisão $10^{-6}$.'
+
+  - type: codewalk
+    id: cap06-code-rope-lumen
+    title: 'RoPE modular em PyTorch para o Lumen-Nano (compatível com GQA)'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+
+
+      def precompute_rope_freqs(
+          seq_len: int, head_dim: int, theta: float = 10000.0
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          assert head_dim % 2 == 0, "head_dim deve ser par"
+          pair_idx = torch.arange(0, head_dim, 2, dtype=torch.float64)
+          inv_freq = 1.0 / (theta ** (pair_idx / head_dim))
+          positions = torch.arange(seq_len, dtype=torch.float64)
+          angles = torch.outer(positions, inv_freq)
+          cos = angles.cos()[None, None, :, :]
+          sin = angles.sin()[None, None, :, :]
+          return cos, sin
+
+
+      def apply_rope(
+          x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+      ) -> torch.Tensor:
+          x_even = x[..., 0::2]
+          x_odd = x[..., 1::2]
+          rot_even = x_even * cos - x_odd * sin
+          rot_odd = x_even * sin + x_odd * cos
+          return torch.stack((rot_even, rot_odd), dim=-1).flatten(-2)
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(7)
+          B, h, n_kv, T, d_k, shift = 2, 4, 2, 16, 32, 10
+          cos_all, sin_all = precompute_rope_freqs(T + shift, d_k)
+          cos0, sin0 = cos_all[:, :, :T, :], sin_all[:, :, :T, :]
+          cos1, sin1 = cos_all[:, :, shift : shift + T, :], sin_all[:, :, shift : shift + T, :]
+
+          q = torch.randn(B, h, T, d_k, dtype=torch.float64)
+          k = torch.randn(B, n_kv, T, d_k, dtype=torch.float64)
+          q0, k0 = apply_rope(q, cos0, sin0), apply_rope(k, cos0, sin0)
+          q1, k1 = apply_rope(q, cos1, sin1), apply_rope(k, cos1, sin1)
+
+          norm_err = (q0.norm(dim=-1) - q.norm(dim=-1)).abs().max().item()
+          rep = h // n_kv
+          s0 = (q0 @ k0.repeat_interleave(rep, dim=1).transpose(-2, -1)) / (d_k ** 0.5)
+          s1 = (q1 @ k1.repeat_interleave(rep, dim=1).transpose(-2, -1)) / (d_k ** 0.5)
+          shift_err = (s0 - s1).abs().max().item()
+          assert norm_err < 1e-6 and shift_err < 1e-6
+          print(f"norm_err={norm_err:.2e}, shift_err={shift_err:.2e}")
+    annotations:
+      - lines: "5-15"
+        note: '**1. Particionar em pares e frequências:** pré-computa $\omega_i$ e ângulos com *broadcast* `(1, 1, T, d_k // 2)`.'
+        shape: '(1, 1, T, 16) para d_k = 32'
+        eq_ref: '#cap06-eq-rope-matriz'
+      - lines: "18-25"
+        note: '**2. Rotacionar Q e K por posição:** executa rotações $2 \times 2$ em $O(d_k)$ sobre `(0::2, 1::2)`.'
+        shape: '(B, h ou n_kv, T, 32)'
+        eq_ref: '#cap06-eq-rope-matriz'
+      - lines: "35-45"
+        note: '**3. Verificar invariância relativa e norma:** rotaciona $K$ antes de expandir GQA (`2 -> 4`) e testa erro `< 1e-6`.'
+        shape: 'scores: (2, 4, 16, 16)'
+        eq_ref: '#cap06-eq-rope-relativo'
+
+  - type: heading
+    id: cap06-escalonamento-contexto
+    level: 2
+    text: 'Extensão de contexto: base $\theta$, NTK e YaRN'
+
+  - type: paragraph
+    text: 'Apesar de não ter tabela fixa de posições, um modelo com RoPE treinado em $T_{\text{treino}} = 8\,192$ colapsa ao receber $T = 32\,768$. O gargalo está nos ângulos inéditos visitados pelas frequências baixas.'
+
+  - type: formula
+    id: cap06-eq-comprimento-onda
+    label: "(6.7)"
+    latex: |
+      \lambda_i = \frac{2\pi}{\omega_i} = 2\pi\,\theta^{2i/d_k},
+      \qquad
+      r_i = \frac{T_{\text{treino}}}{\lambda_i}
+    intuition: 'Planos com $r_i \gg 1$ já completaram centenas de voltas no treino; planos com $r_i < 1$ viram apenas um arco parcial.'
+    annotations:
+      - symbol: '\lambda_i'
+        meaning: 'Tokens necessários para o par $i$ completar $2\pi$ radianos.'
+      - symbol: 'r_i'
+        meaning: 'Ciclos completos observados durante o pré-treino em $T_{\text{treino}}$.'
+
+  - type: paragraph
+    text: 'No *Lumen-7B* ($d_k = 128, \theta = 10\,000, T_{\text{treino}} = 8\,192$), o plano rápido ($i = 0$) tem $\lambda_0 \approx 6{,}28$ tokens ($r_0 \approx 1\,304$ voltas), mas o lento ($i = 63$) tem $\lambda_{63} \approx 54\,410$ tokens ($r_{63} \approx 0{,}15$ de volta). Estender $T$ por $s = 4$ leva os planos lentos a ângulos quatro vezes maiores que os vistos no treino.'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Interpolação linear (PI)'
+        text: 'Divide todas as posições por $s$ ($\omega_i \mapsto \omega_i / s$). Contém todas as fases dentro do intervalo treinado, mas comprime frequências altas e borra a resolução entre tokens vizinhos.'
+      - title: 'Base *NTK-aware* (*Neural Tangent Kernel*)'
+        text: 'Eleva a base para $\theta'' = \theta \cdot s^{d_k / (d_k - 2)}$ (ou treina direto com $\theta = 500\,000$): mantém $\omega_0 = 1$ intacto e reduz o plano mais lento exatamente por $1 / s$.'
+      - title: 'YaRN (*Yet another RoPE extensioN*)'
+        text: 'Separa os pares em três bandas segundo $r_i$: extrapola dimensões rápidas sem alteração, interpola por $1/s$ apenas as dimensões lentas, mescla a faixa intermediária e aplica um ajuste suave de temperatura nos *logits*.'
+
+  - type: paragraph
+    text: 'A [Tabela 6.1](#cap06-tab-comparacao-posicional) sintetiza os compromissos entre as quatro famílias posicionais.'
+
+  - type: table
+    id: cap06-tab-comparacao-posicional
+    variant: comparison
+    caption: 'Comparação estrutural entre codificação sinusoidal absoluta, ALiBi, RoPE padrão e RoPE estendido.'
+    columns:
+      - 'Método'
+      - 'Onde atua'
+      - 'Parâmetros'
+      - 'Invariância a $m - n$'
+      - 'Preserva norma'
+      - 'Além de $T_{\text{treino}}$'
+    align: [left, left, center, center, center, left]
+    rows:
+      - ['Sinusoidal [@vaswani2017attention]', 'Soma em $X^{(0)}$', '$0$', 'Não', 'Não', 'Fraca; mistura fase e conteúdo']
+      - ['ALiBi [@press2021train]', 'Viés em $S$', '$0$', 'Sim (linear)', 'Sim', 'Forte, com recência monotônica']
+      - ['RoPE ($\theta = 10\,000$) [@su2021roformer]', 'Rotação em $Q, K$', '$0$', 'Sim (exata)', 'Sim', 'Degrada em frequências baixas']
+      - ['RoPE estendido (NTK / YaRN)', 'Rotação em $Q, K$', '$0$', 'Sim (exata)', 'Sim', 'Forte ajustando bandas lentas']
+
+  - type: checkpoint
+    id: cap06-chk-comprimento-onda-rope
+    title: 'Comprimento de onda em um plano intermediário'
+    prompt: 'No *Lumen-Nano* ($d_k = 32, \theta = 10\,000$), considere o par $i = 8$ ($2i/d_k = 1/2$). Qual é o comprimento de onda $\lambda_8 = 2\pi / \omega_8$ (em tokens, $1$ casa decimal)?'
+    numeric_check:
+      expected: 628.3
+      tol_abs: 0.1
+      unit: 'tokens'
+      placeholder: 'Ex.: 500.0'
+      traps:
+        - value: 100.0
+          tol_abs: 0.1
+          feedback: 'Esse valor é $1/\omega_8$; multiplique por $2\pi$ para uma volta completa.'
+        - value: 314.2
+          tol_abs: 0.1
+          feedback: 'Esse é $\pi / \omega_8$ (meia volta); use $2\pi / \omega_8$.'
+        - value: 6283.2
+          tol_abs: 0.5
+          feedback: 'Confira a raiz: $10\,000^{1/2} = 100$, não $1\,000$.'
+    verified_by: 'verification/cap06_verify.py::verify_checkpoint_wavelength'
+    answer:
+      - type: paragraph
+        text: 'Como $2i / d_k = 1/2$, $\omega_8 = 10\,000^{-1/2} = 0{,}01$ e $\lambda_8 = 2\pi / 0{,}01 = 200\pi \approx 628{,}3\text{ tokens}$. Critério: acertou se calculou $\omega_8 = 0{,}01$ e multiplicou $100$ por $2\pi$.'
+
+  - type: paragraph
+    text: 'Reescalar $\theta$ estende a janela sem custo paramétrico, mas não remove o custo $O(T^2)$ da atenção nem dispensa dados longos no treino. Falta agora completar o bloco Transformer com normalização e subcamadas não lineares.'
+
+  - type: heading
+    id: cap06-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap06-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap06
+    title: 'Frequências, período máximo e norma no *Lumen-Nano*'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-Nano* ($d_k = 32, \theta = 10\,000$): **(a)** calcule $\omega_0$, $\omega_8$ e $\lambda_{15}$; **(b)** para $\mathbf{q} = [3, 4, 0, \dots, 0]^\top \in \mathbb{R}^{32}$ em $m = 100$, obtenha $\|R_{\Theta, 100}\mathbf{q}\|_2$ sem trigonometria e informe no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie $\theta^{-2i/d_k}$ em $i = 0, 8, 15$; use ortogonalidade em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique o [Teorema](#cap06-thm-rope-invariancia) e a [Equação (6.7)](#cap06-eq-comprimento-onda).'
+    numeric_check:
+      expected: 5.0
+      tol_abs: 0.0001
+      placeholder: 'Ex.: 7.0'
+      traps:
+        - value: 25.0
+          tol_abs: 0.0001
+          feedback: 'Esse é $\|\mathbf{q}\|_2^2$; tire a raiz.'
+        - value: 500.0
+          tol_abs: 0.01
+          feedback: '$R_{\Theta, 100}$ é ortogonal e não multiplica por $m$.'
+    solution:
+      strategy: 'Usar $\omega_i = \theta^{-2i/d_k}$ e ortogonalidade de $R_{\Theta, 100}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $d_k = 32$ e $\theta = 10\,000$, obtemos $\omega_0 = 1$, $\omega_8 = 10\,000^{-1/2} = 0{,}01\text{ rad/token}$ e $\lambda_{15} = 2\pi \cdot 10\,000^{30/32} \approx 35\,332{,}95\text{ tokens}$.'
+        - type: paragraph
+          text: '**(b)** Pela ortogonalidade de $R_{\Theta, 100}$, a norma preserva-se exatamente: $\|R_{\Theta, 100}\mathbf{q}\|_2 = \|\mathbf{q}\|_2 = \sqrt{3^2 + 4^2} = 5$.'
+      audit_points:
+        - 'Calculou $\omega_0 = 1$, $\omega_8 = 0{,}01$ e $\lambda_{15} \approx 35\,333$.'
+        - 'Usou ortogonalidade para obter $\|R_{\Theta, 100}\mathbf{q}\|_2 = 5$.'
+      common_pitfall: 'Usar $i/d_k$ em vez de $2i/d_k$ no expoente.'
+      sanity_check: 'Na expansão direta, $24\cos 100\sin 100$ cancela-se, restando $9 + 16 = 25$.'
+      insight: 'Posições altas não amplificam nem atenuam a norma de $Q$ ou $K$.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap06-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap06
+    title: 'Variação em 2D: invariância, zeros e assimetria direcional'
+    prompt:
+      - type: paragraph
+        text: 'Em 2D ($d_k = 2, \omega_0 = \pi/6$) com $\mathbf{q} = \mathbf{k} = [2, 0]^\top$: **(a)** calcule $(R_2(m\omega_0)\mathbf{q})^\top(R_2(n\omega_0)\mathbf{k})$ em $(5, 3)$ (informe no verificador); **(b)** encontre o valor em $(105, 103)$; **(c)** ache o menor $d = m - n > 0$ que dá $0$ e o menor que dá $-4$; **(d)** troque $\mathbf{k}$ por $[0, 2]^\top$, calcule em $(5, 3)$ e $(3, 5)$ e explique a troca de sinal.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $\mathbf{q}^\top R_2((n - m)\omega_0)\mathbf{k}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare a paridade de $\cos$ e $\sin$ na [Equação (6.6)](#cap06-eq-rope-relativo).'
+    numeric_check:
+      expected: 2.0
+      tol_abs: 0.0001
+      placeholder: 'Ex.: 1.5'
+      traps:
+        - value: -2.0
+          tol_abs: 0.0001
+          feedback: '$\cos(-\pi/3) = +1/2$.'
+        - value: 3.4641
+          tol_abs: 0.001
+          feedback: 'Usou $\sin(\pi/3)$ em vez de $\cos(\pi/3)$.'
+        - value: 4.0
+          tol_abs: 0.0001
+          feedback: 'Esqueceu a rotação relativa.'
+    solution:
+      strategy: 'Escrever o *score* em função de $d = m - n$, separando termos em $\cos$ e $\sin$.'
+      steps:
+        - type: paragraph
+          text: '**(a)–(b)** Como $n - m = -2$, o ângulo relativo é $-\pi/3$, dando $4\cos(-\pi/3) = 2$; em $(105, 103)$, $n'' - m'' = -2$ preserva o mesmo valor $2$.'
+        - type: paragraph
+          text: '**(c)** $4\cos(d\pi/6) = 0 \implies d = 3$ e $\cos(d\pi/6) = -1 \implies d = 6$.'
+        - type: paragraph
+          text: '**(d)** Com $[0, 2]^\top$, resulta $4\sin((m - n)\omega_0)$: $+2\sqrt{3} \approx 3{,}4641$ em $(5, 3)$ e $-2\sqrt{3}$ em $(3, 5)$ pela imparidade do seno.'
+      audit_points:
+        - 'Obteve $2$ em (a) e (b) via $n - m = -2$.'
+        - 'Achou $d = 3$ e $d = 6$ em (c).'
+        - 'Ligou a troca de sinal em (d) à imparidade do seno.'
+      common_pitfall: 'Achar que o RoPE é sempre simétrico em $|m - n|$.'
+      sanity_check: '$R_2(5\pi/6)\mathbf{q} = [-\sqrt{3}, 1]^\top$ e $R_2(3\pi/6)\mathbf{k} = [0, 2]^\top$ dão produto $2$.'
+      insight: 'O termo ímpar em seno distingue “antes” de “depois”.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap06-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap04
+      - cap06
+    title: 'Escalonamento *NTK-aware* da base $\theta$ no *Lumen-7B*'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ($d_k = 128, \theta = 10\,000, T_{\text{treino}} = 8\,192$), estendendo a janela por $s = 4$: **(a)** calcule $\theta'' = \theta \cdot s^{d_k/(d_k - 2)}$ (inteiro mais próximo no verificador); **(b)** ache $\omega''_i/\omega_i$ em $i = 0$ e $i = 63$; **(c)** explique por que isso supera $\omega''_i = \omega_i / 4$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Simplifique $128/126 = 64/63$ antes de avaliar $4^{64/63}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\omega''_i / \omega_i = (\theta''/\theta)^{-2i/d_k}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Verifique o cancelamento dos expoentes em $i = 63$.'
+    numeric_check:
+      expected: 40890
+      tol_abs: 1.0
+      placeholder: 'Ex.: 45000'
+      traps:
+        - value: 40000
+          tol_abs: 1.0
+          feedback: 'Faltou o expoente $64/63$ sobre $s = 4$.'
+        - value: 160000
+          tol_abs: 1.0
+          feedback: 'Usou $s^2$ em vez de $s^{64/63}$.'
+        - value: 2500
+          tol_abs: 1.0
+          feedback: 'Estender contexto aumenta $\theta$, não o divide.'
+    solution:
+      strategy: 'Avaliar $\theta'' = \theta \cdot 4^{64/63}$ e checar o cancelamento de expoentes em $i = 63$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $128/126 = 64/63$, $\theta'' = 10\,000 \cdot 4^{64/63} \approx 40\,889{,}94 \approx 40\,890$.'
+        - type: paragraph
+          text: '**(b)** Como $\omega''_i/\omega_i = s^{-2i/(d_k - 2)}$, temos $1$ em $i = 0$ e $s^{-126/126} = 1/4 = 0{,}25$ em $i = 63$.'
+        - type: paragraph
+          text: '**(c)** A interpolação linear reduz $4\times$ todas as frequências, borrando tokens vizinhos; o ajuste *NTK-aware* mantém $\omega''_0 = 1$ (resolução local) e estica $4\times$ o plano lento para conter sua fase.'
+      audit_points:
+        - 'Obteve $\theta'' \approx 40\,890$ via expoente $64/63$.'
+        - 'Provou $\omega''_0/\omega_0 = 1$ e $\omega''_{63}/\omega_{63} = 0{,}25$.'
+        - 'Contrastou resolução local e contenção de fase.'
+      common_pitfall: 'Multiplicar $\theta$ só por $s = 4$, deixando $\omega''_{63}/\omega_{63} \approx 0{,}2555$.'
+      sanity_check: '$\lambda''_{63} \approx 217\,640{,}6 = 4\lambda_{63}$.'
+      insight: 'Escalar $\theta$ adapta cada banda de frequência com custo computacional nulo.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap06-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap06
+    title: 'Avaliação de teses: máscara causal sem PE e rotação em $V$'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre ou refute com contraexemplo explícito cada afirmação:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Como a máscara causal $M$ quebra a equivariância a permutações, a saída na posição final $t = T - 1$ já distingue qualquer permutação do prefixo $0, \dots, T - 2$.”'
+          - title: '(b)'
+            text: '“Rotacionar também os valores via $\tilde{\mathbf{v}}_n = R_{\Theta, n}\mathbf{v}_n$ mantém $\mathbf{o}_m = \sum_{n \le m} \alpha_{m, n}\tilde{\mathbf{v}}_n$ invariante a translações globais $+\Delta$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Examine a última linha de $M$ em (a) e expanda $\mathbf{o}_{m+\Delta}$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\alpha_{m+\Delta, n+\Delta} = \alpha_{m, n}$ e $R_{\Theta, n+\Delta} = R_{\Theta, \Delta} R_{\Theta, n}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual matriz dependente de $\Delta$ sai em evidência em (b)?'
+    solution:
+      verdict: 'Ambas são falsas: em (a), a linha final $t = T - 1$ é aberta e invariante a permutações do prefixo; em (b), rotacionar $V$ gira a saída por $R_{\Theta, \Delta}$.'
+      strategy: 'Aplicar permutação de bloco que fixa $T - 1$ em (a) e fatorar $R_{\Theta, \Delta}$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Na linha $t = T - 1$, $M_{T-1, j} = 0$ para todo $j$. Sob $\Pi = \operatorname{diag}(\Pi_{T-1}, 1)$, $\mathbf{q}_{T-1}$ não muda e pesos $\alpha_{T-1, j}$ permutam junto com $\mathbf{v}_j$, mantendo $\mathbf{o}_{T-1}$ idêntico. Em $T = 3, d_k = 2$, tomando $Q = \bigl[\begin{smallmatrix}1 & 0 \\ 0 & 1 \\ 1 & 1\end{smallmatrix}\bigr]$, $K = \bigl[\begin{smallmatrix}1 & 0 \\ 0 & 2 \\ 1 & -1\end{smallmatrix}\bigr]$ e $V = \bigl[\begin{smallmatrix}1 & 2 \\ 3 & 4 \\ 5 & 6\end{smallmatrix}\bigr]$, trocar $0$ e $1$ altera $\mathbf{o}_0$, mas preserva $\mathbf{o}_2$.'
+        - type: paragraph
+          text: '**(b) Falsa.** Como $\alpha_{m+\Delta, n+\Delta} = \alpha_{m, n}$ e $R_{\Theta, n+\Delta} = R_{\Theta, \Delta} R_{\Theta, n}$, resulta:'
+        - type: formula
+          numbered: false
+          latex: |
+            \mathbf{o}_{m+\Delta}
+            = \sum_{n \le m} \alpha_{m, n}\, R_{\Theta, n+\Delta}\mathbf{v}_n
+            = R_{\Theta, \Delta}\,\mathbf{o}_m.
+        - type: paragraph
+          text: 'Para $d_k = 2, \omega_0 = 1, \mathbf{v}_0 = [1, 0]^\top, \Delta = 1$, temos $\mathbf{o}_{m+1} = [\cos 1, \sin 1]^\top \ne \mathbf{o}_m$.'
+      audit_points:
+        - 'Provou invariância de $\mathbf{o}_{T-1}$ sob permutações do prefixo e exibiu contraexemplo.'
+        - 'Fatorou $R_{\Theta, \Delta}$ em (b) mostrando $\mathbf{o}_{m+\Delta} = R_{\Theta, \Delta}\mathbf{o}_m \ne \mathbf{o}_m$.'
+      common_pitfall: 'Supor que $\Pi M \Pi^\top \ne M$ quebra invariância em toda linha ou que fases se cancelam em $V$.'
+      sanity_check: 'Em (b), $\Delta = 0$ dá $I_{d_k}\mathbf{o}_m = \mathbf{o}_m$; $\Delta = 1$ gira o vetor em $1\text{ rad}$.'
+      insight: 'A máscara causal não substitui PE, e o RoPE atua só em $Q, K$ para manter o fluxo residual invariante a deslocamentos.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap06-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+    title: 'Integração GQA + RoPE no *Lumen-7B*: variância e memória'
+    prompt:
+      - type: paragraph
+        text: 'No *Lumen-7B* ($d = 4\,096, h = 32, n_{\text{kv}} = 8, d_k = 128, T_{\max} = 8\,192$), ligando [Capítulo 04](cap04), [Capítulo 05](cap05) e RoPE: **(a)** mostre que, para $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ i.i.d. de média $0$ e variância $1$, $(R_{\Theta, m}\mathbf{q})^\top(R_{\Theta, n}\mathbf{k})$ mantém média $0$ e variância $d_k$; **(b)** em GQA, aplicamos RoPE em $K$ antes ou depois de replicar $8 \to 32$ cabeças, e quantas coordenadas/token isso economiza?; **(c)** calcule em $\text{MiB}$ a tabela compartilhada de $(\cos, \sin)$ em `FP32` ($4\text{ B}$, $d_k/2$ pares) para $T_{\max} = 8\,192$ e informe no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Defina $\tilde{\mathbf{k}} = R_{\Theta, n - m}\mathbf{k}$ em (a); cheque se $R_{\Theta, n}$ depende da cabeça em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\operatorname{Cov}(R\mathbf{k}) = R\operatorname{Cov}(\mathbf{k})R^\top$ e o [Teorema](#cap06-thm-rope-invariancia).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Conte $2 \times T_{\max} \times (d_k / 2)$ floats compartilhados pelo modelo inteiro.'
+    numeric_check:
+      expected: 4.0
+      tol_abs: 0.001
+      unit: 'MiB'
+      placeholder: 'Ex.: 6.0'
+      traps:
+        - value: 8.0
+          tol_abs: 0.001
+          feedback: 'Contou $2 T_{\max} d_k$; há apenas $d_k / 2$ pares.'
+        - value: 2.0
+          tol_abs: 0.001
+          feedback: 'Usou `BF16` ($2\text{ B}$) em vez de `FP32` ($4\text{ B}$).'
+        - value: 128.0
+          tol_abs: 0.01
+          feedback: 'A tabela é compartilhada entre todas as cabeças e camadas.'
+    solution:
+      strategy: 'Explorar invariância de $I_{d_k}$ sob $R$ ortogonal, comutar RoPE com GQA e dimensionar `(T_max, d_k / 2)`.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $\tilde{\mathbf{k}} = R_{\Theta, n - m}\mathbf{k}$ e $R$ ortogonal, $\mathbb{E}[\tilde{\mathbf{k}}] = \mathbf{0}$ e $\operatorname{Cov}(\tilde{\mathbf{k}}) = R I_{d_k} R^\top = I_{d_k}$. Pela independência, a média é $0$ e $\operatorname{Var}(\mathbf{q}^\top\tilde{\mathbf{k}}) = \operatorname{tr}(I_{d_k}) = d_k$, preservando $1/\sqrt{d_k}$ ([Capítulo 04](cap04)).'
+        - type: paragraph
+          text: '**(b)** Como $R_{\Theta, n}$ independe da cabeça, aplicamos RoPE **antes** de replicar os $8$ grupos: rotacionamos $1\,024$ coordenadas/token em vez de $4\,096$ (economia de $3\,072$, fator $4\times$) e guardamos $K$ já rotacionada no *KV cache*.'
+        - type: paragraph
+          text: '**(c)** Com $64$ cossenos e $64$ senos por posição, temos $2 \times 8\,192 \times 64 = 1\,048\,576$ floats em `FP32` $= 4\,194\,304\text{ B} = 4{,}0\text{ MiB}$.'
+      audit_points:
+        - 'Provou $\operatorname{Cov}(\tilde{\mathbf{k}}) = I_{d_k}$ e $\operatorname{Var} = d_k$.'
+        - 'Aplicou RoPE antes da expansão GQA, economizando $3\,072$ coordenadas/token.'
+        - 'Calculou $4{,}0\text{ MiB}$ compartilhados em `FP32`.'
+      common_pitfall: 'Rotacionar $K$ após replicar para $32$ cabeças ou duplicar a tabela por camada.'
+      sanity_check: 'Uma camada de *KV cache* em `BF16` consome $32{,}0\text{ MiB}$, $8\times$ a tabela RoPE inteira.'
+      insight: 'A ortogonalidade do RoPE acopla-se sem atrito à escala $1/\sqrt{d_k}$ e ao GQA.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com atenção causal escalada, GQA e rotações relativas do RoPE reunidos, fechamos a mistura entre tokens. No [Capítulo 07](cap07), completamos o bloco Transformer moderno e montamos o *Lumen-Nano* executável com RMSNorm, SwiGLU e Mistura de Especialistas.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Introduz a codificação posicional sinusoidal absoluta e a relação trigonométrica de deslocamento linear.'
+      - cite: press2021train
+        context: 'Propõe o ALiBi com penalidades lineares de distância nos *logits* e inclinações geométricas por cabeça.'
+      - cite: su2021roformer
+        context: 'Formula o *Rotary Position Embedding* (RoPE), derivando a matriz bloco-diagonal ortogonal e a invariância a $m - n$.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca usada na implementação modular e nos testes numéricos do RoPE no *Lumen-Nano*.'
+      - cite: numpy2020harris
+        context: 'Biblioteca de álgebra linear empregada na verificação dos teoremas, exemplos e exercícios.'

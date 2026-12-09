@@ -1,0 +1,756 @@
+id: cap07
+kind: chapter
+number: "07"
+title: 'O Bloco Transformer Completo: RMSNorm, SwiGLU e Mistura de Especialistas (MoE)'
+summary: 'RMSNorm em arquitetura Pré-Norm, subcamadas SwiGLU, montagem executável completa do *Lumen-Nano* e esparsidade condicional via Mistura de Especialistas (MoE).'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Já temos *embeddings*, fluxo residual, atenção causal agrupada e rotações posicionais. Empilhar dezenas dessas camadas, porém, ainda não produz um modelo estável: sem controle de escala, as ativações crescem bloco após bloco até saturar os *logits*, mas normalizar depois da soma residual rompe a via direta de gradientes da Parte I. Ao inserir camadas densas não lineares entre as atenções, elas absorvem mais de três quartos de todos os pesos, cobrando cálculo completo de todo token. Como estabilizar redes profundas, extrair mais expressividade por peso e desacoplar capacidade de custo por token?'
+
+  - type: chapter_contract
+    context: 'Fecha a Parte II integrando *embeddings* e fluxo residual ([Capítulo 03](cap03)), GQA ([Capítulo 05](cap05)) e RoPE ([Capítulo 06](cap06)) no *Lumen-Nano* executável, fixando a anatomia de parâmetros para a Parte III ([Capítulo 08](cap08) e [Capítulo 09](cap09)).'
+    prerequisites:
+      - '*Embeddings* $W_E$, *weight tying* e fluxo residual ([Capítulo 03](cap03)).'
+      - 'Autoatenção causal e *Grouped-Query Attention* (GQA, [Capítulo 05](cap05)).'
+      - 'Rotações posicionais relativas RoPE ([Capítulo 06](cap06)).'
+    objectives:
+      - 'Comparar *Layer Normalization* (LayerNorm) e *Root Mean Square Layer Normalization* (RMSNorm), justificando Pré-Norm via Jacobianos.'
+      - 'Derivar a subcamada *Swish-Gated Linear Unit* (SwiGLU) e a razão $d_{\text{ff}} = \frac{8}{3}d$.'
+      - 'Executar o *Lumen-Nano* ponta a ponta em PyTorch e auditar parâmetros do *Lumen-Nano* e do *Lumen-7B*.'
+      - 'Formular *Mixture of Experts* (MoE) com roteamento *top-$k$* e provar o mínimo da perda auxiliar.'
+    key_terms:
+      - term: 'RMSNorm'
+        role: 'Normalização pela raiz da média quadrática, sem subtração da média.'
+      - term: 'Pré-Norm vs. Pós-Norm'
+        role: 'Normalização antes da subcamada (via residual livre) versus após a soma.'
+      - term: 'SwiGLU'
+        role: 'FFN com portão $\operatorname{SiLU}(\mathbf{x}W_{\text{gate}})\odot(\mathbf{x}W_{\text{up}})$ e três matrizes.'
+      - term: 'MoE'
+        role: 'Ativação seletiva de $k$ dentre $E$ especialistas paralelos por token.'
+
+  - type: heading
+    id: cap07-rmsnorm-pre-norm
+    level: 2
+    text: 'RMSNorm e o fluxo Pré-Norm'
+
+  - type: paragraph
+    text: 'Em uma pilha profunda, cada subcamada soma um novo vetor ao barramento residual. Sem normalização, variações de escala acumulam-se entre camadas e saturam produtos internos. Vaswani et al. [@vaswani2017attention] controlavam essa deriva com *Layer Normalization* (LayerNorm), subtraindo a média $\mu$, dividindo pelo desvio-padrão e aplicando ganho $\boldsymbol{\gamma}$ e viés $\boldsymbol{\beta}$.'
+
+  - type: paragraph
+    text: 'Zhang e Sennrich [@zhang2019root] mostraram que a estabilidade vem da invariância a reescalonamento, não da subtração de $\mu$. Removendo a média e $\boldsymbol{\beta}$, a *Root Mean Square Layer Normalization* (RMSNorm) divide cada vetor apenas pela raiz da média quadrática de suas entradas.'
+
+  - type: formula
+    id: cap07-eq-ln-rmsnorm
+    label: "(7.1)"
+    latex: |
+      \begin{aligned}
+      \operatorname{LayerNorm}(\mathbf{x}) &= \frac{\mathbf{x} - \mu}{\sqrt{\sigma^2 + \varepsilon}} \odot \boldsymbol{\gamma} + \boldsymbol{\beta},
+      \qquad \mu = \frac{1}{d}\sum_{i=1}^{d} x_i,
+      \quad \sigma^2 = \frac{1}{d}\sum_{i=1}^{d} (x_i - \mu)^2, \\[6pt]
+      \operatorname{RMSNorm}(\mathbf{x}) &= \frac{\mathbf{x}}{\operatorname{RMS}(\mathbf{x})} \odot \boldsymbol{\gamma},
+      \qquad \operatorname{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \varepsilon}
+      \end{aligned}
+    intuition: 'A RMSNorm projeta $\mathbf{x}$ na esfera de raio $\sqrt{d}$ antes de aplicar $\boldsymbol{\gamma}$, poupando o cálculo da média.'
+    annotations:
+      - symbol: '\operatorname{RMS}(\mathbf{x})'
+        meaning: 'Raiz da média quadrática ($\|\mathbf{x}\|_2 / \sqrt{d}$ para $\varepsilon = 0$).'
+      - symbol: '\boldsymbol{\gamma} \in \mathbb{R}^d'
+        meaning: 'Ganho treinável por canal (inicializado em $\mathbf{1}$); $d$ pesos em vez de $2d$.'
+      - symbol: '\varepsilon'
+        meaning: 'Constante positiva ($10^{-6}$) evitando divisão por zero.'
+
+  - type: paragraph
+    text: 'Em $\mathbf{x} = [3, 4]$ ($d = 2, \varepsilon = 0, \boldsymbol{\gamma} = \mathbf{1}$), temos $\operatorname{RMS}(\mathbf{x}) = \sqrt{12{,}5} \approx 3{,}5355$ e $\operatorname{RMSNorm}(\mathbf{x}) \approx [0{,}8485, 1{,}1314]$. Multiplicar $\mathbf{x}$ por $c > 0$ escala numerador e denominador por $c$, preservando a saída. Em GPU, eliminar $\mu$ corta uma redução global por token sem perda de qualidade [@zhang2019root].'
+
+  - type: heading
+    id: cap07-pre-norm-vs-pos-norm
+    level: 3
+    text: 'Pré-Norm versus Pós-Norm em profundidade'
+
+  - type: paragraph
+    text: 'O Transformer original [@vaswani2017attention] aplicava **Pós-Norm**, normalizando *após* a soma residual: $\mathbf{x}^{(l+1)} = \operatorname{Norm}(\mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)}))$. LLMs modernos migraram para **Pré-Norm**, normalizando apenas a entrada das subcamadas para manter a via identidade limpa de He et al. [@he2016deep] ([Capítulo 03](cap03)).'
+
+  - type: formula
+    id: cap07-eq-pre-norm-bloco
+    label: "(7.2)"
+    latex: |
+      \begin{aligned}
+      \mathbf{h}^{(l)} &= \mathbf{x}^{(l)} + \operatorname{GQA}\!\left(\operatorname{RMSNorm}_1(\mathbf{x}^{(l)})\right), \\
+      \mathbf{x}^{(l+1)} &= \mathbf{h}^{(l)} + \operatorname{FFN}\!\left(\operatorname{RMSNorm}_2(\mathbf{h}^{(l)})\right)
+      \end{aligned}
+    intuition: 'Cada subcamada lê uma cópia normalizada do barramento e soma seu refinamento sem interceptar o caminho principal.'
+    annotations:
+      - symbol: '\mathbf{x}^{(l)}, \mathbf{h}^{(l)}'
+        meaning: 'Estados do fluxo residual na entrada do bloco $l$ e após a GQA com RoPE.'
+      - symbol: '\operatorname{RMSNorm}_{1,2}'
+        meaning: 'Normalizações independentes pré-atenção e pré-FFN.'
+
+  - type: paragraph
+    text: 'A diferença entre as duas topologias torna-se explícita ao calcular o Jacobiano ponta a ponta da rede.'
+
+  - type: callout
+    variant: proposition
+    id: cap07-prop-gradiente-prenorm
+    title: 'Via identidade no Pré-Norm versus atenuação no Pós-Norm'
+    blocks:
+      - type: paragraph
+        text: 'Em $L$ subcamadas residuais, o esquema **Pré-Norm** ($\Delta_l(\mathbf{x}) = F_l(\operatorname{RMSNorm}_l(\mathbf{x}))$) preserva um termo identidade direto no Jacobiano global, enquanto o **Pós-Norm** multiplica toda a retropropagação pelos $L$ Jacobianos das normalizações:'
+      - type: formula
+        id: cap07-eq-gradiente-prenorm-posnorm
+        label: "(7.3)"
+        latex: |
+          \frac{\partial \mathbf{x}^{(L)}}{\partial \mathbf{x}^{(0)}}\bigg|_{\text{Pré}} = I_d + \sum_{l=0}^{L-1} \frac{\partial \Delta_l}{\partial \mathbf{x}^{(0)}},
+          \qquad
+          \frac{\partial \mathbf{x}^{(L)}}{\partial \mathbf{x}^{(0)}}\bigg|_{\text{Pós}} = \prod_{l=0}^{L-1} J_{\text{Norm}, l}\!\left(I_d + J_{F_l}\right)
+        intuition: 'No Pré-Norm o gradiente flui sem bloqueio até $\mathbf{x}^{(0)}$; no Pós-Norm atravessa $L$ fatores de reescalonamento.'
+    proof:
+      idea: 'Desdobramos o Pré-Norm em soma telescópica preservando $I_d$; no Pós-Norm encadeamos $J_{\text{Norm}, l}$ e mostramos que seu fator $1/\operatorname{RMS}(\mathbf{z}_l) \approx 1/\sqrt{2}$ atenua gradientes exponencialmente com $L$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Pré-Norm:** somando $\mathbf{x}^{(l+1)} - \mathbf{x}^{(l)} = \Delta_l(\mathbf{x}^{(l)})$ para $l = 0, \dots, L-1$, resulta $\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{l=0}^{L-1}\Delta_l(\mathbf{x}^{(l)})$. Diferenciando em $\mathbf{x}^{(0)}$ obtém-se $I_d + \sum_l \frac{\partial\Delta_l}{\partial\mathbf{x}^{(0)}}$.'
+        - type: paragraph
+          text: '**2. Pós-Norm:** com $\mathbf{z}_l = \mathbf{x}^{(l)} + F_l(\mathbf{x}^{(l)})$, a regra da cadeia fornece $\frac{\partial\mathbf{x}^{(l+1)}}{\partial\mathbf{x}^{(l)}} = J_{\text{Norm}, l}(\mathbf{z}_l)(I_d + J_{F_l})$.'
+        - type: paragraph
+          text: '**3. Escala na inicialização:** para $\boldsymbol{\gamma} = \mathbf{1}$ e $\varepsilon = 0$, $J_{\text{Norm}}(\mathbf{z}) = \frac{1}{\operatorname{RMS}(\mathbf{z})}\left(I_d - \frac{\mathbf{z}^\top\mathbf{z}}{\|\mathbf{z}\|_2^2}\right)$. Sob somas independentes de variância unitária, $\operatorname{RMS}(\mathbf{z}_l) \approx \sqrt{2}$, atenuando o gradiente por $\approx 2^{-L/2}$ em direção às camadas iniciais.'
+
+  - type: paragraph
+    text: 'Como o barramento residual nunca é normalizado dentro dos blocos Pré-Norm, sua norma cresce com $L$. Por isso, aplica-se uma **RMSNorm final** única antes de $W_U$ ([Capítulo 03](cap03)) para condicionar os *logits*.'
+
+  - type: checkpoint
+    id: cap07-chk-rmsnorm-escala
+    title: 'Norma após RMSNorm sob reescalonamento'
+    prompt: 'Dado $\mathbf{x} = [1, 1, 1, 1] \in \mathbb{R}^4$ com $\varepsilon = 0$ e ganho $\boldsymbol{\gamma} = [2, 2, 2, 2]$, calcule $\|\operatorname{RMSNorm}(10\,\mathbf{x})\|_2$.'
+    verified_by: 'verification/cap07_verify.py::verify_checkpoint_rmsnorm'
+    numeric_check:
+      expected: 4
+      tol_abs: 0.001
+      placeholder: 'Ex.: 2'
+      traps:
+        - value: 40
+          tol_abs: 0.01
+          feedback: 'RMSNorm é invariante a reescalonamento positivo: o fator $10$ cancela.'
+        - value: 2
+          tol_abs: 0.01
+          feedback: 'Cada entrada vale $2$, mas pede-se a norma euclidiana em $\mathbb{R}^4$ ($\sqrt{4\cdot 2^2}$).'
+        - value: 1
+          tol_abs: 0.01
+          feedback: 'Faltou aplicar $\boldsymbol{\gamma} = [2, 2, 2, 2]$ e $\sqrt{d}$.'
+        - value: 0
+          tol_abs: 0.01
+          feedback: 'Isso vale para o LayerNorm (que subtrai $\mu = 10$), não para a RMSNorm.'
+    answer:
+      - type: paragraph
+        text: '$\operatorname{RMS}(10\,\mathbf{x}) = 10$, logo $\operatorname{RMSNorm}(10\,\mathbf{x}) = [2, 2, 2, 2]$ e $\|\cdot\|_2 = \sqrt{16} = 4$. Critério: acertou se cancelou $10$, não zerou o vetor constante e aplicou $\sqrt{4}$.'
+
+  - type: heading
+    id: cap07-subcamada-swiglu
+    level: 2
+    text: 'Subcamada FFN: do GELU ao SwiGLU'
+
+  - type: paragraph
+    text: 'Enquanto a atenção mistura posições via combinações convexas, a *Feed-Forward Network* (FFN) processa cada posição independentemente nos $d$ canais. No Transformer clássico [@vaswani2017attention], a FFN era um *Multilayer Perceptron* (MLP) de duas matrizes sem viés, $\phi(\mathbf{x}W_1)W_2$, com ReLU ou *Gaussian Error Linear Unit* (GELU) e $d_{\text{ff}} = 4d$, somando $2\cdot d\cdot(4d) = 8d^2$ pesos.'
+
+  - type: paragraph
+    text: 'Shazeer [@shazeer2020glu] mostrou que unidades lineares com portão (*Gated Linear Unit*, GLU) reduzem a perplexidade sob mesmo orçamento. Na variante **SwiGLU** (*Swish-Gated Linear Unit*), um ramo ativado pela *Sigmoid Linear Unit* (SiLU) modula multiplicativamente um segundo ramo linear.'
+
+  - type: formula
+    id: cap07-eq-swiglu
+    label: "(7.4)"
+    latex: |
+      \operatorname{SwiGLU}(\mathbf{x}) = \Big(\operatorname{SiLU}(\mathbf{x}W_{\text{gate}}) \odot (\mathbf{x}W_{\text{up}})\Big) W_{\text{down}},
+      \qquad
+      \operatorname{SiLU}(z) = z\,\sigma(z) = \frac{z}{1 + e^{-z}}
+    intuition: 'O ramo $W_{\text{gate}}$ age como válvula contínua que filtra quais atributos de $W_{\text{up}}$ seguem para $W_{\text{down}}$.'
+    annotations:
+      - symbol: 'W_{\text{gate}}, W_{\text{up}} \in \mathbb{R}^{d \times d_{\text{ff}}}'
+        meaning: 'Projeções paralelas de expansão de $d$ para $d_{\text{ff}}$ canais.'
+      - symbol: 'W_{\text{down}} \in \mathbb{R}^{d_{\text{ff}} \times d}'
+        meaning: 'Projeção de retorno ao fluxo residual $\mathbb{R}^d$.'
+
+  - type: paragraph
+    text: 'Para $z \to -\infty$, $\operatorname{SiLU}(z) \to 0$ e fecha o canal; em $z = 0$, $\operatorname{SiLU}(0) = 0$ e $\operatorname{SiLU}''(0) = \frac{1}{2}$, evitando neurônios mortos; para $z \gg 0$, $\operatorname{SiLU}(z) \approx z$, produzindo interação bilinear suave. Como SwiGLU usa **três** matrizes em vez de duas, manter $8d^2$ pesos e operações de ponto flutuante (*Floating-Point Operations*, FLOPs) fixa a razão de largura.'
+
+  - type: formula
+    id: cap07-eq-razao-8-3
+    label: "(7.5)"
+    latex: |
+      3 \, d \, d_{\text{ff}} = 2 \, d \, (4d) = 8 d^2
+      \quad \Longrightarrow \quad
+      d_{\text{ff}} = \frac{8}{3}\, d \approx 2{,}6667\, d
+    intuition: 'Três matrizes de largura $\frac{8}{3}d$ igualam exatamente o orçamento de $8d^2$ pesos de duas matrizes de largura $4d$.'
+    annotations:
+      - symbol: '3 \, d \, d_{\text{ff}}'
+        meaning: 'Total de parâmetros sem viés em $W_{\text{gate}}$, $W_{\text{up}}$ e $W_{\text{down}}$.'
+
+  - type: paragraph
+    text: 'Em hardware, arredondamos $\frac{8}{3}d$ a múltiplos de $64$, $128$ ou $256$ para alinhar núcleos matriciais. No *Lumen-Nano* ($d = 128$), $\frac{8}{3}\cdot 128 \approx 341{,}3 \to 384$ ($6\times 64$). No *Lumen-7B* ($d = 4\,096$), $\frac{8}{3}\cdot 4\,096 \approx 10\,922{,}7 \to 11\,008$ ($43\times 256 \approx 2{,}6875\,d$). No *Lumen-70B* ($d = 8\,192$), adota-se $d_{\text{ff}} = 28\,672 = 3{,}5\,d$, reinvestindo na FFN os pesos economizados pela GQA.'
+
+  - type: heading
+    id: cap07-montagem-lumen
+    level: 2
+    text: 'Montagem completa do Lumen-LM'
+
+  - type: paragraph
+    text: 'No diagrama abaixo, observe à esquerda o fluxo residual contínuo, no centro os dois ramos Pré-RMSNorm (GQA com RoPE e SwiGLU) e, à direita, o encaixe modular que substitui a FFN densa por especialistas esparsos.'
+
+  - type: diagram
+    id: cap07-diag-bloco-transformer
+    title: 'Anatomia do bloco Transformer moderno e extensão esparsa MoE'
+    engine: svg_asset
+    src: assets/diagrams/bloco-transformer-moderno.svg
+    caption: 'Bloco Pré-RMSNorm com GQA + RoPE e SwiGLU, destacando a via residual limpa e a troca modular da FFN densa por roteador *top-$k$* MoE.'
+    alt: 'Diagrama em blocos mostrando à esquerda o fluxo residual x^(l) recebendo duas somas aditivas: Pré-RMSNorm seguido de GQA com RoPE, depois Pré-RMSNorm seguido de SwiGLU (W_gate, SiLU, W_up, W_down); à direita, substituição da SwiGLU densa por roteador top-k e E especialistas paralelos.'
+
+  - type: paragraph
+    text: 'O diagrama evidencia a modularidade do bloco: nenhuma normalização bloqueia a coluna residual, RoPE atua sem pesos treináveis e a troca para MoE preserva o contrato `(B, T, d) -> (B, T, d)`. Sem viés nas projeções lineares, a tabela abaixo contabiliza exatamente o *Lumen-Nano* e o *Lumen-7B*, com *weight tying* ($W_U = W_E^\top$ [@press2017using]) e *untied*.'
+
+  - type: table
+    id: cap07-tab-anatomia-parametros
+    variant: data
+    caption: 'Anatomia paramétrica sem viés do *Lumen-Nano* ($L=4, d=128, h=4, n_{\text{kv}}=2, d_{\text{ff}}=384, |V|=512$) e do *Lumen-7B* ($L=32, d=4\,096, h=32, n_{\text{kv}}=8, d_{\text{ff}}=11\,008, |V|=32\,768$).'
+    columns:
+      - 'Componente'
+      - 'Fórmula'
+      - '*Lumen-Nano*'
+      - '*Lumen-7B*'
+      - 'Fração bloco (7B)'
+    align: [left, left, right, right, right]
+    rows:
+      - ['*Embedding* $W_E$', '$|V|\cdot d$', '$65\,536$', '$134\,217\,728$', '—']
+      - ['GQA ($W_Q, W_K, W_V, W_O$)', '$2d^2 + 2d(n_{\text{kv}}d_k)$', '$49\,152$', '$41\,943\,040$', '$23{,}67\%$']
+      - ['SwiGLU ($W_{\text{gate}}, W_{\text{up}}, W_{\text{down}}$)', '$3\,d\,d_{\text{ff}}$', '$147\,456$', '$135\,266\,304$', '$76{,}33\%$']
+      - ['RMSNorm do bloco ($2\times$)', '$2d$', '$256$', '$8\,192$', '$0{,}0046\%$']
+      - ['**Total por bloco**', '$2d^2(1 + n_{\text{kv}}/h) + 3dd_{\text{ff}} + 2d$', '**$196\,864$**', '**$177\,217\,536$**', '**$100{,}00\%$**']
+      - ['RMSNorm final', '$d$', '$128$', '$4\,096$', '—']
+      - ['**Não-*embedding* ($L$ blocos + final)**', '$L\cdot N_{\text{bloco}} + d$', '**$787\,584$**', '**$5\,670\,965\,248$**', '—']
+      - ['**Total *weight tying***', '$|V|d + N_{\text{não-emb}}$', '**$853\,120$**', '**$5\,805\,182\,976$**', '—']
+      - ['**Total *untied***', '$2|V|d + N_{\text{não-emb}}$', '**$918\,656$**', '**$5\,939\,400\,704$**', '—']
+
+  - type: paragraph
+    text: 'Pela [Tabela 7.1](#cap07-tab-anatomia-parametros), a SwiGLU concentra $74{,}90\%$ do bloco no *Lumen-Nano*, $76{,}33\%$ no *Lumen-7B* e $82{,}35\%$ no *Lumen-70B* ($68{,}452\text{ B}$ não-*embedding*; $68{,}989\text{ B}$ *untied*). Já a GQA ($n_{\text{kv}}=8$ vs. $h=32$) poupa $805{,}3\text{ M}$ pesos frente à MHA no *Lumen-7B*, reduzindo o total *untied* de $6{,}745\text{ B}$ para $5{,}939\text{ B}$.'
+
+  - type: paragraph
+    text: 'Implementemos agora o *Lumen-Nano* completo em PyTorch [@paszke2019pytorch], conectando cada módulo às equações [(7.1)](#cap07-eq-ln-rmsnorm), [(7.2)](#cap07-eq-pre-norm-bloco) e [(7.4)](#cap07-eq-swiglu) e validando o passo *forward* de `(2, 16)` até `(2, 16, 512)`.'
+
+  - type: codewalk
+    id: cap07-code-lumen-nano
+    title: 'Lumen-Nano ponta a ponta em PyTorch (Pré-RMSNorm + GQA + RoPE + SwiGLU)'
+    language: python
+    executable: true
+    code: |
+      import math, torch, torch.nn as nn, torch.nn.functional as F
+
+      class RMSNorm(nn.Module):
+          def __init__(self, d: int, eps: float = 1e-6) -> None:
+              super().__init__()
+              self.eps, self.gamma = eps, nn.Parameter(torch.ones(d))
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps) * self.gamma
+
+      class SwiGLU(nn.Module):
+          def __init__(self, d: int, d_ff: int) -> None:
+              super().__init__()
+              self.w_gate = nn.Linear(d, d_ff, bias=False)
+              self.w_up = nn.Linear(d, d_ff, bias=False)
+              self.w_down = nn.Linear(d_ff, d, bias=False)
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              return self.w_down(F.silu(self.w_gate(x)) * self.w_up(x))
+
+      def apply_rope(x: torch.Tensor, base: float = 10000.0) -> torch.Tensor:
+          _, _, T, d_k = x.shape
+          freqs = base ** (-torch.arange(0, d_k, 2, device=x.device).float() / d_k)
+          ang = torch.outer(torch.arange(T, device=x.device).float(), freqs)
+          c, s = ang.cos()[None, None], ang.sin()[None, None]
+          xe, xo = x[..., 0::2], x[..., 1::2]
+          return torch.stack((xe * c - xo * s, xe * s + xo * c), dim=-1).flatten(-2)
+
+      class GQAAttention(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int) -> None:
+              super().__init__()
+              self.h, self.n_kv, self.d_k = h, n_kv, d // h
+              self.w_q = nn.Linear(d, h * self.d_k, bias=False)
+              self.w_k = nn.Linear(d, n_kv * self.d_k, bias=False)
+              self.w_v = nn.Linear(d, n_kv * self.d_k, bias=False)
+              self.w_o = nn.Linear(h * self.d_k, d, bias=False)
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              B, T, d = x.shape
+              q = apply_rope(self.w_q(x).view(B, T, self.h, self.d_k).transpose(1, 2))
+              k = apply_rope(self.w_k(x).view(B, T, self.n_kv, self.d_k).transpose(1, 2))
+              v = self.w_v(x).view(B, T, self.n_kv, self.d_k).transpose(1, 2)
+              rep = self.h // self.n_kv
+              k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
+              out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+              return self.w_o(out.transpose(1, 2).contiguous().view(B, T, d))
+
+      class TransformerBlock(nn.Module):
+          def __init__(self, d: int, h: int, n_kv: int, d_ff: int) -> None:
+              super().__init__()
+              self.norm1, self.attn = RMSNorm(d), GQAAttention(d, h, n_kv)
+              self.norm2, self.ffn = RMSNorm(d), SwiGLU(d, d_ff)
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              x = x + self.attn(self.norm1(x))
+              return x + self.ffn(self.norm2(x))
+
+      class LumenNano(nn.Module):
+          def __init__(self, V: int = 512, L: int = 4, d: int = 128,
+                       h: int = 4, n_kv: int = 2, d_ff: int = 384) -> None:
+              super().__init__()
+              self.w_e = nn.Embedding(V, d)
+              self.blocks = nn.ModuleList([TransformerBlock(d, h, n_kv, d_ff) for _ in range(L)])
+              self.norm_f = RMSNorm(d)
+              for m in self.modules():
+                  if isinstance(m, (nn.Linear, nn.Embedding)):
+                      nn.init.normal_(m.weight, mean=0.0, std=0.02)
+          def forward(self, ids: torch.Tensor) -> torch.Tensor:
+              x = self.w_e(ids)
+              for blk in self.blocks:
+                  x = blk(x)
+              return F.linear(self.norm_f(x), self.w_e.weight)
+
+      torch.manual_seed(42)
+      model = LumenNano()
+      ids = torch.randint(0, 512, (2, 16))
+      logits = model(ids)
+      loss = F.cross_entropy(logits[:, :-1].reshape(-1, 512), ids[:, 1:].reshape(-1))
+      n_params = sum(p.numel() for p in model.parameters())
+      print(f"shape={tuple(logits.shape)} params={n_params} loss={loss.item():.4f} lnV={math.log(512):.4f}")
+    annotations:
+      - lines: "7-8"
+        note: '**RMSNorm:** escala pela inversa da RMS via `torch.rsqrt` e aplica `gamma`.'
+        shape: '(B, T, 128) -> (B, T, 128)'
+        eq_ref: '#cap07-eq-ln-rmsnorm'
+      - lines: "16-17"
+        note: '**SwiGLU:** portão `F.silu` multiplicado por `w_up` e contraído por `w_down`.'
+        shape: '(B, T, 128) -> (B, T, 384) -> (B, T, 128)'
+        eq_ref: '#cap07-eq-swiglu'
+      - lines: "37-43"
+        note: '**GQA + RoPE:** rotaciona `q` e `k`, replica $n_{\text{kv}} = 2 \to h = 4$ e executa atenção causal.'
+        shape: 'q:(2,4,16,32), k/v:(2,2,16,32) -> (2,16,128)'
+      - lines: "50-52"
+        note: '**Bloco Pré-Norm:** duas somas residuais puras preservando a via identidade.'
+        shape: '(B, T, 128) -> (B, T, 128)'
+        eq_ref: '#cap07-eq-pre-norm-bloco'
+      - lines: "64-68"
+        note: '**Cabeça amarrada:** aplica `norm_f` antes de reutilizar `w_e.weight` ($W_U = W_E^\top$).'
+        shape: '(2, 16) -> (2, 16, 512)'
+
+  - type: paragraph
+    text: 'A saída reproduz a [Tabela 7.1](#cap07-tab-anatomia-parametros): `shape=(2, 16, 512)`, `params=853120` (auditados também em NumPy [@numpy2020harris]) e perda inicial `6.2654`, colada à entropia uniforme $\ln(512) \approx 6{,}2383\text{ nats}$ ([Capítulo 01](cap01)).'
+
+  - type: heading
+    id: cap07-mistura-especialistas-moe
+    level: 2
+    text: 'Mistura de Especialistas (MoE)'
+
+  - type: paragraph
+    text: 'Como a SwiGLU domina mais de $76\%$ do bloco denso, escalar capacidade em redes densas multiplica na mesma razão os FLOPs por token. A **Mistura de Especialistas esparsa (*Sparse Mixture-of-Experts*, MoE)** [@fedus2021switch; @jiang2024mixtral] substitui a FFN única por $E$ redes SwiGLU paralelas e um roteador linear leve $W_r \in \mathbb{R}^{d \times E}$, ativando apenas os $k \ll E$ especialistas de maior pontuação por token.'
+
+  - type: formula
+    id: cap07-eq-moe-roteamento
+    label: "(7.6)"
+    latex: |
+      \mathbf{p}(\mathbf{x}) = \operatorname{softmax}(\mathbf{x}W_r) \in \Delta^{E-1},
+      \qquad
+      \mathbf{y}(\mathbf{x}) = \sum_{e \in \mathcal{T}_k(\mathbf{x})} \tilde{g}_e(\mathbf{x})\,\operatorname{FFN}_e(\mathbf{x}),
+      \qquad
+      \tilde{g}_e(\mathbf{x}) = \frac{p_e(\mathbf{x})}{\sum_{j \in \mathcal{T}_k(\mathbf{x})} p_j(\mathbf{x})}
+    intuition: 'Um roteador de $d \times E$ pesos despacha cada token para apenas $k$ especialistas, separando parâmetros totais de parâmetros ativos.'
+    annotations:
+      - symbol: '\mathcal{T}_k(\mathbf{x})'
+        meaning: 'Índices dos $k$ maiores *logits* em $\mathbf{x}W_r$ ($k=1$ no Switch, $k=2$ no Mixtral).'
+      - symbol: '\tilde{g}_e(\mathbf{x})'
+        meaning: 'Pesos renormalizados nos $k$ ativos, equivalentes a $\operatorname{softmax}(\operatorname{TopK}(\mathbf{x}W_r, k))$.'
+
+  - type: paragraph
+    text: 'Para $k = 1$ (*Switch Transformer* [@fedus2021switch]), renormalizar daria $\tilde{g}_{e^*} \equiv 1$ e anularia o gradiente de $W_r$; usa-se então a probabilidade bruta $p_{e^*}(\mathbf{x})$. Já em $k = 2$ (Mixtral $E = 8, k = 2$ [@jiang2024mixtral]), renormalizar entre os dois escolhidos mantém gradientes competitivos.'
+
+  - type: paragraph
+    text: 'Sem regularização, o roteador sofre **colapso de roteamento (*routing collapse*)**: o especialista que recebe mais tokens no início treina mais rápido, baixa sua perda e captura quase todo o lote enquanto $E - k$ especialistas ficam ociosos. Fedus, Zoph e Shazeer [@fedus2021switch] evitam o colapso somando uma **perda auxiliar de balanceamento** sobre os $N_{\text{tok}} = B\cdot T$ tokens do lote.'
+
+  - type: formula
+    id: cap07-eq-perda-auxiliar-moe
+    label: "(7.7)"
+    latex: |
+      \mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} \cdot E \sum_{e=1}^{E} f_e \, P_e,
+      \qquad
+      f_e = \frac{1}{k N_{\text{tok}}} \sum_{t=1}^{N_{\text{tok}}} \mathbb{I}\!\left[e \in \mathcal{T}_k(\mathbf{x}_t)\right],
+      \qquad
+      P_e = \frac{1}{N_{\text{tok}}} \sum_{t=1}^{N_{\text{tok}}} p_e(\mathbf{x}_t)
+    intuition: 'Como $f_e$ tem gradiente nulo, ela pondera o gradiente de $P_e$, penalizando com mais força o roteador nos especialistas sobrecarregados.'
+    annotations:
+      - symbol: 'f_e, P_e'
+        meaning: 'Fração de despachos e probabilidade média do roteador no especialista $e$ ($\sum f_e = \sum P_e = 1$).'
+      - symbol: '\alpha_{\text{aux}}'
+        meaning: 'Peso escalar da regularização (tipicamente $10^{-2}$).'
+
+  - type: paragraph
+    text: 'No equilíbrio uniforme ($f_e = P_e = 1/E$), $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} E (E / E^2) = \alpha_{\text{aux}}$; pela desigualdade de Cauchy–Schwarz, quando $f_e = P_e$, esse é o mínimo exato. Em colapso sobre $k$ especialistas ($f_e = P_e = 1/k$), a perda sobe para $\frac{E}{k}\,\alpha_{\text{aux}}$ ($E\,\alpha_{\text{aux}}$ para $k = 1$).'
+
+  - type: paragraph
+    text: 'Duas armadilhas operacionais definem se um MoE entrega vantagem real em produção.'
+
+  - type: callout
+    variant: pitfall
+    id: cap07-pitfall-colapso-moe
+    title: 'Calibração de $\alpha_{\text{aux}}$ e a ilusão de economia de memória'
+    blocks:
+      - type: paragraph
+        text: 'Com $\alpha_{\text{aux}} = 0$, o roteador colapsa rapidamente; com $\alpha_{\text{aux}}$ alto demais, a penalização força despacho uniforme aleatório e destrói a especialização. Ademais, esparsidade corta **FLOPs por token**, mas **não** a memória de vídeo (*Video Random-Access Memory*, VRAM): todos os $E$ especialistas precisam permanecer carregados na GPU.'
+
+  - type: paragraph
+    text: 'O exemplo abaixo aplica as quatro submetas de auditoria ao *Lumen-7B* e à sua versão MoE $8\times$.'
+
+  - type: worked_example
+    id: cap07-we-bloco-e-moe
+    kind: worked_example
+    title: 'Exemplo 7.1: Bloco Lumen-7B, variante MoE 8× (top-2) e perda auxiliar'
+    setup: 'Considere o *Lumen-7B* ($L=32, d=4\,096, h=32, n_{\text{kv}}=8, d_k=128, d_{\text{ff}}=11\,008, |V|=32\,768$, sem viés, *untied*) e sua conversão em MoE com $E = 8$ especialistas, $k = 2$ e $\alpha_{\text{aux}} = 0{,}01$.'
+    verified_by: 'verification/cap07_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — GQA e RMSNorm em 1 bloco'
+        subgoal: '1. Contabilizar atenção e normalizações'
+        text: 'Com $n_{\text{kv}} d_k = 1\,024$, temos $W_Q, W_O = 33\,554\,432$, $W_K, W_V = 8\,388\,608$ e $2\times$ RMSNorm $= 8\,192$, somando $41\,951\,232$ parâmetros.'
+      - label: 'Passo 2 — SwiGLU e fechamento do 7B'
+        subgoal: '2. Contabilizar SwiGLU e somar o bloco'
+        text: 'SwiGLU soma $3\times 4\,096\times 11\,008 = 135\,266\,304$, levando o bloco a $177\,217\,536$ ($76{,}33\%$ na SwiGLU). Em $32$ camadas mais RMSNorm final ($4\,096$) e $W_E, W_U$ ($268\,435\,456$), obtemos $5\,939\,400\,704$ pesos ($\approx 5{,}939\text{ B}$; $5{,}805\text{ B}$ *tied*).'
+      - label: 'Passo 3 — Variante MoE 8× (top-2)'
+        subgoal: '3. Projetar variante MoE 8× (top-2)'
+        text: 'Cada bloco recebe $8$ especialistas ($1\,082\,130\,432$) e roteador $W_r$ ($4\,096\times 8 = 32\,768$), somando $1\,124\,114\,432$ totais e $312\,516\,608$ ativos/bloco. No modelo completo *untied*, chegamos a $36{,}240\text{ B}$ totais e apenas $10{,}269\text{ B}$ ativos por token (razão $3{,}53\times$).'
+        formula: |
+          N_{\text{tot}}^{\text{MoE}} = 36\,240\,101\,376,
+          \qquad
+          N_{\text{ativo}}^{\text{MoE}} = 10\,268\,971\,008
+      - label: 'Passo 4 — Perda auxiliar uniforme vs. colapso'
+        subgoal: '4. Avaliar perda auxiliar de balanceamento'
+        faded: true
+        prompt: 'Com $E = 8, k = 2, \alpha_{\text{aux}} = 0{,}01$, compare $\mathcal{L}_{\text{aux}}$ no regime uniforme ($f_e = P_e = 1/8$) com colapso sobre $2$ especialistas ($f_1 = f_2 = 0{,}5$, $P_1 = P_2 = 0{,}45$, demais com $f_e = 0$).'
+        text: 'No uniforme, $\mathcal{L}_{\text{aux}}^{\text{unif}} = 0{,}01 \times 8 \times (8/64) = 0{,}010$. No colapso, $\mathcal{L}_{\text{aux}}^{\text{col}} = 0{,}01 \times 8 \times (0{,}5\cdot 0{,}45 + 0{,}5\cdot 0{,}45) = 0{,}036$ ($3{,}6\times$ maior; $0{,}040$ no colapso total $P_1 = P_2 = 0{,}5$).'
+    takeaway: 'A capacidade salta de $5{,}94\text{ B}$ para $36{,}24\text{ B}$ ativando $10{,}27\text{ B}$ pesos por token, enquanto $\mathcal{L}_{\text{aux}}$ penaliza $3{,}6\times$ assim que seis especialistas ficam ociosos.'
+
+  - type: checkpoint
+    id: cap07-chk-moe-vram
+    title: 'FLOPs ativos versus memória em MoE'
+    prompt: 'Por que um MoE $8\times$ (*top-2*) reduz drasticamente os FLOPs por token frente a um modelo denso de $36\text{ B}$, mas **não** reduz na mesma proporção a VRAM necessária? Responda em até duas frases.'
+    answer:
+      - type: paragraph
+        text: 'Cada token multiplica matrizes por apenas $2$ dos $8$ especialistas, cortando o cálculo da FFN em $4\times$. Contudo, tokens distintos podem acionar qualquer especialista, exigindo manter todos os $36\text{ B}$ de pesos na VRAM. Critério: acertou se distinguiu execução seletiva de $k$ especialistas da residência obrigatória dos $E$ especialistas em memória.'
+
+  - type: paragraph
+    text: 'Três fronteiras arquiteturais permanecem abertas para a Parte III: a norma residual ainda cresce com $L$ sem inicialização escalonada ([Capítulo 08](cap08)), as ativações $d_{\text{ff}}$ da SwiGLU pesam no orçamento de memória ([Capítulo 09](cap09)) e camadas MoE distribuídas exigem comunicação *all-to-all* entre GPUs ([Capítulo 11](cap11)).'
+
+  - type: heading
+    id: cap07-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap07-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 6
+    title: 'Largura SwiGLU alinhada a *Tensor Cores*'
+    prompt:
+      - type: paragraph
+        text: 'Para $d = 2\,048$, aplique a [Equação (7.5)](#cap07-eq-razao-8-3) para igualar os $8d^2$ pesos de um MLP $4d$ e arredonde **para cima** ao próximo múltiplo de $256$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie $\frac{8}{3}d$ escrevendo $2\,048 = 8\times 256$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Tome o teto inteiro de $\frac{64}{3}$ múltiplos de $256$.'
+    numeric_check:
+      expected: 5632
+      tol_abs: 0.5
+      placeholder: 'Ex.: 5376'
+      traps:
+        - value: 5461
+          tol_abs: 1.0
+          feedback: 'Valor contínuo $\frac{8}{3}\cdot 2\,048$; faltou arredondar para cima a múltiplo de $256$.'
+        - value: 5376
+          tol_abs: 0.5
+          feedback: '$21\times 256$ arredonda para baixo; pede-se para cima.'
+        - value: 8192
+          tol_abs: 0.5
+          feedback: '$4d$ vale para MLP de duas matrizes, não SwiGLU.'
+        - value: 5504
+          tol_abs: 0.5
+          feedback: 'Múltiplo de $128$, mas não de $256$.'
+    solution:
+      strategy: 'Substituir $d = 2\,048$ na razão $\frac{8}{3}d$ e tomar o teto em múltiplos de $256$.'
+      steps:
+        - type: paragraph
+          text: '**1. Largura contínua:** igualando $3 d d_{\text{ff}} = 8 d^2$, obtemos $d_{\text{ff}}^* = \frac{8}{3}\times 2\,048 = \frac{16\,384}{3} \approx 5\,461{,}33$.'
+        - type: paragraph
+          text: '**2. Alinhamento em $256$:** dividindo por $256$, resulta $\frac{8}{3}\times 8 = \frac{64}{3} \approx 21{,}33$. Arredondando para cima, temos $22$ blocos de $256$, logo $d_{\text{ff}} = 22 \times 256 = 5\,632$.'
+      audit_points:
+        - 'Aplicou a razão $\frac{8}{3}d$ obtendo $\approx 5\,461{,}33$.'
+        - 'Arredondou para cima para $22\times 256 = 5\,632$.'
+      common_pitfall: 'Arredondar para baixo ($5\,376$) ou usar $4d = 8\,192$.'
+      sanity_check: '$3\times 2\,048\times 5\,632 = 34\,603\,008$, apenas $3{,}1\%$ acima de $8\cdot 2\,048^2 = 33\,554\,432$.'
+      insight: 'Fatorar $d$ em múltiplos de $256$ torna o ajuste de hardware imediato.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap07-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    title: 'RMSNorm versus LayerNorm sob escala e translação'
+    prompt:
+      - type: paragraph
+        text: 'Para $\mathbf{x} = [1, 3, 3, 9]$ ($\varepsilon = 0, \boldsymbol{\gamma} = \mathbf{1}, \boldsymbol{\beta} = \mathbf{0}$): **(a)** calcule $\operatorname{LayerNorm}(\mathbf{x})$ e $\operatorname{RMSNorm}(\mathbf{x})$; **(b)** teste quais invariâncias sobrevivem em $5\mathbf{x}$ e $\mathbf{x} + 10\cdot\mathbf{1}$; **(c)** informe a 4.ª coordenada de $\operatorname{RMSNorm}(\mathbf{x})$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $\mu, \sigma$ e $\operatorname{RMS}(\mathbf{x})$ usando a [Equação (7.1)](#cap07-eq-ln-rmsnorm): todos são inteiros exatos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Verifique se somar $10\cdot\mathbf{1}$ cancela no numerador de cada fórmula.'
+    numeric_check:
+      expected: 1.8
+      tol_abs: 0.005
+      placeholder: 'Ex.: 1.667'
+      traps:
+        - value: 1.667
+          tol_abs: 0.01
+          feedback: '$5/3$ é a 4.ª entrada do LayerNorm, não da RMSNorm.'
+        - value: 0.9
+          tol_abs: 0.01
+          feedback: 'Dividiu por $\|\mathbf{x}\|_2 = 10$ em vez de $\operatorname{RMS}(\mathbf{x}) = 5$.'
+        - value: 0.36
+          tol_abs: 0.01
+          feedback: 'Dividiu pela média quadrática ($25$) sem extrair a raiz.'
+        - value: 1.327
+          tol_abs: 0.01
+          feedback: 'Coordenada após translação $+10\cdot\mathbf{1}$; pede-se $\mathbf{x}$ original.'
+    solution:
+      strategy: 'Computar estatísticas exatas de $\mathbf{x}$ e testar as invariâncias sob $5\mathbf{x}$ e $\mathbf{x} + 10\cdot\mathbf{1}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) LayerNorm:** $\mu = 4$, desvios $[-3, -1, -1, 5]$, $\sigma^2 = 36/4 = 9$ ($\sigma = 3$), resultando $[-1, -\frac{1}{3}, -\frac{1}{3}, \frac{5}{3}]$. **RMSNorm:** $\operatorname{RMS}(\mathbf{x}) = \sqrt{100/4} = 5$, resultando $[0{,}2, 0{,}6, 0{,}6, 1{,}8]$.'
+        - type: paragraph
+          text: '**(b) Invariâncias:** ambas preservam $5\mathbf{x}$; em $\mathbf{x} + 10\cdot\mathbf{1} = [11, 13, 13, 19]$, só o LayerNorm é invariante, pois $\operatorname{RMS} = \sqrt{205} \approx 14{,}318$ altera a RMSNorm para $\approx [0{,}768, 0{,}908, 0{,}908, 1{,}327]$.'
+        - type: paragraph
+          text: '**(c) Resposta:** a 4.ª coordenada de $\operatorname{RMSNorm}(\mathbf{x})$ é $9/5 = 1{,}8$.'
+      audit_points:
+        - 'Obteve $\sigma = 3$ (LayerNorm) e $\operatorname{RMS} = 5$ (RMSNorm).'
+        - 'Mostrou invariância comum em $5\mathbf{x}$ e quebra da RMSNorm em $+10\cdot\mathbf{1}$.'
+        - 'Informou $1{,}8$ como 4.ª entrada.'
+      common_pitfall: 'Usar $\|\mathbf{x}\|_2 = 10$ sem dividir por $\sqrt{4}$ ou atribuir invariância translacional à RMSNorm.'
+      sanity_check: '$(0{,}2^2 + 0{,}6^2 + 0{,}6^2 + 1{,}8^2)/4 = 1{,}0$.'
+      insight: 'Dispensar invariância a translação poupa reduções de memória sem prejudicar o Transformer.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap07-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap03
+      - cap07
+    title: 'A RMSNorm final antes de $W_U$ é redundante no Pré-Norm?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a tese: *“Como cada bloco Pré-Norm aplica RMSNorm antes da atenção e da SwiGLU, $\mathbf{x}^{(L)}$ já chega com $\operatorname{RMS}(\mathbf{x}^{(L)}) \approx 1$, dispensando a RMSNorm final antes de $W_U$.”* Classifique a tese, derive a escala de $\mathbf{x}^{(L)}$ sob $2L$ incrementos independentes de variância unitária e quantifique o efeito em $L = 32$ ([Capítulo 03](cap03)).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Verifique na [Equação (7.2)](#cap07-eq-pre-norm-bloco) se alguma normalização incide sobre o barramento principal.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Expanda $\mathbf{x}^{(L)} = \mathbf{x}^{(0)} + \sum_{l=0}^{L-1}(\Delta_{\text{attn}}^{(l)} + \Delta_{\text{ffn}}^{(l)})$ e some as variâncias.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em qual fator $\operatorname{RMS}(\mathbf{x}^{(32)})$ amplifica os *logits* $\mathbf{x}^{(32)}W_U$?'
+    solution:
+      verdict: 'Falsa. No Pré-Norm nenhuma normalização intercepta o barramento residual; sem a RMSNorm final, $\operatorname{RMS}(\mathbf{x}^{(L)})$ cresce como $O(\sqrt{L})$ e satura a *softmax*.'
+      strategy: 'Somar as variâncias dos $2L$ incrementos aditivos e avaliar o fator $\sqrt{1 + 2L}$ em $L = 32$.'
+      steps:
+        - type: paragraph
+          text: '**1. Posição da norma:** na [Equação (7.2)](#cap07-eq-pre-norm-bloco), cada RMSNorm normaliza apenas a entrada das subcamadas; o barramento acumula $2L$ somas diretas.'
+        - type: paragraph
+          text: '**2. Crescimento $O(\sqrt{L})$:** sob $\mathbf{x}^{(0)}$ e $2L$ incrementos não correlacionados de variância $1$, temos $\operatorname{Var}(x_i^{(L)}) = 1 + 2L$ e $\operatorname{RMS}(\mathbf{x}^{(L)}) = \sqrt{1 + 2L}$.'
+        - type: paragraph
+          text: '**3. Efeito em $L = 32$:** $\sqrt{65} \approx 8{,}06$. Sem a RMSNorm final, $\mathbf{z}_t = \mathbf{x}_t^{(32)}W_U$ ([Capítulo 03](cap03)) amplia os *logits* em $\approx 8\times$, saturando a *softmax*.'
+      audit_points:
+        - 'Classificou como falsa e distinguiu normalizar ramos vs. barramento principal.'
+        - 'Derivou $\operatorname{RMS}(\mathbf{x}^{(L)}) = \sqrt{1 + 2L}$.'
+        - 'Ligou o fator $\approx 8{,}06$ em $L=32$ à saturação de $\mathbf{x}^{(L)}W_U$.'
+      common_pitfall: 'Confundir Pré-Norm com Pós-Norm e supor norma limitada na soma residual.'
+      sanity_check: 'Em $L = 4$ (*Lumen-Nano*), $\sqrt{9} = 3$; em $L = 80$ (*Lumen-70B*), $\sqrt{161} \approx 12{,}69$.'
+      insight: 'Esse mesmo crescimento $O(\sqrt{L})$ motiva escalar $W_O$ e $W_{\text{down}}$ por $1/\sqrt{2L}$ no [Capítulo 08](cap08).'
+      verified_by: 'verification/cap07_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap07-ex-04
+    number: 4
+    level: application
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 16
+    title: 'Cota da perda auxiliar MoE, anti-correlação e colapso em $E = 16$'
+    prompt:
+      - type: paragraph
+        text: 'Na [Equação (7.7)](#cap07-eq-perda-auxiliar-moe) ($\sum f_e = \sum P_e = 1$): **(a)** prove que, quando $f_e = P_e$, vale $\mathcal{L}_{\text{aux}} \ge \alpha_{\text{aux}}$ com igualdade sse $P_e = 1/E$; **(b)** exiba um par $(f, P)$ para $E = 2$ sem vínculo *top-$k$* violando a cota e explique por que o roteador impede esse caso; **(c)** para $E = 16, k = 1, \alpha_{\text{aux}} = 0{,}02$, informe $\mathcal{L}_{\text{aux}}$ no colapso total ($f_1 = P_1 = 1$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), reescreva $\sum P_e^2$ pareado ao vetor constante $\mathbf{1}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use Cauchy–Schwarz: $(\sum P_e\cdot 1)^2 \le (\sum P_e^2)(\sum 1^2)$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), concentre $f$ e $P$ em índices disjuntos e contraste com $\arg\max_e p_e$.'
+    numeric_check:
+      expected: 0.32
+      tol_abs: 0.001
+      placeholder: 'Ex.: 0.02'
+      traps:
+        - value: 0.02
+          tol_abs: 0.001
+          feedback: 'Mínimo uniforme ($\alpha_{\text{aux}}$); pede-se o colapso total.'
+        - value: 0.16
+          tol_abs: 0.001
+          feedback: 'Colapso para $k = 2$ ($E/2$); o enunciado usa $k = 1$.'
+        - value: 16
+          tol_abs: 0.01
+          feedback: 'Faltou multiplicar por $\alpha_{\text{aux}} = 0{,}02$.'
+        - value: 0.00125
+          tol_abs: 0.0001
+          feedback: 'Dividiu por $E$ em vez de multiplicar por $E$.'
+    solution:
+      strategy: 'Aplicar Cauchy–Schwarz para $f_e = P_e$, exibir anti-correlação disjunta e avaliar $E = 16, k = 1$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Prova:** com $f_e = P_e$, Cauchy–Schwarz dá $1 = (\sum_{e=1}^{E} P_e\cdot 1)^2 \le (\sum_{e=1}^{E} P_e^2)\cdot E$, logo $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} E \sum P_e^2 \ge \alpha_{\text{aux}}$, com igualdade sse $(P_1, \dots, P_E)$ for proporcional a $\mathbf{1}$, isto é, $P_e = 1/E$.'
+        - type: paragraph
+          text: '**(b) Anti-correlação:** sem roteador, $f = (1, 0)$ e $P = (0, 1)$ dão $\mathcal{L}_{\text{aux}} = 0 < \alpha_{\text{aux}}$. Sob *top-$k$*, cada token vai aos maiores $p_e(\mathbf{x}_t)$, garantindo correlação positiva entre $f$ e $P$.'
+        - type: paragraph
+          text: '**(c) Colapso $E=16, k=1$:** no uniforme $\mathcal{L}_{\text{aux}} = 0{,}02$; no colapso total ($f_1 = P_1 = 1$), $\mathcal{L}_{\text{aux}} = 0{,}02 \times 16 \times 1 = 0{,}32$.'
+      audit_points:
+        - 'Provou $\mathcal{L}_{\text{aux}} \ge \alpha_{\text{aux}}$ e a unicidade da igualdade em $P_e = 1/E$.'
+        - 'Exibiu par disjunto em (b) e explicou o acoplamento do *top-$k$*.'
+        - 'Calculou $0{,}02$ (uniforme) e $0{,}32$ (colapso).'
+      common_pitfall: 'Supor $\sum f_e P_e \ge 1/E$ para quaisquer duas distribuições no simplex sem vínculo.'
+      alternative_approach:
+        title: 'Por completamento de quadrado'
+        steps:
+          - type: paragraph
+            text: 'De $0 \le \sum_{e=1}^{E}(P_e - 1/E)^2 = \sum P_e^2 - 1/E$, segue imediatamente $\sum P_e^2 \ge 1/E$.'
+      sanity_check: 'Razão colapso/uniforme $= 0{,}32 / 0{,}02 = 16 = E/k$.'
+      insight: 'O fator $E$ mantém o mínimo fixo em $\alpha_{\text{aux}}$ ao escalar o número de especialistas.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap07-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap03
+      - cap05
+      - cap06
+      - cap07
+    title: 'Auditoria arquitetural ponta a ponta: *Lumen-MoE-Nano*'
+    prompt:
+      - type: paragraph
+        text: 'Substitua cada SwiGLU do *Lumen-Nano* ($L=4, d=128, h=4, n_{\text{kv}}=2, d_{\text{ff}}=384, |V|=512$, *weight tying* do [Capítulo 03](cap03), GQA do [Capítulo 05](cap05) e RoPE do [Capítulo 06](cap06)) por um MoE $E = 4$, *top-1* ($k = 1$). **(a)** Quantos pesos adicionam $W_r$ por bloco e RoPE? **(b)** Calcule parâmetros totais armazenados e ativos por token. **(c)** Compare razão totais/ativos e memória em `BF16` ($\text{KiB}$) frente aos $853\,120$ pesos densos; informe o total **armazenado**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Reaproveite a [Tabela 7.1](#cap07-tab-anatomia-parametros): $W_E = 65\,536$, GQA $= 49\,152$, SwiGLU $= 147\,456$, RMSNorms $= 256$ por bloco + $128$ final.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cada bloco adiciona $3$ especialistas extras e $W_r \in \mathbb{R}^{128\times 4}$; nos ativos entra só $W_r$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Confira via $W_E + 4\cdot N_{\text{bloco}}^{\text{MoE}} + 128$ e via acréscimo sobre $853\,120$.'
+    numeric_check:
+      expected: 2624640
+      tol_abs: 0.5
+      placeholder: 'Ex.: 2622592'
+      traps:
+        - value: 2622592
+          tol_abs: 0.5
+          feedback: 'Esqueceu os $4\times 512 = 2\,048$ pesos dos roteadores $W_r$.'
+        - value: 2690176
+          tol_abs: 0.5
+          feedback: 'Contou $W_U$ separado; o modelo mantém *weight tying*.'
+        - value: 855168
+          tol_abs: 0.5
+          feedback: 'Parâmetros **ativos** por token; pede-se o total **armazenado**.'
+        - value: 3412480
+          tol_abs: 0.5
+          feedback: 'Multiplicou o modelo inteiro por $4$ em vez de replicar só a SwiGLU.'
+    solution:
+      strategy: 'Replicar apenas a SwiGLU por $E = 4$ mais $W_r$ sobre a anatomia da [Tabela 7.1](#cap07-tab-anatomia-parametros) e converter para `BF16`.'
+      steps:
+        - type: paragraph
+          text: '**(a) Roteador e RoPE:** $W_r \in \mathbb{R}^{128\times 4}$ adiciona $512$ pesos/bloco ($2\,048$ no total). RoPE ([Capítulo 06](cap06)) usa frequências fixas $\theta_i = 10\,000^{-2i/d_k}$ e adiciona **$0$ pesos treináveis**.'
+        - type: paragraph
+          text: '**(b) Totais vs. ativos:** cada bloco MoE soma $49\,152 + 256 + 512 + 4\times 147\,456 = 639\,744$ totais e $197\,376$ ativos. Com $W_E = 65\,536$ e RMSNorm final $= 128$, obtemos $N_{\text{tot}} = 2\,624\,640$ e $N_{\text{ativo}} = 855\,168$.'
+        - type: paragraph
+          text: '**(c) Razão e `BF16`:** a razão totais/ativos é $3{,}07\times$ ($+0{,}24\%$ de ativos sobre o denso). Em `BF16`, a memória sobe de $1\,666{,}25\text{ KiB}$ para $5\,126{,}25\text{ KiB}$ ($\approx 5{,}01\text{ MiB}$).'
+      audit_points:
+        - 'Somou $512$ pesos/bloco de $W_r$ e justificou $0$ pesos em RoPE.'
+        - 'Calculou $2\,624\,640$ totais e $855\,168$ ativos com *weight tying*.'
+        - 'Obteve razão $3{,}07\times$ e $5\,126{,}25\text{ KiB}$ em `BF16`.'
+      common_pitfall: 'Omitir $W_r$, replicar a GQA ou desamarrar $W_U$.'
+      sanity_check: '$2\,624\,640 - 853\,120 = 1\,771\,520 = 4\times(3\times 147\,456 + 512)$.'
+      insight: 'A esparsidade triplica a capacidade armazenada mantendo o custo por token quase inalterado.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a Parte II com o *Lumen-LM* montado de ponta a ponta e sua anatomia paramétrica densa e esparsa auditada. Rodar um passe *forward* com perda inicial próxima de $\ln|V|$ é só a largada: transformar pesos aleatórios em um modelo de linguagem exige domar inicialização residual, otimização adaptativa e picos de perda. Na Parte III, o [Capítulo 08](cap08) inicia o pré-treinamento com AdamW, aquecimento e estabilidade.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Bloco Transformer original em Pós-Norm com LayerNorm e MLP clássico de duas matrizes.'
+      - cite: zhang2019root
+        context: 'Propõe RMSNorm, removendo subtração de média com ganho de eficiência.'
+      - cite: shazeer2020glu
+        context: 'Introduz SwiGLU em Transformers e consolida a razão $d_{\text{ff}} = \frac{8}{3}d$.'
+      - cite: fedus2021switch
+        context: 'Roteamento esparso *top-1* em MoE e perda auxiliar de balanceamento de carga.'
+      - cite: jiang2024mixtral
+        context: 'Arquitetura MoE moderna ($E = 8, k = 2$) combinando GQA, RoPE, RMSNorm e SwiGLU.'
+      - cite: he2016deep
+        context: 'Conexões residuais de identidade que fundamentam a transição para Pré-Norm.'
+      - cite: press2017using
+        context: 'Amarração de pesos ($W_U = W_E^\top$) empregada na montagem do *Lumen-Nano*.'
+      - cite: paszke2019pytorch
+        context: 'Biblioteca usada na implementação executável do *Lumen-Nano*.'
+      - cite: numpy2020harris
+        context: 'Biblioteca usada na suíte de verificação numérica do capítulo.'

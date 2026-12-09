@@ -1,0 +1,861 @@
+id: cap04
+kind: chapter
+number: "04"
+title: 'Atenção por Produto Escalar Escalado e Máscara Causal'
+summary: 'Projeções $Q, K, V$, demonstração da variância $d_k$ que justifica o fator $1/\sqrt{d_k}$, máscara causal, custo $O(T^2)$ e implementação verificada em PyTorch.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'O fluxo residual resolveu a propagação de gradientes entre camadas, mas manteve cada posição isolada em sua linha de $X \in \mathbb{R}^{T\times d}$. Se conectarmos pares de posições multiplicando vetores de $d_k = 128$ dimensões diretamente antes da *softmax*, os escores saltam para $\pm 15$: um peso colapsa para $0{,}9999$, o gradiente cai abaixo de $10^{-5}$ e o treino trava no primeiro lote. Além disso, se a posição $t$ ler o *token* $t+1$ no treino paralelo, o modelo copia o futuro em vez de prevê-lo. Como misturar posições em paralelo preservando gradientes e causalidade?'
+
+  - type: chapter_contract
+    context: 'Abre a Parte II acoplando o operador de mistura entre posições ao fluxo residual do [Capítulo 03](cap03) e preservando a fatoração autorregressiva do [Capítulo 01](cap01).'
+    prerequisites:
+      - 'Fatoração autorregressiva, *softmax*, entropia e `logsumexp` ([Capítulo 01](cap01)).'
+      - '*Embeddings* em linha $X \in \mathbb{R}^{T\times d}$ e fluxo residual ([Capítulo 03](cap03)).'
+      - 'Variância de somas independentes e Jacobiano de funções vetoriais.'
+    objectives:
+      - 'Formular $Q, K, V$ e a atenção por produto escalar escalado com máscara causal.'
+      - 'Provar $\operatorname{Var}(\mathbf{q}^\top\mathbf{k}) = d_k$ e derivar o efeito no Jacobiano da *softmax*.'
+      - 'Contabilizar complexidade $O(T^2 d_k + T d d_k)$ em tempo e $O(T^2)$ em memória no *Lumen-LM*.'
+      - 'Implementar atenção causal estável em PyTorch e auditar vazamento via gradientes.'
+    key_terms:
+      - term: 'Consultas, chaves e valores ($Q, K, V$)'
+        role: 'Três projeções lineares de $X$ que separam busca, indexação e conteúdo.'
+      - term: 'Escalonamento $1/\sqrt{d_k}$'
+        role: 'Restaura variância unitária dos *logits*, evitando saturação da *softmax*.'
+      - term: 'Máscara causal ($M$)'
+        role: 'Matriz triangular superior com $-\infty$ em $j > i$, bloqueando o futuro.'
+
+  - type: heading
+    id: cap04-projecoes-atencao
+    level: 2
+    text: 'Projeções Q, K, V e busca suave'
+
+  - type: paragraph
+    text: 'A matriz $X \in \mathbb{R}^{T\times d}$ empilha um vetor linha $\mathbf{x}_i \in \mathbb{R}^{1\times d}$ por posição ([Capítulo 03](cap03#cap03-eq-embedding-lookup)). Operações linha a linha não conectam um verbo ao seu sujeito distante; precisamos de um operador que misture posições arbitrárias em $O(1)$ saltos conforme o conteúdo.'
+
+  - type: paragraph
+    text: 'A autoatenção age como um dicionário suave e diferenciável (*soft lookup*): cada posição $i$ emite uma consulta $\mathbf{q}_i$, compara-a com todas as chaves $\mathbf{k}_j$ por produto escalar e retorna uma média convexa dos valores $\mathbf{v}_j$. Ao contrário de uma tabela *hash* discreta, a busca gera uma mistura contínua e aprende as três projeções no mesmo espaço latente.'
+
+  - type: paragraph
+    text: 'Para separar quem pergunta, quem indexa e qual conteúdo entra no fluxo residual, projetamos $X$ por três matrizes treináveis.'
+
+  - type: formula
+    id: cap04-eq-projecoes-qkv
+    label: "(4.1)"
+    latex: |
+      Q = X W_Q \in \mathbb{R}^{T\times d_k},
+      \qquad
+      K = X W_K \in \mathbb{R}^{T\times d_k},
+      \qquad
+      V = X W_V \in \mathbb{R}^{T\times d_v}
+    intuition: 'Cada posição ganha três papéis lineares distintos: o que busca ($\mathbf{q}_i$), como se anuncia ($\mathbf{k}_i$) e o que entrega ($\mathbf{v}_i$).'
+    annotations:
+      - symbol: 'W_Q, W_K \in \mathbb{R}^{d\times d_k}'
+        meaning: 'Projeções lineares para o subespaço de compatibilidade de dimensão $d_k$.'
+      - symbol: 'W_V \in \mathbb{R}^{d\times d_v}'
+        meaning: 'Projeção de conteúdo de dimensão $d_v$ (em geral $d_v = d_k$).'
+
+  - type: paragraph
+    text: 'Sem projeções ($Q = K = V = X$), a matriz $X X^\top$ seria simétrica e concentraria o maior escore na diagonal $\|\mathbf{x}_i\|_2^2$, travando cada *token* em si mesmo. Separar $W_Q$ e $W_K$ quebra essa simetria, e $W_V$ desacopla o critério de busca do vetor agregado.'
+
+  - type: paragraph
+    text: 'Reunindo pontuação escalada, máscara aditiva, *softmax* por linha e agregação, obtemos a atenção por produto escalar escalado (*Scaled Dot-Product Attention*, SDPA) de Vaswani et al. [@vaswani2017attention].'
+
+  - type: formula
+    id: cap04-eq-sdpa
+    label: "(4.2)"
+    latex: |
+      \operatorname{Attn}(Q, K, V)
+      = \operatorname{softmax}\!\left(\frac{Q K^\top}{\sqrt{d_k}} + M\right) V
+    intuition: 'Transforma produtos escalares normalizados em combinações convexas paralelas das linhas de $V$.'
+    annotations:
+      - symbol: 'S = Q K^\top / \sqrt{d_k}'
+        meaning: 'Matriz $T\times T$ de *logits* de atenção, com $S_{ij} = \mathbf{q}_i \mathbf{k}_j^\top / \sqrt{d_k}$.'
+      - symbol: 'M \in \{0, -\infty\}^{T\times T}'
+        meaning: 'Máscara aditiva que anula posições proibidas após a exponencial.'
+      - symbol: 'P = \operatorname{softmax}(S + M)'
+        meaning: 'Pesos de atenção aplicados linha a linha sobre $j$, com $\sum_j P_{ij} = 1$.'
+
+  - type: paragraph
+    text: 'Testemos dois extremos na [Equação (4.2)](#cap04-eq-sdpa). Com $T = 1$, $S$ é $1\times 1$, $P = [1]$ e $O = V$. Se todos os escores permitidos na linha $i$ forem iguais, $P_{i,:}$ fica uniforme e $\mathbf{o}_i$ vira a média aritmética dos valores permitidos.'
+
+  - type: paragraph
+    text: 'O algoritmo segue quatro submetas fixas: **(1) projetar e pontuar**, **(2) mascarar o futuro**, **(3) normalizar por linha** e **(4) agregar valores**. Acompanhe essas etapas na animação abaixo, observando como cada linha de $P$ seleciona pesos sobre $V$.'
+
+  - type: animation
+    id: cap04-anim-atencao-causal
+    title: 'Pipeline da atenção escalada causal em quatro passos'
+    engine: manim_video
+    src: 'assets/animations/atencao-causal.mp4'
+    poster: 'assets/animations/atencao-causal-poster.png'
+    caption: 'Fluxo da [Equação (4.2)](#cap04-eq-sdpa): $S = QK^\top/\sqrt{d_k}$, máscara triangular $M$, *softmax* por linha gerando $P$ e agregação $O = PV$.'
+    alt: 'Animação em quatro estágios mostrando o produto Q por K transposta escalado por raiz de d_k, o preenchimento do triângulo superior com menos infinito, a softmax por linha e a combinação ponderada de V.'
+    steps:
+      - time_s: 0
+        label: '1. Projetar e pontuar'
+        note: 'Calcula $S = QK^\top / \sqrt{d_k}$ na grade $T\times T$.'
+      - time_s: 4.0
+        label: '2. Mascarar o futuro'
+        note: 'Soma $M_{ij} = -\infty$ para $j > i$ no triângulo superior.'
+      - time_s: 7.8
+        label: '3. Normalizar por linha'
+        note: 'Aplica *softmax* por linha, zerando $j > i$ com soma unitária.'
+      - time_s: 11.8
+        label: '4. Agregar valores'
+        note: 'Combina as linhas passadas de $V$ formando $O = PV$.'
+
+  - type: paragraph
+    text: 'A animação resume o ganho estrutural: embora $QK^\top$ e $PV$ processem os $T$ *tokens* em paralelo, cada linha $i$ de $P$ forma uma distribuição independente sobre o passado $1, \dots, i$.'
+
+  - type: heading
+    id: cap04-variancia-softmax
+    level: 2
+    text: 'Por que dividir por $\sqrt{d_k}$'
+
+  - type: paragraph
+    text: 'Sem o divisor $\sqrt{d_k}$, aumentar a dimensão $d_k$ altera o regime estatístico da *softmax* e sufoca os gradientes. A proposição abaixo quantifica o crescimento exato da variância dos escores.'
+
+  - type: callout
+    variant: proposition
+    id: cap04-prop-variancia-escala
+    title: 'Variância do produto escalar e restauração de escala'
+    blocks:
+      - type: paragraph
+        text: 'Se $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ têm coordenadas mutuamente independentes com $\mathbb{E}[q_r] = \mathbb{E}[k_r] = 0$ e $\operatorname{Var}(q_r) = \operatorname{Var}(k_r) = 1$, então:'
+      - type: formula
+        id: cap04-eq-variancia-dk
+        label: "(4.3)"
+        latex: |
+          \mathbb{E}[\mathbf{q}^\top \mathbf{k}] = 0,
+          \qquad
+          \operatorname{Var}(\mathbf{q}^\top \mathbf{k}) = d_k,
+          \qquad
+          \operatorname{Var}\!\left(\frac{\mathbf{q}^\top \mathbf{k}}{\sqrt{d_k}}\right) = 1
+        intuition: 'Somar $d_k$ produtos independentes multiplica a variância por $d_k$; dividir por $\sqrt{d_k}$ devolve os escores à escala $O(1)$.'
+        annotations:
+          - symbol: 'q_r, k_r'
+            meaning: 'Coordenadas independentes com média $0$ e variância $1$.'
+          - symbol: 'd_k'
+            meaning: 'Dimensão da consulta e da chave ($32$ no *Lumen-Nano*, $128$ no *Lumen-7B*).'
+    proof:
+      idea: 'Expandimos $\mathbf{q}^\top \mathbf{k}$ em $d_k$ produtos independentes $q_r k_r$, aplicamos independência em cada parcela e usamos $\operatorname{Var}(cZ) = c^2 \operatorname{Var}(Z)$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Média nula:** pela independência, $\mathbb{E}[q_r k_r] = \mathbb{E}[q_r]\mathbb{E}[k_r] = 0$, logo $\mathbb{E}[\mathbf{q}^\top \mathbf{k}] = \sum_{r=1}^{d_k} 0 = 0$.'
+        - type: paragraph
+          text: '**2. Variância por coordenada:** como $\mathbb{E}[q_r k_r] = 0$ e $q_r^2, k_r^2$ são independentes, $\operatorname{Var}(q_r k_r) = \mathbb{E}[q_r^2]\mathbb{E}[k_r^2] = 1 \cdot 1 = 1$.'
+        - type: paragraph
+          text: '**3. Soma e escala:** pela independência entre parcelas, $\operatorname{Var}(\sum_{r=1}^{d_k} q_r k_r) = d_k$. Com $c = 1/\sqrt{d_k}$, resulta $\operatorname{Var}(\mathbf{q}^\top\mathbf{k}/\sqrt{d_k}) = (1/d_k) \cdot d_k = 1$.'
+
+  - type: paragraph
+    text: 'Para ligar variância alta ao travamento do treino, examinemos o Jacobiano da *softmax* sobre os escores $\mathbf{s} \in \mathbb{R}^m$ de uma linha.'
+
+  - type: formula
+    id: cap04-eq-jacobiano-softmax
+    label: "(4.4)"
+    latex: |
+      \mathbf{p} = \operatorname{softmax}(\mathbf{s})
+      \implies
+      J_{\operatorname{softmax}}(\mathbf{s})
+      = \frac{\partial \mathbf{p}}{\partial \mathbf{s}}
+      = \operatorname{diag}(\mathbf{p}) - \mathbf{p}\mathbf{p}^\top
+    intuition: 'Assim que um único peso $p_a$ se aproxima de $1$, todas as entradas $p_a(\delta_{ab} - p_b)$ colapsam para zero.'
+    annotations:
+      - symbol: '\operatorname{diag}(\mathbf{p})'
+        meaning: 'Matriz diagonal formada pelos pesos $p_1, \dots, p_m$.'
+      - symbol: '\operatorname{tr}(J)'
+        meaning: 'Traço $\sum_{j=1}^m p_j(1 - p_j) = 1 - \sum_{j=1}^m p_j^2$, medindo a sensibilidade total da linha.'
+
+  - type: paragraph
+    text: 'Em $m = 2$ chaves com $[\Delta, 0]$, o caso escalado ($\Delta = 1$) dá $p_1 \approx 0{,}731$ e $J_{11} = p_1(1 - p_1) \approx 0{,}197$. Sem escala em $d_k = 128$ (*Lumen-7B*), um desvio-padrão vale $\Delta = \sqrt{128} \approx 11{,}31$: $p_1$ sobe para $0{,}999988$ e $J_{11} \approx 1{,}22 \times 10^{-5}$, atenuando o gradiente em mais de $16\,000$ vezes.'
+
+  - type: paragraph
+    text: 'Na prática, somamos a essa normalização a invariância por translação do `logsumexp` ([Capítulo 01](cap01#cap01-eq-logsumexp)): subtrair $m_i = \max_j \tilde{S}_{ij}$ antes de exponenciar evita *overflow* sem alterar $P$.'
+
+  - type: paragraph
+    text: 'Medimos em NumPy [@numpy2020harris] a entropia relativa $H(\mathbf{p})/\ln m$ [@shannon1948mathematical] e a sensibilidade $\operatorname{tr}(J) = \sum_j p_j(1 - p_j)$ em $4\,000$ sorteios com $m = 16$ chaves para $d_k \in [8, 512]$. Observe no gráfico abaixo o contraste entre as duas versões.'
+
+  - type: chart
+    id: cap04-chart-variancia-dk
+    title: 'Gráfico 4.1: Entropia relativa e sensibilidade do Jacobiano da *softmax* em função de $d_k$'
+    kind: line
+    x_label: 'Dimensão das consultas e chaves (d_k)'
+    y_label: 'Métrica normalizada em [0, 1]'
+    y_min: 0
+    y_max: 1
+    y_scale: linear
+    labels:
+      - '8'
+      - '16'
+      - '32'
+      - '64'
+      - '128'
+      - '256'
+      - '512'
+    series:
+      - name: 'Entropia H(p)/ln(16) (com 1/sqrt(d_k))'
+        values:
+          - 0.855
+          - 0.854
+          - 0.851
+          - 0.85
+          - 0.849
+          - 0.849
+          - 0.85
+        style: solid
+      - name: 'Sensibilidade tr(J) (com 1/sqrt(d_k))'
+        values:
+          - 0.868
+          - 0.869
+          - 0.867
+          - 0.867
+          - 0.867
+          - 0.867
+          - 0.868
+        style: dashed
+      - name: 'Entropia H(p)/ln(16) (sem escala)'
+        values:
+          - 0.473
+          - 0.328
+          - 0.221
+          - 0.145
+          - 0.098
+          - 0.073
+          - 0.051
+        style: solid
+      - name: 'Sensibilidade tr(J) (sem escala)'
+        values:
+          - 0.574
+          - 0.432
+          - 0.312
+          - 0.215
+          - 0.152
+          - 0.115
+          - 0.081
+        style: dotted
+    annotations:
+      - axis: x
+        at: '32'
+        label: 'Lumen-Nano (d_k=32)'
+      - axis: x
+        at: '128'
+        label: 'Lumen-7B (d_k=128)'
+    caption: 'Simulação ($4\,000$ amostras, $m = 16$ chaves, entradas $\mathcal{N}(0, 1)$) comparando $H(\mathbf{p})/\ln 16$ e $\operatorname{tr}(J) = \sum_j p_j(1 - p_j)$ com e sem $1/\sqrt{d_k}$.'
+    alt: 'Gráfico de linhas entre d_k igual a 8 e 512: com 1 sobre raiz de d_k, entropia relativa e traço do Jacobiano ficam constantes perto de 0,85 e 0,87; sem escala, ambos despencam abaixo de 0,10 em d_k igual a 512.'
+    source: 'Simulação em NumPy (`seed=2026`, $N=4\,000$, $m=16$) verificada em `verification/cap04_verify.py`.'
+
+  - type: paragraph
+    text: 'O [Gráfico 4.1](#cap04-chart-variancia-dk) confirma a análise: com $1/\sqrt{d_k}$, entropia ($\approx 0{,}85$) e sensibilidade ($\approx 0{,}87$) permanecem estáveis de $d_k = 8$ a $512$. Sem escala, já no *Lumen-7B* ($d_k = 128$), a entropia cai abaixo de $10\%$ e o traço do Jacobiano perde mais de $80\%$ da magnitude.'
+
+  - type: checkpoint
+    id: cap04-chk-escala-var
+    title: 'Divisor sob variância não unitária'
+    prompt: 'Suponha $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{64}$ com coordenadas independentes de média $0$ e desvio-padrão $\sigma = 2$ (variância $4$). Qual divisor positivo $c$ restaura $\operatorname{Var}(\mathbf{q}^\top \mathbf{k} / c) = 1$?'
+    numeric_check:
+      expected: 32
+      tol_abs: 0.001
+      placeholder: 'Ex.: 16'
+      traps:
+        - value: 8
+          tol_abs: 0.001
+          feedback: 'Aplicou apenas $\sqrt{64} = 8$ e ignorou $\sigma = 2$ nas coordenadas.'
+        - value: 16
+          tol_abs: 0.001
+          feedback: 'Tanto $q_r$ quanto $k_r$ têm $\sigma = 2$, então $\operatorname{Var}(q_r k_r) = 4 \times 4 = 16$, não $4$.'
+        - value: 1024
+          tol_abs: 0.5
+          feedback: '$1\,024$ é a variância total; o divisor $c$ é o desvio-padrão $\sqrt{1\,024}$.'
+        - value: 256
+          tol_abs: 0.5
+          feedback: 'Multiplique as duas variâncias ($4 \cdot 4 = 16$) antes de extrair a raiz.'
+    verified_by: 'verification/cap04_verify.py::verify_checkpoint_scale'
+    answer:
+      - type: paragraph
+        text: 'Cada produto tem $\operatorname{Var}(q_r k_r) = 4 \times 4 = 16$; somando $64$ termos, $\operatorname{Var}(\mathbf{q}^\top\mathbf{k}) = 1\,024$, logo $c = \sqrt{1\,024} = 32$. Critério: acertou se usou $\sigma^4 = 16$ por coordenada e extraiu a raiz.'
+
+  - type: heading
+    id: cap04-mascara-causal
+    level: 2
+    text: 'Máscara causal e preservação autorregressiva'
+
+  - type: paragraph
+    text: 'No treino paralelo, a sequência inteira $x_1, \dots, x_T$ entra de uma vez, mas a fatoração autorregressiva ([Capítulo 01](cap01#cap01-eq-regra-cadeia)) exige que prever $x_{i+1}$ use somente $x_1, \dots, x_i$. Qualquer peso $P_{ij} > 0$ com $j > i$ vaza o futuro para $\mathbf{o}_i$, permitindo copiar a resposta da entrada.'
+
+  - type: paragraph
+    text: 'Para bloquear o futuro mantendo a multiplicação matricial paralela, somamos a máscara triangular superior $M$ aos escores antes da *softmax*.'
+
+  - type: formula
+    id: cap04-eq-mascara-causal
+    label: "(4.5)"
+    latex: |
+      M_{ij} = \begin{cases} 0, & \text{se } j \le i, \\ -\infty, & \text{se } j > i, \end{cases}
+      \qquad
+      P_{ij} = \frac{\exp(S_{ij} + M_{ij})}{\sum_{r=1}^{T} \exp(S_{ir} + M_{ir})}
+    intuition: 'Somar $-\infty$ acima da diagonal força $\exp(-\infty) = 0$ antes do denominador, tornando $P$ triangular inferior com linhas de soma $1$.'
+    annotations:
+      - symbol: 'j \le i'
+        meaning: 'Posições passadas e atual sem penalidade ($M_{ij} = 0$).'
+      - symbol: 'j > i'
+        meaning: 'Posições futuras bloqueadas ($M_{ij} = -\infty$), garantindo $P_{ij} = 0$ e $\partial \mathbf{o}_i / \partial \mathbf{x}_j = \mathbf{0}$.'
+
+  - type: paragraph
+    text: 'Na primeira linha ($i = 1$) da [Equação (4.5)](#cap04-eq-mascara-causal), apenas $M_{1,1} = 0$ sobrevive: o denominador reduz-se a $\exp(S_{1,1})$, donde $P_{1,1} = 1$ e $\mathbf{o}_1 = \mathbf{v}_1$ para qualquer $S_{1,1}$. Na última linha ($i = T$), todas as chaves ficam visíveis.'
+
+  - type: callout
+    variant: pitfall
+    id: cap04-pitfall-mascara-zero
+    title: 'Zerar escores ou mascarar após a softmax quebra a causalidade'
+    blocks:
+      - type: paragraph
+        text: 'Substituir entradas futuras $S_{ij}$ ($j > i$) por `0` em vez de $-\infty$ falha porque $e^0 = 1 > 0$. Se $S_{1,1} = -1$ e zerarmos $S_{1,2} = 0$, obtemos $P_{1,2} = \frac{1}{e^{-1} + 1} \approx 0{,}731$, vazando $73\%$ da atenção para o futuro.'
+      - type: paragraph
+        text: 'Aplicar `P = softmax(S) * tril(1)` **após** a *softmax* também falha: o denominador $\sum_{r=1}^T e^{S_{ir}}$ ainda inclui chaves futuras $K_{j>i}$, reduzindo $P_{1,1}$ abaixo de $1$, quebrando $\sum_{j \le i} P_{ij} = 1$ e injetando gradiente $\partial \mathbf{o}_i / \partial \mathbf{k}_j \ne \mathbf{0}$.'
+
+  - type: paragraph
+    text: 'Teste ambos os efeitos no laboratório abaixo. Antes de mover os controles, preveja o que ocorre com $P_{1,1}$ sob `causal = true` e com a entropia das linhas ao desligar o escalonamento.'
+
+  - type: interactive_lab
+    id: cap04-lab-attention
+    title: 'Laboratório da matriz de atenção escalada e causal'
+    widget: 'attention-matrix-lab'
+    props:
+      scaleMode: 'scaled'
+      causal: true
+      temperature: 1
+      preset: 'concordancia'
+    predict_prompt: 'Com `causal = true`, quanto vale $P_{1,1}$ mesmo mudando `temperature` ou passando para `unscaled`? E o que acontece com a entropia da última linha em `unscaled`?'
+    instructions: 'Alterne `scaled` e `unscaled`, ligue e desligue `causal` e compare os *presets* `concordancia`, `copia-anterior` e `uniforme`.'
+    fallback_summary: 'Com `scaled` e `causal = true`, $P$ é triangular inferior com $P_{1,1} = 1{,}00$ fixo; em `unscaled`, os escores crescem por $\sqrt{d_k}$, concentrando peso no máximo e derrubando a entropia. Desligar `causal` ativa o triângulo superior e reduz $P_{1,1}$ abaixo de $1$.'
+
+  - type: paragraph
+    text: 'O experimento confirma a dupla trava: o fator $1/\sqrt{d_k}$ preserva entropia e gradientes, enquanto a máscara aditiva fixa $P_{1,1} = 1$ e zera o triângulo superior em qualquer temperatura.'
+
+  - type: heading
+    id: cap04-complexidade-implementacao
+    level: 2
+    text: 'Custo quadrático e implementação verificada'
+
+  - type: paragraph
+    text: 'Trocar a recorrência sequencial $O(T)$ ([Capítulo 03](cap03#cap03-teto-recorrentes)) por pares diretos traz um custo quadrático em $T$. Contando cada multiplicação-soma como $2$ FLOPs com $d_v = d_k$, as três projeções $XW_Q, XW_K, XW_V$ somam $6 T d d_k$ FLOPs; $QK^\top$ e $PV$ consomem $2 T^2 d_k$ FLOPs cada, e materializar $(S, P)$ em treino ocupa $2 B T^2 b$ bytes.'
+
+  - type: formula
+    id: cap04-eq-complexidade
+    label: "(4.6)"
+    latex: |
+      \text{FLOPs}_{\text{proj}} = 6 T d d_k,
+      \qquad
+      \text{FLOPs}_{\text{attn}} \approx 4 T^2 d_k,
+      \qquad
+      \text{Mem}(S, P) = 2 B T^2 b
+    intuition: 'O tempo soma um termo linear $O(T d d_k)$ e um quadrático $O(T^2 d_k)$, enquanto a memória de $(S, P)$ cresce como $O(T^2)$.'
+    annotations:
+      - symbol: '4 T^2 d_k'
+        meaning: 'FLOPs de $QK^\top$ ($2T^2 d_k$) mais $PV$ ($2T^2 d_k$); supera projeções acima de $T^* = \frac{3}{2}d$.'
+      - symbol: 'b'
+        meaning: 'Bytes por elemento ($b = 2$ em `BF16`, $b = 4$ em `FP32`).'
+
+  - type: paragraph
+    text: 'Igualando $4 T^2 d_k = 6 T d d_k$, vemos que o termo quadrático passa a dominar quando $T > T^* = \frac{3}{2}d$. A tabela abaixo concretiza esses números para $B = 1$ (uma cabeça) nas escalas do *Lumen-LM*.'
+
+  - type: table
+    id: cap04-tab-complexidade-lumen
+    variant: comparison
+    caption: 'Custo de uma matriz de atenção causal ($B = 1$) em `BF16` ($b = 2\text{ B}$, base binária $1\text{ KiB} = 2^{10}\text{ B}$, $1\text{ MiB} = 2^{20}\text{ B}$).'
+    columns:
+      - 'Modelo'
+      - '$T_{\max}$'
+      - '$d_k$'
+      - 'Entradas $T^2$'
+      - 'Par $(S, P)$ (`BF16`)'
+      - 'FLOPs $4T^2 d_k$'
+    align: [left, right, right, right, right, right]
+    rows:
+      - ['*Lumen-Nano*', '$256$', '$32$', '$65\,536$', '$256\text{ KiB}$', '$8{,}39 \times 10^6$']
+      - ['*Lumen-7B*', '$8\,192$', '$128$', '$67\,108\,864$', '$256\text{ MiB}$', '$3{,}44 \times 10^{10}$']
+
+  - type: paragraph
+    text: 'Pela [Tabela 4.1](#cap04-tab-complexidade-lumen), multiplicar $T$ por $32$ ($256 \to 8\,192$) eleva a memória de $(S, P)$ em $32^2 = 1\,024\times$, de $256\text{ KiB}$ para $256\text{ MiB}$ em uma única cabeça. Vamos rastrear o cálculo completo à mão em matrizes $3\times 2$.'
+
+  - type: worked_example
+    id: cap04-we-atencao-3x2
+    kind: worked_example
+    title: 'Exemplo 4.1: Atenção escalada causal passo a passo em $T = 3, d_k = 2$'
+    setup: 'Calcule $O = \operatorname{Attn}(Q, K, V)$ causal para $Q = \begin{bmatrix} 1 & 0 \\ 0 & 1 \\ 1 & 1 \end{bmatrix}$, $K = \begin{bmatrix} 1 & 0 \\ 1 & 1 \\ 0 & 1 \end{bmatrix}$ e $V = \begin{bmatrix} 2 & 0 \\ 0 & 4 \\ 6 & 2 \end{bmatrix}$.'
+    verified_by: 'verification/cap04_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1: Calcular $QK^\top$ e escalar por $1/\sqrt{2}$'
+        subgoal: '1. Projetar e pontuar'
+        text: 'Multiplicamos $Q$ por $K^\top$ e dividimos cada entrada por $\sqrt{2} \approx 1{,}4142$.'
+        formula: |
+          QK^\top = \begin{bmatrix} 1 & 1 & 0 \\ 0 & 1 & 1 \\ 1 & 2 & 1 \end{bmatrix},
+          \qquad
+          S = \frac{QK^\top}{\sqrt{2}} \approx
+          \begin{bmatrix}
+            0{,}7071 & 0{,}7071 & 0 \\
+            0 & 0{,}7071 & 0{,}7071 \\
+            0{,}7071 & 1{,}4142 & 0{,}7071
+          \end{bmatrix}
+      - label: 'Passo 2: Aplicar a máscara causal aditiva $M$'
+        subgoal: '2. Mascarar o futuro'
+        text: 'Somamos $-\infty$ em $j > i$, mantendo apenas diagonal e triângulo inferior.'
+        formula: |
+          \tilde{S} = S + M \approx
+          \begin{bmatrix}
+            0{,}7071 & -\infty & -\infty \\
+            0 & 0{,}7071 & -\infty \\
+            0{,}7071 & 1{,}4142 & 0{,}7071
+          \end{bmatrix}
+      - label: 'Passo 3: Aplicar *softmax* nas linhas $1$ e $2$'
+        subgoal: '3. Normalizar por linha'
+        text: 'Na linha $1$, $P_{1,:} = [1,\, 0,\, 0]$. Na linha $2$, $e^0 = 1$ e $e^{1/\sqrt{2}} \approx 2{,}0281$ (soma $3{,}0281$), donde $P_{2,:} \approx [0{,}3302,\, 0{,}6698,\, 0]$.'
+      - label: 'Passo 4: Concluir a linha $3$ e multiplicar $O = PV$'
+        subgoal: '4. Agregar valores'
+        faded: true
+        prompt: 'Subtraia $1/\sqrt{2}$ da linha $3$ de $\tilde{S}$ para achar $P_{3,:}$ com o mesmo $e^{1/\sqrt{2}} \approx 2{,}0281$, e calcule $O = PV$.'
+        text: 'Subtraindo $1/\sqrt{2}$, a linha $3$ vira $[0,\, 1/\sqrt{2},\, 0]$, com exponenciais $[1,\, 2{,}0281,\, 1]$ (soma $4{,}0281$) e $P_{3,:} \approx [0{,}2483,\, 0{,}5035,\, 0{,}2483]$. Multiplicando por $V$, obtemos $O$.'
+        formula: |
+          O = PV \approx
+          \begin{bmatrix}
+            1 & 0 & 0 \\
+            0{,}3302 & 0{,}6698 & 0 \\
+            0{,}2483 & 0{,}5035 & 0{,}2483
+          \end{bmatrix}
+          \begin{bmatrix} 2 & 0 \\ 0 & 4 \\ 6 & 2 \end{bmatrix}
+          \approx
+          \begin{bmatrix}
+            2{,}0000 & 0{,}0000 \\
+            0{,}6605 & 2{,}6790 \\
+            1{,}9860 & 2{,}5105
+          \end{bmatrix}
+    takeaway: 'A invariância por translação simplifica a *softmax* à mão; cada linha $\mathbf{o}_i$ permanece no fecho convexo de $\{\mathbf{v}_1, \dots, \mathbf{v}_i\}$.'
+
+  - type: paragraph
+    text: 'Implementamos essas quatro submetas em PyTorch [@paszke2019pytorch], comparando o resultado contra `F.scaled_dot_product_attention(..., is_causal=True)` e auditando vazamento causal via gradientes.'
+
+  - type: codewalk
+    id: cap04-code-sdpa-causal
+    title: 'Atenção escalada causal estável e auditoria por gradiente'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import math
+      import torch
+      import torch.nn.functional as F
+
+      def causal_sdpa(
+          q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          """Atenção escalada causal estável para (B, T, d_k)."""
+          _, t_len, d_k = q.shape
+          scores = (q @ k.transpose(-2, -1)) / math.sqrt(d_k)
+
+          future = torch.triu(
+              torch.ones(t_len, t_len, device=q.device, dtype=torch.bool),
+              diagonal=1,
+          )
+          masked = scores.masked_fill(future, float("-inf"))
+
+          row_max = masked.max(dim=-1, keepdim=True).values
+          exp_scores = torch.exp(masked - row_max)
+          probs = exp_scores / exp_scores.sum(dim=-1, keepdim=True)
+          out = probs @ v
+          return out, probs
+
+      torch.manual_seed(42)
+      B, T, d_k = 2, 6, 32
+      q = torch.randn(B, T, d_k, dtype=torch.float64, requires_grad=True)
+      k = torch.randn(B, T, d_k, dtype=torch.float64, requires_grad=True)
+      v = torch.randn(B, T, d_k, dtype=torch.float64, requires_grad=True)
+
+      out, probs = causal_sdpa(q, k, v)
+      ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+      max_diff = (out - ref).abs().max().item()
+      assert max_diff < 1e-12, f"Divergência inesperada: {max_diff}"
+
+      t_probe = 2
+      loss = out[:, t_probe, :].sum()
+      loss.backward()
+
+      leak_q = q.grad[:, t_probe + 1 :, :].abs().max().item()
+      leak_k = k.grad[:, t_probe + 1 :, :].abs().max().item()
+      leak_v = v.grad[:, t_probe + 1 :, :].abs().max().item()
+      past_k = k.grad[:, : t_probe + 1, :].abs().max().item()
+      assert leak_q == 0.0 and leak_k == 0.0 and leak_v == 0.0
+      assert past_k > 0.0
+
+      print(f"max_diff={max_diff:.2e} | leak_k={leak_k:.1f} | past_k={past_k:.4f}")
+    annotations:
+      - lines: "10-11"
+        note: '**1. Projetar e pontuar:** `q @ k.transpose(-2, -1)` escalado por $1/\sqrt{d_k}$.'
+        shape: '(B, T, d_k) x (B, d_k, T) -> (B, T, T)'
+        eq_ref: '#cap04-eq-sdpa'
+      - lines: "13-17"
+        note: '**2. Mascarar o futuro:** `triu(..., diagonal=1)` preenche $j > i$ com $-\infty$.'
+        shape: '(B, T, T)'
+        eq_ref: '#cap04-eq-mascara-causal'
+      - lines: "19-21"
+        note: '**3. Normalizar por linha:** subtrair `row_max` estabiliza a *softmax*.'
+        shape: '(B, T, T)'
+      - lines: "22-23"
+        note: '**4. Agregar valores:** `probs @ v` gera a saída contextualizada.'
+        shape: '(B, T, T) x (B, T, d_k) -> (B, T, d_k)'
+      - lines: "36-45"
+        note: 'Auditoria causal: diferenciar só `out[:, 2, :]` zera `grad[:, 3:, :]` em $Q, K, V$.'
+
+  - type: paragraph
+    text: 'O teste de gradiente ao final detecta qualquer vazamento sutil: se um único índice futuro influenciar `t_probe`, o `autograd` revela gradiente não nulo além da diagonal. Verifique o caso oposto no *checkpoint* a seguir.'
+
+  - type: checkpoint
+    id: cap04-chk-vazamento-grad
+    title: 'Auditoria sob máscara pós-*softmax*'
+    prompt: 'Com `P = softmax(S) * tril(1)` (sem renormalizar), diferenciando apenas o primeiro *token* ($\mathcal{L} = \mathbf{o}_1 \mathbf{u}^\top$, $\mathbf{v}_1 \mathbf{u}^\top \ne 0$), o gradiente $\partial \mathcal{L} / \partial \mathbf{k}_3$ é nulo? E $P_{1,1} = 1$? Justifique em 1–2 frases.'
+    answer:
+      - type: paragraph
+        text: 'Não e não: o denominador $\sum_{r=1}^T e^{S_{1r}}$ inclui $e^{S_{13}}$ antes do recorte, tornando $P_{1,1} < 1$ e gerando $\partial \mathcal{L} / \partial \mathbf{k}_3 \ne \mathbf{0}$. Critério: acertou se ligou o denominador global a $P_{1,1} < 1$ e ao gradiente futuro não nulo.'
+
+  - type: paragraph
+    text: 'Três limites permanecem abertos: uma única matriz $P$ mistura todos os tipos de relação em um só padrão; o produto $\mathbf{q}_i \mathbf{k}_j^\top$ não carrega distância posicional explícita; e materializar $(S, P)$ custa $O(T^2)$ em memória. Antes de atacar esses limites nos capítulos seguintes, consolide o mecanismo no papel.'
+
+  - type: heading
+    id: cap04-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap04-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap04
+    title: 'Atenção causal em $T = 2, d_k = 4$'
+    prompt:
+      - type: paragraph
+        text: 'Para $Q = \begin{bmatrix} 1 & 0 & 1 & 0 \\ 0 & 2 & 0 & 2 \end{bmatrix}$, $K = \begin{bmatrix} 2 & 0 & 0 & 0 \\ 0 & 1 & 0 & 1 \end{bmatrix}$ e $V = \begin{bmatrix} 1 & 3 \\ 5 & 1 \end{bmatrix}$, calcule $S$, $P$ causal e $O = PV$ ([Equação (4.2)](#cap04-eq-sdpa)). Informe $O_{2,1}$ ($4$ casas).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Divida $QK^\top$ por $\sqrt{4} = 2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $e^2 \approx 7{,}3891$ na linha $2$.'
+    numeric_check:
+      expected: 4.5232
+      tol_abs: 0.001
+      placeholder: 'Ex.: 3.0000'
+      traps:
+        - value: 4.9281
+          tol_abs: 0.005
+          feedback: 'Faltou dividir $QK^\top$ por $\sqrt{4} = 2$.'
+        - value: 3.0
+          tol_abs: 0.01
+          feedback: 'Média simples; pondere pela *softmax*.'
+        - value: 1.4768
+          tol_abs: 0.005
+          feedback: 'Inverteu $P_{2,1}$ e $P_{2,2}$ sobre $[1, 5]^\top$.'
+    solution:
+      strategy: 'Aplicar as quatro submetas da atenção causal em $2\times 4$ e $2\times 2$.'
+      steps:
+        - type: paragraph
+          text: '**1. Pontuar:** $QK^\top = \begin{bmatrix} 2 & 0 \\ 0 & 4 \end{bmatrix}$; dividindo por $\sqrt{4} = 2$, $S = \begin{bmatrix} 1 & 0 \\ 0 & 2 \end{bmatrix}$.'
+        - type: paragraph
+          text: '**2. Mascarar e normalizar:** com $M_{1,2} = -\infty$, $P_{1,:} = [1,\, 0]$. Na linha $2$, $e^0 = 1$ e $e^2 \approx 7{,}3891$ dão $P_{2,:} \approx [0{,}1192,\, 0{,}8808]$.'
+        - type: paragraph
+          text: '**3. Agregar:** $\mathbf{o}_1 = [1,\, 3]$ e $O_{2,1} = 0{,}1192(1) + 0{,}8808(5) \approx 4{,}5232$ ($O_{2,2} \approx 1{,}2384$).'
+      audit_points:
+        - 'Escalou por $1/2$ obtendo $S_{2,:} = [0, 2]$.'
+        - 'Obteve $P_{2,:} \approx [0{,}1192,\, 0{,}8808]$ e $O_{2,1} \approx 4{,}5232$.'
+      common_pitfall: 'Omitir $\sqrt{4} = 2$ ($4{,}9281$) ou esquecer $e^0 = 1$.'
+      sanity_check: '$O_{2,1} \approx 4{,}5232 \in [1, 5]$, perto de $5$ pois $P_{2,2} \approx 0{,}88$.'
+      insight: 'Dobrar o escore de $2$ para $4$ já empurra $P_{2,2}$ de $0{,}88$ para $0{,}98$.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap04-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap04
+    title: 'Variação: escala de $d_k$ e Jacobiano'
+    prompt:
+      - type: paragraph
+        text: 'Para duas chaves com escores $[\Delta, 0]$ ([Equação (4.3)](#cap04-eq-variancia-dk) e [Equação (4.4)](#cap04-eq-jacobiano-softmax)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com $\Delta = 1$ (escalado), ache $p_1$ e $J_{11} = p_1(1 - p_1)$.'
+          - title: '(b)'
+            text: 'Sem escala em $d_k = 32$ ($\Delta = \sqrt{32}$), ache $p_1$ e $J_{11}$.'
+          - title: '(c)'
+            text: 'Sem escala em $d_k = 128$ ($\Delta = \sqrt{128}$), informe a razão inteira $J_{11}(1) / J_{11}(\sqrt{128})$.'
+          - title: '(d)'
+            text: 'Dividindo por $d_k$ em vez de $\sqrt{d_k}$, o que ocorre com $\mathbf{p}$ e o gradiente em $\mathbf{q}$ quando $d_k \to \infty$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $p_1 = (1 + e^{-\Delta})^{-1}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Para $\Delta$ grande, $p_1(1 - p_1) \approx e^{-\Delta}$ ($\sqrt{128} \approx 11{,}3137$).'
+    numeric_check:
+      expected: 16110
+      tol_abs: 25
+      placeholder: 'Ex.: 57'
+      traps:
+        - value: 57
+          tol_abs: 2
+          feedback: 'Razão de $d_k = 32$; o item (c) usa $d_k = 128$.'
+        - value: 81900
+          tol_abs: 500
+          feedback: 'Calculou $1 / J_{11}(\sqrt{128})$ em vez de $J_{11}(1) / J_{11}(\sqrt{128})$.'
+        - value: 11.31
+          tol_abs: 0.1
+          feedback: '$\sqrt{128}$ é a razão dos escores; $J_{11}$ cai como $e^{-\Delta}$.'
+    solution:
+      strategy: 'Avaliar $p_1(1 - p_1)$ nos três regimes e tomar $1/d_k \to 0$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $\Delta = 1 \implies p_1 \approx 0{,}7311$ e $J_{11} \approx 0{,}1966$.'
+        - type: paragraph
+          text: '**(b)** $\Delta = \sqrt{32} \approx 5{,}6569 \implies p_1 \approx 0{,}99652$ e $J_{11} \approx 3{,}469 \times 10^{-3}$ ($56{,}7\times$ menor).'
+        - type: paragraph
+          text: '**(c)** $\Delta = \sqrt{128} \approx 11{,}3137 \implies p_1 \approx 0{,}9999878$ e $J_{11} \approx 1{,}2204 \times 10^{-5}$; razão $0{,}196612 / 1{,}2204 \times 10^{-5} \approx 16\,110$.'
+        - type: paragraph
+          text: '**(d)** Dividindo por $d_k$, $\operatorname{Var} = 1/d_k \to 0$, logo $\mathbf{p} \to [0{,}5,\, 0{,}5]$ (perda de seletividade) e $\partial\mathbf{s}/\partial\mathbf{q}$ encolhe como $1/d_k \to 0$.'
+      audit_points:
+        - 'Obteve $J_{11}(1) \approx 0{,}1966$ e $J_{11}(\sqrt{32}) \approx 3{,}47 \times 10^{-3}$.'
+        - 'Chegou à razão $\approx 16\,110$ em $d_k = 128$.'
+        - 'Ligou $1/d_k \to 0$ ao colapso uniforme e à regra da cadeia.'
+      common_pitfall: 'Achar que $J_{11} \to 0{,}25$ em (d) ajuda, ignorando seletividade e o fator $1/d_k$.'
+      sanity_check: '$e^{-11{,}3137} \approx 1{,}2204 \times 10^{-5}$, coincidindo em cinco algarismos.'
+      insight: 'O expoente $d_k^{-1/2}$ é o único ponto fixo entre saturação e apagamento uniforme.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap04-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap04
+    title: 'Cruzamento em $T$ e memória `BF16`'
+    prompt:
+      - type: paragraph
+        text: 'Para uma cabeça com $d = 4\,096$ e $d_k = 128$ ([Equação (4.6)](#cap04-eq-complexidade)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Ache $T^*$ tal que $4 T^2 d_k = 6 T d d_k$.'
+          - title: '(b)'
+            text: 'Para $B = 1$ e $T = 16\,384$ em `BF16` ($2\text{ B}$), informe em $\text{MiB}$ ($2^{20}\text{ B}$) a memória de $S$ e $P$ juntos.'
+          - title: '(c)'
+            text: 'Ao dobrar $T$, por quais fatores escalam projeções, mistura e memória?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cancele $T d_k > 0$ em (a).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Escreva $16\,384 = 2^{14}$ em $2 B T^2 b$.'
+    numeric_check:
+      expected: 1024
+      tol_abs: 0.5
+      unit: 'MiB'
+      placeholder: 'Ex.: 256'
+      traps:
+        - value: 512
+          tol_abs: 0.5
+          feedback: 'Contou só uma matriz ($P$) em vez de $(S, P)$.'
+        - value: 256
+          tol_abs: 0.5
+          feedback: 'Custo em $T = 8\,192$; dobrar $T$ multiplica por $4$.'
+        - value: 2048
+          tol_abs: 0.5
+          feedback: 'Usou `FP32` ($4\text{ B}$) em vez de `BF16` ($2\text{ B}$).'
+        - value: 1073.74
+          tol_abs: 1.0
+          feedback: 'Usou `MB` ($10^6$) em vez de `MiB` ($2^{20}$).'
+    solution:
+      strategy: 'Isolar $T^*$ e contabilizar bytes de $(S, P)$ em potências de $2$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Cancelando $T d_k > 0$, obtemos $T^* = \frac{3}{2} d = 6\,144$ *tokens*, independente de $d_k$.'
+        - type: paragraph
+          text: '**(b)** Com $T = 2^{14}$, temos $T^2 = 2^{28}$ entradas por matriz; duas matrizes em `BF16` ($2\text{ B}$) somam $2 \times 2^{28} \times 2 = 2^{30}\text{ B} = 1\,024\text{ MiB}$ ($1\text{ GiB}$).'
+        - type: paragraph
+          text: '**(c)** Projeções escalam $2\times$; mistura ($4T^2 d_k$) e memória de $(S, P)$ escalam $4\times$.'
+      audit_points:
+        - 'Obteve $T^* = 6\,144$ independente de $d_k$.'
+        - 'Chegou a $1\,024\text{ MiB}$ para $(S, P)$ e fatores $2\times$ / $4\times$.'
+      common_pitfall: 'Contar só $P$ ($512\text{ MiB}$) ou trocar `MiB` por `MB`.'
+      sanity_check: 'Na [Tabela 4.1](#cap04-tab-complexidade-lumen), $T = 8\,192$ usa $256\text{ MiB}$; $4 \times 256 = 1\,024\text{ MiB}$.'
+      insight: 'Em $T = 16\,384$, uma cabeça já consome $1\text{ GiB}$ só em $(S, P)$.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap04-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap04
+    title: 'Máscara pós-*softmax* renormalizada equivale à máscara aditiva?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie: *“Calcular $\tilde{P} = \operatorname{softmax}(S)$, zerar $j > i$ ($\hat{P}_{ij} = \tilde{P}_{ij}\mathbf{1}_{j \le i}$) e renormalizar ($P_{ij} = \hat{P}_{ij} / \sum_r \hat{P}_{ir}$) produz exatamente os mesmos $P$ e $\partial \mathcal{L}/\partial K$ da máscara com $-\infty$, tanto em $\mathbb{R}$ quanto em `FP16`/`BF16`.”*'
+      - type: paragraph
+        text: 'Classifique, prove a parte válida e dê contraexemplo mínimo para o que falhar.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe $\mathbb{R}$ de ponto flutuante (`FP16`/`BF16`).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Substitua $\tilde{P}_{ij} = e^{S_{ij}}/Z_i$ na renormalização.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em `FP16`/`BF16`, teste $S_{1,2} \gg S_{1,1}$ após subtrair $\max_u S_{1u}$.'
+    solution:
+      verdict: 'Condicional (falsa em ponto flutuante): verdadeira em $\mathbb{R}$, falsa em `FP16`/`BF16` por *underflow* (`0/0 = NaN`).'
+      strategy: 'Cancelar $Z_i$ em $\mathbb{R}$ e construir $S$ $2\times 2$ que produz `NaN` em `FP16`/`BF16`.'
+      steps:
+        - type: paragraph
+          text: '**1. Em $\mathbb{R}$:** com $Z_i = \sum_{u=1}^T e^{S_{iu}} > 0$, para $j \le i$ o fator $1/Z_i$ cancela:'
+        - type: formula
+          latex: |
+            P_{ij}
+            = \frac{e^{S_{ij}} / Z_i}{\sum_{r \le i} e^{S_{ir}} / Z_i}
+            = \frac{e^{S_{ij}}}{\sum_{r \le i} e^{S_{ir}}}
+        - type: paragraph
+          text: 'Logo $P$ coincide com a [Equação (4.5)](#cap04-eq-mascara-causal) e anula $\partial P/\partial K_{u>i}$ em $\mathbb{R}$.'
+        - type: paragraph
+          text: '**2. Em `FP16`/`BF16`:** com $S = \begin{bmatrix} 0 & 100 \\ 1 & 2 \end{bmatrix}$, a *softmax* subtrai $m_1 = 100$ e avalia $e^{-100} \approx 3{,}72 \times 10^{-44}$, gerando *underflow* exato para `0.0`. Renormalizar devolve $0/0 = \text{NaN}$, enquanto a máscara aditiva usa $m_1 = 0$ e produz $P_{1,:} = [1,\, 0]$.'
+      audit_points:
+        - 'Distinguir $\mathbb{R}$ de ponto flutuante finito.'
+        - 'Provar o cancelamento de $Z_i$ e gradiente futuro nulo em $\mathbb{R}$.'
+        - 'Exibir contraexemplo com *underflow* (`0/0 = NaN`) em `FP16`/`BF16`.'
+      common_pitfall: 'Achar que o gradiente vaza em $\mathbb{R}$ após renormalizar, ou ignorar *underflow*.'
+      alternative_approach:
+        title: 'Via logaritmos'
+        steps:
+          - type: paragraph
+            text: 'Em $\mathbb{R}$, $\log P_{ij} = (S_{ij} - \log Z_i) - (\log\sum_{r\le i} e^{S_{ir}} - \log Z_i)$ cancela $\log Z_i$; sob *underflow*, resulta $-\infty - (-\infty) = \text{NaN}$.'
+      sanity_check: 'Em `cap04_verify.py`, $S = [[0, 100], [1, 2]]$ passa em `float64` e dá `NaN` em `float16`/`bfloat16`.'
+      insight: 'Mascarar com $-\infty$ antes da *softmax* isola também o máximo $m_i = \max_{j\le i} S_{ij}$.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap04-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap03
+      - cap04
+    title: 'Atenção causal, fluxo residual e entropia'
+    prompt:
+      - type: paragraph
+        text: 'Em $\mathbf{x}_t^{(1)} = \mathbf{x}_t^{(0)} + \mathbf{o}_t$ ([Capítulo 03](cap03#cap03-eq-fluxo-residual)) com $\mathbf{x}_t^{(0)} = W_E[x_t, :]$, atenção causal $\mathbf{o}_t$ ($d_v = d$) e *weight tying* $\mathbf{z}_t = \mathbf{x}_t^{(1)} W_E^\top$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com $W_Q = W_K = 0$, determine $P$ e $H(P_{t,:})$ em nats ([Capítulo 01](cap01#cap01-eq-entropia-kl)).'
+          - title: '(b)'
+            text: 'Escreva $\mathbf{o}_t$ sob $W_Q = W_K = 0$ e informe $H(P_{8,:})$ em nats ($3$ casas).'
+          - title: '(c)'
+            text: 'Com $W_V = 0$ ($W_E \ne 0$), ache $\mathbf{x}_t^{(1)}$ e $\partial \mathbf{x}_t^{(1)}/\partial \mathbf{x}_t^{(0)}$. A saída sobre $|V|$ fica uniforme ($1/|V|$)?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Com $W_Q = W_K = 0$, todo escore permitido vale $0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Entropia uniforme em $t$ opções vale $\ln t$ ([Capítulo 01](cap01#cap01-eq-entropia-kl)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (c), avalie a coordenada $x_t$ de $\mathbf{e}_{x_t} W_E^\top$.'
+    numeric_check:
+      expected: 2.079
+      tol_abs: 0.005
+      unit: 'nats'
+      placeholder: 'Ex.: 1.386'
+      traps:
+        - value: 3.0
+          tol_abs: 0.01
+          feedback: 'Usou $\log_2 8$ (bits); converta para nats.'
+        - value: 0.125
+          tol_abs: 0.005
+          feedback: '$1/8$ é o peso $P_{8,j}$, não $\ln 8$.'
+        - value: 2.197
+          tol_abs: 0.005
+          feedback: '$\ln 9$ conta $9$ chaves; em $t = 8$ há $8$.'
+        - value: 0.0
+          tol_abs: 0.005
+          feedback: 'Entropia nula ocorre só em $t = 1$.'
+    solution:
+      strategy: 'Avaliar *softmax* causal nula e seguir o atalho residual até $W_E^\top$ com $W_V = 0$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $W_Q = W_K = 0$, todos os escores não mascarados anulam-se ($S_{ij} = 0$ para $j \le i$). A *softmax* causal produz a distribuição uniforme $P_{ij} = 1/i$ para $1 \le j \le i$ e $P_{ij} = 0$ para $j > i$, com entropia $H(P_{t,:}) = \ln t$ nats.'
+        - type: paragraph
+          text: '**(b)** Multiplicando $P$ por $V$, resulta a média causal do prefixo $\mathbf{o}_t = \frac{1}{t}\sum_{j=1}^t \mathbf{x}_j^{(0)} W_V$, com entropia $H(P_{8,:}) = \ln 8 = 3\ln 2 \approx 2{,}079$ nats na oitava posição.'
+        - type: paragraph
+          text: '**(c)** Com $W_V = 0$, temos $\mathbf{o}_t = \mathbf{0}$, logo $\mathbf{x}_t^{(1)} = \mathbf{x}_t^{(0)}$ e Jacobiano $I_d$. Contudo, os *logits* $\mathbf{z}_t = \mathbf{e}_{x_t} W_E^\top$ atribuem $\|\mathbf{e}_{x_t}\|_2^2 > 0$ ao próprio *token* $x_t$, portanto a saída **não** inicia uniforme.'
+      audit_points:
+        - 'Obteve $P_{ij} = 1/i$ ($j \le i$) e $H(P_{t,:}) = \ln t$.'
+        - 'Calculou $\ln 8 \approx 2{,}079$ nats e a média de prefixo.'
+        - 'Mostrou Jacobiano $I_d$ e quebra de uniformidade via $\mathbf{e}_{x_t} W_E^\top$.'
+      common_pitfall: 'Supor que $W_V = 0$ zera os *logits*, esquecendo o atalho residual em $W_E^\top$.'
+      sanity_check: 'Em $t = 1$, $H = 0$; em $t = 8$, $e^{2{,}0794} = 8$ chaves efetivas.'
+      insight: 'Zerar $W_V$ preserva $I_d$, mas o acoplamento $W_E W_E^\top$ favorece autorrepetição sem norma controlada.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Construímos o núcleo que conecta quaisquer posições $j \le i$ em $O(1)$ saltos com variância estável e causalidade estrita. Contudo, uma única matriz $P \in \mathbb{R}^{T\times T}$ obriga cada *token* a condensar sintaxe, correferência e contexto temático em um só conjunto de pesos. No [Capítulo 05](cap05), dividimos o espaço $d$ em $h$ cabeças paralelas com atenção multicabeças e derivamos como o compartilhamento de chaves e valores (incluindo a GQA) reduz drasticamente o estado em memória.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Introduz a atenção por produto escalar escalado por $1/\sqrt{d_k}$ e o mascaramento causal no decodificador Transformer.'
+      - cite: shannon1948mathematical
+        context: 'Define a entropia usada para medir o colapso de dispersão das linhas da *softmax* sob crescimento de $d_k$.'
+      - cite: paszke2019pytorch
+        context: 'Fornece `scaled_dot_product_attention` e diferenciação automática usados na auditoria de causalidade.'
+      - cite: numpy2020harris
+        context: 'Sustenta a simulação determinística de variância, entropia e Jacobiano no [Gráfico 4.1](#cap04-chart-variancia-dk).'
