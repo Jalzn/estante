@@ -248,6 +248,24 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.cohesionFlowLabWidget,
       ),
   },
+  'toulmin-builder-lab': {
+    id: 'toulmin-builder-lab',
+    bookSlug: 'escrita-argumentacao',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./escrita-argumentacao/toulmin-builder-lab').then(
+        (m) => m.toulminBuilderLabWidget,
+      ),
+  },
+  'fallacy-steelman-lab': {
+    id: 'fallacy-steelman-lab',
+    bookSlug: 'escrita-argumentacao',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./escrita-argumentacao/fallacy-steelman-lab').then(
+        (m) => m.fallacySteelmanLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();

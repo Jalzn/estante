@@ -34,6 +34,8 @@ import { openEconomyTrilemmaWidget } from './macroeconomia-moeda/open-economy-tr
 import { macroPolicyCockpitWidget } from './macroeconomia-moeda/macro-policy-cockpit';
 import { sentenceSurgeryLabWidget } from './escrita-argumentacao/sentence-surgery-lab';
 import { cohesionFlowLabWidget } from './escrita-argumentacao/cohesion-flow-lab';
+import { toulminBuilderLabWidget } from './escrita-argumentacao/toulmin-builder-lab';
+import { fallacySteelmanLabWidget } from './escrita-argumentacao/fallacy-steelman-lab';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -62,6 +64,8 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [macroPolicyCockpitWidget.id]: macroPolicyCockpitWidget,
   [sentenceSurgeryLabWidget.id]: sentenceSurgeryLabWidget,
   [cohesionFlowLabWidget.id]: cohesionFlowLabWidget,
+  [toulminBuilderLabWidget.id]: toulminBuilderLabWidget,
+  [fallacySteelmanLabWidget.id]: fallacySteelmanLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
