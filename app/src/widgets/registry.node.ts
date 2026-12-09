@@ -36,6 +36,7 @@ import { sentenceSurgeryLabWidget } from './escrita-argumentacao/sentence-surger
 import { cohesionFlowLabWidget } from './escrita-argumentacao/cohesion-flow-lab';
 import { toulminBuilderLabWidget } from './escrita-argumentacao/toulmin-builder-lab';
 import { fallacySteelmanLabWidget } from './escrita-argumentacao/fallacy-steelman-lab';
+import { structureArchitectLabWidget } from './escrita-argumentacao/structure-architect-lab';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -66,6 +67,7 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [cohesionFlowLabWidget.id]: cohesionFlowLabWidget,
   [toulminBuilderLabWidget.id]: toulminBuilderLabWidget,
   [fallacySteelmanLabWidget.id]: fallacySteelmanLabWidget,
+  [structureArchitectLabWidget.id]: structureArchitectLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

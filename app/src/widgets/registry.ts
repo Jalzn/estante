@@ -266,6 +266,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.fallacySteelmanLabWidget,
       ),
   },
+  'structure-architect-lab': {
+    id: 'structure-architect-lab',
+    bookSlug: 'escrita-argumentacao',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./escrita-argumentacao/structure-architect-lab').then(
+        (m) => m.structureArchitectLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();
