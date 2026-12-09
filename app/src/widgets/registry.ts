@@ -158,6 +158,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.relationClosureLabWidget,
       ),
   },
+  'euclid-rsa-lab': {
+    id: 'euclid-rsa-lab',
+    bookSlug: 'matematica-discreta',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./matematica-discreta/euclid-rsa-lab').then(
+        (m) => m.euclidRsaLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();

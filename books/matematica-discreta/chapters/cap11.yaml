@@ -1,0 +1,845 @@
+id: cap11
+kind: chapter
+number: "11"
+title: 'Aritmética Modular, Fermat–Euler, TCR e Criptografia RSA'
+summary: 'Congruências módulo $n$, inversos em $\mathbb{Z}_n$, Teorema Chinês dos Restos, função totiente de Euler, Teorema de Fermat–Euler e prova completa da corretude do RSA.'
+status: rascunho
+reading_time_min: 14
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Na Rede de Comunicação Confiável, dois servidores precisam combinar uma chave de sessão por um canal vigiado, sem segredo prévio. Como publicar um “cadeado aberto” que qualquer remetente consegue fechar sobre uma mensagem, mas que apenas o destinatário consegue abrir?'
+
+  - type: paragraph
+    text: 'A resposta está em dobrar os inteiros sobre um relógio finito em que multiplicar e elevar a potências são rápidos, enquanto fatorar um produto de dois primos grandes permanece intratável. Formalizamos essa aritmética e provamos que o esquema funciona para toda mensagem.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Relações de equivalência e partições ([Capítulo 05](cap05#cap05-teo-equivalencia-particao)).'
+      - 'Exponenciação rápida ([Capítulo 09](cap09#cap09-teo-exponenciacao-rapida)).'
+      - 'Divisão euclidiana, Bézout, Euclides e TFA ([Capítulo 10](cap10#cap10-teo-algoritmo-divisao), [Bézout](cap10#cap10-teo-bezout), [Euclides](cap10#cap10-lema-euclides), [TFA](cap10#cap10-teo-tfa)).'
+    objectives:
+      - 'Operar em $\mathbb{Z}_n$ e caracterizar inversos multiplicativos módulo $n$.'
+      - 'Provar e aplicar o Teorema Chinês dos Restos (TCR) para módulos coprimos dois a dois.'
+      - 'Provar os teoremas de Euler e Fermat, bem como $\varphi(p^k)$ e $\varphi(pq)$.'
+      - 'Provar a corretude do RSA para todo $m \in \{0, \dots, n - 1\}$, inclusive $\operatorname{mdc}(m, n) > 1$.'
+
+  - type: heading
+    id: cap11-congruencias-inversos
+    level: 2
+    text: 'Congruências, classes residuais e inversos'
+
+  - type: paragraph
+    text: 'Em um relógio de $12$ horas, avançar $5$ horas a partir das $10$ leva às $3$, pois $15$ e $3$ deixam o mesmo resto por $12$. A congruência generaliza essa aritmética para qualquer módulo $n \in \mathbb{Z}^+$ [@hefez2016aritmetica, cap. 4].'
+
+  - type: callout
+    variant: definition
+    id: cap11-def-congruencia
+    title: 'Congruência módulo $n$ e classes residuais $\mathbb{Z}_n$'
+    blocks:
+      - type: paragraph
+        text: 'Dado $n \in \mathbb{Z}^+$, dizemos que $a, b \in \mathbb{Z}$ são **congruentes módulo $n$** ($a \equiv b \pmod{n}$) se $n \mid (a - b)$. Pelo [Algoritmo da Divisão](cap10#cap10-teo-algoritmo-divisao), isso equivale a terem o mesmo resto na divisão por $n$.'
+      - type: formula
+        id: cap11-eq-def-congruencia
+        label: "(11.1)"
+        latex: |
+          a \equiv b \pmod{n} \;\Longleftrightarrow\; n \mid (a - b),
+          \qquad
+          [a]_n = \{\, a + kn \mid k \in \mathbb{Z} \,\},
+          \qquad
+          \mathbb{Z}_n = \{[0]_n, \dots, [n - 1]_n\}
+        intuition: 'Inteiros na mesma classe de $\mathbb{Z}_n$ diferem por um múltiplo exato de $n$.'
+        annotations:
+          - symbol: '[a]_n'
+            meaning: 'Classe residual de $a$ módulo $n$.'
+          - symbol: '\mathbb{Z}_n'
+            meaning: 'Conjunto quociente das $n$ classes módulo $n$.'
+
+  - type: paragraph
+    text: 'A congruência módulo $n$ é reflexiva ($n \mid 0$), simétrica e transitiva; pelo [Teorema da Equivalência e Partição](cap05#cap05-teo-equivalencia-particao), $\mathbb{Z}_n$ particiona $\mathbb{Z}$ em $n$ blocos disjuntos. Soma, produto e potências preservam as classes, dotando $\mathbb{Z}_n$ de estrutura de anel comutativo.'
+
+  - type: formula
+    id: cap11-eq-compatibilidade
+    label: "(11.2)"
+    latex: |
+      a \equiv b \pmod{n} \;\land\; c \equiv d \pmod{n}
+      \;\Longrightarrow\;
+      a \pm c \equiv b \pm d, \quad ac \equiv bd, \quad a^k \equiv b^k \pmod{n}
+    intuition: 'Reduzir parcelas ou fatores módulo $n$ antes da operação não altera o resto final.'
+    annotations:
+      - symbol: 'ac \equiv bd'
+        meaning: 'Segue de $ac - bd = (a - b)c + b(c - d)$.'
+      - symbol: 'a^k \equiv b^k'
+        meaning: 'Indução em $k \in \mathbb{N}$ a partir do produto.'
+
+  - type: paragraph
+    text: 'Testando [(11.2)](#cap11-eq-compatibilidade): $17 \equiv 2$ e $13 \equiv 3 \pmod{5}$ dão $17 \cdot 13 = 221 \equiv 1 \equiv 2 \cdot 3$ e $17^3 \equiv 2^3 \equiv 3 \pmod{5}$. A divisão, porém, falha quando há fatores comuns com $n$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap11-pitfall-cancelamento
+    title: 'Cancelar fatores sem checar coprimalidade'
+    blocks:
+      - type: paragraph
+        text: 'Em $\mathbb{Z}_6$, $2x \equiv 2 \pmod{6}$ não força $x \equiv 1 \pmod{6}$: tanto $x = 1$ quanto $x = 4$ resolvem ($2 \cdot 4 = 8 \equiv 2$). A regra exata divide o módulo por $d = \operatorname{mdc}(c, n)$: $ca \equiv cb \pmod{n} \iff a \equiv b \pmod{n / d}$.'
+
+  - type: paragraph
+    text: 'O cancelamento preserva o módulo $n$ apenas quando $c$ tem **inverso multiplicativo** em $\mathbb{Z}_n$, isto é, $cx \equiv 1 \pmod{n}$. O teorema seguinte dá a condição exata [@lehman2018mcs, cap. 9].'
+
+  - type: callout
+    variant: theorem
+    id: cap11-teo-inverso-modular
+    title: 'Inverso modular, cancelamento e corpo finito $\mathbb{Z}_p$'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - text: 'Para $n \ge 2$, existe $x \in \mathbb{Z}$ com $ax \equiv 1 \pmod{n}$ $\iff$ $\operatorname{mdc}(a, n) = 1$; nesse caso, $x$ é único módulo $n$ ($a^{-1} \bmod n$).'
+          - text: 'Se $\operatorname{mdc}(c, n) = 1$, então $ca \equiv cb \pmod{n} \implies a \equiv b \pmod{n}$.'
+          - text: 'Toda classe $[a]_n \ne [0]_n$ é invertível em $\mathbb{Z}_n$ $\iff$ $n = p$ é primo ($\mathbb{Z}_p$ é **corpo finito**).'
+    proof:
+      collapsible: false
+      idea: 'Traduzimos $ax \equiv 1 \pmod{n}$ em $ax - ny = 1$ via Bézout; unicidade e cancelamento seguem multiplicando pelo inverso, e o caso primo exclui divisores de zero.'
+      blocks:
+        - type: paragraph
+          text: '**(1)** Se $ax \equiv 1 \pmod{n}$, então $ax - ny = 1$ para algum $y \in \mathbb{Z}$, logo todo divisor comum de $a, n$ divide $1$ e $\operatorname{mdc}(a, n) = 1$. Reciprocamente, por [Bézout](cap10#cap10-teo-bezout), $\operatorname{mdc}(a, n) = 1$ dá $ax + ny = 1$, donde $ax \equiv 1 \pmod{n}$. Se $ax'' \equiv 1$, então $x'' \equiv x''(ax) = (x''a)x \equiv x \pmod{n}$.'
+        - type: paragraph
+          text: '**(2)** Multiplicando $ca \equiv cb \pmod{n}$ por $c^{-1}$ via [(11.2)](#cap11-eq-compatibilidade), obtemos $a \equiv b \pmod{n}$.'
+        - type: paragraph
+          text: '**(3)** Se $p$ é primo, todo $a \in \{1, \dots, p - 1\}$ tem $\operatorname{mdc}(a, p) = 1$ e é invertível por (1). Se $n = uv$ com $1 < u, v < n$, então $\operatorname{mdc}(u, n) = u > 1$ e $[u]_n \ne [0]_n$ não tem inverso.'
+
+  - type: paragraph
+    text: 'O Algoritmo de Euclides Estendido ([Capítulo 10](cap10#cap10-teo-bezout)) computa $a^{-1} \bmod n$ em $O(\log n)$ divisões. Teste agora o efeito de um fator não coprimo.'
+
+  - type: checkpoint
+    id: cap11-chk-inverso-cancelamento
+    title: 'Soluções de congruência com fator comum'
+    prompt: 'Resolva $6x \equiv 12 \pmod{18}$ em $\{0, \dots, 17\}$, liste todas as soluções distintas e informe a soma delas.'
+    numeric_check:
+      expected: 57
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 20'
+      traps:
+        - value: 2
+          tol_abs: 0.000001
+          feedback: '$2$ é apenas uma solução; dividir por $6$ reduz o módulo para $3$.'
+        - value: 27
+          tol_abs: 0.000001
+          feedback: 'Use $\operatorname{mdc}(6, 18) = 6$, gerando passo $3$ entre soluções.'
+        - value: 30
+          tol_abs: 0.000001
+          feedback: 'Confira se incluiu $x = 17$ em $\{0, \dots, 17\}$.'
+    verified_by: 'verification/cap11_verify.py::verify_chk_inverso_cancelamento'
+    answer:
+      - type: paragraph
+        text: 'Dividindo por $\operatorname{mdc}(6, 18) = 6$, obtemos $x \equiv 2 \pmod{3}$. As soluções em $\{0, \dots, 17\}$ são $2, 5, 8, 11, 14, 17$, somando **$57$**. Critério: acertou se reduziu o módulo para $3$ e listou as $6$ soluções.'
+
+  - type: heading
+    id: cap11-tcr
+    level: 2
+    text: 'O Teorema Chinês dos Restos'
+
+  - type: paragraph
+    text: 'Um contador $x \in \{0, \dots, 14\}$ fica unicamente determinado por seus restos módulo $3$ e módulo $5$: o par $(2, 3)$ identifica $x = 8$. O **Teorema Chinês dos Restos (TCR)** generaliza essa reconstrução para quaisquer módulos coprimos dois a dois [@rosen2019discrete, § 4.4].'
+
+  - type: callout
+    variant: theorem
+    id: cap11-teo-tcr
+    title: 'Teorema Chinês dos Restos (TCR)'
+    blocks:
+      - type: paragraph
+        text: 'Se $n_1, \dots, n_k \ge 2$ satisfazem $\operatorname{mdc}(n_i, n_j) = 1$ ($i \ne j$), então o sistema $x \equiv a_i \pmod{n_i}$ ($i = 1, \dots, k$) tem solução inteira única módulo $N = n_1 \cdots n_k$, dada por [(11.3)](#cap11-eq-tcr).'
+      - type: formula
+        id: cap11-eq-tcr
+        label: "(11.3)"
+        latex: |
+          x \equiv \sum_{i=1}^{k} a_i N_i y_i \pmod{N},
+          \qquad
+          N_i = \frac{N}{n_i},
+          \quad
+          N_i y_i \equiv 1 \pmod{n_i}
+        intuition: 'Cada bloco $N_i y_i$ vale $1$ módulo $n_i$ e $0$ nos demais módulos, isolando $a_i$.'
+        annotations:
+          - symbol: 'N_i'
+            meaning: 'Produto dos módulos exceto $n_i$ ($N_i \equiv 0 \pmod{n_j}$ para $j \ne i$).'
+          - symbol: 'y_i'
+            meaning: 'Inverso $N_i^{-1} \bmod n_i$.'
+    proof:
+      collapsible: false
+      idea: 'A coprimalidade dois a dois garante inversos $y_i$ para $N_i \bmod n_i$; a soma seletora resolve todas as congruências e a unicidade sai pela divisibilidade mútua via TFA.'
+      blocks:
+        - type: paragraph
+          text: '**Inversos:** se um primo $p$ dividisse $\operatorname{mdc}(N_i, n_i)$, o [Lema de Euclides](cap10#cap10-lema-euclides) daria $p \mid n_j$ para algum $j \ne i$, contra $\operatorname{mdc}(n_i, n_j) = 1$. Logo $\operatorname{mdc}(N_i, n_i) = 1$, e o [Teorema do Inverso Modular](#cap11-teo-inverso-modular) garante $y_i$.'
+        - type: paragraph
+          text: '**Existência:** seja $x_0 = \sum_{i=1}^{k} a_i N_i y_i$. Para $i \ne j$, $n_j \mid N_i$, logo $N_i \equiv 0 \pmod{n_j}$ e resta apenas a parcela $j$: $x_0 \equiv a_j N_j y_j \equiv a_j \pmod{n_j}$.'
+        - type: paragraph
+          text: '**Unicidade:** se $x, x''$ resolvem o sistema, $n_i \mid (x - x'')$ para todo $i$. Como os $n_i$ são coprimos dois a dois, pelo [TFA](cap10#cap10-teo-tfa) suas potências primas são disjuntas, donde $N \mid (x - x'')$ e $x \equiv x'' \pmod{N}$.'
+
+  - type: paragraph
+    text: 'O TCR cria uma bijeção $\mathbb{Z}_N \leftrightarrow \mathbb{Z}_{n_1} \times \cdots \times \mathbb{Z}_{n_k}$ que preserva soma e produto. Aplicamos [(11.3)](#cap11-eq-tcr) em quatro submetas fixas: **(1) checar coprimalidade e calcular $N, N_i$**, **(2) achar $y_i \bmod n_i$**, **(3) combinar módulo $N$** e **(4) verificar os restos**.'
+
+  - type: worked_example
+    id: cap11-we-tcr
+    kind: worked_example
+    title: 'Exemplo 11.1: Reconstrução de identificador por TCR'
+    setup: 'Resolva $x \equiv 3 \pmod{5}$, $x \equiv 5 \pmod{7}$ e $x \equiv 7 \pmod{11}$, determinando o menor $x \in \mathbb{Z}^+$.'
+    verified_by: 'verification/cap11_verify.py::verify_we_tcr'
+    steps:
+      - label: 'Passo 1 — Módulos e produtos parciais'
+        subgoal: '1. Checar coprimalidade e calcular N, N_i'
+        text: 'Como $5, 7, 11$ são primos distintos, $N = 385$, $N_1 = 77$, $N_2 = 55$ e $N_3 = 35$.'
+      - label: 'Passo 2 — Inversos $y_i \bmod n_i$'
+        subgoal: '2. Achar y_i mod n_i'
+        text: 'Reduzimos cada $N_i$ módulo $n_i$ antes de inverter:'
+        formula: |
+          77 \equiv 2 \pmod{5} \Rightarrow y_1 = 3, \quad
+          55 \equiv -1 \pmod{7} \Rightarrow y_2 = 6, \quad
+          35 \equiv 2 \pmod{11} \Rightarrow y_3 = 6
+      - label: 'Passo 3 — Soma e redução módulo $385$'
+        subgoal: '3. Combinar módulo N'
+        text: 'Substituindo em [(11.3)](#cap11-eq-tcr):'
+        formula: |
+          x_0 = 3 \cdot 77 \cdot 3 + 5 \cdot 55 \cdot 6 + 7 \cdot 35 \cdot 6
+          = 693 + 1650 + 1470 = 3813 = 9 \cdot 385 + 348 \equiv 348 \pmod{385}
+      - label: 'Passo 4 — Conferência independente'
+        subgoal: '4. Verificar os restos'
+        faded: true
+        prompt: 'Confirme os três restos de $348$ por divisão e escreva a solução geral.'
+        text: '$348 = 69 \cdot 5 + 3 = 49 \cdot 7 + 5 = 31 \cdot 11 + 7$. Solução geral: $x = 348 + 385k$ ($k \in \mathbb{Z}$); menor positivo: $348$.'
+    takeaway: 'Reduzir $N_i \bmod n_i$ simplifica os inversos, e conferir os restos por divisão garante zero erro aritmético.'
+
+  - type: heading
+    id: cap11-fermat-euler
+    level: 2
+    text: 'Totiente de Euler e Teorema de Fermat–Euler'
+
+  - type: paragraph
+    text: 'Para controlar potências gigantescas módulo $n$, contamos primeiro quantas classes de $\mathbb{Z}_n$ possuem inverso multiplicativo. Essa contagem define a **função totiente de Euler** [@hefez2016aritmetica, cap. 5].'
+
+  - type: formula
+    id: cap11-eq-totiente
+    label: "(11.4)"
+    latex: |
+      \mathbb{Z}_n^\times = \{\, k \in \{1, \dots, n\} \mid \operatorname{mdc}(k, n) = 1 \,\},
+      \qquad
+      \varphi(n) = |\mathbb{Z}_n^\times|
+    intuition: '$\varphi(n)$ conta quantos inteiros de $1$ a $n$ são invertíveis módulo $n$.'
+    annotations:
+      - symbol: '\mathbb{Z}_n^\times'
+        meaning: 'Sistema reduzido de resíduos módulo $n$.'
+      - symbol: '\varphi(n)'
+        meaning: 'Função totiente de Euler ($\varphi(1) = 1$).'
+
+  - type: paragraph
+    text: 'Dois casos saem direto de [(11.4)](#cap11-eq-totiente) por divisibilidade. Em $\{1, \dots, p^k\}$ ($p$ primo, $k \ge 1$), o [TFA](cap10#cap10-teo-tfa) implica $\operatorname{mdc}(m, p^k) > 1 \iff p \mid m$; retirando os $p^{k-1}$ múltiplos $p, 2p, \dots, p^{k-1}p$, temos $\varphi(p^k) = p^k - p^{k-1}$ (e $\varphi(p) = p - 1$).'
+
+  - type: paragraph
+    text: 'Para primos distintos $p \ne q$, em $\{1, \dots, pq\}$ há $q$ múltiplos de $p$ e $p$ múltiplos de $q$; pelo [Lema de Euclides](cap10#cap10-lema-euclides), apenas $pq$ é múltiplo de ambos, logo $\varphi(pq) = pq - q - p + 1 = (p - 1)(q - 1)$. Em $n = 15 = 3 \cdot 5$, $\mathbb{Z}_{15}^\times = \{1, 2, 4, 7, 8, 11, 13, 14\}$ tem $8 = 2 \cdot 4$ elementos.'
+
+  - type: callout
+    variant: theorem
+    id: cap11-teo-fermat-euler
+    title: 'Teorema de Euler e Pequeno Teorema de Fermat'
+    blocks:
+      - type: list
+        style: numbered
+        items:
+          - text: '**Euler:** se $n \ge 2$ e $\operatorname{mdc}(a, n) = 1$, então $a^{\varphi(n)} \equiv 1 \pmod{n}$.'
+          - text: '**Fermat:** se $p$ é primo, então $a^{p-1} \equiv 1 \pmod{p}$ para $p \nmid a$, e $a^p \equiv a \pmod{p}$ para todo $a \in \mathbb{Z}$.'
+      - type: formula
+        id: cap11-eq-euler
+        label: "(11.5)"
+        latex: |
+          \operatorname{mdc}(a, n) = 1 \;\Longrightarrow\; a^{\varphi(n)} \equiv 1 \pmod{n},
+          \qquad
+          p \text{ primo} \;\Longrightarrow\; a^p \equiv a \pmod{p}
+        intuition: 'Multiplicar $\mathbb{Z}_n^\times$ por $a$ apenas permuta seus $\varphi(n)$ elementos, fazendo $a^{\varphi(n)}$ agir como $1$.'
+    proof:
+      collapsible: false
+      idea: 'Mostramos que $\{ar_1, \dots, ar_{\varphi(n)}\}$ permuta $\mathbb{Z}_n^\times$ módulo $n$, igualamos os produtos de ambos os conjuntos e cancelamos $R = \prod r_i$.'
+      blocks:
+        - type: paragraph
+          text: '**(1) Euler:** seja $\mathbb{Z}_n^\times = \{r_1, \dots, r_m\}$ ($m = \varphi(n)$). Cada $ar_i$ é coprimo com $n$ pelo [Lema de Euclides](cap10#cap10-lema-euclides), e os restos $ar_i \bmod n$ são distintos dois a dois por cancelamento ([Inverso Modular](#cap11-teo-inverso-modular)): $ar_i \equiv ar_j \implies r_i \equiv r_j \implies i = j$.'
+        - type: paragraph
+          text: 'Logo $\{ar_1 \bmod n, \dots, ar_m \bmod n\} = \mathbb{Z}_n^\times$. Multiplicando todos os elementos dos dois conjuntos com [(11.2)](#cap11-eq-compatibilidade):'
+        - type: formula
+          latex: |
+            \prod_{i=1}^{m} (ar_i) \equiv \prod_{i=1}^{m} r_i \pmod{n}
+            \;\Longrightarrow\;
+            a^{\varphi(n)} R \equiv R \pmod{n}, \quad R = \prod_{i=1}^{m} r_i
+        - type: paragraph
+          text: 'Como cada $r_i$ é coprimo com $n$, vale $\operatorname{mdc}(R, n) = 1$; cancelando $R$ obtemos $a^{\varphi(n)} \equiv 1 \pmod{n}$.'
+        - type: paragraph
+          text: '**(2) Fermat:** tomando $n = p$ ($\varphi(p) = p - 1$), se $p \nmid a$, segue $a^{p-1} \equiv 1$ e $a^p \equiv a \pmod{p}$; se $p \mid a$, $a^p \equiv 0 \equiv a \pmod{p}$.'
+
+  - type: paragraph
+    text: 'Por [(11.5)](#cap11-eq-euler), quando $\operatorname{mdc}(a, n) = 1$, reduzimos expoentes usando o resto na divisão por $\varphi(n)$. Confundir o módulo do expoente com o da base gera um erro frequente.'
+
+  - type: callout
+    variant: pitfall
+    id: cap11-pitfall-expoente
+    title: 'Reduzir o expoente módulo $n$ em vez de módulo $\varphi(n)$'
+    blocks:
+      - type: paragraph
+        text: 'Em $3^{14} \bmod 10$, trocar $14$ por $14 \bmod 10 = 4$ dá $3^4 \equiv 1 \pmod{10}$, errado. Como $\varphi(10) = 4$ e $14 = 3 \cdot 4 + 2$, vale $3^{14} \equiv 3^2 = 9 \pmod{10}$.'
+
+  - type: paragraph
+    text: 'Teste essa redução de expoente em um módulo composto antes de passarmos ao RSA.'
+
+  - type: checkpoint
+    id: cap11-chk-euler-expoente
+    title: 'Redução de expoente em módulo composto'
+    prompt: 'Determine $7^{50} \bmod 15$ usando $\varphi(15)$ e [(11.5)](#cap11-eq-euler).'
+    numeric_check:
+      expected: 4
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 7'
+      traps:
+        - value: 7
+          tol_abs: 0.000001
+          feedback: 'Revise $\varphi(15) = 2 \cdot 4 = 8$ e $50 \bmod 8 = 2$.'
+        - value: 1
+          tol_abs: 0.000001
+          feedback: '$50$ não é múltiplo de $\varphi(15) = 8$.'
+        - value: 13
+          tol_abs: 0.000001
+          feedback: '$13 = 7^3 \bmod 15$; confira $50 = 6 \cdot 8 + 2$.'
+    verified_by: 'verification/cap11_verify.py::verify_chk_euler_expoente'
+    answer:
+      - type: paragraph
+        text: '$\varphi(15) = 2 \cdot 4 = 8$, $\operatorname{mdc}(7, 15) = 1$ e $50 = 6 \cdot 8 + 2$. Logo $7^{50} \equiv 7^2 = 49 \equiv \mathbf{4} \pmod{15}$. Critério: acertou se achou $\varphi(15) = 8$ e $50 \bmod 8 = 2$.'
+
+  - type: heading
+    id: cap11-rsa
+    level: 2
+    text: 'Criptografia RSA e sua corretude'
+
+  - type: paragraph
+    text: 'O criptossistema **RSA** (*Rivest–Shamir–Adleman*) [@rivest1978rsa] fecha o arco da Parte III na Rede de Comunicação Confiável: o destinatário divulga a chave pública $(n, e)$ e guarda a chave privada $d$. No diagrama abaixo, acompanhe como $p$ e $q$ permanecem locais na geração de chaves enquanto apenas $n, e, c$ trafegam no canal.'
+
+  - type: diagram
+    id: cap11-diag-rsa-fluxo
+    title: 'Fluxo do criptossistema RSA: geração, cifragem e decifragem'
+    engine: svg_asset
+    src: 'assets/diagrams/rsa-fluxo.svg'
+    caption: 'Geração de $(n, e)$ e $d$ a partir de $p, q$, cifragem pública $c \equiv m^e \pmod{n}$ e decifragem privada $m \equiv c^d \pmod{n}$.'
+    alt: 'Fluxograma em três etapas do RSA: geração de chaves p, q, n, phi(n), e, d; cifragem c = m^e mod n; decifragem m = c^d mod n.'
+
+  - type: paragraph
+    text: 'O fluxo revela a assimetria: calcular $n = pq$, inverter $e \bmod \varphi(n)$ e executar $m^e \bmod n$ por [exponenciação rápida](cap09#cap09-teo-exponenciacao-rapida) custa tempo polinomial em $\log n$, enquanto recuperar $\varphi(n)$ a partir de $n$ exige fatorar $n$.'
+
+  - type: formula
+    id: cap11-eq-rsa
+    label: "(11.6)"
+    latex: |
+      n = pq, \qquad
+      \varphi(n) = (p - 1)(q - 1), \qquad
+      ed \equiv 1 \pmod{\varphi(n)}, \qquad
+      c \equiv m^e \pmod{n}, \qquad
+      m \equiv c^d \pmod{n}
+    intuition: '$e$ e $d$ invertem-se no expoente módulo $\varphi(n)$, fazendo a decifragem desfazer a cifragem módulo $n$.'
+    annotations:
+      - symbol: '(n, e)'
+        meaning: 'Chave pública, com $\operatorname{mdc}(e, \varphi(n)) = 1$.'
+      - symbol: 'd'
+        meaning: 'Chave privada em $\{1, \dots, \varphi(n) - 1\}$.'
+      - symbol: 'm, c'
+        meaning: 'Mensagem e texto cifrado em $\{0, \dots, n - 1\}$.'
+
+  - type: paragraph
+    text: 'Aplicar diretamente o Teorema de Euler a $m^{ed} = m \cdot (m^{\varphi(n)})^k$ prova [(11.6)](#cap11-eq-rsa) apenas quando $\operatorname{mdc}(m, n) = 1$, deixando de fora os múltiplos de $p$ ou $q$. Combinando Fermat com o TCR, provamos corretude sem nenhuma restrição sobre $m$ [@lehman2018mcs, § 9.10].'
+
+  - type: callout
+    variant: theorem
+    id: cap11-teo-corretude-rsa
+    title: 'Corretude universal do protocolo RSA'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $p \ne q$ primos, $n = pq$, $\varphi(n) = (p - 1)(q - 1)$ e $e, d \in \mathbb{Z}^+$ com $ed \equiv 1 \pmod{\varphi(n)}$. Para **todo** $m \in \{0, \dots, n - 1\}$ (inclusive $\operatorname{mdc}(m, n) > 1$), vale $(m^e)^d \equiv m \pmod{n}$.'
+    proof:
+      collapsible: false
+      idea: 'Provamos $m^{ed} \equiv m \pmod{p}$ e $m^{ed} \equiv m \pmod{q}$ separadamente pelo Pequeno Teorema de Fermat (tratando divisibilidade por $p$ e $q$), e recombinamos módulo $pq$ via TCR.'
+      blocks:
+        - type: paragraph
+          text: '**1. Forma do expoente:** como $ed \equiv 1 \pmod{(p - 1)(q - 1)}$ e $e, d \ge 1$, existe $k \ge 0$ tal que $ed = 1 + k(p - 1)(q - 1)$.'
+        - type: paragraph
+          text: '**2. Módulo $p$:** se $p \mid m$, então $m \equiv 0 \pmod{p}$ e $m^{ed} \equiv 0^{ed} = 0 \equiv m \pmod{p}$. Se $p \nmid m$, pelo [Pequeno Teorema de Fermat](#cap11-teo-fermat-euler), $m^{p-1} \equiv 1 \pmod{p}$, donde $m^{ed} = m (m^{p-1})^{k(q-1)} \equiv m \cdot 1 = m \pmod{p}$.'
+        - type: paragraph
+          text: '**3. Módulo $q$:** por simetria entre $p$ e $q$, vale $m^{ed} \equiv m \pmod{q}$ em ambos os casos ($q \mid m$ ou $q \nmid m$).'
+        - type: paragraph
+          text: '**4. Recombinação pelo TCR:** tanto $m^{ed}$ quanto $m$ satisfazem o sistema $x \equiv m \pmod{p}$ e $x \equiv m \pmod{q}$. Como $\operatorname{mdc}(p, q) = 1$, a unicidade do [TCR](#cap11-teo-tcr) garante $(m^e)^d = m^{ed} \equiv m \pmod{pq}$.'
+
+  - type: paragraph
+    text: 'A tabela seguinte compara os três teoremas centrais do capítulo e sintetiza o papel de cada um no RSA.'
+
+  - type: table
+    id: cap11-tab-teoremas-rsa
+    variant: comparison
+    row_headers: true
+    caption: 'Pequeno Teorema de Fermat, Teorema de Euler e TCR no protocolo RSA.'
+    columns:
+      - 'Teorema'
+      - 'Hipóteses'
+      - 'Resultado'
+      - 'Papel no RSA'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - 'Fermat'
+        - '$p$ primo, $p \nmid a$'
+        - '$a^{p-1} \equiv 1 \pmod{p}$'
+        - 'Prova $m^{ed} \equiv m$ módulo $p$ e $q$, cobrindo $\operatorname{mdc}(m, n) > 1$.'
+      - - 'Euler'
+        - '$n \ge 2$, $\operatorname{mdc}(a, n) = 1$'
+        - '$a^{\varphi(n)} \equiv 1 \pmod{n}$'
+        - 'Motiva $ed \equiv 1 \pmod{\varphi(n)}$ e resolve $m \in \mathbb{Z}_n^\times$.'
+      - - 'TCR'
+        - '$n_i$ coprimos dois a dois'
+        - 'Solução única $\bmod \prod n_i$'
+        - 'Une congruências $\bmod p, q$ na prova e acelera decifragem privada.'
+
+  - type: paragraph
+    text: 'Percorremos agora um ciclo RSA completo com $p = 17, q = 19$ ($n = 323$), incluindo um bloco não coprimo com $n$.'
+
+  - type: worked_example
+    id: cap11-we-rsa
+    kind: worked_example
+    title: 'Exemplo 11.2: Ciclo RSA completo para $p = 17, q = 19$'
+    setup: 'Com $p = 17$, $q = 19$ e $e = 5$, obtenha $d$, cifre e decifre $m = 65$, e teste $m = 34 = 2 \cdot 17$.'
+    verified_by: 'verification/cap11_verify.py::verify_we_rsa'
+    steps:
+      - label: 'Passo 1 — Chaves pública e privada'
+        subgoal: '1. Gerar n, phi(n) e inverso d'
+        text: '$n = 323$, $\varphi(323) = 16 \cdot 18 = 288$. Por Euclides Estendido ($288 = 57 \cdot 5 + 3$, $5 = 3 + 2$, $3 = 2 + 1$), temos $1 = 2 \cdot 288 - 115 \cdot 5$, donde $d \equiv -115 \equiv 173 \pmod{288}$ ($5 \cdot 173 = 865 = 3 \cdot 288 + 1$).'
+      - label: 'Passo 2 — Cifragem de $m = 65$'
+        subgoal: '2. Cifrar por exponenciação rápida'
+        text: 'Como $5 = 4 + 1$, calculamos $65^2 = 4225 \equiv 26$, $65^4 \equiv 26^2 = 676 \equiv 30 \pmod{323}$ e:'
+        formula: |
+          c \equiv 65^5 = 65^4 \cdot 65 \equiv 30 \cdot 65 = 1950 = 6 \cdot 323 + 12 \equiv 12 \pmod{323}
+      - label: 'Passo 3 — Decifragem de $c = 12$'
+        subgoal: '3. Decifrar e conferir via TCR'
+        text: 'Para $d = 173 = 128 + 32 + 8 + 4 + 1$, as quadraturas de $12 \bmod 323$ são $12, 144, 64, 220, 273, 239, 273, 239$, dando $12^{173} \equiv 239 \cdot 239 \cdot 220 \cdot 64 \cdot 12 \equiv 65 \pmod{323}$. Via TCR: $12^{13} \equiv 14 \equiv 65 \pmod{17}$ e $12^{11} \equiv 8 \equiv 65 \pmod{19}$.'
+      - label: 'Passo 4 — Bloco crítico $m = 34$'
+        subgoal: '4. Testar bloco com mdc(m, n) > 1'
+        faded: true
+        prompt: 'Calcule $c = 34^5 \bmod 323$ e confirme que $c^{173} \equiv 34 \pmod{323}$.'
+        text: '$34 \equiv 0 \pmod{17}$ e $34 \equiv -4 \pmod{19}$ dão $c \equiv 0 \pmod{17}$ e $c \equiv (-4)^5 \equiv 2 \pmod{19}$, logo $c = 306$. Decifrando: $306^{173} \equiv 0 \pmod{17}$ e $2^{11} \equiv 15 \equiv 34 \pmod{19}$, recuperando $34$.'
+    takeaway: 'O protocolo decifra igualmente bem $m = 65$ ($\operatorname{mdc} = 1$) e $m = 34$ ($\operatorname{mdc} = 17$).'
+
+  - type: paragraph
+    text: 'O código Python abaixo implementa Euclides Estendido, inverso modular, TCR [(11.3)](#cap11-eq-tcr) e RSA [(11.6)](#cap11-eq-rsa), auditando todos os $323$ blocos de $\mathbb{Z}_{323}$ (inclusive os $35$ múltiplos de $17$ ou $19$).'
+
+  - type: codewalk
+    id: cap11-code-rsa-tcr
+    title: 'Inverso modular, TCR e auditoria exaustiva do RSA'
+    language: python
+    executable: true
+    code: |
+      def extended_gcd(a: int, b: int) -> tuple:
+          old_r, r, old_x, x, old_y, y = a, b, 1, 0, 0, 1
+          while r != 0:
+              q = old_r // r
+              old_r, r = r, old_r - q * r
+              old_x, x = x, old_x - q * x
+              old_y, y = y, old_y - q * y
+          return old_r, old_x, old_y
+
+
+      def mod_inv(a: int, n: int) -> int:
+          g, x, _ = extended_gcd(a % n, n)
+          if g != 1:
+              raise ValueError(f"sem inverso: mdc({a}, {n}) = {g}")
+          return x % n
+
+
+      def crt_solve(remainders: list, moduli: list) -> tuple:
+          N = 1
+          for ni in moduli:
+              N *= ni
+          total = 0
+          for ai, ni in zip(remainders, moduli):
+              Ni = N // ni
+              total += ai * Ni * mod_inv(Ni, ni)
+          return total % N, N
+
+
+      def rsa_keygen(p: int, q: int, e: int) -> tuple:
+          n, phi = p * q, (p - 1) * (q - 1)
+          return (n, e), (n, mod_inv(e, phi))
+
+
+      assert crt_solve([3, 5, 7], [5, 7, 11]) == (348, 385)
+      (n, e), (_, d) = rsa_keygen(17, 19, 5)
+      assert (n, d) == (323, 173)
+      assert pow(65, e, n) == 12 and pow(34, e, n) == 306
+
+      non_coprime = 0
+      for m in range(n):
+          assert pow(pow(m, e, n), d, n) == m
+          if extended_gcd(m, n)[0] > 1:
+              non_coprime += 1
+      assert non_coprime == 17 + 19 - 1
+      print(f"OK: n={n}, d={d}, blocos={n}, nao_coprimos={non_coprime}")
+    annotations:
+      - lines: "1-8"
+        note: 'Euclides Estendido iterativo mantendo $ax + by = r$.'
+      - lines: "11-15"
+        note: 'Inverso modular via Bézout; rejeita $\operatorname{mdc}(a, n) > 1$.'
+      - lines: "18-26"
+        note: 'Combinação construtiva do TCR com $N_i$ e $y_i = N_i^{-1} \bmod n_i$.'
+        eq_ref: '#cap11-eq-tcr'
+      - lines: "29-31"
+        note: 'Geração das chaves RSA $(n, e)$ e $d = e^{-1} \bmod \varphi(n)$.'
+        eq_ref: '#cap11-eq-rsa'
+      - lines: "39-44"
+        note: 'Verifica decifragem exata em todos os $323$ blocos, incluindo os $35$ não coprimos.'
+
+  - type: paragraph
+    text: 'Na engenharia real, o RSA “puro” de [(11.6)](#cap11-eq-rsa) é determinístico e multiplicativo ($(m_1 m_2)^e \equiv m_1^e m_2^e \pmod{n}$); por isso, sistemas em produção combinam primos de $\ge 1024$ *bits* com preenchimento aleatório padronizado antes da exponenciação.'
+
+  - type: heading
+    id: cap11-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap11-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap10
+      - cap11
+    title: 'Inverso modular e congruências lineares em $\mathbb{Z}_{45}$'
+    prompt:
+      - type: paragraph
+        text: 'Trabalhando em $\mathbb{Z}_{45}$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $17^{-1} \bmod 45$ via [Bézout](cap10#cap10-teo-bezout).'
+          - title: '(b)'
+            text: 'Determine a única solução $x_0 \in \{0, \dots, 44\}$ de $17x \equiv 11 \pmod{45}$.'
+          - title: '(c)'
+            text: 'Liste todas as soluções de $6x \equiv 12 \pmod{45}$ em $\{0, \dots, 44\}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Divida $45$ por $17$; ache $\operatorname{mdc}(6, 45)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [Inverso Modular](#cap11-teo-inverso-modular) e $n / d$.'
+    numeric_check:
+      expected: 43
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 19'
+      traps:
+        - value: 8
+          tol_abs: 0.000001
+          feedback: '$8$ é o inverso; multiplique por $11 \bmod 45$.'
+        - value: 2
+          tol_abs: 0.000001
+          feedback: '$2$ resolve (c), não $x_0$.'
+        - value: 37
+          tol_abs: 0.000001
+          feedback: 'Revise o sinal em $8 \cdot 17 - 3 \cdot 45 = 1$.'
+    solution:
+      strategy: 'Inverter $17 \bmod 45$, multiplicar por $11$ e dividir (c) por $3$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pelas divisões $45 = 2 \cdot 17 + 11$, $17 = 11 + 6$, $11 = 6 + 5$ e $6 = 5 + 1$, retrosubstituímos e obtemos $1 = 8 \cdot 17 - 3 \cdot 45$, donde $17^{-1} \equiv 8 \pmod{45}$.'
+        - type: paragraph
+          text: '**(b)** Multiplicando ambos os lados por $8$, temos $x_0 \equiv 8 \cdot 11 = 88 \equiv \mathbf{43} \pmod{45}$.'
+        - type: paragraph
+          text: '**(c)** Como $\operatorname{mdc}(6, 45) = 3 \mid 12$, dividimos coeficientes e módulo por $3$: $2x \equiv 4 \pmod{15}$, dando $x \equiv 2 \pmod{15}$ e as três soluções $\{2, 17, 32\}$.'
+      audit_points:
+        - 'Obteve $17^{-1} \equiv 8 \pmod{45}$ via Bézout.'
+        - 'Reduziu $88 \bmod 45 = 43$.'
+        - 'Dividiu o módulo por $3$, listando $\{2, 17, 32\}$.'
+      common_pitfall: 'Manter módulo $45$ em (c), perdendo $17$ e $32$.'
+      sanity_check: '$17 \cdot 43 = 731 \equiv 11$ e $6 \cdot 32 = 192 \equiv 12 \pmod{45}$.'
+      insight: '$ax \equiv b \pmod{n}$ com $d = \operatorname{mdc}(a, n) \mid b$ admite $d$ soluções em $\mathbb{Z}_n$.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap11-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap10
+      - cap11
+    title: 'Sincronização de janelas via Teorema Chinês dos Restos'
+    prompt:
+      - type: paragraph
+        text: 'No sistema $x \equiv 4 \pmod{5}$, $x \equiv 2 \pmod{7}$, $x \equiv 3 \pmod{9}$ ([Exemplo 11.1](#cap11-we-tcr)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Ache $N, N_i$ e os inversos $y_i$.'
+          - title: '(b)'
+            text: 'Encontre o menor $x \in \mathbb{Z}^+$ e teste os restos.'
+          - title: '(c)'
+            text: 'Mostre que $z \equiv 1 \pmod{6}$, $z \equiv 5 \pmod{9}$ não tem solução.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: '$5, 7, 9$ são coprimos dois a dois.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(11.3)](#cap11-eq-tcr); reduza (c) módulo $\operatorname{mdc}(6, 9)$.'
+    numeric_check:
+      expected: 219
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 104'
+      traps:
+        - value: 214
+          tol_abs: 0.000001
+          feedback: '$214 \bmod 7 = 4 \ne 2$; revise $y_2$.'
+        - value: 114
+          tol_abs: 0.000001
+          feedback: '$114 \bmod 9 = 6 \ne 3$; revise $y_3$.'
+        - value: 315
+          tol_abs: 0.000001
+          feedback: '$315$ é o módulo $N$, não $x$.'
+    solution:
+      strategy: 'Aplicar [(11.3)](#cap11-eq-tcr) com $N = 315$ e reduzir (c) módulo $3$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Os módulos são coprimos dois a dois com produto $N = 315$. Reduzindo cada produto parcial, obtemos $N_1 = 63 \equiv 3 \pmod{5} \implies y_1 = 2$, $N_2 = 45 \equiv 3 \pmod{7} \implies y_2 = 5$ e $N_3 = 35 \equiv -1 \pmod{9} \implies y_3 = 8$.'
+        - type: paragraph
+          text: '**(b)** Pela fórmula construtiva, somamos as três parcelas: $x_0 = 504 + 450 + 840 = 1794 = 5 \cdot 315 + 219$, resultando no menor positivo **$219$**.'
+        - type: paragraph
+          text: '**(c)** Como $\operatorname{mdc}(6, 9) = 3$, qualquer solução exigiria simultaneamente $z \equiv 1 \pmod{3}$ e $z \equiv 5 \equiv 2 \pmod{3}$, gerando contradição.'
+      audit_points:
+        - 'Achou $y_1 = 2, y_2 = 5, y_3 = 8$.'
+        - 'Reduziu $1794 \bmod 315 = 219$ e conferiu os restos.'
+        - 'Mostrou a contradição $1 \equiv 2 \pmod{3}$.'
+      common_pitfall: 'Achar que $9$ impede o TCR ou esquecer a redução módulo $315$.'
+      sanity_check: '$219 = 43 \cdot 5 + 4 = 31 \cdot 7 + 2 = 24 \cdot 9 + 3$.'
+      insight: 'Com $\operatorname{mdc}(n_1, n_2) = d > 1$, existe solução se e só se $a_1 \equiv a_2 \pmod{d}$.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap11-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap09
+      - cap10
+      - cap11
+    title: 'Chave privada RSA e potências em $\mathbb{Z}_{143}$'
+    prompt:
+      - type: paragraph
+        text: 'Dado $n = 143 = 11 \cdot 13$ e $e = 7$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Ache $\varphi(143)$ e $d \in \{1, \dots, \varphi(143) - 1\}$.'
+          - title: '(b)'
+            text: 'Calcule $c = 9^7 \bmod 143$ por [exponenciação rápida](cap09#cap09-teo-exponenciacao-rapida).'
+          - title: '(c)'
+            text: 'Ache $29^{362} \bmod 143$ via [(11.5)](#cap11-eq-euler).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Inverta $e$ módulo $\varphi(143)$, não $n$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $7 = 4 + 2 + 1$ e $362 \bmod \varphi(143)$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual resto fica em $362 \bmod 120$?'
+    numeric_check:
+      expected: 103
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 41'
+      traps:
+        - value: 41
+          tol_abs: 0.000001
+          feedback: '$41 = 7^{-1} \bmod 143$; use $\varphi(143) = 120$.'
+        - value: 17
+          tol_abs: 0.000001
+          feedback: '$7 \cdot 17 \equiv -1 \pmod{120}$; tome $-17 \bmod 120$.'
+        - value: 48
+          tol_abs: 0.000001
+          feedback: '$48$ é $c$ de (b); informe $d$.'
+    solution:
+      strategy: 'Calcular $\varphi(143) = 120$, achar $d = 7^{-1} \bmod 120$ e reduzir expoentes.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Temos $\varphi(143) = 10 \cdot 12 = 120$. Como $120 = 17 \cdot 7 + 1$, segue $1 = 120 - 17 \cdot 7$ e $d \equiv -17 \equiv \mathbf{103} \pmod{120}$.'
+        - type: paragraph
+          text: '**(b)** Com $7 = 4 + 2 + 1$, as quadraturas dão $9^2 = 81$ e $9^4 \equiv 126 \pmod{143}$; multiplicando, $81 \cdot 9 \equiv 14$ e $c \equiv 126 \cdot 14 = 1764 \equiv 48 \pmod{143}$.'
+        - type: paragraph
+          text: '**(c)** Como $29$ é primo distinto de $11$ e $13$, $\operatorname{mdc}(29, 143) = 1$. Sendo $362 = 3 \cdot 120 + 2$, Euler dá $29^{362} \equiv 29^2 = 841 \equiv 126 \pmod{143}$.'
+      audit_points:
+        - 'Obteve $\varphi(143) = 120$ e $d = 103$.'
+        - 'Calculou $c = 48$ por quadraturas.'
+        - 'Justificou $\operatorname{mdc}(29, 143) = 1$ e reduziu $362 \bmod 120 = 2$.'
+      common_pitfall: 'Inverter $7 \bmod 143$ ($41$) ou esquecer o sinal de $-17$.'
+      sanity_check: '$7 \cdot 103 = 721 \equiv 1 \pmod{120}$; $48^{103} \bmod 143 = 9$.'
+      insight: 'Resto $1$ na primeira divisão entrega o inverso imediatamente.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap11-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap10
+      - cap11
+    title: 'Avaliação sobre quadrados, $\varphi(p^k)$ e recíproca de Fermat'
+    prompt:
+      - type: paragraph
+        text: 'Classifique como **verdadeira** (prove) ou **falsa** (contraexemplo):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $n \ge 2$, $a^2 \equiv b^2 \pmod{n} \implies a \equiv \pm b \pmod{n}$.'
+          - title: '(b)'
+            text: 'Para $p$ primo e $k \ge 1$, $\varphi(p^k) = p^k - p^{k - 1}$.'
+          - title: '(c)'
+            text: 'Para $n > 1$ ímpar, $2^{n - 1} \equiv 1 \pmod{n} \implies n$ é primo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Fatore $a^2 - b^2$ e teste módulos primos e compostos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Acione [Euclides](cap10#cap10-lema-euclides) e [TFA](cap10#cap10-teo-tfa).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Fatore $2^{10} - 1 = 1023$ para testar (c).'
+    solution:
+      verdict: 'Falso em (a), verdadeiro em (b) e falso em (c).'
+      strategy: 'Refutar (a) em módulo composto, provar (b) contando múltiplos de $p$ e refutar (c) com $341$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Falso.** Para $n = 8, a = 3, b = 1$, temos $3^2 \equiv 1^2 \pmod{8}$, mas $3 \not\equiv \pm 1 \pmod{8}$, pois $8 \mid (3 - 1)(3 + 1)$ sem dividir nenhum fator isoladamente (vale só para $n$ primo via [Euclides](cap10#cap10-lema-euclides)).'
+        - type: paragraph
+          text: '**(b) Verdadeiro.** Pelo [TFA](cap10#cap10-teo-tfa), $\operatorname{mdc}(m, p^k) > 1 \iff p \mid m$. Em $\{1, \dots, p^k\}$ há exatamente $p^{k - 1}$ múltiplos de $p$ ($p, 2p, \dots, p^{k - 1}p$), logo $\varphi(p^k) = p^k - p^{k - 1}$.'
+        - type: paragraph
+          text: '**(c) Falso.** Em $n = 341 = 11 \cdot 31$, temos $2^{10} = 1024 = 3 \cdot 341 + 1 \equiv 1 \pmod{341}$, logo $2^{340} = (2^{10})^{34} \equiv 1 \pmod{341}$, embora $341$ seja composto.'
+      audit_points:
+        - 'Exibiu contraexemplo composto em (a).'
+        - 'Provou $\operatorname{mdc}(m, p^k) > 1 \iff p \mid m$ e contou $p^{k - 1}$ múltiplos.'
+        - 'Verificou $341 = 11 \cdot 31$ e $2^{340} \equiv 1 \pmod{341}$.'
+      common_pitfall: 'Aplicar o Lema de Euclides a $n$ composto ou inverter Fermat.'
+      sanity_check: '$\varphi(27) = 18$; $2^{10} \equiv 1 \pmod{11}$ e $2^5 \equiv 1 \pmod{31}$ confirmam $2^{340} \equiv 1 \pmod{341}$.'
+      insight: 'Pseudoprimos como $341$ impedem usar só $2^{n-1} \bmod n = 1$ como teste de primalidade.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap11-ex-05
+    number: 5
+    level: interleaved
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap05
+      - cap09
+      - cap10
+      - cap11
+    title: 'Auditoria de configuração RSA defeituosa em $\mathbb{Z}_{187}$'
+    prompt:
+      - type: paragraph
+        text: 'Com $p = 11, q = 17$ ($n = 187$), um engenheiro alega: **(1)** $\varphi(187) = 160$; **(2)** $e = 5$ serve pois $\operatorname{mdc}(5, 187) = 1$; **(3)** cifrar $m^5 \bmod 187$ ([Capítulo 09](cap09#cap09-teo-exponenciacao-rapida)) admite decifragem única.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Aponte o passo falho e a hipótese violada.'
+          - title: '(b)'
+            text: 'Mostre que $a \sim b \iff a^5 \equiv b^5 \pmod{187}$ é equivalência ([Capítulo 05](cap05#cap05-teo-equivalencia-particao)) e exiba dois $m_1 \ne m_2$ em colisão.'
+          - title: '(c)'
+            text: 'Escolha o menor $e > 1$ válido, ache $d \in \{1, \dots, 159\}$ e conte as quadraturas da cifragem.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cheque a condição sobre $e$ em [(11.6)](#cap11-eq-rsa).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $\bmod 11$ e $\bmod 17$ via TCR; use [Bézout](cap10#cap10-teo-bezout).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Teste $m \equiv 2 \pmod{17}$ com $m^5 \equiv 2^5 \pmod{11}$.'
+    numeric_check:
+      expected: 107
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 125'
+      traps:
+        - value: 125
+          tol_abs: 0.000001
+          feedback: '$125 = 3^{-1} \bmod 187$; use $\varphi(187) = 160$.'
+        - value: 75
+          tol_abs: 0.000001
+          feedback: '$75 = 5^{-1} \bmod 187$, repetindo o erro de (2).'
+        - value: 53
+          tol_abs: 0.000001
+          feedback: '$3 \cdot 53 \equiv -1 \pmod{160}$; tome $-53 \bmod 160$.'
+    solution:
+      strategy: 'Expor $\operatorname{mdc}(5, 160) = 5 > 1$, exibir colisão via TCR e corrigir para $e = 3, d = 107$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Falha o **passo (2)** (invalida (3)): o RSA exige $\operatorname{mdc}(e, \varphi(n)) = 1$, não $\operatorname{mdc}(e, n) = 1$. Como $\operatorname{mdc}(5, 160) = 5$, não existe inverso $d$ pelo [Teorema do Inverso Modular](#cap11-teo-inverso-modular).'
+        - type: paragraph
+          text: '**(b)** A relação herda reflexividade, simetria e transitividade da congruência módulo $187$, sendo equivalência. Porém $m_1 = 2$ e $m_2 = 19$ colidem: $19 \equiv 2 \pmod{17}$ e $2^5 \equiv 19^5 \equiv 10 \pmod{11}$, dando pelo TCR $2^5 \equiv 19^5 \equiv 32 \pmod{187}$.'
+        - type: paragraph
+          text: '**(c)** Para $\varphi(187) = 160$, o menor válido é $e = 3$. De $160 = 53 \cdot 3 + 1$, obtemos $d \equiv -53 \equiv \mathbf{107} \pmod{160}$, e $3 = (11)_2$ requer $1$ quadratura e $1$ multiplicação.'
+      audit_points:
+        - 'Apontou o passo (2) e $\operatorname{mdc}(5, 160) = 5$.'
+        - 'Provou equivalência e exibiu colisão verificada ($2$ e $19$, ou $1$ e $69$).'
+        - 'Obteve $e = 3$, $d = 107$ e $1$ quadratura.'
+      common_pitfall: 'Inverter $3 \bmod 187$ ($125$) ou omitir as propriedades de equivalência.'
+      sanity_check: '$3 \cdot 107 = 321 \equiv 1 \pmod{160}$; sob $e = 5$ há apenas $51$ saídas distintas.'
+      insight: 'Com $\operatorname{mdc}(e, \varphi(n)) > 1$, a partição induzida por $m^e \bmod n$ aglutina mensagens distintas e destrói a decifragem.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Encerramos a Parte III conectando boa ordenação, invariantes, Euclides, fatoração única, classes residuais $\mathbb{Z}_n$, TCR, Fermat–Euler e corretude universal do RSA. Na Parte IV, voltamos o foco para a arte de contar estruturas discretas com exatidão: mediremos espaços de chaves, derivaremos a fórmula geral de $\varphi(n)$ por Inclusão–Exclusão e resolveremos recorrências com funções geradoras.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: rivest1978rsa
+        context: 'Artigo original do criptossistema RSA, geração de chaves e demonstração de corretude.'
+      - cite: hefez2016aritmetica
+        context: 'Capítulos 4 e 5 desenvolvem congruências, $\mathbb{Z}_n$, TCR, totiente e Fermat–Euler.'
+      - cite: lehman2018mcs
+        context: 'Capítulo 9 apresenta aritmética modular, inversos, Fermat–Euler e o protocolo RSA.'
+      - cite: rosen2019discrete
+        context: 'Capítulo 4 trata congruências lineares, TCR, pseudoprimos de Fermat e criptografia.'

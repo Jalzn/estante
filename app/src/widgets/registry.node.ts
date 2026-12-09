@@ -24,6 +24,7 @@ import { preferenceAlignmentLabWidget } from './transformers-llms/preference-ali
 import { samplingKvLabWidget } from './transformers-llms/sampling-kv-lab';
 import { truthTableSatWidget } from './matematica-discreta/truth-table-sat';
 import { relationClosureLabWidget } from './matematica-discreta/relation-closure-lab';
+import { euclidRsaLabWidget } from './matematica-discreta/euclid-rsa-lab';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -42,6 +43,7 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [samplingKvLabWidget.id]: samplingKvLabWidget,
   [truthTableSatWidget.id]: truthTableSatWidget,
   [relationClosureLabWidget.id]: relationClosureLabWidget,
+  [euclidRsaLabWidget.id]: euclidRsaLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {
