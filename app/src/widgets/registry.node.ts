@@ -11,11 +11,19 @@ import type { WidgetDefinition } from './types';
 import { linearSystemGeometryWidget } from './algebra-linear/linear-system-geometry';
 import { linearTransform2dWidget } from './algebra-linear/linear-transform-2d';
 import { eigenExplorer2dWidget } from './algebra-linear/eigen-explorer-2d';
+import { quadraticFormSpectrumWidget } from './algebra-linear/quadratic-form-spectrum';
+import { leastSquaresProjWidget } from './algebra-linear/least-squares-proj';
+import { dualTrackReformWidget } from './china-moderna/dual-track-reform';
+import { chinaMacroRebalanceWidget } from './china-moderna/china-macro-rebalance';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
   [linearTransform2dWidget.id]: linearTransform2dWidget,
   [eigenExplorer2dWidget.id]: eigenExplorer2dWidget,
+  [quadraticFormSpectrumWidget.id]: quadraticFormSpectrumWidget,
+  [leastSquaresProjWidget.id]: leastSquaresProjWidget,
+  [dualTrackReformWidget.id]: dualTrackReformWidget,
+  [chinaMacroRebalanceWidget.id]: chinaMacroRebalanceWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

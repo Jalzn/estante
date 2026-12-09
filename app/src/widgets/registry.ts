@@ -41,6 +41,42 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.eigenExplorer2dWidget,
       ),
   },
+  'quadratic-form-spectrum': {
+    id: 'quadratic-form-spectrum',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/quadratic-form-spectrum').then(
+        (m) => m.quadraticFormSpectrumWidget,
+      ),
+  },
+  'least-squares-proj': {
+    id: 'least-squares-proj',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/least-squares-proj').then(
+        (m) => m.leastSquaresProjWidget,
+      ),
+  },
+  'dual-track-reform': {
+    id: 'dual-track-reform',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/dual-track-reform').then(
+        (m) => m.dualTrackReformWidget,
+      ),
+  },
+  'china-macro-rebalance': {
+    id: 'china-macro-rebalance',
+    bookSlug: 'china-moderna',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./china-moderna/china-macro-rebalance').then(
+        (m) => m.chinaMacroRebalanceWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();

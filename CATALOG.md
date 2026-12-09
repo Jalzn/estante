@@ -9,9 +9,9 @@
 
 | Vol. | Livro (`slug`) | Domínio | Perfil | Modo | Escopo | Versão | Status | Relacionados | Artefatos |
 |---:|---|---|---|---|---|---|---|---|---|
-| 01 | `algebra-linear` — Álgebra Linear | Matemática | `academico` | `formal` | 12 cap. · 0 ap. | `0.1` | `em_producao` | — | [SPEC](books/algebra-linear/SPEC.md) · [book.yaml](books/algebra-linear/book.yaml) |
-| 02 | `transformers-llms` — Transformers e Modelos de Linguagem | Inteligência Artificial | `academico` | `construtivo` | 8 cap. · 0 ap. | `0.1` | `em_producao` | `algebra-linear` | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
-| 03 | `china-moderna` — A China Moderna | História & Economia Política | `introdutorio` | `interpretativo` | 12 cap. · 0 ap. | `0.1` | `em_producao` | — | [SPEC](books/china-moderna/SPEC.md) · [book.yaml](books/china-moderna/book.yaml) |
+| 01 | `algebra-linear` — Álgebra Linear | Matemática | `academico` | `formal` | 16 cap. · 0 ap. | `0.1` | `em_producao` | — | [SPEC](books/algebra-linear/SPEC.md) · [book.yaml](books/algebra-linear/book.yaml) |
+| 02 | `transformers-llms` — Transformers e Modelos de Linguagem | Inteligência Artificial | `academico` | `construtivo` | 12 cap. · 0 ap. | `0.1` | `em_producao` | `algebra-linear` | [SPEC](books/transformers-llms/SPEC.md) · [book.yaml](books/transformers-llms/book.yaml) |
+| 03 | `china-moderna` — A China Moderna | História & Economia Política | `introdutorio` | `interpretativo` | 16 cap. · 1 ap. | `0.1` | `em_producao` | — | [SPEC](books/china-moderna/SPEC.md) · [book.yaml](books/china-moderna/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Perfil:** `introdutorio`, `pratico` ou `academico` (eixo de profundidade e *scaffolding*).
