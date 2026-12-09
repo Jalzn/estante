@@ -10,7 +10,7 @@
 - **Modo Epistêmico (`epistemic_mode`):** `interpretativo`
   - **Justificativa do modo:** O rigor central do volume repousa na explicação causal de processos históricos de longa duração, na leitura crítica de fontes primárias (heurísticas de *Sourcing*, *Contextualization*, *Corroboration* e *Close Reading* de Sam Wineburg), na triangulação de evidências empíricas e demográficas e na apresentação justa de escolas historiográficas concorrentes — evitando tanto o esquematismo de caixas de definição quanto teleologias ideológicas.
 - **Overrides por capítulo *(livros híbridos)*:** `Nenhum` *(todo o volume opera em `introdutorio` / `interpretativo`, integrando séries empíricas verificadas e dois laboratórios estilizados de economia política dentro da narrativa histórica).*
-- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `em_producao` / `"0.1"` / `2026-12-08`
+- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `publicado` / `"1.0"` / `2026-12-08`
 
 ---
 
