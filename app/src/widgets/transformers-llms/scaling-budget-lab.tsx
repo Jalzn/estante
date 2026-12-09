@@ -817,7 +817,7 @@ function ScalingBudgetLab(props: ScalingBudgetLabProps): JSX.Element {
         <SvgPlotFrame
           width={540}
           height={252}
-          margin={{ top: 20, right: 20, bottom: 42, left: 56 }}
+          margin={{ top: 20, right: 20, bottom: 42, left: 66 }}
           xDomain={sim.xDomain}
           yDomain={sim.yDomain}
           xTicks={xTicks}

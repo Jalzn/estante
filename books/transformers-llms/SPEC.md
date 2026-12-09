@@ -10,7 +10,7 @@
 - **Modo Epistêmico (`epistemic_mode`):** `construtivo`
   - **Justificativa do modo:** O rigor central deste volume combina derivação matemática precisa com construção verificável de mecanismos reais: cada componente da arquitetura, do treinamento, do pós-treinamento e da inferência é derivado analiticamente, inspecionado em *shapes* e complexidade, implementado de forma modular (`codewalk` enxuto e executável em Python/PyTorch/NumPy) e testado numericamente em `verification/`.
 - **Overrides por capítulo *(livros híbridos)*:** `Nenhum` *(todo o volume mantém consistência `academico`/`construtivo`, articulando prova/derivação, análise de sistemas e verificação executável em todos os capítulos).*
-- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `em_producao` / `"0.1"` / `2026-12-08` *(aprovado pelo usuário)*
+- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `publicado` / `"1.0"` / `2026-12-08` *(aprovado nas 3 camadas: Hard Gate 100%, Banca Tripla 0 bloqueantes, BARS [4, 4, 4, 3])*
 
 ---
 

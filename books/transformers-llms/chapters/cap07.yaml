@@ -3,7 +3,7 @@ kind: chapter
 number: "07"
 title: 'O Bloco Transformer Completo: RMSNorm, SwiGLU e Mistura de Especialistas (MoE)'
 summary: 'RMSNorm em arquitetura Pré-Norm, subcamadas SwiGLU, montagem executável completa do *Lumen-Nano* e esparsidade condicional via Mistura de Especialistas (MoE).'
-status: rascunho
+status: revisado
 reading_time_min: 13
 profile_override: null
 epistemic_mode_override: null
@@ -106,7 +106,7 @@ blocks:
         latex: |
           \frac{\partial \mathbf{x}^{(L)}}{\partial \mathbf{x}^{(0)}}\bigg|_{\text{Pré}} = I_d + \sum_{l=0}^{L-1} \frac{\partial \Delta_l}{\partial \mathbf{x}^{(0)}},
           \qquad
-          \frac{\partial \mathbf{x}^{(L)}}{\partial \mathbf{x}^{(0)}}\bigg|_{\text{Pós}} = \prod_{l=0}^{L-1} J_{\text{Norm}, l}\!\left(I_d + J_{F_l}\right)
+          \frac{\partial \mathbf{x}^{(L)}}{\partial \mathbf{x}^{(0)}}\bigg|_{\text{Pós}} = \prod_{l=L-1}^{0} J_{\text{Norm}, l}\!\left(I_d + J_{F_l}\right)
         intuition: 'No Pré-Norm o gradiente flui sem bloqueio até $\mathbf{x}^{(0)}$; no Pós-Norm atravessa $L$ fatores de reescalonamento.'
     proof:
       idea: 'Desdobramos o Pré-Norm em soma telescópica preservando $I_d$; no Pós-Norm encadeamos $J_{\text{Norm}, l}$ e mostramos que seu fator $1/\operatorname{RMS}(\mathbf{z}_l) \approx 1/\sqrt{2}$ atenua gradientes exponencialmente com $L$.'
@@ -433,6 +433,9 @@ blocks:
         text: 'No uniforme, $\mathcal{L}_{\text{aux}}^{\text{unif}} = 0{,}01 \times 8 \times (8/64) = 0{,}010$. No colapso, $\mathcal{L}_{\text{aux}}^{\text{col}} = 0{,}01 \times 8 \times (0{,}5\cdot 0{,}45 + 0{,}5\cdot 0{,}45) = 0{,}036$ ($3{,}6\times$ maior; $0{,}040$ no colapso total $P_1 = P_2 = 0{,}5$).'
     takeaway: 'A capacidade salta de $5{,}94\text{ B}$ para $36{,}24\text{ B}$ ativando $10{,}27\text{ B}$ pesos por token, enquanto $\mathcal{L}_{\text{aux}}$ penaliza $3{,}6\times$ assim que seis especialistas ficam ociosos.'
 
+  - type: paragraph
+    text: 'Esse salto de $3{,}53\times$ entre pesos totais e ativos convida a um teste rápido sobre o que realmente encolhe na GPU.'
+
   - type: checkpoint
     id: cap07-chk-moe-vram
     title: 'FLOPs ativos versus memória em MoE'
@@ -456,7 +459,7 @@ blocks:
     archetype: apply
     difficulty: 1
     paper_time_min: 6
-    title: 'Largura SwiGLU alinhada a *Tensor Cores*'
+    title: 'Largura SwiGLU com alinhamento de *hardware*'
     prompt:
       - type: paragraph
         text: 'Para $d = 2\,048$, aplique a [Equação (7.5)](#cap07-eq-razao-8-3) para igualar os $8d^2$ pesos de um MLP $4d$ e arredonde **para cima** ao próximo múltiplo de $256$.'
@@ -609,7 +612,7 @@ blocks:
     archetype: construct
     difficulty: 4
     paper_time_min: 16
-    title: 'Cota da perda auxiliar MoE, anti-correlação e colapso em $E = 16$'
+    title: 'Cota da perda auxiliar MoE, anticorrelação e colapso em $E = 16$'
     prompt:
       - type: paragraph
         text: 'Na [Equação (7.7)](#cap07-eq-perda-auxiliar-moe) ($\sum f_e = \sum P_e = 1$): **(a)** prove que, quando $f_e = P_e$, vale $\mathcal{L}_{\text{aux}} \ge \alpha_{\text{aux}}$ com igualdade sse $P_e = 1/E$; **(b)** exiba um par $(f, P)$ para $E = 2$ sem vínculo *top-$k$* violando a cota e explique por que o roteador impede esse caso; **(c)** para $E = 16, k = 1, \alpha_{\text{aux}} = 0{,}02$, informe $\mathcal{L}_{\text{aux}}$ no colapso total ($f_1 = P_1 = 1$).'
@@ -644,12 +647,12 @@ blocks:
           tol_abs: 0.0001
           feedback: 'Dividiu por $E$ em vez de multiplicar por $E$.'
     solution:
-      strategy: 'Aplicar Cauchy–Schwarz para $f_e = P_e$, exibir anti-correlação disjunta e avaliar $E = 16, k = 1$.'
+      strategy: 'Aplicar Cauchy–Schwarz para $f_e = P_e$, exibir anticorrelação disjunta e avaliar $E = 16, k = 1$.'
       steps:
         - type: paragraph
           text: '**(a) Prova:** com $f_e = P_e$, Cauchy–Schwarz dá $1 = (\sum_{e=1}^{E} P_e\cdot 1)^2 \le (\sum_{e=1}^{E} P_e^2)\cdot E$, logo $\mathcal{L}_{\text{aux}} = \alpha_{\text{aux}} E \sum P_e^2 \ge \alpha_{\text{aux}}$, com igualdade sse $(P_1, \dots, P_E)$ for proporcional a $\mathbf{1}$, isto é, $P_e = 1/E$.'
         - type: paragraph
-          text: '**(b) Anti-correlação:** sem roteador, $f = (1, 0)$ e $P = (0, 1)$ dão $\mathcal{L}_{\text{aux}} = 0 < \alpha_{\text{aux}}$. Sob *top-$k$*, cada token vai aos maiores $p_e(\mathbf{x}_t)$, garantindo correlação positiva entre $f$ e $P$.'
+          text: '**(b) Anticorrelação:** sem roteador, $f = (1, 0)$ e $P = (0, 1)$ dão $\mathcal{L}_{\text{aux}} = 0 < \alpha_{\text{aux}}$. Sob *top-$k$*, cada token vai aos maiores $p_e(\mathbf{x}_t)$, garantindo correlação positiva entre $f$ e $P$.'
         - type: paragraph
           text: '**(c) Colapso $E=16, k=1$:** no uniforme $\mathcal{L}_{\text{aux}} = 0{,}02$; no colapso total ($f_1 = P_1 = 1$), $\mathcal{L}_{\text{aux}} = 0{,}02 \times 16 \times 1 = 0{,}32$.'
       audit_points:

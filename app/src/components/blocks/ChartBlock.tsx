@@ -742,98 +742,243 @@ export function ChartBlock({
       return null;
     }
 
+    const PILL_H = 18;
+    const PILL_ROW_GAP = 4;
+    const PILL_H_GAP = 8;
+    const plotLeft = marginLeft;
+    const plotRight = VIEW_WIDTH - MARGIN_RIGHT;
+    const plotTop = MARGIN_TOP;
+    const plotBottom = MARGIN_TOP + PLOT_H;
+
+    interface RectBox {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+    }
+
+    interface PositionedAnnotation {
+      key: number;
+      axis: 'x' | 'y';
+      lineX1: number;
+      lineX2: number;
+      lineY1: number;
+      lineY2: number;
+      boxX: number;
+      boxY: number;
+      boxW: number;
+      label: string;
+    }
+
+    const boxesOverlap = (a: RectBox, b: RectBox, padX = 6, padY = 3): boolean =>
+      a.x < b.x + b.w + padX &&
+      a.x + a.w + padX > b.x &&
+      a.y < b.y + b.h + padY &&
+      a.y + a.h + padY > b.y;
+
+    const placedRects: RectBox[] = [];
+    const positioned: PositionedAnnotation[] = [];
+
+    // 1. Anotações verticais (axis === 'x'): escalona pílulas em linhas (row = 0, 1, 2...)
+    // quando houver proximidade horizontal para impedir qualquer sobreposição.
+    const xItems: Array<{
+      idx: number;
+      ax: number;
+      boxX: number;
+      textWidth: number;
+      label: string;
+    }> = [];
+
+    block.annotations.forEach((ann, idx) => {
+      if (ann.axis !== 'x') return;
+      const xIdx =
+        typeof ann.at === 'number' ? ann.at : block.labels.indexOf(ann.at);
+      if (xIdx < 0 || xIdx >= labelCount) return;
+
+      const ax = xCenter(xIdx);
+      const textWidth = Math.max(
+        40,
+        Math.min(plotW - 4, Math.ceil(ann.label.length * 6.6 + 14)),
+      );
+      const rawBoxX = ax - textWidth / 2;
+      const boxX = Math.max(
+        plotLeft + 2,
+        Math.min(plotRight - textWidth - 2, rawBoxX),
+      );
+      xItems.push({ idx, ax, boxX, textWidth, label: ann.label });
+    });
+
+    xItems.sort((a, b) => a.boxX - b.boxX || a.ax - b.ax || a.idx - b.idx);
+
+    const rowEndX: number[] = [];
+    for (const item of xItems) {
+      let row = 0;
+      while (
+        row < rowEndX.length &&
+        item.boxX < (rowEndX[row] ?? -Infinity) + PILL_H_GAP
+      ) {
+        row += 1;
+      }
+      rowEndX[row] = item.boxX + item.textWidth;
+
+      const boxY = Math.min(
+        plotBottom - PILL_H - 2,
+        plotTop + 4 + row * (PILL_H + PILL_ROW_GAP),
+      );
+      placedRects.push({
+        x: item.boxX,
+        y: boxY,
+        w: item.textWidth,
+        h: PILL_H,
+      });
+
+      positioned.push({
+        key: item.idx,
+        axis: 'x',
+        lineX1: item.ax,
+        lineX2: item.ax,
+        lineY1: plotTop,
+        lineY2: plotBottom,
+        boxX: item.boxX,
+        boxY,
+        boxW: item.textWidth,
+        label: item.label,
+      });
+    }
+
+    // 2. Anotações horizontais (axis === 'y'): ancora no lado livre (direita ou esquerda)
+    // e posiciona abaixo da linha quando próximo ao topo, evitando colisão com pílulas verticais.
+    block.annotations.forEach((ann, idx) => {
+      if (ann.axis !== 'y') return;
+      if (
+        typeof ann.at !== 'number' ||
+        !Number.isFinite(ann.at) ||
+        (isLog && ann.at <= 0)
+      ) {
+        return;
+      }
+      const ay = yToSvg(ann.at);
+      if (ay < plotTop - 1 || ay > plotBottom + 1) {
+        return;
+      }
+
+      const textWidth = Math.max(
+        40,
+        Math.min(plotW - 4, Math.ceil(ann.label.length * 6.6 + 14)),
+      );
+      const rightX = Math.max(plotLeft + 2, plotRight - textWidth - 4);
+      const leftX = Math.min(plotRight - textWidth - 2, plotLeft + 6);
+
+      const aboveY = ay - PILL_H - 3;
+      const belowY = ay + 4;
+      const canAbove = aboveY >= plotTop + 2;
+      const canBelow = belowY + PILL_H <= plotBottom - 2;
+
+      const primaryY = canAbove
+        ? aboveY
+        : canBelow
+          ? belowY
+          : Math.max(plotTop + 2, Math.min(plotBottom - PILL_H - 2, aboveY));
+      const secondaryY =
+        primaryY === aboveY && canBelow
+          ? belowY
+          : primaryY === belowY && canAbove
+            ? aboveY
+            : null;
+
+      const candidates: Array<{ x: number; y: number }> = [
+        { x: rightX, y: primaryY },
+        { x: leftX, y: primaryY },
+      ];
+      if (secondaryY !== null) {
+        candidates.push({ x: rightX, y: secondaryY });
+        candidates.push({ x: leftX, y: secondaryY });
+      }
+      // Fallback adicional caso existam múltiplas linhas horizontais próximas
+      const stepDownY = primaryY + PILL_H + PILL_ROW_GAP;
+      const stepUpY = primaryY - (PILL_H + PILL_ROW_GAP);
+      if (stepDownY + PILL_H <= plotBottom - 2) {
+        candidates.push({ x: rightX, y: stepDownY });
+        candidates.push({ x: leftX, y: stepDownY });
+      }
+      if (stepUpY >= plotTop + 2) {
+        candidates.push({ x: rightX, y: stepUpY });
+        candidates.push({ x: leftX, y: stepUpY });
+      }
+
+      let chosen = candidates[0] ?? { x: rightX, y: primaryY };
+      for (const cand of candidates) {
+        const candRect: RectBox = {
+          x: cand.x,
+          y: cand.y,
+          w: textWidth,
+          h: PILL_H,
+        };
+        if (!placedRects.some((existing) => boxesOverlap(candRect, existing))) {
+          chosen = cand;
+          break;
+        }
+      }
+
+      placedRects.push({
+        x: chosen.x,
+        y: chosen.y,
+        w: textWidth,
+        h: PILL_H,
+      });
+
+      positioned.push({
+        key: idx,
+        axis: 'y',
+        lineX1: plotLeft,
+        lineX2: plotRight,
+        lineY1: ay,
+        lineY2: ay,
+        boxX: chosen.x,
+        boxY: chosen.y,
+        boxW: textWidth,
+        label: ann.label,
+      });
+    });
+
+    if (positioned.length === 0) {
+      return null;
+    }
+
     return (
       <g className="chart-annotations">
-        {block.annotations.map((ann, idx) => {
-          const textWidth = Math.max(40, ann.label.length * 6.4 + 12);
-
-          if (ann.axis === 'x') {
-            const xIdx =
-              typeof ann.at === 'number'
-                ? ann.at
-                : block.labels.indexOf(ann.at);
-            if (xIdx < 0 || xIdx >= labelCount) {
-              return null;
-            }
-            const ax = xCenter(xIdx);
-            const rawBoxX = ax - textWidth / 2;
-            const boxX = Math.max(
-              marginLeft + 2,
-              Math.min(VIEW_WIDTH - MARGIN_RIGHT - textWidth - 2, rawBoxX),
-            );
-            const boxY = MARGIN_TOP + 4;
-
-            return (
-              <g key={idx} className="chart-annotation">
-                <line
-                  x1={ax}
-                  x2={ax}
-                  y1={MARGIN_TOP}
-                  y2={MARGIN_TOP + PLOT_H}
-                  className="chart-annotation-line"
-                />
-                <rect
-                  x={boxX}
-                  y={boxY}
-                  width={textWidth}
-                  height={18}
-                  rx={4}
-                  className="chart-annotation-bg"
-                />
-                <text
-                  x={boxX + textWidth / 2}
-                  y={boxY + 12.5}
-                  textAnchor="middle"
-                  className="chart-annotation-text"
-                >
-                  {ann.label}
-                </text>
-              </g>
-            );
-          }
-
-          if (
-            typeof ann.at !== 'number' ||
-            !Number.isFinite(ann.at) ||
-            (isLog && ann.at <= 0)
-          ) {
-            return null;
-          }
-          const ay = yToSvg(ann.at);
-          if (ay < MARGIN_TOP - 1 || ay > MARGIN_TOP + PLOT_H + 1) {
-            return null;
-          }
-          const boxX = VIEW_WIDTH - MARGIN_RIGHT - textWidth - 4;
-          const boxY = Math.max(MARGIN_TOP + 2, ay - 21);
-
-          return (
-            <g key={idx} className="chart-annotation">
-              <line
-                x1={marginLeft}
-                x2={VIEW_WIDTH - MARGIN_RIGHT}
-                y1={ay}
-                y2={ay}
-                className="chart-annotation-line"
-              />
-              <rect
-                x={boxX}
-                y={boxY}
-                width={textWidth}
-                height={18}
-                rx={4}
-                className="chart-annotation-bg"
-              />
-              <text
-                x={boxX + textWidth / 2}
-                y={boxY + 12.5}
-                textAnchor="middle"
-                className="chart-annotation-text"
-              >
-                {ann.label}
-              </text>
-            </g>
-          );
-        })}
+        {/* Linhas de referência primeiro para que nenhuma linha corte o texto de outra pílula */}
+        {positioned.map((item) => (
+          <line
+            key={`line-${item.key}`}
+            x1={item.lineX1}
+            x2={item.lineX2}
+            y1={item.lineY1}
+            y2={item.lineY2}
+            className="chart-annotation-line"
+          />
+        ))}
+        {/* Pílulas de rótulo acima das linhas */}
+        {positioned.map((item) => (
+          <g key={`pill-${item.key}`} className="chart-annotation">
+            <rect
+              x={item.boxX}
+              y={item.boxY}
+              width={item.boxW}
+              height={PILL_H}
+              rx={4}
+              className="chart-annotation-bg"
+            />
+            <text
+              x={item.boxX + item.boxW / 2}
+              y={item.boxY + 12.5}
+              textAnchor="middle"
+              className="chart-annotation-text"
+            >
+              {item.label}
+            </text>
+          </g>
+        ))}
       </g>
     );
   };

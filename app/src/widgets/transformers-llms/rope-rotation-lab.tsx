@@ -477,19 +477,8 @@ function getRegimeView(
 }
 
 const THETA_BTN_STYLE: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  minHeight: '38px',
-  padding: '6px 12px',
-  borderRadius: 'var(--radius-sm)',
-  border: '1px solid var(--border-strong)',
-  backgroundColor: 'var(--paper)',
-  color: 'var(--ink)',
   fontFamily: 'var(--font-mono)',
   fontSize: '0.8rem',
-  fontWeight: 600,
-  cursor: 'pointer',
 };
 
 function RopeBandCircle({
@@ -803,14 +792,10 @@ function RopeRotationLab(props: RopeRotationLabProps): JSX.Element {
             <button
               key={theta}
               type="button"
+              className="wlab-preset-btn"
               aria-pressed={active}
               onClick={() => setState((prev) => ({ ...prev, baseTheta: theta }))}
-              style={{
-                ...THETA_BTN_STYLE,
-                backgroundColor: active ? 'var(--accent)' : 'var(--paper)',
-                borderColor: active ? 'var(--accent)' : 'var(--border-strong)',
-                color: active ? 'var(--accent-ink)' : 'var(--ink)',
-              }}
+              style={THETA_BTN_STYLE}
             >
               θ = {formatIntPt(theta)}
             </button>
@@ -1011,17 +996,17 @@ function RopeRotationLab(props: RopeRotationLabProps): JSX.Element {
       >
         <SvgPlotFrame
           width={520}
-          height={210}
-          margin={{ top: 14, right: 16, bottom: 40, left: 52 }}
+          height={218}
+          margin={{ top: 18, right: 16, bottom: 40, left: 62 }}
           xDomain={[DECAY_DELTA_MIN, DECAY_DELTA_MAX]}
-          yDomain={[-0.4, 1.08]}
+          yDomain={[-0.4, 1.24]}
           xTicks={[-64, -32, 0, 32, 64]}
           yTicks={[-0.4, 0, 0.5, 1]}
           xLabel="Distância relativa (m − n)"
           yLabel="⟨R_m q, R_n k⟩"
           ariaLabel="Curva de decaimento do produto escalar RoPE em função da distância relativa m menos n"
         >
-          {({ innerHeight, xScale, yScale }) => {
+          {({ innerWidth, innerHeight, xScale, yScale }) => {
             const toPath = (points: readonly RopeDecayPoint[]): string =>
               points
                 .map(
@@ -1032,6 +1017,39 @@ function RopeRotationLab(props: RopeRotationLabProps): JSX.Element {
 
             const activeX = xScale(clampedDeltaForPlot);
             const activeY = yScale(sim.dotShifted);
+
+            const labelText = `d=${formatSignedPt(sim.relativeDistance, 0)} → ${formatPt(sim.dotShifted, 3)}`;
+            const estLabelW = Math.max(82, labelText.length * 6.5 + 8);
+            const anchorRight = activeX + 8 + estLabelW > innerWidth;
+            const labelX = anchorRight ? activeX - 8 : activeX + 8;
+            const labelAnchor: 'start' | 'end' = anchorRight ? 'end' : 'start';
+            const spanMinX = anchorRight ? labelX - estLabelW : labelX;
+            const spanMaxX = anchorRight ? labelX : labelX + estLabelW;
+
+            // Encontra o ponto mais alto (menor Y SVG) da curva no intervalo horizontal do rótulo
+            // para posicioná-lo sempre acima da curva azul sem cruzá-la.
+            let localCurveTopY = activeY;
+            for (const pt of sim.decayCurve) {
+              const px = xScale(pt.delta);
+              if (px >= spanMinX - 4 && px <= spanMaxX + 4) {
+                const py = yScale(pt.score);
+                if (py < localCurveTopY) {
+                  localCurveTopY = py;
+                }
+              }
+            }
+            if (showRefCurve) {
+              for (const pt of sim.referenceDecayCurve) {
+                const px = xScale(pt.delta);
+                if (px >= spanMinX - 4 && px <= spanMaxX + 4) {
+                  const py = yScale(pt.score);
+                  if (py < localCurveTopY) {
+                    localCurveTopY = py;
+                  }
+                }
+              }
+            }
+            const labelY = Math.max(12, Math.min(activeY - 10, localCurveTopY - 8));
 
             return (
               <>
@@ -1072,15 +1090,21 @@ function RopeRotationLab(props: RopeRotationLabProps): JSX.Element {
                   strokeWidth={1.5}
                 />
                 <text
-                  x={clampedDeltaForPlot > 38 ? activeX - 8 : activeX + 8}
-                  y={Math.max(14, activeY - 8)}
-                  textAnchor={clampedDeltaForPlot > 38 ? 'end' : 'start'}
+                  x={labelX}
+                  y={labelY}
+                  textAnchor={labelAnchor}
                   fill={SVG_TOKENS.ink}
                   fontSize={10.5}
                   fontWeight={700}
                   fontFamily={SVG_TOKENS.fontMono}
+                  style={{
+                    paintOrder: 'stroke',
+                    stroke: SVG_TOKENS.paper,
+                    strokeWidth: 3.5,
+                    strokeLinejoin: 'round',
+                  }}
                 >
-                  d={formatSignedPt(sim.relativeDistance, 0)} → {formatPt(sim.dotShifted, 3)}
+                  {labelText}
                 </text>
               </>
             );

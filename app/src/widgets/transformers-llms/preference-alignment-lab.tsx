@@ -698,18 +698,67 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
             const curIpoInRange = sim.pair.ipoLoss <= sim.yDomain[1];
             const curIpoY = yScale(Math.min(sim.pair.ipoLoss, sim.yDomain[1]));
 
-            const labelAnchor =
-              curX > innerWidth - 110 ? 'end' : curX < 92 ? 'start' : 'start';
-            const labelDx = labelAnchor === 'end' ? -10 : 10;
+            // Posicionamento dinâmico de L_DPO e w_grad sem colisão com "ln 2 ≈ 0,69" (à esquerda de h = 0)
+            // nem com a borda do gráfico ou eixo X em toda a faixa de h.
+            const marginH = sim.pair.marginH;
+            let labelAnchor: 'start' | 'end';
+            let labelX: number;
+            if (marginH >= -0.3) {
+              if (curX > innerWidth - 116) {
+                labelAnchor = 'end';
+                labelX = curX - 10;
+              } else {
+                labelAnchor = 'start';
+                // Mantém folga limpa à direita de h = 0 quando -0,3 <= h <= 0
+                labelX = Math.max(curX + 10, zeroX + 8);
+              }
+            } else if (curX < 112) {
+              labelAnchor = 'start';
+              labelX = curX + 10;
+            } else {
+              labelAnchor = 'end';
+              labelX = curX - 10;
+            }
 
-            const stackedClose = Math.abs(curGradY - curDpoY) < 28;
-            const topDotY = Math.min(curDpoY, curGradY);
-            const dpoLabelY = stackedClose
-              ? Math.max(28, topDotY - 25)
-              : Math.max(24, curDpoY - 12);
-            const gradLabelY = stackedClose
-              ? Math.max(42, topDotY - 10)
-              : Math.max(24, curGradY - 10);
+            let dpoLabelY: number;
+            let gradLabelY: number;
+            if (marginH >= -0.3) {
+              // Tenta posicionar w_grad abaixo da curva tracejada quando há folga até o eixo X;
+              // caso contrário (h alto, ambos próximos do eixo X), empilha ambos acima sem colisão.
+              if (curGradY + 15 <= innerHeight - 4) {
+                gradLabelY = curGradY + 14;
+                dpoLabelY = Math.max(28, Math.min(curDpoY - 12, gradLabelY - 20));
+              } else {
+                gradLabelY = Math.max(42, Math.min(curGradY - 10, innerHeight - 14));
+                dpoLabelY = Math.max(26, Math.min(curDpoY - 12, gradLabelY - 15));
+              }
+            } else if (curX < 112) {
+              // Extremo esquerdo (inversão severa): L_DPO alto e w_grad próximo de 1,0
+              dpoLabelY = Math.max(28, curDpoY - 12);
+              gradLabelY =
+                Math.abs(curDpoY - curGradY) < 34
+                  ? Math.min(innerHeight - 6, curGradY + 15)
+                  : Math.max(42, curGradY - 12);
+            } else {
+              // Região intermediária negativa (-2,2 < h < -0,3): L_DPO acima e w_grad abaixo da curva tracejada
+              dpoLabelY = Math.max(28, Math.min(curDpoY - 12, yLn2 - 18));
+              if (curGradY + 15 <= innerHeight - 4) {
+                gradLabelY = Math.max(curGradY + 14, yLn2 + 15);
+                if (gradLabelY > innerHeight - 4) {
+                  gradLabelY = innerHeight - 4;
+                }
+              } else {
+                gradLabelY = Math.max(42, curGradY - 12);
+                dpoLabelY = Math.max(26, Math.min(dpoLabelY, gradLabelY - 15));
+              }
+            }
+
+            const labelHaloStyle = {
+              paintOrder: 'stroke' as const,
+              stroke: SVG_TOKENS.paper,
+              strokeWidth: 3.5,
+              strokeLinejoin: 'round' as const,
+            };
 
             return (
               <>
@@ -804,7 +853,7 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
                   />
                 </g>
 
-                {/* Referência fixa em h = 0: L_DPO(0) = ln 2 */}
+                {/* Referência fixa em h = 0: L_DPO(0) = ln 2 (sempre à esquerda de h = 0) */}
                 <circle
                   cx={zeroX}
                   cy={yLn2}
@@ -814,11 +863,13 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
                   strokeWidth={1.4}
                 />
                 <text
-                  x={zeroX + 6}
+                  x={zeroX - 8}
                   y={yLn2 - 6}
+                  textAnchor="end"
                   fill={SVG_TOKENS.muted}
                   fontSize={10}
                   fontFamily={SVG_TOKENS.fontMono}
+                  style={labelHaloStyle}
                 >
                   ln 2 ≈ 0,69
                 </text>
@@ -868,24 +919,26 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
 
                 {/* Rótulos diretos no ponto atual */}
                 <text
-                  x={curX + labelDx}
+                  x={labelX}
                   y={dpoLabelY}
                   textAnchor={labelAnchor}
                   fill={CHART_COLORS[0]}
                   fontSize={10.5}
                   fontWeight={700}
                   fontFamily={SVG_TOKENS.fontMono}
+                  style={labelHaloStyle}
                 >
                   L_DPO = {formatPt(sim.pair.dpoLoss, 2)}
                 </text>
                 <text
-                  x={curX + labelDx}
+                  x={labelX}
                   y={gradLabelY}
                   textAnchor={labelAnchor}
                   fill={CHART_COLORS[1]}
                   fontSize={10.5}
                   fontWeight={700}
                   fontFamily={SVG_TOKENS.fontMono}
+                  style={labelHaloStyle}
                 >
                   w_grad = {formatPt(sim.pair.gradWeight, 2)}
                 </text>
@@ -943,16 +996,16 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
         }
       >
         <svg
-          viewBox="0 0 540 214"
+          viewBox="0 0 540 224"
           className="wlab-viz-svg"
           role="img"
           aria-label={`Comparação de barras entre política de referência e política ótima fechada para beta igual a ${formatPt(state.beta, 2)}: y1 passa de 20% para ${formatPctPt(sim.discrete.candidates[0].piStar, 1)}, y2 de 50% para ${formatPctPt(sim.discrete.candidates[1].piStar, 1)} e y3 de 30% para ${formatPctPt(sim.discrete.candidates[2].piStar, 1)}, com divergência KL de ${formatPt(sim.discrete.klNats, 3)} nats.`}
         >
           {/* Moldura do gráfico de barras agrupadas */}
           {(() => {
-            const margin = { top: 20, right: 16, bottom: 56, left: 48 };
+            const margin = { top: 28, right: 16, bottom: 56, left: 48 };
             const width = 540;
-            const height = 214;
+            const height = 224;
             const innerW = width - margin.left - margin.right;
             const innerH = height - margin.top - margin.bottom;
             const yTicksBar = [0, 0.25, 0.5, 0.75, 1.0];
@@ -1041,7 +1094,7 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
                       />
                       <text
                         x={refX + barW / 2}
-                        y={Math.max(11, refY - 5)}
+                        y={refY - 6}
                         textAnchor="middle"
                         fill={SVG_TOKENS.muted}
                         fontSize={10}
@@ -1062,7 +1115,7 @@ function PreferenceAlignmentLab(props: PreferenceAlignmentLabProps): JSX.Element
                       />
                       <text
                         x={starX + barW / 2}
-                        y={Math.max(11, starY - 5)}
+                        y={starY - 6}
                         textAnchor="middle"
                         fill={SVG_TOKENS.ink}
                         fontSize={10.5}

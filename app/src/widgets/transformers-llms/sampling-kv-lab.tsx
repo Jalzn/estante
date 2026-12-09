@@ -987,7 +987,10 @@ function SamplingKvLab(props: SamplingKvLabProps): JSX.Element {
                   topK: Math.round(clamp(v, TOP_K_MIN, TOP_K_MAX)),
                 }))
               }
-              formatValue={(v) => `${Math.round(v)} tokens`}
+              formatValue={(v) => {
+                const n = Math.round(v);
+                return `${n} ${n === 1 ? 'token' : 'tokens'}`;
+              }}
               hint="Mantém apenas os k candidatos mais prováveis (k = 1 equivale a decodificação gulosa)."
             />
 
@@ -1412,7 +1415,10 @@ function SamplingKvLab(props: SamplingKvLabProps): JSX.Element {
                   batchSize: Math.round(clamp(v, BATCH_MIN, BATCH_MAX)),
                 }))
               }
-              formatValue={(v) => `${formatIntPt(v)} seqs`}
+              formatValue={(v) => {
+                const n = Math.round(v);
+                return `${formatIntPt(n)} ${n === 1 ? 'seq' : 'seqs'}`;
+              }}
               hint={`Máximo que cabe nos 80 GiB (${activeSpec.shortLabel}, T = ${formatIntPt(state.contextLen)}): B ≤ ${formatIntPt(kvMetrics.maxBatchBeforeOom)}. Como I_decode < B, cruzar o ridge point (295,2) exige B ≥ 296 com KV compacto.`}
             />
 
@@ -1817,9 +1823,36 @@ function SamplingKvLab(props: SamplingKvLabProps): JSX.Element {
                     ) : (
                       (() => {
                         const curY = yScale(kvMetrics.throughputTokPerSec);
+                        const labelText = `${formatCompactTokPerSec(kvMetrics.throughputTokPerSec)} tok/s`;
+                        const estLabelW = Math.max(76, labelText.length * 6.5 + 8);
                         const anchor = curX > innerWidth - 110 ? 'end' : 'start';
-                        const dx = anchor === 'end' ? -9 : 9;
-                        const labelY = curY < 26 ? curY + 16 : curY - 9;
+                        const dx = anchor === 'end' ? -10 : 10;
+                        const labelX = curX + dx;
+                        const spanMinX = anchor === 'end' ? labelX - estLabelW : labelX;
+                        const spanMaxX = anchor === 'end' ? labelX : labelX + estLabelW;
+
+                        // Verifica a altura máxima (menor Y SVG) da curva ativa sobre a largura do rótulo
+                        // para posicionar a leitura sempre acima da curva com folga limpa.
+                        let activeCurveTopY = curY;
+                        const activeSeries = throughputSeries.find(
+                          (s) => s.attentionType === state.attentionType,
+                        );
+                        if (activeSeries) {
+                          for (const pt of activeSeries.feasiblePoints) {
+                            const px = xScale(pt.batchSize);
+                            if (px >= spanMinX - 4 && px <= spanMaxX + 4) {
+                              const py = yScale(pt.throughputTokPerSec);
+                              if (py < activeCurveTopY) {
+                                activeCurveTopY = py;
+                              }
+                            }
+                          }
+                        }
+
+                        const labelY =
+                          activeCurveTopY < 26
+                            ? Math.min(innerHeight - 6, curY + 18)
+                            : Math.max(14, Math.min(curY - 12, activeCurveTopY - 11));
 
                         return (
                           <g>
@@ -1853,15 +1886,21 @@ function SamplingKvLab(props: SamplingKvLabProps): JSX.Element {
                               />
                             )}
                             <text
-                              x={curX + dx}
+                              x={labelX}
                               y={labelY}
                               textAnchor={anchor}
                               fill={activeSpec.color}
                               fontSize={10.5}
                               fontWeight={700}
                               fontFamily={SVG_TOKENS.fontMono}
+                              style={{
+                                paintOrder: 'stroke',
+                                stroke: SVG_TOKENS.paper,
+                                strokeWidth: 3.5,
+                                strokeLinejoin: 'round',
+                              }}
                             >
-                              {formatCompactTokPerSec(kvMetrics.throughputTokPerSec)} tok/s
+                              {labelText}
                             </text>
                           </g>
                         );

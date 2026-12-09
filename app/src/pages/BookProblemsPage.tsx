@@ -579,15 +579,14 @@ export function BookProblemsPage() {
 
     return (
       <div className="reader-shell book-scope" style={pendingScopeStyle}>
-        <header className="toolbar toolbar--toc">
+        <header className="toolbar toolbar--toc problems-header">
           <div className="toolbar-inner">
             <div className="toolbar-start">
-              <Link to={`/livros/${slug}`} className="toolbar-link">
-                <span aria-hidden="true">←</span>
-                <span>Sumário</span>
+              <Link to={`/livros/${slug}`} className="toolbar-link problems-header-back">
+                <span className="problems-header-back-arrow" aria-hidden="true">←</span>
+                <span className="problems-header-back-label">Sumário</span>
               </Link>
             </div>
-            <div aria-hidden="true" />
             <div className="toolbar-end" />
           </div>
         </header>
@@ -691,20 +690,19 @@ export function BookProblemsPage() {
           Pular para a lista de problemas
         </a>
 
-        <header className="toolbar toolbar--toc">
+        <header className="toolbar toolbar--toc problems-header">
           <div className="toolbar-inner">
             <div className="toolbar-start">
               <Link
                 to={`/livros/${book.slug}`}
-                className="toolbar-link"
+                className="toolbar-link problems-header-back"
                 aria-label={`Voltar para o sumário de ${book.meta.title}`}
+                title={book.meta.title}
               >
-                <span aria-hidden="true">←</span>
-                <span>{book.meta.title}</span>
+                <span className="problems-header-back-arrow" aria-hidden="true">←</span>
+                <span className="problems-header-back-label">{book.meta.title}</span>
               </Link>
             </div>
-
-            <div aria-hidden="true" />
 
             <div className="toolbar-end">
               <button

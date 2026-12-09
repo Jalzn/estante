@@ -3,7 +3,7 @@ kind: chapter
 number: "11"
 title: 'Treinamento Distribuído: Paralelismo de Dados, Tensor, Pipeline e Contexto'
 summary: 'Coletivos de rede, DDP e ZeRO/FSDP, paralelismo de tensor coluna-linha (Megatron-LM), pipeline 1F1B, paralelismo de contexto, *activation checkpointing* e composição 3D no *Lumen-70B*.'
-status: rascunho
+status: revisado
 reading_time_min: 13
 profile_override: null
 epistemic_mode_override: null
@@ -74,7 +74,7 @@ blocks:
     text: 'Nos extremos da [Equação (11.1)](#cap11-eq-coletivos-anel), $P = 1$ zera o tráfego, $P = 2$ envia $M$ bytes por GPU e $P \to \infty$ satura a largura de banda em $2M$ bytes, enquanto a latência cresce com os $2(P - 1)$ saltos do anel.'
 
   - type: paragraph
-    text: 'O tempo real depende do enlace físico. Dentro de um servidor (**intra-nó**), $8$ GPUs trocam dados via *NVLink* (até `900 GB/s` bidirecionais, ou `450 GB/s` unidirecionais por GPU em H100). Entre servidores (**inter-nó**), portas *InfiniBand* NDR (`400 Gb/s`) entregam `50 GB/s` unidirecionais (`100 GB/s` bidirecionais).'
+    text: 'O tempo real depende do enlace físico. Dentro de um servidor (**intranó**), $8$ GPUs trocam dados via *NVLink* (até `900 GB/s` bidirecionais, ou `450 GB/s` unidirecionais por GPU em H100). Entre servidores (**internó**), portas *InfiniBand* NDR (`400 Gb/s`) entregam `50 GB/s` unidirecionais (`100 GB/s` bidirecionais).'
 
   - type: paragraph
     text: 'Essa diferença de $9\times$ na banda governa o projeto distribuído: coletivos frequentes dentro da camada ficam confinados ao nó em *NVLink*, enquanto o enlace *InfiniBand* carrega apenas trocas esparsas ou sobreponíveis ao cálculo.'
@@ -220,7 +220,7 @@ blocks:
           text: '**3. Soma em $X$:** como $X$ alimenta $N_t$ ramos paralelos, a regra da cadeia exige $\nabla_X \mathcal{L} = \sum_{r=1}^{N_t} \nabla_X^{(r)}\mathcal{L}$, executado por $f^*$ em $1$ *All-Reduce* por subcamada ($2$ por bloco).'
 
   - type: paragraph
-    text: 'Cada *All-Reduce* do TP bloqueia a camada e transfere $2\frac{N_t-1}{N_t}(2 B_\mu T d)$ bytes em BF16 por GPU. Como o *Lumen-7B* e o *Lumen-70B* têm $n_{\text{kv}} = 8$ e um servidor comporta $8$ placas em *NVLink*, mantemos sempre $N_t \le 8$ intra-nó [@shoeybi2019megatron; @narayanan2021efficient].'
+    text: 'Cada *All-Reduce* do TP bloqueia a camada e transfere $2\frac{N_t-1}{N_t}(2 B_\mu T d)$ bytes em BF16 por GPU. Como o *Lumen-7B* e o *Lumen-70B* têm $n_{\text{kv}} = 8$ e um servidor comporta $8$ placas em *NVLink*, mantemos sempre $N_t \le 8$ intranó [@shoeybi2019megatron; @narayanan2021efficient].'
 
   - type: heading
     id: cap11-pp-1f1b
@@ -300,14 +300,14 @@ blocks:
     text: 'No *checkpointing* seletivo, combinamos FlashAttention [@dao2022flashattention] com rematerialização parcial, mantendo a sobrecarga abaixo de $+33{,}3\%$.'
 
   - type: paragraph
-    text: 'O **paralelismo 3D** compõe $N_{\text{GPU}} = N_d \times N_t \times N_p$ placas (ou 4D com $N_c$) alinhando cada eixo à rede física [@narayanan2021efficient]. No diagrama abaixo, acompanhe os três eixos em $64$ GPUs ($8$ nós $\times 8$ GPUs): TP ocupa as $8$ GPUs intra-nó em *NVLink*, PP encadeia $4$ nós em 1F1B via *InfiniBand* e ZeRO-1 sincroniza $2$ réplicas completas.'
+    text: 'O **paralelismo 3D** compõe $N_{\text{GPU}} = N_d \times N_t \times N_p$ placas (ou 4D com $N_c$) alinhando cada eixo à rede física [@narayanan2021efficient]. No diagrama abaixo, acompanhe os três eixos em $64$ GPUs ($8$ nós $\times 8$ GPUs): TP ocupa as $8$ GPUs intranó em *NVLink*, PP encadeia $4$ nós em 1F1B via *InfiniBand* e ZeRO-1 sincroniza $2$ réplicas completas.'
 
   - type: diagram
     id: cap11-diag-paralelismo-3d
     title: 'Composição de paralelismo 3D (TP + PP 1F1B + ZeRO) em 64 GPUs'
     engine: svg_asset
     src: assets/diagrams/paralelismo-3d-megatron.svg
-    caption: 'Grade 3D de $64$ GPUs ($N_t = 8$ intra-nó via *NVLink*, $N_p = 4$ estágios 1F1B entre nós e $N_d = 2$ réplicas ZeRO-1 via *InfiniBand*).'
+    caption: 'Grade 3D de $64$ GPUs ($N_t = 8$ intranó via *NVLink*, $N_p = 4$ estágios 1F1B entre nós e $N_d = 2$ réplicas ZeRO-1 via *InfiniBand*).'
     alt: 'Grade 3D de 64 GPUs em 8 nós de 8 GPUs: eixo interno de Tensor Parallelism (N_t=8) via NVLink, eixo de Pipeline Parallelism (N_p=4 estágios 1F1B) entre nós via InfiniBand e eixo externo de paralelismo de dados ZeRO-1 (N_d=2) entre duas réplicas.'
 
   - type: paragraph
@@ -567,7 +567,7 @@ blocks:
     title: 'Avaliação de projeto: estender TP para $N_t = 16$ no *Lumen-70B*'
     prompt:
       - type: paragraph
-        text: 'Avalie a proposta para o *Lumen-70B* ($h = 64, n_{\text{kv}} = 8, d_{\text{ff}} = 28\,672$) em dois nós de $8$ GPUs: *“Usando $N_t = 16, N_p = 1$, zeramos a bolha de pipeline e particionamos igualmente todas as matrizes de atenção e SwiGLU.”* Julgue: **(a)** divisibilidade na GQA ([Capítulo 05](cap05)) e SwiGLU; **(b)** rede inter-nó; **(c)** contraste com $N_t = 8, N_p = 2$ ($m = 16$).'
+        text: 'Avalie a proposta para o *Lumen-70B* ($h = 64, n_{\text{kv}} = 8, d_{\text{ff}} = 28\,672$) em dois nós de $8$ GPUs: *“Usando $N_t = 16, N_p = 1$, zeramos a bolha de pipeline e particionamos igualmente todas as matrizes de atenção e SwiGLU.”* Julgue: **(a)** divisibilidade na GQA ([Capítulo 05](cap05)) e SwiGLU; **(b)** rede internó; **(c)** contraste com $N_t = 8, N_p = 2$ ($m = 16$).'
     hints:
       - role: orientation
         blocks:

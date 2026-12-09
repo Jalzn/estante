@@ -584,20 +584,7 @@ const PILL_CYCLE_COLORS = [
 ] as const;
 
 const STEP_BTN_STYLE: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  minHeight: '38px',
   minWidth: '44px',
-  padding: '6px 12px',
-  borderRadius: 'var(--radius-sm)',
-  border: '1px solid var(--border-strong)',
-  backgroundColor: 'var(--paper)',
-  color: 'var(--ink)',
-  fontFamily: 'var(--font-sans)',
-  fontSize: '0.82rem',
-  fontWeight: 600,
-  cursor: 'pointer',
 };
 
 const COMPACT_TABLE_CELL_STYLE: CSSProperties = {
@@ -828,6 +815,7 @@ function BpeTokenizerLab(props: BpeTokenizerLabProps): JSX.Element {
           >
             <button
               type="button"
+              className="wlab-preset-btn"
               style={{
                 ...STEP_BTN_STYLE,
                 opacity: effectiveStep === 0 ? 0.5 : 1,
@@ -841,6 +829,7 @@ function BpeTokenizerLab(props: BpeTokenizerLabProps): JSX.Element {
             </button>
             <button
               type="button"
+              className="wlab-preset-btn"
               style={{
                 ...STEP_BTN_STYLE,
                 opacity: effectiveStep === 0 ? 0.5 : 1,
@@ -854,6 +843,7 @@ function BpeTokenizerLab(props: BpeTokenizerLabProps): JSX.Element {
             </button>
             <button
               type="button"
+              className="wlab-preset-btn"
               style={{
                 ...STEP_BTN_STYLE,
                 backgroundColor:
@@ -875,6 +865,7 @@ function BpeTokenizerLab(props: BpeTokenizerLabProps): JSX.Element {
             </button>
             <button
               type="button"
+              className="wlab-preset-btn"
               style={{
                 ...STEP_BTN_STYLE,
                 opacity: effectiveStep >= trace.maxAchievableMerges ? 0.5 : 1,
