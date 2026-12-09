@@ -59,6 +59,15 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.leastSquaresProjWidget,
       ),
   },
+  'svd-geometry-lab': {
+    id: 'svd-geometry-lab',
+    bookSlug: 'algebra-linear',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./algebra-linear/svd-geometry-lab').then(
+        (m) => m.svdGeometryLabWidget,
+      ),
+  },
   'dual-track-reform': {
     id: 'dual-track-reform',
     bookSlug: 'china-moderna',

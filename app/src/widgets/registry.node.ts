@@ -13,6 +13,7 @@ import { linearTransform2dWidget } from './algebra-linear/linear-transform-2d';
 import { eigenExplorer2dWidget } from './algebra-linear/eigen-explorer-2d';
 import { quadraticFormSpectrumWidget } from './algebra-linear/quadratic-form-spectrum';
 import { leastSquaresProjWidget } from './algebra-linear/least-squares-proj';
+import { svdGeometryLabWidget } from './algebra-linear/svd-geometry-lab';
 import { dualTrackReformWidget } from './china-moderna/dual-track-reform';
 import { chinaMacroRebalanceWidget } from './china-moderna/china-macro-rebalance';
 
@@ -22,6 +23,7 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [eigenExplorer2dWidget.id]: eigenExplorer2dWidget,
   [quadraticFormSpectrumWidget.id]: quadraticFormSpectrumWidget,
   [leastSquaresProjWidget.id]: leastSquaresProjWidget,
+  [svdGeometryLabWidget.id]: svdGeometryLabWidget,
   [dualTrackReformWidget.id]: dualTrackReformWidget,
   [chinaMacroRebalanceWidget.id]: chinaMacroRebalanceWidget,
 };

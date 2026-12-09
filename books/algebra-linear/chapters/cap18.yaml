@@ -1,0 +1,726 @@
+id: cap18
+kind: chapter
+number: "18"
+title: 'Aplicações Estruturais: PCA, Compressão e Grafos'
+summary: 'Análise de Componentes Principais (PCA) como SVD da matriz centrada, compressão de imagens e campos de sensores de baixo posto e álgebra linear espectral de grafos pela matriz laplaciana e pelo vetor de Fiedler.'
+status: rascunho
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Nossa malha de sensores grava dezenas de milhares de leituras diárias, mas quase toda a variação física nasce de dois gradientes térmicos sobre um fundo de ruído. Além disso, os sensores dividem-se em duas salas ligadas por uma única porta estreita, e o mapa de cabos perdeu os rótulos das salas. Usando apenas o Teorema Espectral e a SVD, extraímos os modos físicos dominantes, comprimimos o registro em uma fração da memória e recuperamos a fronteira entre as salas somente pela conectividade da rede.'
+
+  - type: chapter_contract
+    prerequisites:
+      - 'Teorema Espectral real e quociente de Rayleigh ([Capítulo 15](cap15#cap15-teo-espectral) e [Equação (15.2)](cap15#cap15-eq-rayleigh)).'
+      - 'SVD e expansão em postos $1$ ([Capítulo 16](cap16#cap16-teo-svd) e [Equação (16.2)](cap16#cap16-eq-svd-soma)).'
+      - 'Teorema de Eckart–Young–Mirsky ([Capítulo 17](cap17#cap17-teo-eckart-young)).'
+    objectives:
+      - 'Provar a equivalência entre PCA (Hotelling, Pearson) e a SVD da matriz centrada $\tilde{X}$.'
+      - 'Quantificar a taxa de compressão $k(m+n+1)/(mn)$ e a fração de energia $E(k)$ em campos de baixo posto.'
+      - 'Demonstrar $L \succeq 0$, a multiplicidade de $\lambda = 0$ e a conectividade algébrica de Fiedler ($\lambda_2 > 0$).'
+      - 'Executar PCA estável via SVD e biceção espectral pelo vetor de Fiedler $\mathbf{v}_2$.'
+    key_terms:
+      - term: 'Matriz centrada $\tilde{X}$'
+        role: 'Dados sem média por coluna ($\tilde{X} = X - \mathbf{1}_N\boldsymbol{\mu}^T$).'
+      - term: 'Covariância amostral $C$'
+        role: 'Matriz simétrica $C = \frac{1}{N-1}\tilde{X}^T\tilde{X}$.'
+      - term: 'Matriz laplaciana $L$'
+        role: 'Operador $L = D_G - A_G$ cuja forma quadrática mede saltos nas arestas.'
+      - term: 'Vetor de Fiedler $\mathbf{v}_2$'
+        role: 'Autovetor de $\lambda_2(L)$ que particiona o grafo pelos sinais.'
+
+  - type: heading
+    id: cap18-pca-svd
+    level: 2
+    text: 'PCA como SVD da Matriz Centrada'
+
+  - type: paragraph
+    text: 'Reunimos as medições em $X \in \mathbb{R}^{N \times d}$ ($N \ge 2$ instantes nas linhas, $d$ sensores nas colunas). Para isolar flutuações em torno do centroide, subtraímos a média $\boldsymbol{\mu} = \frac{1}{N} X^T \mathbf{1}_N \in \mathbb{R}^d$ de cada linha.'
+
+  - type: formula
+    id: cap18-eq-centragem-cov
+    label: "(18.1)"
+    latex: |
+      \tilde{X} = X - \mathbf{1}_N \boldsymbol{\mu}^T = H X, \qquad
+      H = I_N - \frac{1}{N}\mathbf{1}_N \mathbf{1}_N^T, \qquad
+      C = \frac{1}{N-1}\tilde{X}^T \tilde{X}.
+    intuition: 'Centralizar elimina o deslocamento constante de cada sensor para que $C$ meça apenas variância e correlação.'
+    annotations:
+      - symbol: '\tilde{X}'
+        meaning: 'Matriz centrada ($N \times d$) com soma nula em cada coluna.'
+      - symbol: 'H'
+        meaning: 'Projetor ortogonal ($H^2 = H$) sobre $\operatorname{span}\{\mathbf{1}_N\}^\perp$.'
+      - symbol: 'C'
+        meaning: 'Covariância amostral simétrica ($d \times d$, semidefinida positiva).'
+
+  - type: paragraph
+    text: 'Se todas as leituras são constantes, $\tilde{X} = 0$ e $C = 0$; para $d = 1$, $C = \frac{1}{N-1}\sum_{i=1}^N (x_i - \mu)^2$ recupera a variância amostral clássica. O fator $1/(N-1)$ garante estimativa não enviesada sem mudar os autovetores de $C$.'
+
+  - type: paragraph
+    text: 'A Análise de Componentes Principais (PCA) unifica duas formulações clássicas: Karl Pearson [@pearson1901lines] minimizou o erro quadrático de projeção ortogonal em um subespaço $k$-dimensional, enquanto Harold Hotelling [@hotelling1933analysis] maximizou sequencialmente a variância projetada. O teorema seguinte prova que ambas coincidem com a SVD de $\tilde{X}$.'
+
+  - type: callout
+    variant: theorem
+    id: cap18-teo-pca-svd
+    title: 'Equivalência entre PCA (Hotelling, Pearson) e a SVD de $\tilde{X}$'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\tilde{X} = U\Sigma V^T \in \mathbb{R}^{N \times d}$ ($N \ge 2$) a SVD da matriz centrada de posto $r$, com $\sigma_1 \ge \dots \ge \sigma_r > 0$ e $C = \frac{1}{N-1}\tilde{X}^T\tilde{X}$. Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Autovetores de $C$:** as colunas $\mathbf{v}_1, \dots, \mathbf{v}_d$ de $V$ formam base ortonormal de autovetores de $C$, com $\lambda_j = \sigma_j^2/(N-1)$ para $j \le r$ e $\lambda_j = 0$ para $j > r$.'
+          - text: '**Máxima variância (Hotelling):** $\mathbf{v}_j$ maximiza $\mathbf{w}^T C \mathbf{w}$ sobre $\|\mathbf{w}\|_2 = 1$ com $\mathbf{w} \perp \mathbf{v}_1, \dots, \mathbf{v}_{j-1}$, atingindo $\lambda_j$.'
+          - text: '**Mínimo erro de reconstrução (Pearson):** para $1 \le k \le r$, $P_k = V_k V_k^T$ ($V_k = [\mathbf{v}_1\ \cdots\ \mathbf{v}_k]$) minimiza $\|\tilde{X} - \tilde{X}P\|_F^2$ sobre todo projetor ortogonal $P$ de posto $k$, dando a SVD truncada $\tilde{X}_k$:'
+      - type: formula
+        id: cap18-eq-pca-escores
+        label: "(18.2)"
+        latex: |
+          Z_k = \tilde{X} V_k = U_k \Sigma_k, \qquad
+          \tilde{X}_k = Z_k V_k^T = \sum_{j=1}^{k} \sigma_j \mathbf{u}_j \mathbf{v}_j^T, \qquad
+          \|\tilde{X} - \tilde{X}_k\|_F^2 = \sum_{j=k+1}^{r} \sigma_j^2.
+        intuition: 'Os escores $Z_k$ projetam as amostras nas $k$ direções principais, descartando exatamente a energia dos valores singulares restantes.'
+        annotations:
+          - symbol: 'V_k'
+            meaning: 'Matriz $d \times k$ das $k$ direções principais.'
+          - symbol: 'Z_k'
+            meaning: 'Matriz $N \times k$ das coordenadas projetadas (*scores*).'
+    proof:
+      idea: 'Substituir $\tilde{X} = U\Sigma V^T$ diagonaliza $C$; o quociente de Rayleigh prova Hotelling no complemento ortogonal, e Eckart–Young–Mirsky prova Pearson.'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**1. Diagonalização de $C$:** como $U^T U = I_N$ ([Capítulo 16](cap16#cap16-teo-svd)), $C = \frac{1}{N-1}(V\Sigma^T U^T)(U\Sigma V^T) = V\!\left(\frac{1}{N-1}\Sigma^T\Sigma\right)\!V^T$, logo $C\mathbf{v}_j = \lambda_j \mathbf{v}_j$ com $\lambda_j = \sigma_j^2/(N-1)$ ($j \le r$) e $0$ ($j > r$).'
+        - type: paragraph
+          text: '**2. Hotelling:** a projeção $\tilde{X}\mathbf{w}$ tem média zero e variância $\frac{1}{N-1}\|\tilde{X}\mathbf{w}\|_2^2 = \mathbf{w}^T C \mathbf{w}$. Se $\|\mathbf{w}\|_2 = 1$ e $\mathbf{w} \perp \mathbf{v}_1, \dots, \mathbf{v}_{j-1}$, escreva $\mathbf{w} = \sum_{i=j}^d c_i \mathbf{v}_i$ ($\sum c_i^2 = 1$). Por Rayleigh ([Equação (15.2)](cap15#cap15-eq-rayleigh)), $\mathbf{w}^T C \mathbf{w} = \sum_{i=j}^d \lambda_i c_i^2 \le \lambda_j$, com igualdade em $\mathbf{w} = \mathbf{v}_j$.'
+        - type: paragraph
+          text: '**3. Pearson:** se $P = W W^T$ é projetor ortogonal de posto $k$, então $\operatorname{posto}(\tilde{X}P) \le k$ e, por Eckart–Young–Mirsky ([Capítulo 17](cap17#cap17-teo-eckart-young)), $\|\tilde{X} - \tilde{X}P\|_F^2 \ge \sum_{j=k+1}^r \sigma_j^2$. Para $P_k = V_k V_k^T$, temos $\tilde{X}P_k = U_k \Sigma_k V_k^T = \tilde{X}_k$, atingindo a cota. Como $\|\tilde{X}\|_F^2 = \|\tilde{X}P\|_F^2 + \|\tilde{X} - \tilde{X}P\|_F^2$, minimizar erro equivale a maximizar $\operatorname{tr}(W^T C W)$.'
+
+  - type: paragraph
+    text: 'Na prática numérica, porém, nunca devemos calcular PCA formando $C = \frac{1}{N-1}\tilde{X}^T\tilde{X}$ [@trefethen1997numerical; @golub2013matrix]. O produto eleva os valores singulares ao quadrado ($\sigma_j \mapsto \sigma_j^2$): um modo físico com $\sigma_2/\sigma_1 = 10^{-9}$ sobrevive intacto na SVD de $\tilde{X}$, mas desaparece abaixo do arredondamento `float64` ($\varepsilon_{\text{mach}} \approx 2{,}22 \times 10^{-16}$) ao formar $C$, pois $(\sigma_2/\sigma_1)^2 = 10^{-18}$. No [Capítulo 19](cap19) formalizamos essa perda pelo número de condição ao quadrado.'
+
+  - type: callout
+    variant: pitfall
+    id: cap18-pitfall-centragem-escala
+    title: 'Esquecer a centralização ou misturar escalas incompatíveis'
+    blocks:
+      - type: paragraph
+        text: 'Rodar SVD em $X$ sem subtrair $\boldsymbol{\mu}$ confunde nível médio com variação: se sensores oscilam $\pm 0{,}5\,^\circ\text{C}$ em torno de $25\,^\circ\text{C}$, o primeiro vetor singular aponta quase para a média $\boldsymbol{\mu}$ em vez da direção de máxima variância.'
+      - type: paragraph
+        text: 'Misturar unidades (milímetros com metros) causa distorção semelhante: multiplicar uma coluna por $10^3$ multiplica sua variância por $10^6$ e sequestra $\mathbf{v}_1$. Com unidades distintas, padronize dividindo $\tilde{x}_{ij}$ pelo desvio-padrão $s_j$ (PCA na matriz de correlação).'
+
+  - type: paragraph
+    text: 'O exemplo abaixo aplica as três submetas da PCA em uma malha $4 \times 2$ para separar o modo térmico comum do resíduo.'
+
+  - type: worked_example
+    id: cap18-we-pca-4x2
+    kind: worked_example
+    title: 'Exemplo 18.1: PCA exata de uma malha $4 \times 2$ de sensores'
+    setup: 'Quatro leituras de dois sensores ($^\circ\text{C}$) formam $X = \begin{bmatrix} 26 & 13 \\ 23 & 16 \\ 14 & 7 \\ 17 & 4 \end{bmatrix}$. Extraia componentes principais, reconstrução de posto $1$ e variância retida.'
+    verified_by: 'verification/cap18_verify.py::verify_worked_example_1'
+    steps:
+      - label: 'Passo 1 — Subtrair o vetor de médias'
+        subgoal: '1. Centralizar os dados'
+        text: 'Com médias $\mu_1 = 20$ e $\mu_2 = 10$, subtraímos $\boldsymbol{\mu} = [20, 10]^T$ de cada linha:'
+        formula: |
+          \tilde{X} = X - \mathbf{1}_4 \boldsymbol{\mu}^T =
+          \begin{bmatrix}
+            6 & 3 \\
+            3 & 6 \\
+            -6 & -3 \\
+            -3 & -6
+          \end{bmatrix}.
+      - label: 'Passo 2 — Extrair variâncias, valores singulares e direções'
+        subgoal: '2. Extrair componentes principais e variâncias'
+        text: 'Como $N - 1 = 3$, temos $\tilde{X}^T\tilde{X} = \begin{bmatrix} 90 & 72 \\ 72 & 90 \end{bmatrix}$ e $C = \begin{bmatrix} 30 & 24 \\ 24 & 30 \end{bmatrix}$. Logo $\lambda_1 = 54$, $\lambda_2 = 6$, $\sigma_1 = 9\sqrt{2}$ e $\sigma_2 = 3\sqrt{2}$, com direções principais:'
+        formula: |
+          \mathbf{v}_1 = \frac{1}{\sqrt{2}}\begin{bmatrix} 1 \\ 1 \end{bmatrix}, \qquad
+          \mathbf{v}_2 = \frac{1}{\sqrt{2}}\begin{bmatrix} 1 \\ -1 \end{bmatrix}.
+      - label: 'Passo 3 — Projetar em $\mathbf{v}_1$ e conferir o erro'
+        subgoal: '3. Projetar e quantificar o erro de reconstrução'
+        faded: true
+        prompt: 'Calcule $\mathbf{z}_1 = \tilde{X}\mathbf{v}_1$, $\tilde{X}_1 = \mathbf{z}_1\mathbf{v}_1^T$, o erro $\|\tilde{X} - \tilde{X}_1\|_F^2$ e a fração de variância retida.'
+        text: 'Obtemos $\mathbf{z}_1 = \frac{1}{\sqrt{2}}[9, 9, -9, -9]^T$ e $\tilde{X}_1$ com linhas $[4{,}5,\; 4{,}5]$, $[4{,}5,\; 4{,}5]$, $[-4{,}5,\; -4{,}5]$ e $[-4{,}5,\; -4{,}5]$. Cada entrada do resíduo $\tilde{X} - \tilde{X}_1$ vale $\pm 1{,}5$, donde $\|\tilde{X} - \tilde{X}_1\|_F^2 = 8(1{,}5)^2 = 18 = \sigma_2^2$ e a variância retida é $54/60 = 90\%$.'
+    takeaway: 'A direção $\mathbf{v}_1$ captura o aquecimento conjunto ($90\%$ da variância) e $\mathbf{v}_2$ isola a diferença entre sensores ($10\%$).'
+
+  - type: checkpoint
+    id: cap18-chk-pca-espectro
+    title: 'Valores singulares e autovalores da covariância'
+    prompt: 'Se $\tilde{X} \in \mathbb{R}^{5 \times 4}$ centrada tem $\sigma = (8, 4, 4, 2)$, ache $\lambda_1$ de $C = \frac{1}{N-1}\tilde{X}^T\tilde{X}$ e a porcentagem de variância na 1.ª componente. Informe $\lambda_1$ abaixo.'
+    verified_by: 'verification/cap18_verify.py::verify_checkpoint_1'
+    numeric_check:
+      expected: 16
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 12'
+      traps:
+        - value: 64
+          tol_abs: 0.000001
+          feedback: 'Faltou dividir $\sigma_1^2$ por $N - 1 = 4$.'
+        - value: 12.8
+          tol_abs: 0.000001
+          feedback: 'Divida por $N - 1 = 4$, não por $N = 5$.'
+        - value: 8
+          tol_abs: 0.000001
+          feedback: 'Use $\sigma_1^2/(N-1)$, não $\sigma_1$.'
+    answer:
+      - type: paragraph
+        text: 'Pelo [Teorema 18.1](#cap18-teo-pca-svd), $\lambda_1 = 8^2/4 = 16$ e a fração retida é $64/(64+16+16+4) = 64\%$. Critério: acertou se dividiu $\sigma_1^2$ por $N - 1 = 4$ e somou os quadrados.'
+
+  - type: heading
+    id: cap18-compressao-baixo-posto
+    level: 2
+    text: 'Compressão de Imagens e Baixo Posto'
+
+  - type: paragraph
+    text: 'A mesma truncagem SVD comprime imagens digitais e séries espaço-tempo de sensores [@eckart1936approximation; @strang2023introduction]. Quando o campo físico é suave, $A_k = \sum_{j=1}^k \sigma_j \mathbf{u}_j \mathbf{v}_j^T$ ([Equação (16.2)](cap16#cap16-eq-svd-soma)) substitui as $mn$ entradas de $A \in \mathbb{R}^{m \times n}$ por $k$ ternos $(\sigma_j, \mathbf{u}_j, \mathbf{v}_j)$.'
+
+  - type: formula
+    id: cap18-eq-taxa-compressao
+    label: "(18.3)"
+    latex: |
+      \rho(k) = \frac{k(m + n + 1)}{m n}, \qquad
+      E(k) = \frac{\|A_k\|_F^2}{\|A\|_F^2} = \frac{\sum_{j=1}^{k} \sigma_j^2}{\sum_{j=1}^{r} \sigma_j^2}, \qquad
+      \frac{\|A - A_k\|_F}{\|A\|_F} = \sqrt{1 - E(k)}.
+    intuition: 'Armazenar $(U_k, \boldsymbol{\sigma}_k, V_k)$ economiza memória quando $\rho(k) < 1$, trocando espaço pela perda relativa $\sqrt{1 - E(k)}$.'
+    annotations:
+      - symbol: 'k(m+n+1)'
+        meaning: 'Escalares guardados em $U_k$, $\boldsymbol{\sigma}_k$ e $V_k$.'
+      - symbol: '\rho(k)'
+        meaning: 'Razão entre parâmetros comprimidos e $mn$ entradas originais.'
+      - symbol: 'E(k)'
+        meaning: 'Fração da energia total (Frobenius ao quadrado) retida no posto $k$.'
+
+  - type: paragraph
+    text: 'Em uma imagem $1\,000 \times 1\,000$ ($10^6$ pixels), reter $k = 50$ modos ocupa $50 \cdot 2\,001 = 100\,050$ escalares ($\rho \approx 10{,}0\%$, compressão de $10\times$). No extremo $k = 1\,000$, porém, $\rho > 2$: só há ganho abaixo do ponto de equilíbrio $k^* = mn/(m + n + 1)$ (cerca de $n/2$ em matrizes quadradas). Absorver $\sigma_j$ em $\mathbf{u}_j$ reduz o custo para $k(m + n)$, e os graus de liberdade ortonormais são $k(m + n - k)$.'
+
+  - type: paragraph
+    text: 'No gráfico abaixo, observe o contraste na malha de sensores ($1\,000 \times 50$, com dois modos físicos somando $99\%$ da energia sobre $48$ modos de ruído): a energia retida $E(k)$ satura já em $k = 2$, enquanto o custo de armazenamento $\rho(k)$ cresce linearmente.'
+
+  - type: chart
+    id: cap18-chart-compressao-sensores
+    title: 'Energia retida $E(k)$ vs. armazenamento $\rho(k)$ na malha $1\,000 \times 50$'
+    kind: line
+    x_label: 'Posto truncado k'
+    y_label: 'Percentual (%)'
+    y_unit: '%'
+    y_min: 0
+    y_max: 105
+    labels: ['1', '2', '5', '10', '20', '30', '40', '48']
+    series:
+      - name: 'Energia retida E(k)'
+        style: solid
+        values: [80.0, 99.0, 99.06, 99.17, 99.38, 99.58, 99.79, 99.96]
+      - name: 'Armazenamento ρ(k)'
+        style: dashed
+        values: [2.1, 4.2, 10.51, 21.02, 42.04, 63.06, 84.08, 100.9]
+    annotations:
+      - axis: x
+        at: '2'
+        label: 'Joelho físico (k=2: E=99%, ρ=4,2%)'
+      - axis: y
+        at: 100
+        label: 'Limiar sem compressão (ρ = 100%)'
+    caption: 'Com $k = 2$, apenas $2\,102$ escalares ($4{,}20\%$ das $50\,000$ medições, fator $23{,}8\times$) capturam $99\%$ da energia (erro relativo $\sqrt{0{,}01} = 10\%$).'
+    alt: 'Gráfico linear comparando energia retida E(k), que salta para 99% em k=2 e fica quase plana, com o armazenamento ρ(k), que cresce linearmente de 2,1% até ultrapassar 100% em k=48.'
+    source: 'Modelo sintético verificado em `verification/cap18_verify.py::verify_section_2_compression`.'
+
+  - type: paragraph
+    text: 'O gráfico evidencia o regime de compressão: acima de $k = 2$, cada modo extra cobra $2{,}1\%$ de memória para armazenar ruído puro, até ultrapassar o tamanho original em $k = 48$. Em uma matriz de ruído branco sem estrutura, $E(k)$ cresceria em linha reta e a truncagem SVD não comprimiria.'
+
+  - type: heading
+    id: cap18-laplaciana-grafos
+    level: 2
+    text: 'Álgebra Linear Espectral de Grafos'
+
+  - type: paragraph
+    text: 'Passamos dos dados medidos à topologia de comunicação entre sensores. Um grafo não direcionado simples $G = (V, E)$ tem $n = |V|$ vértices e arestas $\{i, j\} \in E$ (sem laços nem arestas múltiplas). Para medir o quanto um sinal $\mathbf{x} \in \mathbb{R}^n$ varia entre vizinhos, construímos a matriz laplaciana.'
+
+  - type: callout
+    variant: definition
+    id: cap18-def-laplaciana-grafo
+    title: 'Adjacência, Graus e Matriz Laplaciana de um Grafo'
+    blocks:
+      - type: paragraph
+        text: 'Dado um grafo simples $G = (V, E)$ com vértices $\{1, \dots, n\}$, a **matriz de adjacência** $A_G$ tem $(A_G)_{ij} = 1$ se $\{i, j\} \in E$ e $0$ caso contrário; a **matriz de graus** é $D_G = \operatorname{diag}(d_1, \dots, d_n)$ com $d_i = \sum_j (A_G)_{ij}$. A **matriz laplaciana** é $L = D_G - A_G$ e satisfaz:'
+      - type: formula
+        id: cap18-eq-laplaciana-energia
+        label: "(18.4)"
+        latex: |
+          L = D_G - A_G, \qquad
+          \mathbf{x}^T L \mathbf{x} = \sum_{\{i,j\} \in E} (x_i - x_j)^2 \ge 0.
+        intuition: 'A forma quadrática de $L$ soma o salto quadrático $(x_i - x_j)^2$ ao longo de todas as arestas.'
+        annotations:
+          - symbol: 'D_G'
+            meaning: 'Diagonal com os graus $d_i$ dos vértices.'
+          - symbol: 'A_G'
+            meaning: 'Matriz simétrica binária de adjacência.'
+          - symbol: '\mathbf{x}^T L \mathbf{x}'
+            meaning: 'Energia de variação do sinal $\mathbf{x}$ sobre o grafo.'
+      - type: paragraph
+        text: 'Em grafos ponderados com pesos simétricos $w_{ij} > 0$, substitui-se $1$ por $w_{ij}$ em $A_G$ e $d_i = \sum_j w_{ij}$, obtendo $\mathbf{x}^T L \mathbf{x} = \sum_{\{i,j\}\in E} w_{ij}(x_i - x_j)^2$.'
+
+  - type: paragraph
+    text: 'No grafo mínimo $K_2$ (dois vértices e uma aresta), $L = \begin{bmatrix} 1 & -1 \\ -1 & 1 \end{bmatrix}$ e $\mathbf{x}^T L \mathbf{x} = (x_1 - x_2)^2 \ge 0$, anulando-se apenas quando $x_1 = x_2$. Essa propriedade conecta diretamente o núcleo e o menor autovalor positivo de $L$ à conectividade topológica de $G$ [@fiedler1973algebraic; @horn2013matrix].'
+
+  - type: callout
+    variant: proposition
+    id: cap18-prop-fiedler
+    title: 'Espectro da Laplaciana, Componentes Conexas e Conectividade de Fiedler'
+    blocks:
+      - type: paragraph
+        text: 'Seja $L = D_G - A_G$ a laplaciana de um grafo simples $G = (V, E)$ com $n$ vértices. Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Semidefinitude positiva:** $L \succeq 0$, com autovalores reais $0 = \lambda_1 \le \lambda_2 \le \dots \le \lambda_n$ e $L\mathbf{1} = \mathbf{0}$.'
+          - text: '**Multiplicidade de zero:** $\dim N(L) = c$, o número de componentes conexas de $G$, com base ortogonal dada pelos indicadores $\mathbf{1}_{V_1}, \dots, \mathbf{1}_{V_c}$.'
+          - text: '**Conectividade algébrica de Fiedler:** $\lambda_2(L) > 0 \iff G$ é conexo [@fiedler1973algebraic]; para $G$ conexo, $\lambda_2(L)$ minimiza Rayleigh em $\operatorname{span}\{\mathbf{1}\}^\perp$:'
+      - type: formula
+        id: cap18-eq-fiedler-rayleigh
+        label: "(18.5)"
+        latex: |
+          \lambda_2(L) = \min_{\substack{\mathbf{x} \perp \mathbf{1} \\ \mathbf{x} \ne \mathbf{0}}} \frac{\mathbf{x}^T L \mathbf{x}}{\mathbf{x}^T \mathbf{x}}
+          = \min_{\substack{\sum_{i=1}^{n} x_i = 0 \\ \mathbf{x} \ne \mathbf{0}}} \frac{\sum_{\{i,j\} \in E} (x_i - x_j)^2}{\sum_{i=1}^{n} x_i^2}.
+        intuition: 'O vetor de Fiedler $\mathbf{v}_2$ distribui sinais positivos e negativos equilibrados pagando o menor salto possível pelas arestas.'
+        annotations:
+          - symbol: '\lambda_2(L)'
+            meaning: 'Conectividade algébrica de Fiedler.'
+          - symbol: '\mathbf{v}_2'
+            meaning: 'Autovetor unitário de $\lambda_2(L)$ (vetor de Fiedler).'
+    proof:
+      idea: 'Agrupamos $d_i x_i^2$ por aresta para obter $\sum (x_i - x_j)^2 \ge 0$; zerar todos os quadrados obriga $\mathbf{x}$ a ser constante em cada componente conexa, fixando $\dim N(L) = c$ e $\lambda_2 > 0 \iff c = 1$.'
+      collapsible: false
+      blocks:
+        - type: paragraph
+          text: '**1. Energia e $L \succeq 0$:** $\mathbf{x}^T L \mathbf{x} = \sum_{i=1}^n d_i x_i^2 - 2\sum_{\{i,j\}\in E} x_i x_j$. Como o vértice $i$ incide em $d_i$ arestas, $\sum_{i=1}^n d_i x_i^2 = \sum_{\{i,j\}\in E}(x_i^2 + x_j^2)$, donde $\mathbf{x}^T L \mathbf{x} = \sum_{\{i,j\}\in E}(x_i - x_j)^2 \ge 0$. Logo $L \succeq 0$ ([Capítulo 15](cap15#cap15-teo-espectral)), e cada linha $i$ de $L\mathbf{1}$ vale $d_i - d_i = 0$, dando $\lambda_1 = 0$.'
+        - type: paragraph
+          text: '**2. Multiplicidade de $0$:** como $L = Q\Lambda Q^T \succeq 0$, temos $L\mathbf{x} = \mathbf{0} \iff \mathbf{x}^T L \mathbf{x} = 0 \iff x_i = x_j$ em toda aresta $\{i, j\} \in E$. Por indução ao longo de caminhos, $\mathbf{x}$ é constante em cada componente conexa $V_1, \dots, V_c$. Assim os indicadores $\mathbf{1}_{V_1}, \dots, \mathbf{1}_{V_c}$ (suportes disjuntos, logo ortogonais) formam base de $N(L)$, dando $\dim N(L) = c$.'
+        - type: paragraph
+          text: '**3. Fiedler e Rayleigh:** pela simetria de $L$, a multiplicidade algébrica de $0$ iguala $\dim N(L) = c$, logo $\lambda_2(L) > 0 \iff c = 1 \iff G$ é conexo. Nesse caso, $N(L) = \operatorname{span}\{\mathbf{1}\}$ e o quociente de Rayleigh ([Equação (15.2)](cap15#cap15-eq-rayleigh)) restrito a $\operatorname{span}\{\mathbf{1}\}^\perp$ atinge o mínimo exatamente em $\lambda_2(L)$ e no vetor de Fiedler $\mathbf{v}_2$.'
+
+  - type: paragraph
+    text: 'Para particionar $G$ em dois blocos equilibrados, atribuir $x_i \in \{+1, -1\}$ com $\sum_i x_i = 0$ faz $\mathbf{x}^T L \mathbf{x} = 4 \cdot |\text{arestas cortadas}|$. Relaxar $x_i \in \{\pm 1\}$ para valores reais em $\operatorname{span}\{\mathbf{1}\}^\perp$ recai exatamente em [(18.5)](#cap18-eq-fiedler-rayleigh): os sinais $(v_2)_i > 0$ e $(v_2)_i < 0$ revelam a **biceção espectral** sobre o gargalo de menor corte [@fiedler1973algebraic; @strang2023introduction].'
+
+  - type: worked_example
+    id: cap18-we-fiedler-6
+    kind: worked_example
+    title: 'Exemplo 18.2: Laplaciana e biceção espectral de seis sensores'
+    setup: 'Seis sensores formam dois triângulos $\{1, 2, 3\}$ e $\{4, 5, 6\}$ unidos apenas pela ponte $\{3, 4\}$ (peso $1$). Encontre $\lambda_2(L)$ e $\mathbf{v}_2$ para recuperar as duas salas.'
+    verified_by: 'verification/cap18_verify.py::verify_worked_example_2'
+    steps:
+      - label: 'Passo 1 — Montar a laplaciana $L = D_G - A_G$'
+        subgoal: '1. Montar a laplaciana da rede'
+        text: 'Os vértices $1, 2, 5, 6$ têm grau $2$ e as extremidades da ponte ($3, 4$) têm grau $3$:'
+        formula: |
+          L = \begin{bmatrix}
+            2 & -1 & -1 & 0 & 0 & 0 \\
+            -1 & 2 & -1 & 0 & 0 & 0 \\
+            -1 & -1 & 3 & -1 & 0 & 0 \\
+            0 & 0 & -1 & 3 & -1 & -1 \\
+            0 & 0 & 0 & -1 & 2 & -1 \\
+            0 & 0 & 0 & -1 & -1 & 2
+          \end{bmatrix}.
+      - label: 'Passo 2 — Reduzir o problema espectral por simetria'
+        subgoal: '2. Reduzir o problema espectral por simetria'
+        text: 'No ansatz antissimétrico entre salas $\mathbf{x} = [a, a, b, -b, -a, -a]^T$ ($\mathbf{x} \perp \mathbf{1}$), as linhas $1$ e $3$ de $L\mathbf{x} = \lambda\mathbf{x}$ reduzem o espectro $6 \times 6$ a um sistema $2 \times 2$:'
+        formula: |
+          \begin{bmatrix} 1 & -1 \\ -2 & 4 \end{bmatrix}
+          \begin{bmatrix} a \\ b \end{bmatrix}
+          = \lambda \begin{bmatrix} a \\ b \end{bmatrix}
+          \implies \lambda^2 - 5\lambda + 2 = 0
+          \implies \lambda_2 = \frac{5 - \sqrt{17}}{2} \approx 0{,}438.
+      - label: 'Passo 3 — Particionar pelos sinais de $\mathbf{v}_2$'
+        subgoal: '3. Particionar pelos sinais de $\mathbf{v}_2$'
+        faded: true
+        prompt: 'Calcule $b/a$, liste os sinais de $\mathbf{v}_2$ e diga o que acontece com $\lambda_2$ ao cortar a ponte $\{3, 4\}$.'
+        text: 'De $a - b = \lambda_2 a$ segue $b = \frac{\sqrt{17} - 3}{2}a \approx 0{,}562\,a > 0$, donde $\mathbf{v}_2 \propto [1,\, 1,\, 0{,}562,\, -0{,}562,\, -1,\, -1]^T$. Os sinais separam exatamente $\{1, 2, 3\}$ e $\{4, 5, 6\}$ (os outros autovalores são $0$, $3$ com multiplicidade $3$ e $\frac{5+\sqrt{17}}{2}$). Cortar $\{3, 4\}$ gera $2$ componentes e leva $\lambda_2 \to 0$.'
+    takeaway: 'O salto espectral $\lambda_2 \approx 0{,}438 \ll \lambda_3 = 3$ denuncia a ponte única, e os sinais de $\mathbf{v}_2$ reconstroem as duas salas.'
+
+  - type: checkpoint
+    id: cap18-chk-laplaciana-espectro
+    title: 'Leitura topológica do espectro laplaciano'
+    prompt: 'Um grafo simples $G$ ($n = 8$) tem espectro laplaciano $\{0, 0, 0, 1, 2, 2, 3, 4\}$. Quantas componentes conexas possui, quantas arestas no mínimo o conectam e quanto vale $\sum d_i$? Informe $\sum d_i$ abaixo.'
+    verified_by: 'verification/cap18_verify.py::verify_checkpoint_2'
+    numeric_check:
+      expected: 12
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 6'
+      traps:
+        - value: 6
+          tol_abs: 0.000001
+          feedback: 'Seis é $|E|$; a soma dos graus é $2|E| = \operatorname{tr}(L)$.'
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'Três é o número de componentes, não $\sum d_i$.'
+        - value: 8
+          tol_abs: 0.000001
+          feedback: 'Oito é $|V|$; some todos os autovalores.'
+    answer:
+      - type: paragraph
+        text: 'Três zeros indicam $3$ componentes conexas (ex.: $K_1 \cup P_3 \cup C_4$), exigindo ao menos $2$ arestas para conectar $G$, e $\sum d_i = \operatorname{tr}(L) = \sum \lambda_k = 12$ ($6$ arestas). Critério: acertou se contou os zeros e somou o espectro.'
+
+  - type: paragraph
+    text: 'O bloco executável abaixo verifica ambos os mecanismos em NumPy [@numpy2020harris]: compara `svd` de $\tilde{X}$ contra `eigh` de $C$ em um modo de amplitude $10^{-9}$, e extrai $\lambda_2$ e a biceção de Fiedler da rede de seis sensores sob ponte $w = 1{,}0$ e $w = 0{,}1$.'
+
+  - type: codewalk
+    id: cap18-code-pca-fiedler
+    title: 'PCA via SVD vs. covariância e biceção espectral por Fiedler'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import numpy as np
+
+      # 1. PCA: SVD direta de X_til vs. eigh(C) em modo fraco 1e-9
+      eps = 1e-9
+      X = np.array([
+          [10.0 + 1.0, 20.0 + 1.0 + eps],
+          [10.0 + 1.0, 20.0 + 1.0 - eps],
+          [10.0 - 1.0, 20.0 - 1.0 - eps],
+          [10.0 - 1.0, 20.0 - 1.0 + eps],
+      ], dtype=np.float64)
+      X_til = X - X.mean(axis=0, keepdims=True)
+      _, s_svd, _ = np.linalg.svd(X_til, full_matrices=False)
+      C = (X_til.T @ X_til) / (X_til.shape[0] - 1)
+      lam_eigh, _ = np.linalg.eigh(C)
+      s_cov = np.sqrt(np.maximum(lam_eigh[::-1], 0.0) * (X_til.shape[0] - 1))
+      print(f"sigma_2 via SVD:  {s_svd[1]:.3e} (exato = {np.sqrt(2)*eps:.3e})")
+      print(f"sigma_2 via eigh: {s_cov[1]:.3e} (perdeu o modo 1e-9)")
+
+      # 2. Laplaciana e vetor de Fiedler da malha de 6 sensores
+      def fiedler_partition(bridge_weight: float) -> tuple[float, np.ndarray]:
+          A = np.zeros((6, 6), dtype=np.float64)
+          for i, j in [(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5)]:
+              A[i, j] = A[j, i] = 1.0
+          A[2, 3] = A[3, 2] = bridge_weight
+          L = np.diag(A.sum(axis=1)) - A
+          evals, evecs = np.linalg.eigh(L)
+          v2 = evecs[:, 1]
+          return float(evals[1]), v2 if v2[0] >= 0 else -v2
+
+      for w in (1.0, 0.1):
+          lam2, v2 = fiedler_partition(w)
+          s_pos = [i + 1 for i, val in enumerate(v2) if val > 0]
+          s_neg = [i + 1 for i, val in enumerate(v2) if val < 0]
+          print(f"w={w:>3.1f} -> lambda_2={lam2:.4f}, particao={s_pos} | {s_neg}")
+    annotations:
+      - lines: "12-16"
+        note: '**1. Centralizar e fatorar:** `svd(X_til)` preserva $\sigma_2 \approx 1{,}414 \times 10^{-9}$, enquanto `eigh(C)` zera o modo ao elevar ao quadrado.'
+        shape: 'X_til: (4, 2), C: (2, 2)'
+        eq_ref: '#cap18-eq-centragem-cov'
+      - lines: "21-29"
+        note: '**2. Montar $L$ e extrair $\mathbf{v}_2$:** `eigh(L)` ordena autovalores em ordem crescente, entregando $\lambda_2$ em `evals[1]` e $\mathbf{v}_2$ em `evecs[:, 1]`.'
+        shape: 'A: (6, 6), L: (6, 6), v2: (6,)'
+        eq_ref: '#cap18-eq-fiedler-rayleigh'
+      - lines: "31-35"
+        note: '**3. Biceção por sinais:** enfraquecer a ponte de $1{,}0$ para $0{,}1$ derruba $\lambda_2$ de $0{,}4384$ para $0{,}0638$, mantendo $\{1,2,3\} \mid \{4,5,6\}$.'
+
+  - type: heading
+    id: cap18-fronteiras-pratica
+    level: 2
+    text: 'Limites Lineares e Prática no Papel'
+
+  - type: paragraph
+    text: 'Ambas as técnicas têm fronteiras claras. A PCA enxerga somente correlações lineares (momentos de segunda ordem) e sofre com *outliers* extremos porque penaliza desvios ao quadrado; dados sobre curvas não lineares escapam de subespaços planos. Já o corte único em zero de $\mathbf{v}_2$ atende dois grupos equilibrados; redes com várias comunidades ou graus muito heterogêneos exigem a laplaciana normalizada $D_G^{-1/2} L D_G^{-1/2}$ e múltiplos autovetores.'
+
+  - type: exercise
+    id: cap18-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap17
+      - cap18
+    title: 'Compressão SVD em imagem $200 \times 100$'
+    prompt:
+      - type: paragraph
+        text: 'Para $A \in \mathbb{R}^{200 \times 100}$ com $\|A\|_F = 50$ e $\sum_{j=1}^{10} \sigma_j^2 = 2\,400$: **(a)** ache os escalares de $(U_{10}, \boldsymbol{\sigma}_{10}, V_{10})$ e $\rho(10)$; **(b)** ache o maior $k_{\max}$ com $\rho(k) < 1$; **(c)** calcule $\|A - A_{10}\|_F / \|A\|_F$ (em decimal abaixo).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare $k(m + n + 1)$ com $mn$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(18.3)](#cap18-eq-taxa-compressao): erro $= \sqrt{1 - E(10)}$.'
+    numeric_check:
+      expected: 0.2
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 0.04'
+      traps:
+        - value: 0.04
+          tol_abs: 0.000001
+          feedback: 'Faltou tirar a raiz de $1 - E(10)$.'
+        - value: 0.96
+          tol_abs: 0.000001
+          feedback: 'Esse é $E(10)$, não o erro.'
+        - value: 10
+          tol_abs: 0.000001
+          feedback: 'Divida por $\|A\|_F = 50$.'
+    solution:
+      strategy: 'Comparar $301k$ com $20\,000$ e subtrair $2\,400$ de $\|A\|_F^2$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Armazenamos $10 \cdot 301 = 3\,010$ escalares, dando $\rho(10) = 3\,010 / 20\,000 = 0{,}1505$ ($15{,}05\%$, fator $6{,}64\times$).'
+        - type: paragraph
+          text: '**(b)** De $301k < 20\,000$ sai $k_{\max} = 66$ ($19\,866$ escalares).'
+        - type: paragraph
+          text: '**(c)** Como $\|A\|_F^2 = 2\,500$, temos $\|A - A_{10}\|_F^2 = 100$, logo $\|A - A_{10}\|_F = 10$ e erro relativo $10/50 = 0{,}20$ ($20\%$).'
+      audit_points:
+        - 'Achou $3\,010$ escalares e $k_{\max} = 66$.'
+        - 'Obteve erro relativo $0{,}20$ tirando a raiz de $0{,}04$.'
+      common_pitfall: 'Confundir $1 - E(10) = 4\%$ com o erro relativo ($20\%$).'
+      sanity_check: '$67 \cdot 301 = 20\,167 > 20\,000$ e $0{,}96 + 0{,}20^2 = 1$.'
+      insight: 'Erro relativo de $5\%$ exige reter $E(k) = 99{,}75\%$ da energia.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap18-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap15
+      - cap16
+      - cap18
+    title: 'PCA não centrada e distorção pela média'
+    prompt:
+      - type: paragraph
+        text: 'Para $X = \begin{bmatrix} 15 & 15 \\ 17 & 11 \\ 10 & 10 \\ 3 & 9 \\ 5 & 5 \end{bmatrix}$: **(a)** ache $\boldsymbol{\mu}$ e $\tilde{X}$; **(b)** diagonalize $C = \frac{1}{4}\tilde{X}^T\tilde{X}$ achando $\lambda_i, \sigma_i, \mathbf{v}_i$; **(c)** calcule $\tilde{X}_1$, $\|\tilde{X} - \tilde{X}_1\|_F^2$ (abaixo) e variância retida; **(d)** explique o desvio de $\mathbf{v}_1$ sem centragem.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Divida $\tilde{X}^T\tilde{X}$ por $N - 1 = 4$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\|\tilde{X} - \tilde{X}_1\|_F^2 = \sigma_2^2 = 4\lambda_2$ ([Teorema 18.1](#cap18-teo-pca-svd)).'
+    numeric_check:
+      expected: 20
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 5'
+      traps:
+        - value: 5
+          tol_abs: 0.000001
+          feedback: 'Multiplique $\lambda_2$ por $N - 1 = 4$.'
+        - value: 180
+          tol_abs: 0.000001
+          feedback: 'Esse é $\sigma_1^2$, não o erro.'
+        - value: 4.472136
+          tol_abs: 0.001
+          feedback: 'Faltou elevar $\sqrt{20}$ ao quadrado.'
+    solution:
+      strategy: 'Seguir as submetas do [Exemplo 18.1](#cap18-we-pca-4x2) e comparar $X^T X$ com $\tilde{X}^T\tilde{X}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $\boldsymbol{\mu} = [10, 10]^T$; linhas de $\tilde{X}$: $(5, 5), (7, 1), (0, 0), (-7, -1), (-5, -5)$.'
+        - type: paragraph
+          text: '**(b)** $C = \begin{bmatrix} 37 & 16 \\ 16 & 13 \end{bmatrix}$ tem $\lambda_1 = 45$, $\lambda_2 = 5$, $\sigma_1 = 6\sqrt{5}$, $\sigma_2 = 2\sqrt{5}$, $\mathbf{v}_1 = \frac{1}{\sqrt{5}}[2, 1]^T$ e $\mathbf{v}_2 = \frac{1}{\sqrt{5}}[-1, 2]^T$.'
+        - type: paragraph
+          text: '**(c)** $\mathbf{z}_1 = [3\sqrt{5}, 3\sqrt{5}, 0, -3\sqrt{5}, -3\sqrt{5}]^T$ e $\tilde{X}_1$ tem linhas $(6, 3), (6, 3), (0, 0), (-6, -3), (-6, -3)$; logo $\|\tilde{X} - \tilde{X}_1\|_F^2 = 20 = \sigma_2^2$ ($90\%$ retido).'
+        - type: paragraph
+          text: '**(d)** $X^T X = \tilde{X}^T\tilde{X} + 5\boldsymbol{\mu}\boldsymbol{\mu}^T = \begin{bmatrix} 648 & 564 \\ 564 & 552 \end{bmatrix}$ é dominada por $5\boldsymbol{\mu}\boldsymbol{\mu}^T$ (traço $1\,000$ vs. $200$), girando o eixo principal para $[1, 1]^T/\sqrt{2}$.'
+      audit_points:
+        - 'Obteve $C$, $\lambda_1 = 45$, $\lambda_2 = 5$ e $\mathbf{v}_1 = \frac{1}{\sqrt{5}}[2, 1]^T$.'
+        - 'Confirmou $\|\tilde{X} - \tilde{X}_1\|_F^2 = 20$ e o termo $5\boldsymbol{\mu}\boldsymbol{\mu}^T$.'
+      common_pitfall: 'Ignorar $N\boldsymbol{\mu}\boldsymbol{\mu}^T$ em $X^T X$.'
+      sanity_check: '$\|\tilde{X}_1\|_F^2 + \|\tilde{X} - \tilde{X}_1\|_F^2 = 180 + 20 = 200$.'
+      insight: 'Centralizar projeta cada coluna em $\operatorname{span}\{\mathbf{1}_N\}^\perp$.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap18-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap15
+      - cap18
+    title: 'Biceção espectral de $P_4$ e saturação da ponte'
+    prompt:
+      - type: paragraph
+        text: 'Em $P_4$ ($1 - 2 - 3 - 4$), $\{1, 2\}$ e $\{3, 4\}$ têm peso $1$ e $\{2, 3\}$ tem peso $w > 0$. **(a)** Monte $L(w)$ e cheque $L(w)\mathbf{1} = \mathbf{0}$. **(b)** Via $[a, b, b, a]^T$ e $[a, b, -b, -a]^T$, ache os autovalores de $L(w)$. **(c)** Em $w = 3/4$, calcule $\lambda_2(3/4)$ (abaixo), $\mathbf{v}_2$ e a biceção. **(d)** Prove $\lambda_2(w) < 1$ e $\lim_{w\to\infty}\lambda_2(w) = 1$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cada subespaço gera um bloco $2 \times 2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Racionalize $1 + w - \sqrt{w^2 + 1}$ pelo conjugado.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Com $\{2, 3\}$ fundidos, o que prende $1$ e $4$?'
+    numeric_check:
+      expected: 0.5
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 0.75'
+      traps:
+        - value: 0.75
+          tol_abs: 0.000001
+          feedback: 'Esse é o peso $w$, não $\lambda_2(w)$.'
+        - value: 2
+          tol_abs: 0.000001
+          feedback: 'Dois é o modo simétrico $[1, -1, -1, 1]^T$.'
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'Três é $\lambda_4(3/4)$.'
+    solution:
+      strategy: 'Bloquear $L(w)$ por reflexão e racionalizar $\lambda_2(w)$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $L(w)$ tem diagonal $(1, 1+w, 1+w, 1)$ e subdiagonais $(-1, -w, -1)$, somando $0$ por linha.'
+        - type: paragraph
+          text: '**(b)** O bloco simétrico $\begin{bmatrix} 1 & -1 \\ -1 & 1 \end{bmatrix}$ dá $\{0, 2\}$; o antissimétrico $\begin{bmatrix} 1 & -1 \\ -1 & 1+2w \end{bmatrix}$ dá $\lambda_{\pm}(w) = 1 + w \pm \sqrt{w^2 + 1}$.'
+        - type: paragraph
+          text: '**(c)** Em $w = 3/4$, o espectro é $\{0,\, 0{,}5,\, 2,\, 3\}$ e $\mathbf{v}_2 = \frac{1}{\sqrt{10}}[2, 1, -1, -2]^T$, separando $\{1, 2\} \mid \{3, 4\}$.'
+        - type: paragraph
+          text: '**(d)** $\sqrt{w^2 + 1} > w \implies \lambda_2(w) < 1$, e $\lambda_2(w) = \frac{2w}{1 + w + \sqrt{w^2 + 1}} \to 1$: fundir $\{2, 3\}$ reduz $P_4$ a $P_3$ ($\lambda_2(P_3) = 1$).'
+      audit_points:
+        - 'Obteve $\{0, 2, 1 + w \pm \sqrt{w^2+1}\}$.'
+        - 'Calculou $\lambda_2(3/4) = 0{,}5$, $\mathbf{v}_2$ e o limite $1$.'
+      common_pitfall: 'Errar o sinal de $-w(-b) = +wb$ no bloco antissimétrico.'
+      sanity_check: 'Em $w = 1$, $\lambda_2 = 2 - \sqrt{2}$; em $w \to 0^+$, $\lambda_2 \to 0$.'
+      insight: 'A conectividade algébrica é limitada pelo gargalo global mais fraco.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap18-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap15
+      - cap16
+      - cap18
+    title: 'Invariâncias da PCA e cotas da laplaciana'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou exiba contraexemplo: **(i)** se $\tilde{Y} = \tilde{X}Q$ ($Q$ ortogonal), $C_{\tilde{Y}}$ preserva os autovalores de $C_{\tilde{X}}$ e $\mathbf{v}_j(\tilde{Y}) = Q^T\mathbf{v}_j(\tilde{X})$; **(ii)** se $\tilde{Y} = \tilde{X}D$ ($D$ diagonal positiva), $\mathbf{v}_1(\tilde{Y})$ é paralelo a $D\mathbf{v}_1(\tilde{X})$; **(iii)** em todo grafo simples $G$, $\sum \lambda_k(L)$ é par e $\lambda_n(L) \le 2 d_{\max}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Contraste $Q^T C_{\tilde{X}} Q$ com $D C_{\tilde{X}} D$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Limite $(x_i - x_j)^2$ via $x_i^2 + x_j^2$ em Rayleigh.'
+    solution:
+      verdict: '**(i) verdadeira**; **(ii) falsa**; **(iii) verdadeira**.'
+      strategy: 'Semelhança ortogonal em (i), contraexemplo $4 \times 2$ em (ii) e $(x_i - x_j)^2 \le 2(x_i^2 + x_j^2)$ em (iii).'
+      steps:
+        - type: paragraph
+          text: '**(i) Verdadeira.** $\tilde{Y}$ permanece centrada e $C_{\tilde{Y}} = Q^T C_{\tilde{X}} Q$ é semelhante a $C_{\tilde{X}}$, mantendo os autovalores, com $C_{\tilde{Y}}(Q^T \mathbf{v}_j) = \lambda_j(Q^T \mathbf{v}_j)$.'
+        - type: paragraph
+          text: '**(ii) Falsa.** Com $\tilde{X}$ de linhas $(2, 1), (1, 2), (-2, -1), (-1, -2)$ e $D = \operatorname{diag}(2, 1)$, temos $\mathbf{v}_1 = \frac{1}{\sqrt{2}}[1, 1]^T$, mas $\tilde{Y}^T\tilde{Y} = \begin{bmatrix} 40 & 16 \\ 16 & 10 \end{bmatrix}$ leva $[2, 1]^T$ em $[96, 42]^T$, não paralelo a $[2, 1]^T$.'
+        - type: paragraph
+          text: '**(iii) Verdadeira.** $\sum \lambda_k = \operatorname{tr}(L) = 2|E|$ é par. Como $(x_i - x_j)^2 \le 2(x_i^2 + x_j^2)$, obtemos $\mathbf{x}^T L \mathbf{x} \le 2\sum_i d_i x_i^2 \le 2 d_{\max}\|\mathbf{x}\|_2^2$, logo $\lambda_n(L) \le 2 d_{\max}$ por Rayleigh.'
+      audit_points:
+        - 'Provou (i) por semelhança ortogonal e exibiu contraexemplo em (ii).'
+        - 'Usou $\operatorname{tr}(L) = 2|E|$ e $(x_i - x_j)^2 \le 2(x_i^2 + x_j^2)$ em (iii).'
+      common_pitfall: 'Tratar congruência $D C D$ como semelhança.'
+      sanity_check: 'Em $K_{d,d}$ (ex.: $K_2$), $x_i = \pm 1$ atinge $\lambda_n(L) = 2 d_{\max}$.'
+      insight: 'PCA é invariante por rotações ortogonais, mas depende das unidades.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap18-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 22
+    source_chapters:
+      - cap06
+      - cap15
+      - cap16
+      - cap17
+      - cap18
+    title: 'Incidência $B$, $L = B^T B$ e subespaços de $G$'
+    prompt:
+      - type: paragraph
+        text: 'Oriente cada aresta $e = (i \to j)$ de $G$ ($n$ vértices, $m$ arestas) em $B \in \mathbb{R}^{m\times n}$ ($-1$ em $i$, $+1$ em $j$). **(a)** Prove $L = B^T B$ independente da orientação e $\sigma_k(B) = \sqrt{\lambda_k(L)}$. **(b)** Via [Capítulo 06](cap06) e [Proposição 18.1](#cap18-prop-fiedler), prove $\operatorname{posto}(B) = n - c$ e ache $\dim N(B^T)$. **(c)** No triângulo $\{1, 2, 3\}$ mais $\{3, 4\}$, ache base de $N(B^T)$, $\sigma_1(B)$ e $\lambda_2(L)$ (abaixo).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare $\|B\mathbf{x}\|_2^2$ com [(18.4)](#cap18-eq-laplaciana-energia).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $N(B^T B) = N(B)$ e $\dim N(B^T) = m - \operatorname{posto}(B)$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (c), $[1, -1, 0, 0]^T$ é autovetor; reduza o resto a $2 \times 2$.'
+    numeric_check:
+      expected: 1
+      tol_abs: 0.000001
+      placeholder: 'Ex.: 2'
+      traps:
+        - value: 3
+          tol_abs: 0.000001
+          feedback: 'Três é $\lambda_3$; há autovalor positivo menor.'
+        - value: 4
+          tol_abs: 0.000001
+          feedback: 'Quatro é $\lambda_4(L)$, não $\lambda_2(L)$.'
+        - value: 2
+          tol_abs: 0.000001
+          feedback: 'Dois é $\sigma_1(B)$; informe $\lambda_2(L)$.'
+    solution:
+      strategy: 'Igualar $\|B\mathbf{x}\|_2^2$ a $\mathbf{x}^T L \mathbf{x}$, aplicar os quatro subespaços e diagonalizar $L$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Cada linha $\mathbf{b}_e^T$ dá $\mathbf{b}_e^T\mathbf{x} = x_j - x_i$, logo $\mathbf{x}^T(B^T B)\mathbf{x} = \|B\mathbf{x}\|_2^2 = \mathbf{x}^T L \mathbf{x}$. Por simetria, $L = B^T B \succeq 0$ (invariante por sinal das linhas) e $\sigma_k(B) = \sqrt{\lambda_k(L)}$ ([Capítulo 16](cap16#cap16-teo-svd)).'
+        - type: paragraph
+          text: '**(b)** Como $\dim N(B) = \dim N(L) = c$, o Teorema do Núcleo e da Imagem dá $\operatorname{posto}(B) = n - c$ e $\dim N(B^T) = m - n + c$ (ciclos independentes).'
+        - type: paragraph
+          text: '**(c)** Com $e_1 = (1\to 2)$, $e_2 = (2\to 3)$, $e_3 = (3\to 1)$ e $e_4 = (3\to 4)$, $N(B^T)$ é gerado por $[1, 1, 1, 0]^T$. Em $L = B^T B$, temos $\lambda_1 = 0$ ($\mathbf{1}$) e $\lambda = 3$ ($[1, -1, 0, 0]^T$); em $[a, a, -2a-c, c]^T$, $\begin{bmatrix} 3 & 1 \\ 2 & 2 \end{bmatrix}$ dá $\lambda_2 = 1$, $\lambda_4 = 4$ e $\sigma_1(B) = 2$.'
+      audit_points:
+        - 'Provou $L = B^T B$ e $\sigma_k(B) = \sqrt{\lambda_k(L)}$.'
+        - 'Deduziu $\operatorname{posto}(B) = n - c$, $\dim N(B^T) = m - n + c$ e $\{0, 1, 3, 4\}$.'
+      common_pitfall: 'Supor que inverter uma aresta muda $B^T B$.'
+      sanity_check: '$\operatorname{tr}(L) = 8 = 0 + 1 + 3 + 4 = \|B\|_F^2$.'
+      insight: 'Fatorar $L = B^T B$ permite aplicar SVD em $B$ sem quadrar o condicionamento ([Capítulo 19](cap19)).'
+      verified_by: 'verification/cap18_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Vimos como a SVD e o Teorema Espectral governam a PCA, a compressão de baixo posto e a biceção espectral de grafos, mas também o perigo numérico de formar produtos $\tilde{X}^T\tilde{X}$ ou $B^T B$. No [Capítulo 19](cap19), encerramos o volume quantificando essa sensibilidade com normas matriciais induzidas, o número de condição $\kappa_2(A) = \sigma_1/\sigma_r$ e a aritmética IEEE 754.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: pearson1901lines
+        context: 'Formulação geométrica da PCA por mínimo erro quadrático de projeção.'
+      - cite: hotelling1933analysis
+        context: 'Formulação estatística da PCA por máxima variância projetada.'
+      - cite: eckart1936approximation
+        context: 'Aproximação ótima de baixo posto que fundamenta a compressão SVD e o critério de Pearson.'
+      - cite: fiedler1973algebraic
+        context: 'Conectividade algébrica $\lambda_2(L)$ e vetor de Fiedler na teoria espectral de grafos.'
+      - cite: strang2023introduction
+        context: 'Aplicações da SVD a PCA, compressão e matrizes de incidência e laplacianas.'
+      - cite: trefethen1997numerical
+        context: 'Estabilidade numérica da PCA via SVD direta em vez de $\tilde{X}^T\tilde{X}$.'
+      - cite: golub2013matrix
+        context: 'Algoritmos matriciais para SVD truncada, PCA e autoproblemas simétricos.'
+      - cite: horn2013matrix
+        context: 'Quociente de Rayleigh e espectro de matrizes semidefinidas positivas.'
+      - cite: numpy2020harris
+        context: 'Rotinas `np.linalg.svd` e `np.linalg.eigh` usadas no bloco executável.'
