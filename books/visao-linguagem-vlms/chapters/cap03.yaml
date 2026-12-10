@@ -1,0 +1,685 @@
+id: cap03
+kind: chapter
+number: "03"
+title: 'Pré-Treinamento Visual Autossupervisionado: MAE, DINOv2 e *Register Tokens*'
+summary: 'Como reconstrução mascarada (MAE), autodestilação sem rótulos (DINOv2) e *register tokens* constroem representações visuais densas, limpas e complementares aos codificadores guiados por linguagem.'
+status: revisado
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Um modelo visão-linguagem treinado com centenas de milhões de legendas reconhece raças de cães e lê placas em fotografias, mas ainda erra qual carro está à frente, conta mal objetos sobrepostos e falha ao alinhar duas vistas da mesma cadeira. Enquanto isso, redes treinadas apenas sobre imagens brutas, sem nunca ler uma única palavra, separam partes de objetos e profundidade relativa com precisão geométrica [@tong2024cambrian; @oquab2023dinov2; @he2021mae].'
+
+  - type: chapter_contract
+    context: 'Nos capítulos anteriores transformamos imagens em sequências de patches no ViT ([Capítulo 01](cap01)) e lidamos com posição 2D e resoluções dinâmicas ([Capítulo 02](cap02)). Agora examinamos o que o codificador visual aprende antes mesmo de ver texto, preparando o contraste com o alinhamento contrastivo do [Capítulo 04](cap04).'
+    prerequisites:
+      - 'Patchificação em *Vision Transformers* (ViT), projeção linear e custo $O(N_v^2 d_v)$ da autoatenção ([Capítulo 01](cap01)).'
+      - 'Codificação posicional 2D e contagem de patches em grades de múltiplas resoluções ([Capítulo 02](cap02)).'
+      - 'Entropia cruzada, *softmax* com temperatura e regra da cadeia em redes neurais.'
+    objectives:
+      - 'Derivar a perda restrita aos patches mascarados e a economia computacional assimétrica do MAE sob mascaramento de $75\%$.'
+      - 'Formular a autodestilação professor-aluno do DINOv2 com média móvel exponencial, centralização e modelagem local em patches (iBOT).'
+      - 'Explicar os artefatos de alta norma em patches de fundo de ViTs grandes e calcular o custo marginal exato de *register tokens*.'
+      - 'Comparar representações autossupervisionadas e guiadas por linguagem, motivando a fusão de múltiplos codificadores visuais em VLMs.'
+    key_terms:
+      - term: '*Masked Autoencoders* (MAE)'
+        role: 'Pré-treinamento por reconstrução de patches mascarados com codificador restrito aos tokens visíveis.'
+      - term: 'Autodestilação por EMA'
+        role: 'Treinamento sem rótulos em que um professor atualizado por média móvel exponencial gera alvos estáveis para o aluno.'
+      - term: '*Register tokens*'
+        role: 'Tokens extras aprendidos que absorvem memória global durante a atenção e são descartados na saída espacial.'
+      - term: 'Geometria espacial densa'
+        role: 'Representações por patch que preservam correspondência fina, profundidade e contornos locais.'
+
+  - type: heading
+    id: cap03-mae-assimetria
+    level: 2
+    text: 'Redundância espacial e assimetria MAE'
+
+  - type: paragraph
+    text: 'No processamento de linguagem natural, mascarar cerca de $15\%$ dos tokens em modelos como o BERT (*Bidirectional Encoder Representations from Transformers*) cria uma tarefa genuinamente difícil. Cada palavra carrega alta densidade semântica, de modo que prever um único termo ausente exige inferir sintaxe e contexto global.'
+
+  - type: paragraph
+    text: 'Em imagens naturais, a estatística local é drasticamente distinta. Patches adjacentes de $16 \times 16$ pixels compartilham cor, iluminação e textura contínua. Se ocultarmos apenas $15\%$ dos patches, a rede resolve o problema por interpolação rasa dos vizinhos imediatos, sem precisar representar forma ou estrutura global do objeto.'
+
+  - type: paragraph
+    text: 'Os *Masked Autoencoders* (MAE, autoencoders mascarados) rompem essa redundância aplicando uma taxa de mascaramento agressiva de $m = 75\%$ [@he2021mae]. Com três quartos da imagem ausentes, a interpolação local deixa de bastar e o modelo precisa reconstruir geometria coerente a partir de fragmentos esparsos.'
+
+  - type: paragraph
+    text: 'A segunda ideia estrutural do MAE é a arquitetura assimétrica. O codificador ViT pesado processa exclusivamente os $N_{\text{vis}} = (1 - m) N_v$ patches visíveis, sem nenhum token `[MASK]`. Apenas depois do codificador inserimos tokens de máscara compartilhados e codificações posicionais para alimentar um decodificador raso, descartado após o pré-treino.'
+
+  - type: paragraph
+    text: 'O objetivo de reconstrução mede o erro quadrático médio (MSE, *Mean Squared Error*) entre pixels normalizados originais e previstos, avaliado estritamente sobre o conjunto $\mathcal{M}$ de índices mascarados:'
+
+  - type: formula
+    id: cap03-eq-mae-loss
+    label: '(3.1)'
+    latex: |
+      \mathcal{L}_{\text{MAE}}
+      = \frac{1}{|\mathcal{M}|} \sum_{i \in \mathcal{M}}
+        \left\| \hat{\mathbf{p}}_i - \tilde{\mathbf{p}}_i \right\|_2^2
+    intuition: 'Penalizar apenas os patches ocultos força o codificador a extrair estrutura global em vez de copiar pixels já recebidos na entrada.'
+    annotations:
+      - symbol: '\mathcal{M}'
+        meaning: 'Conjunto de índices dos $N_{\text{mask}} = m N_v$ patches mascarados.'
+      - symbol: '\tilde{\mathbf{p}}_i'
+        meaning: 'Vetor de pixels do patch $i$ normalizado por sua média e desvio-padrão locais.'
+      - symbol: '\hat{\mathbf{p}}_i'
+        meaning: 'Reconstrução do patch $i$ produzida pelo decodificador leve.'
+
+  - type: paragraph
+    text: 'Teste os dois extremos da [Equação (3.1)](#cap03-eq-mae-loss). Quando $m \to 0$, quase toda a imagem está visível e o erro cai facilmente por suavização local; quando $m \to 1$, a informação restante torna-se insuficiente para determinar o conteúdo da cena. Incluir patches visíveis na soma diluiria os gradientes sobre cópias triviais da entrada.'
+
+  - type: paragraph
+    text: 'Para quantificar o ganho real de velocidade do codificador MAE, contabilizamos as operações em ponto flutuante (FLOPs, *Floating-Point Operations*) de uma camada padrão de ViT [@dosovitskiy2020vit] com sequência ativa de comprimento $N$, largura $d_v$ e expansão $4\times$ no MLP (*Multi-Layer Perceptron*). As projeções lineares ($\mathbf{Q}, \mathbf{K}, \mathbf{V}, \mathbf{O}$) somam $8 N d_v^2$, o bloco MLP soma $16 N d_v^2$, e os produtos da autoatenção ($\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{P}\mathbf{V}$) somam $4 N^2 d_v$:'
+
+  - type: formula
+    id: cap03-eq-vit-flops
+    label: '(3.2)'
+    latex: |
+      \operatorname{FLOPs}_{\text{camada}}(N, d_v)
+      = 24 N d_v^2 + 4 N^2 d_v
+      = 4 N d_v (6 d_v + N)
+    intuition: 'O custo de cada camada ViT combina um termo linear em $N$ (projeções e MLP) com um termo quadrático em $N^2$ (pares de atenção).'
+    annotations:
+      - symbol: '24 N d_v^2'
+        meaning: 'FLOPs das quatro projeções da atenção ($8 N d_v^2$) mais as duas camadas lineares do MLP ($16 N d_v^2$).'
+      - symbol: '4 N^2 d_v'
+        meaning: 'FLOPs dos produtos matriciais $\mathbf{Q}\mathbf{K}^\top$ e $\mathbf{P}\mathbf{V}$ entre todos os $N^2$ pares de tokens.'
+
+  - type: paragraph
+    text: 'Substituindo $N = N_{\text{vis}} = (1 - m)N_v$ com $m = 0{,}75$ na [Equação (3.2)](#cap03-eq-vit-flops), o termo de atenção cai pelo fator quadrático $0{,}25^2 = 1/16$ (apenas $6{,}25\%$ dos pares originais), enquanto projeções e MLP caem pelo fator linear $0{,}25$. O gráfico abaixo compara as três curvas relativas no codificador ViT-L/14 ($N_v = 576, d_v = 1024$) ao longo da razão de mascaramento.'
+
+  - type: chart
+    id: cap03-chart-mae-flops
+    title: 'Custo relativo do codificador MAE versus razão de mascaramento $m$'
+    kind: line
+    x_label: 'Razão de mascaramento m'
+    y_label: 'Custo relativo ao ViT completo'
+    y_unit: '%'
+    y_min: 0
+    y_max: 105
+    labels:
+      - '0%'
+      - '25%'
+      - '50%'
+      - '75%'
+      - '90%'
+    series:
+      - name: 'Linear: projeções + MLP (1 - m)'
+        values: [100.0, 75.0, 50.0, 25.0, 10.0]
+        style: dashed
+      - name: 'Total da camada ViT-L/14 (N_v=576)'
+        values: [100.0, 73.39, 47.86, 23.39, 9.23]
+        style: solid
+      - name: 'Atenção quadrática (1 - m)^2'
+        values: [100.0, 56.25, 25.0, 6.25, 1.0]
+        style: dotted
+    annotations:
+      - axis: x
+        at: '75%'
+        label: 'Regime MAE (m = 75%)'
+    caption: 'Custo relativo (%) de uma camada ViT-L/14 ($N_v = 576$, $d_v = 1024$) no codificador MAE. A curva total acompanha de perto o termo linear porque $6 d_v = 6144$ ainda supera $N_v = 576$, mas beneficia-se do colapso quadrático da atenção.'
+    alt: 'Gráfico de linhas mostrando a queda percentual de FLOPs lineares, totais da camada ViT-L/14 e da atenção quadrática à medida que o mascaramento m varia de 0% a 90%, com destaque em m = 75%.'
+    source: 'Cálculo exato pela [Equação (3.2)](#cap03-eq-vit-flops), verificado em `verification/cap03_verify.py`.'
+
+  - type: paragraph
+    text: 'A curva sólida revela um ponto sutil de engenharia: embora a matriz de atenção encolha $16\times$ em $m = 75\%$, o custo total da camada cai para $23{,}39\%$ (ganho de $4{,}27\times$), pois o MLP domina quando $N_v < 6 d_v$. A atenção quadrática só puxa o ganho total para perto de $16\times$ em resoluções muito altas.'
+
+  - type: checkpoint
+    id: cap03-chk-mae-ratio
+    title: 'Efeito da resolução no ganho relativo do MAE'
+    prompt: 'Mantendo $d_v = 1024$ e $m = 75\%$, aumentamos a resolução da imagem de $N_v = 256$ para $N_v = 1024$ patches. O fator de aceleração total da camada do codificador MAE em relação ao ViT completo permanece constante, diminui ou aumenta? Justifique em uma frase usando a [Equação (3.2)](#cap03-eq-vit-flops).'
+    answer:
+      - type: paragraph
+        text: 'Aumenta (de $4{,}12\times$ para $4{,}48\times$), pois o termo quadrático $4 N^2 d_v$ ganha peso frente ao termo linear $24 N d_v^2$ quando $N_v$ cresce, aproximando o ganho combinado do limite $16\times$ da atenção. Critério de auditoria: acertou se identificou que o crescimento de $N_v / (6 d_v)$ amplifica o peso do fator $(1 - m)^{-2} = 16$ sobre o fator linear $(1 - m)^{-1} = 4$.'
+
+  - type: heading
+    id: cap03-dinov2-autodestilacao
+    level: 2
+    text: 'Autodestilação sem rótulos no DINOv2'
+
+  - type: paragraph
+    text: 'Reconstruir pixels no MAE produz ótimos pesos para ajuste fino supervisionado, mas gasta parte da capacidade do modelo prevendo ruído e texturas de alta frequência. Para obter representações prontas para uso direto em tarefas densas e busca visual sem ajuste fino, o aprendizado autossupervisionado (SSL, *Self-Supervised Learning*) migrou da reconstrução de pixels para a previsão em espaço latente.'
+
+  - type: paragraph
+    text: 'O DINOv2 adota uma arquitetura professor-aluno (*teacher-student*) sem rótulos humanos [@oquab2023dinov2]. Ambos os ramos compartilham o mesmo *backbone* ViT seguido de uma cabeça de projeção de $K$ protótipos. Apenas o aluno $\theta_s$ recebe gradientes; o professor $\theta_t$ evolui como média móvel exponencial (EMA, *Exponential Moving Average*) dos pesos do aluno.'
+
+  - type: paragraph
+    text: 'A cada imagem, geramos duas visões globais amplas e vários recortes locais menores. O professor enxerga somente as visões globais, enquanto o aluno processa visões globais e locais. Forçar o aluno a prever, a partir de um recorte pequeno (como a roda de uma bicicleta), a distribuição semântica que o professor atribuiu à cena inteira cria correspondência parte-todo sem nenhuma palavra.'
+
+  - type: paragraph
+    text: 'O treinamento minimiza a entropia cruzada entre as distribuições de probabilidade normalizadas do professor e do aluno, estabilizada por centralização $\mathbf{c}$ e temperaturas assimétricas $\tau_t < \tau_s$:'
+
+  - type: formula
+    id: cap03-eq-dinov2-ema-loss
+    label: '(3.3)'
+    latex: |
+      \begin{aligned}
+      \theta_t &\leftarrow \lambda\,\theta_t + (1 - \lambda)\,\theta_s, \\
+      P_t(x) &= \operatorname{softmax}\!\left(\frac{g_{\theta_t}(x) - \mathbf{c}}{\tau_t}\right),
+      \qquad
+      P_s(x') = \operatorname{softmax}\!\left(\frac{g_{\theta_s}(x')}{\tau_s}\right), \\
+      \mathcal{L}_{\text{DINO}} &= - \sum_{k=1}^{K} P_t^{(k)}(x)\,\log P_s^{(k)}(x').
+      \end{aligned}
+    intuition: 'Um professor mais lento e com temperatura mais baixa fornece alvos nítidos e estáveis, enquanto a subtração do centro impede que um único protótipo domine todas as imagens.'
+    annotations:
+      - symbol: '\lambda \in (0, 1)'
+        meaning: 'Coeficiente de momento da EMA (tipicamente próximo de $0{,}996$ a $0{,}999$), mantendo $\theta_t$ suave.'
+      - symbol: '\mathbf{c} \in \mathbb{R}^K'
+        meaning: 'Vetor de centralização atualizado por EMA das médias dos *logits* do professor no lote.'
+      - symbol: '\tau_t < \tau_s'
+        meaning: 'Temperaturas assimétricas (ex.: $\tau_t = 0{,}04$ e $\tau_s = 0{,}10$) que aguçam a saída do professor.'
+
+  - type: paragraph
+    text: 'Dois mecanismos opostos da [Equação (3.3)](#cap03-eq-dinov2-ema-loss) bloqueiam o colapso trivial de representações. O aguçamento ($\tau_t \ll \tau_s$) impede o colapso uniforme em que $P_t^{(k)} = 1/K$ para todo $k$. A centralização $\mathbf{c}$ (ou normalização Sinkhorn-Knopp no DINOv2) impede o colapso oposto, em que uma única coordenada domina com probabilidade $1$ independentemente da imagem.'
+
+  - type: paragraph
+    text: 'Além da destilação global no token `[CLS]`, o DINOv2 acopla um objetivo local por patch herdado do iBOT (*Image BERT Pre-training with Online Tokenizer*) [@oquab2023dinov2]. Parte dos patches de entrada do aluno é mascarada, e seus vetores de saída precisam prever as distribuições dos patches correspondentes produzidos pelo professor sobre a imagem intacta. Essa combinação entre consistência global e previsão latente por patch explica por que o DINOv2 alinha partes anatômicas e estima profundidade com alta fidelidade.'
+
+  - type: callout
+    variant: pitfall
+    id: cap03-pitfall-colapso-dino
+    title: 'Colapso silencioso ao remover `no_grad` ou centralização'
+    blocks:
+      - type: paragraph
+        text: 'Se o ramo professor participar da retropropagação em vez de usar `torch.no_grad()` e atualização EMA, aluno e professor convergem em poucos passos para uma função constante com perda $\mathcal{L}_{\text{DINO}} \approx 0$.'
+      - type: paragraph
+        text: 'O mesmo ocorre de forma mais sutil se mantivermos $\theta_t$ congelado por EMA e $\tau_t = 0{,}04$, mas desligarmos a centralização $\mathbf{c}$: qualquer pequeno viés aditivo em um protótipo é amplificado em $25\times$ por $1/\tau_t$, levando $P_t$ a um vetor *one-hot* idêntico para todo o conjunto de dados.'
+
+  - type: heading
+    id: cap03-register-tokens
+    level: 2
+    text: 'Artefatos de atenção e *register tokens*'
+
+  - type: paragraph
+    text: 'Apesar do desempenho denso do DINOv2, inspecionar os mapas de atenção de ViTs grandes (treinados por SSL, supervisão ou texto) revelou uma patologia inesperada [@darcet2023registers]. Patches isolados em regiões vazias de fundo, como céu uniforme ou parede lisa, exibiam normas $\ell_2$ até dez vezes maiores que patches de objetos principais, concentrando picos espúrios de atenção.'
+
+  - type: paragraph
+    text: 'Darcet et al. [@darcet2023registers] diagnosticaram a causa estrutural: modelos grandes precisam de posições temporárias de memória global para agregar estatísticas da cena entre camadas. Como patches de fundo carregam informação local altamente redundante e previsível pelos vizinhos, o ViT sacrifica sua identidade espacial e os reaproveita como blocos de rascunho.'
+
+  - type: paragraph
+    text: 'A correção é minimalista e limpa. Concatenamos $R_{\text{reg}}$ ***register tokens*** aprendidos, independentes da entrada, à sequência do ViT (tipicamente $R_{\text{reg}} = 4$). Eles participam de todas as camadas de autoatenção, absorvendo o tráfego global de rascunho, e são descartados na saída para devolver um mapa espacial limpo de dimensão `(B, N_v, d_v)`.'
+
+  - type: callout
+    variant: proposition
+    id: cap03-prop-custo-registers
+    title: 'Proposição 3.1: Sobrecusto exato de FLOPs dos *register tokens*'
+    blocks:
+      - type: paragraph
+        text: 'Em uma camada ViT com sequência base $N_0 = N_v + 1$ (patches mais `[CLS]`) e largura $d_v$, adicionar $R_{\text{reg}} \ge 1$ *register tokens* produz o acréscimo relativo exato de FLOPs:'
+      - type: formula
+        id: cap03-eq-custo-registers
+        label: '(3.4)'
+        latex: |
+          \Delta_{\text{reg}}(N_0, R_{\text{reg}}, d_v)
+          = \frac{\operatorname{FLOPs}_{\text{camada}}(N_0 + R_{\text{reg}}, d_v)}{\operatorname{FLOPs}_{\text{camada}}(N_0, d_v)} - 1
+          = \frac{R_{\text{reg}}}{N_0} \cdot \frac{6 d_v + 2 N_0 + R_{\text{reg}}}{6 d_v + N_0}
+        intuition: 'Quando $N_0 \ll 6 d_v$, o sobrecusto cresce quase linearmente como $R_{\text{reg}} / N_0$; apenas em sequências muito longas aproxima-se do limite $2 R_{\text{reg}} / N_0$.'
+    proof:
+      idea: 'Substituímos $N_0 + R_{\text{reg}}$ na fórmula fatorada da [Equação (3.2)](#cap03-eq-vit-flops), cancelamos o fator comum $4 d_v$ e expandimos a diferença dos polinômios quadráticos no numerador.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: 'Pela [Equação (3.2)](#cap03-eq-vit-flops), $\operatorname{FLOPs}_{\text{camada}}(N, d_v) = 4 d_v (6 d_v N + N^2)$. Cancelando $4 d_v$ na razão:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \Delta_{\text{reg}}
+            &= \frac{6 d_v (N_0 + R_{\text{reg}}) + (N_0 + R_{\text{reg}})^2 - (6 d_v N_0 + N_0^2)}{N_0 (6 d_v + N_0)} \\
+            &= \frac{6 d_v R_{\text{reg}} + 2 N_0 R_{\text{reg}} + R_{\text{reg}}^2}{N_0 (6 d_v + N_0)}
+            = \frac{R_{\text{reg}}}{N_0} \cdot \frac{6 d_v + 2 N_0 + R_{\text{reg}}}{6 d_v + N_0}.
+            \end{aligned}
+
+  - type: paragraph
+    text: 'A [Proposição 3.1](#cap03-prop-custo-registers) mostra que o preço computacional de limpar os mapas de atenção é minúsculo. Vamos aplicar a [Equação (3.2)](#cap03-eq-vit-flops) e a [Equação (3.4)](#cap03-eq-custo-registers) em números concretos no exemplo seguinte, estruturando a conta em três submetas reutilizáveis.'
+
+  - type: worked_example
+    id: cap03-we-contabilidade-mae-reg
+    kind: worked_example
+    title: 'Exemplo 3.1: Contabilidade de FLOPs no MAE ($m = 75\%$) e custo de *register tokens*'
+    setup: 'Compare (a) a economia por camada do codificador MAE ($m = 0{,}75$) em um ViT-B/16 ($224 \times 224 \Rightarrow N_v = 196, d_v = 768$) e em um ViT-L/14 ($336 \times 336 \Rightarrow N_v = 576, d_v = 1024$); e (b) o acréscimo relativo $\Delta_{\text{reg}}$ ao adicionar $R_{\text{reg}} = 4$ *register tokens* no ViT-L/14 com `[CLS]` nas grades $N_v = 256$ ($224 \times 224$) e $N_v = 576$ ($336 \times 336$).'
+    verified_by: 'verification/cap03_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Contar tokens ativos'
+        subgoal: '1. Contar tokens ativos'
+        text: 'No MAE com $m = 0{,}75$, permanecem $N_{\text{vis}} = 0{,}25 \cdot 196 = 49$ patches no ViT-B/16 e $N_{\text{vis}} = 0{,}25 \cdot 576 = 144$ patches no ViT-L/14. Para os *register tokens* com `[CLS]`, as sequências base são $N_0 = 257$ e $N_0 = 577$, passando a $261$ e $581$ com $R_{\text{reg}} = 4$.'
+      - label: 'Passo 2 — Calcular aceleração do codificador MAE'
+        subgoal: '2. Separar termos linear e quadrático'
+        text: 'Aplicando a [Equação (3.2)](#cap03-eq-vit-flops), o ViT-B/16 cai de $2{,}893\text{ GFLOPs}$ para $0{,}701\text{ GFLOPs}$ por camada ($4{,}13\times$ mais rápido). No ViT-L/14 com $N_v = 576$ ($6 d_v = 6144$), o custo cai de $15{,}854\text{ GFLOPs}$ para $3{,}709\text{ GFLOPs}$:'
+        formula: |
+          \frac{\operatorname{FLOPs}_{\text{camada}}(576, 1024)}{\operatorname{FLOPs}_{\text{camada}}(144, 1024)}
+          = 4 \cdot \frac{6144 + 576}{6144 + 144}
+          = 4 \cdot \frac{6720}{6288}
+          \approx 4{,}275\times
+      - label: 'Passo 3 — Avaliar sobrecusto dos *register tokens*'
+        subgoal: '3. Avaliar razão relativa de custo'
+        faded: true
+        prompt: 'Substitua $d_v = 1024$ ($6 d_v = 6144$) e $R_{\text{reg}} = 4$ na [Equação (3.4)](#cap03-eq-custo-registers) para $N_0 = 257$ e $N_0 = 577$, verificando se o sobrecusto fica abaixo de $2\%$ em ambos os casos.'
+        text: 'Para $N_v = 256$ ($N_0 = 257$), obtemos $\Delta_{\text{reg}} = \frac{4}{257}\cdot\frac{6144 + 514 + 4}{6144 + 257} \approx 1{,}62\%$ (enquanto os pares de atenção sobem $3{,}14\%$). Para $N_v = 576$ ($N_0 = 577$), o sobrecusto cai para $\Delta_{\text{reg}} = \frac{4}{577}\cdot\frac{6144 + 1154 + 4}{6144 + 577} \approx 0{,}75\%$ (pares de atenção $+1{,}39\%$).'
+    takeaway: 'O mascaramento assimétrico do MAE acelera o codificador em mais de $4\times$ (com $16\times$ menos pares de atenção), enquanto quatro *register tokens* removem os artefatos de atenção por menos de $1{,}7\%$ de FLOPs em $224\times 224$ e menos de $0{,}8\%$ em $336\times 336$.'
+
+  - type: paragraph
+    text: 'Traduzimos agora os dois mecanismos em PyTorch na escala do *Prisma-Nano* ($N_v = 16, d_v = 96, h_v = 4$). O código abaixo implementa o mascaramento assimétrico com MSE restrito a $\mathcal{M}$ e um bloco ViT que concatena `registers` antes da atenção e os descarta na saída, preservando `(B, N_v, d_v)`.'
+
+  - type: codewalk
+    id: cap03-code-mae-registers
+    title: 'Mascaramento assimétrico MAE e bloco ViT com *register tokens*'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      def mae_mask_and_loss(
+          patches: torch.Tensor,
+          reconstructed: torch.Tensor,
+          mask_ratio: float = 0.75,
+      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          B, N_v, d_v = patches.shape
+          n_vis = int(round(N_v * (1.0 - mask_ratio)))
+          ids_shuffle = torch.argsort(torch.rand(B, N_v, device=patches.device), dim=1)
+          ids_keep, ids_mask = ids_shuffle[:, :n_vis], ids_shuffle[:, n_vis:]
+
+          idx_keep = ids_keep.unsqueeze(-1).expand(-1, -1, d_v)
+          idx_mask = ids_mask.unsqueeze(-1).expand(-1, -1, d_v)
+          visible = torch.gather(patches, 1, idx_keep)
+          loss = F.mse_loss(
+              torch.gather(reconstructed, 1, idx_mask),
+              torch.gather(patches, 1, idx_mask),
+          )
+          return visible, ids_mask, loss
+
+
+      class ViTBlockWithRegisters(nn.Module):
+          def __init__(self, d_v: int, n_heads: int, n_reg: int = 4) -> None:
+              super().__init__()
+              self.registers = nn.Parameter(torch.randn(1, n_reg, d_v) * 0.02)
+              self.norm1 = nn.LayerNorm(d_v)
+              self.attn = nn.MultiheadAttention(d_v, n_heads, batch_first=True)
+              self.norm2 = nn.LayerNorm(d_v)
+              self.mlp = nn.Sequential(
+                  nn.Linear(d_v, 4 * d_v),
+                  nn.GELU(),
+                  nn.Linear(4 * d_v, d_v),
+              )
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              B, N_v, _ = x.shape
+              regs = self.registers.expand(B, -1, -1)
+              seq = torch.cat([x, regs], dim=1)
+              h = self.norm1(seq)
+              attn_out, _ = self.attn(h, h, h, need_weights=False)
+              seq = seq + attn_out
+              seq = seq + self.mlp(self.norm2(seq))
+              return seq[:, :N_v, :]
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(42)
+          B, N_v, d_v, h_v = 2, 16, 96, 4  # escala Prisma-Nano
+          patches = torch.randn(B, N_v, d_v)
+          vis, ids_mask, loss = mae_mask_and_loss(patches, patches.clone(), 0.75)
+          assert vis.shape == (B, 4, d_v) and ids_mask.shape == (B, 12)
+          assert loss.item() == 0.0
+
+          block = ViTBlockWithRegisters(d_v=d_v, n_heads=h_v, n_reg=4)
+          out = block(patches)
+          assert out.shape == (B, N_v, d_v)
+    annotations:
+      - lines: '13-20'
+        note: '**1. Contar e filtrar tokens visíveis:** sorteia permutação aleatória por amostra e reúne apenas os $N_{\text{vis}} = (1-m)N_v$ patches que entram no codificador MAE.'
+        shape: '(B, N_v, d_v) -> (B, N_vis, d_v)'
+        eq_ref: '#cap03-eq-vit-flops'
+      - lines: '21-24'
+        note: '**2. Restringir a perda MSE a $\mathcal{M}$:** calcula o erro quadrático médio exclusivamente nos índices mascarados `ids_mask`, ignorando patches visíveis.'
+        shape: '(B, N_mask, d_v) -> ()'
+        eq_ref: '#cap03-eq-mae-loss'
+      - lines: '31,42-44'
+        note: '**3. Anexar *register tokens* aprendidos:** replica os $R_{\text{reg}}$ registradores ao longo do lote e concatena-os aos $N_v$ patches espaciais.'
+        shape: '(B, N_v, d_v) -> (B, N_v + R_reg, d_v)'
+        eq_ref: '#cap03-eq-custo-registers'
+      - lines: '45-49'
+        note: '**4. Atenção completa e descarte na saída:** executa o bloco ViT sobre toda a sequência e fatia `seq[:, :N_v, :]`, devolvendo o mapa espacial limpo.'
+        shape: '(B, N_v + R_reg, d_v) -> (B, N_v, d_v)'
+
+  - type: paragraph
+    text: 'Um detalhe importante na linha 49 merece atenção: descartar os registradores ao final do bloco (ou ao final da pilha inteira de $L_v$ camadas no ViT completo) não anula sua participação. Durante a atenção na linha 46, cada patch consulta e escreve nos registradores, alterando as representações finais dos $N_v$ patches espaciais.'
+
+  - type: heading
+    id: cap03-semantica-vs-geometria
+    level: 2
+    text: 'Semântica global versus geometria espacial densa'
+
+  - type: paragraph
+    text: 'Chegamos à fronteira conceitual que motiva o restante do volume. Cada objetivo de pré-treinamento visual impõe um viés indutivo diferente sobre o que o codificador conserva ou descarta. Avaliações centradas em visão como o Cambrian-1 mostram que nenhum codificador isolado domina simultaneamente leitura de texto, semântica aberta e raciocínio geométrico fino [@tong2024cambrian].'
+
+  - type: paragraph
+    text: 'Codificadores guiados por linguagem natural, como o CLIP (*Contrastive Language-Image Pre-training*) [@radford2021clip] e o SigLIP (*Sigmoid Loss for Language Image Pre-training*) [@zhai2023siglip], alinham a imagem inteira a legendas. Eles brilham em categorias abertas e leitura de texto, mas legendas raramente descrevem posição relativa exata, oclusão ou geometria fina. A tabela a seguir sintetiza o contraste entre os três paradigmas.'
+
+  - type: table
+    id: cap03-tab-comparacao-paradigmas
+    variant: comparison
+    row_headers: true
+    caption: 'Tabela 3.1: Comparação estrutural entre paradigmas de pré-treinamento visual para VLMs.'
+    columns:
+      - 'Paradigma'
+      - 'Sinal de supervisão'
+      - 'Força dominante'
+      - 'Limitação em VLMs'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - '**MAE** [@he2021mae]'
+        - 'Reconstrução MSE de pixels em $75\%$ de patches mascarados'
+        - 'Textura local, bordas e alta eficiência no codificador pré-treino'
+        - 'Semântica global fraca sem ajuste fino supervisionado posterior'
+      - - '**DINOv2 + *registers*** [@oquab2023dinov2; @darcet2023registers]'
+        - 'Autodestilação EMA global (`[CLS]`) e local por patch (iBOT)'
+        - 'Correspondência densa, profundidade, partes de objetos e mapas limpos'
+        - 'Sem vocabulário textual alinhado nem leitura direta de OCR'
+      - - '**CLIP / SigLIP** [@radford2021clip; @zhai2023siglip]'
+        - 'Alinhamento contrastivo entre pares imagem-legenda em larga escala'
+        - 'Semântica global aberta, conceitos abstratos e leitura de texto'
+        - 'Perda de geometria espacial fina, contagem e relações de profundidade'
+    source: 'Síntese baseada em He et al. [@he2021mae], Oquab et al. [@oquab2023dinov2], Darcet et al. [@darcet2023registers] e Tong et al. [@tong2024cambrian].'
+
+  - type: paragraph
+    text: 'A [Tabela 3.1](#cap03-tab-comparacao-paradigmas) explica a motivação arquitetural de sistemas multicodificadores como o Cambrian-1 [@tong2024cambrian]: concatenar ou cruzar características de um ramo guiado por linguagem (como SigLIP) com um ramo autossupervisionado denso (como DINOv2 com *register tokens*) fornece ao LLM tanto o vocabulário semântico quanto a precisão espacial que legendas sozinhas apagam.'
+
+  - type: checkpoint
+    id: cap03-chk-fusao-codificadores
+    title: 'Diagnóstico de lacuna espacial em um VLM'
+    prompt: 'Um VLM equipado apenas com codificador contrastivo imagem-texto transcreve placas de trânsito com precisão, mas erra sistematicamente qual de dois carros parcialmente sobrepostos está mais próximo da câmera. Qual tipo de sinal visual está sub-representado e por que adicionar um ramo DINOv2 mitiga o erro sem degradar a leitura das placas?'
+    answer:
+      - type: paragraph
+        text: 'Falta supervisão densa de geometria local e correspondência por patch, pois legendas raramente codificam ordenação de profundidade ou oclusão fina. Fundir DINOv2 injeta características geométricas por patch enquanto o ramo contrastivo preserva o alinhamento semântico e de texto. Critério de auditoria: acertou se relacionou o erro ao viés de legendas globais e justificou a complementaridade dos dois ramos.'
+
+  - type: heading
+    id: cap03-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap03-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap01
+      - cap03
+    title: 'Aceleração exata do codificador MAE em alta resolução'
+    prompt:
+      - type: paragraph
+        text: 'Considere um codificador ViT-B/14 ($d_v = 768$, $P = 14$) sobre imagem $448 \times 448$ em pré-treino MAE com $m = 0{,}75$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule o total de patches $N_v$ ([Capítulo 01](cap01)) e os patches visíveis $N_{\text{vis}}$.'
+          - title: '(b)'
+            text: 'Usando a [Equação (3.2)](#cap03-eq-vit-flops), calcule o fator de aceleração por camada $\operatorname{FLOPs}_{\text{camada}}(N_v, d_v) / \operatorname{FLOPs}_{\text{camada}}(N_{\text{vis}}, d_v)$ (quatro casas decimais no verificador).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Encontre a grade $(H/P)^2$ e retenha a fração $1 - m$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cancele $4 d_v$ na [Equação (3.2)](#cap03-eq-vit-flops) ao formar a razão.'
+    numeric_check:
+      expected: 4.6316
+      tol_abs: 0.01
+      unit: '×'
+      placeholder: 'Ex.: 4,20'
+      traps:
+        - value: 16.0
+          tol_abs: 0.05
+          feedback: 'O fator $16\times$ vale só para os pares de atenção; inclua projeções e MLP ($24 N d_v^2$).'
+        - value: 4.0
+          tol_abs: 0.05
+          feedback: 'O fator $4\times$ ignora a economia quadrática do termo de atenção $4 N^2 d_v$.'
+        - value: 0.2159
+          tol_abs: 0.01
+          feedback: 'Esta é a fração invertida $\operatorname{FLOPs}_{\text{vis}} / \operatorname{FLOPs}_{\text{full}}$, não a aceleração.'
+        - value: 4.4896
+          tol_abs: 0.01
+          feedback: 'Este resultado usa $P = 16$ ($N_v = 784$) em vez de $P = 14$ ($N_v = 1024$).'
+    solution:
+      strategy: 'Contar a grade $32 \times 32$, reter $25\%$ dos patches e avaliar a razão fatorada da [Equação (3.2)](#cap03-eq-vit-flops).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Dividindo cada lado da imagem pelo tamanho do patch obtemos $448 / 14 = 32$ patches por eixo, totalizando $N_v = 32^2 = 1024$ tokens visuais. Sob mascaramento de $75\%$, o codificador MAE processa somente a fração visível de $25\%$, ou seja, $N_{\text{vis}} = 0{,}25 \times 1024 = 256$ patches.'
+        - type: paragraph
+          text: '**(b)** Substituímos $6 d_v = 6 \times 768 = 4608$ na [Equação (3.2)](#cap03-eq-vit-flops). Cancelando o fator comum $4 d_v$ entre numerador e denominador, a aceleração exata resulta da combinação entre a redução linear de tokens e o encolhimento quadrático da matriz de atenção:'
+        - type: formula
+          latex: |
+            \frac{\operatorname{FLOPs}_{\text{camada}}(1024, 768)}{\operatorname{FLOPs}_{\text{camada}}(256, 768)}
+            = \frac{1024}{256} \cdot \frac{4608 + 1024}{4608 + 256}
+            = 4 \cdot \frac{5632}{4864}
+            = \frac{88}{19}
+            \approx 4{,}6316\times
+      audit_points:
+        - 'Obteve $N_v = 1024$ e $N_{\text{vis}} = 256$ a partir de $448 / 14 = 32$.'
+        - 'Usou ambos os termos da [Equação (3.2)](#cap03-eq-vit-flops) ($6 d_v = 4608$ mais $N$).'
+        - 'Chegou à fração irredutível $88 / 19 \approx 4{,}6316$.'
+      common_pitfall: 'Supor aceleração global de $16\times$ olhando apenas para os pares de atenção e esquecendo o peso dominante do MLP.'
+      sanity_check: 'O ganho $4{,}63\times$ supera os $4{,}13\times$ de $N_v = 196$ e fica estritamente dentro de $(4, 16)$.'
+      insight: 'Em resoluções maiores, o mascaramento assimétrico do MAE amplia sua vantagem sobre codificadores densos.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap03-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap02
+      - cap03
+    title: 'Cadeia de variação: *register tokens* em alta resolução e meia-vida da EMA'
+    prompt:
+      - type: paragraph
+        text: 'Avalie como o sobrecusto dos *register tokens* e a memória do professor EMA reagem à escala:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Num ViT-L/14 ($d_v = 1024$) com `[CLS]` em resolução nativa $560 \times 560$ ([Capítulo 02](cap02)), calcule $N_0 = N_v + 1$ e o sobrecusto percentual $\Delta_{\text{reg}}$ (%) de adicionar $R_{\text{reg}} = 8$ *register tokens* pela [Proposição 3.1](#cap03-prop-custo-registers) (informe no verificador).'
+          - title: '(b)'
+            text: 'Compare **(a)** com o mesmo $R_{\text{reg}} = 8$ em um ladrilho $224 \times 224$ ($N_0 = 257$) e explique por que o sobrecusto relativo cai em resoluções maiores.'
+          - title: '(c)'
+            text: 'Na EMA da [Equação (3.3)](#cap03-eq-dinov2-ema-loss), calcule a meia-vida $k_{1/2}$ ($\lambda^k = 0{,}5$) para $\lambda = 0{,}996$ e $\lambda = 0{,}999$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), ache $560 / 14$ e some `[CLS]`; em (c), aplique logaritmo natural em $\lambda^k = 0{,}5$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (3.4)](#cap03-eq-custo-registers) e multiplique por $100$ para obter o percentual.'
+    numeric_check:
+      expected: 0.6035
+      tol_abs: 0.005
+      unit: '%'
+      placeholder: 'Ex.: 1,25'
+      traps:
+        - value: 0.4997
+          tol_abs: 0.005
+          feedback: 'Aproximação puramente linear $R_{\text{reg}} / N_0$; inclua o fator quadrático da atenção.'
+        - value: 1.0019
+          tol_abs: 0.005
+          feedback: 'Razão puramente quadrática $((N_0 + R_{\text{reg}}) / N_0)^2 - 1$; inclua projeções e MLP.'
+        - value: 0.3016
+          tol_abs: 0.005
+          feedback: 'Confira $R_{\text{reg}}$: o enunciado pede $8$ registradores, não $4$.'
+        - value: 3.2417
+          tol_abs: 0.01
+          feedback: 'Este percentual corresponde ao ladrilho $224 \times 224$ ($N_0 = 257$), não a $560 \times 560$.'
+    solution:
+      strategy: 'Aplicar a [Proposição 3.1](#cap03-prop-custo-registers) nas duas resoluções e isolar $k_{1/2}$ por logaritmo.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Em $560 \times 560$ com $P = 14$, temos $40 \times 40 = 1600$ patches e $N_0 = 1601$. Com $6 d_v = 6144$ e $R_{\text{reg}} = 8$:'
+        - type: formula
+          latex: |
+            \Delta_{\text{reg}}(1601, 8, 1024)
+            = \frac{8}{1601} \cdot \frac{6144 + 3202 + 8}{6144 + 1601}
+            = \frac{8}{1601} \cdot \frac{9354}{7745}
+            \approx 0{,}6035\%
+        - type: paragraph
+          text: '**(b)** Em $N_0 = 257$, o sobrecusto é $3{,}2417\%$. Como $(6 d_v + 2 N_0 + R_{\text{reg}}) / (6 d_v + N_0)$ permanece limitado em $[1, 2]$ enquanto $R_{\text{reg}} / N_0$ decai em $O(1/N_0)$, o custo relativo sempre encolhe em grades maiores.'
+        - type: paragraph
+          text: '**(c)** Por $k_{1/2} = \ln(0{,}5) / \ln(\lambda)$, obtemos $k_{1/2} \approx 173$ passos ($\lambda = 0{,}996$) e $k_{1/2} \approx 693$ passos ($\lambda = 0{,}999$), quatro vezes mais lento porque $1 - \lambda$ caiu $4\times$.'
+      audit_points:
+        - 'Incluiu `[CLS]` ($N_0 = 1601$) e chegou a $\Delta_{\text{reg}} \approx 0{,}6035\%$.'
+        - 'Explicou a queda relativa pelo fator $R_{\text{reg}} / N_0$ vezes razão limitada em $[1, 2]$.'
+        - 'Calculou $k_{1/2} \approx 173$ e $k_{1/2} \approx 693$.'
+      common_pitfall: 'Achar que o termo quadrático torna um número fixo de registradores percentualmente mais caro em alta resolução.'
+      sanity_check: 'A aproximação $0{,}693 / (1 - \lambda)$ fornece $173{,}3$ e $693{,}1$, confirmando o cálculo exato.'
+      insight: 'Em alta resolução nativa, *register tokens* custam menos de $1\%$ de FLOPs.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap03-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap03
+    title: 'Avaliação de afirmações sobre MAE, DINOv2 e *register tokens*'
+    prompt:
+      - type: paragraph
+        text: 'Classifique cada afirmação como verdadeira ou falsa e justifique com mecanismo ou contraexemplo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Com $m = 0{,}75$, o custo total por camada do codificador MAE cai exatamente $16\times$ em qualquer resolução.”'
+          - title: '(b)'
+            text: '“No DINOv2, enviar recortes locais ao aluno e visões globais ao professor induz correspondência parte-todo sem rótulos textuais.”'
+          - title: '(c)'
+            text: '“Como os *register tokens* são descartados na saída do ViT, alterar seus vetores aprendidos não modifica as representações finais dos $N_v$ patches.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste cada frase contra o mecanismo correspondente antes de decidir.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (3.2)](#cap03-eq-vit-flops) para (a), a [Equação (3.3)](#cap03-eq-dinov2-ema-loss) para (b) e o `forward` de `ViTBlockWithRegisters` para (c).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual parcela de FLOPs escala linearmente em $N$, e em que ponto do bloco os registradores interagem com os patches?'
+    solution:
+      verdict: '**(a)** Falsa; **(b)** Verdadeira; **(c)** Falsa.'
+      strategy: 'Confrontar cada afirmação com a fórmula de FLOPs, o objetivo multirrecorte e o acoplamento interno na atenção.'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Pela [Equação (3.2)](#cap03-eq-vit-flops), o ganho total para $m = 0{,}75$ é $4 (6 d_v + N_v) / (6 d_v + 0{,}25 N_v) \in (4, 16)$. No ViT-L/14 com $N_v = 576$, o ganho é $4{,}27\times$ porque projeções e MLP escalam linearmente.'
+        - type: paragraph
+          text: '**(b) Verdadeira.** Sob EMA, centralização e $\tau_t < \tau_s$, alinhar um recorte local do aluno à cena global do professor exige inferir semântica global a partir de partes locais sem legendas.'
+        - type: paragraph
+          text: '**(c) Falsa.** Registradores participam como chaves, valores e consultas em todas as camadas de autoatenção; alterá-los muda os pesos *softmax* e a saída dos $N_v$ patches antes do recorte `seq[:, :N_v, :]`.'
+      audit_points:
+        - 'Em (a), mostrou que o ganho fica estritamente entre $4\times$ e $16\times$ devido a $24 N d_v^2$.'
+        - 'Em (b), ligou visões locais no aluno e globais no professor à consistência parte-todo.'
+        - 'Em (c), distinguiu participação interna na atenção do descarte na saída.'
+      common_pitfall: 'Confundir descarte de saída em (c) com isolamento computacional durante o *forward* do ViT.'
+      sanity_check: 'Perturbar `registers` em `nn.MultiheadAttention` altera numericamente `out[:, :N_v, :]`.'
+      insight: 'Os três pontos resumem assimetria de FLOPs no MAE, destilação local-global no DINOv2 e acoplamento interno dos registradores.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap03-ex-04
+    number: 4
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap02
+      - cap03
+    title: 'Projeto de *frontend* visual duplo (SigLIP + DINOv2) em grade *AnyRes*'
+    prompt:
+      - type: paragraph
+        text: 'Inspirado no Cambrian-1 [@tong2024cambrian], combine SigLIP-SO400M ($P = 14, d_v = 1152$) e DINOv2-L/14 com $R_{\text{reg}} = 4$ ($P = 14, d_v = 1024$) no *Prisma-8B*. Uma imagem $672 \times 672$ é dividida em *AnyRes* ([Capítulo 02](cap02)) em $2 \times 2$ ladrilhos de $336 \times 336$ mais $1$ miniatura global ($5$ ladrilhos).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Verifique a compatibilidade espacial e o *shape* por ladrilho após descartar `[CLS]` e os $4$ *register tokens* e concatenar canais.'
+          - title: '(b)'
+            text: 'Calcule o total de tokens espaciais nos $5$ ladrilhos (antes do conector) e compare os pares de atenção dos $5$ ladrilhos independentes com a grade nativa $672 \times 672$.'
+          - title: '(c)'
+            text: 'Explique o ganho perceptivo dessa fusão e o gargalo transferido ao conector multimodal do [Capítulo 06](cap06).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Confira a grade $336 / 14$ nos dois ramos e remova tokens não espaciais antes da concatenação.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a contagem de patches ([Capítulo 01](cap01)), o ladrilhamento *AnyRes* ([Capítulo 02](cap02)) e o descarte de registradores.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $5 \cdot N_{\text{ladrilho}}^2$ contra $(4 N_{\text{ladrilho}})^2$ para obter a fração exata de pares de atenção.'
+    solution:
+      strategy: 'Alinhar as grades sob $P = 14$, contabilizar tokens e pares de atenção entre *AnyRes* e grade nativa e avaliar o custo no LLM.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $P = 14$ em $336 \times 336$, ambos os ramos produzem grade $24 \times 24 = 576$ patches, dispensando reamostragem. Descartando `[CLS]` e os $4$ registradores do DINOv2 ($+0{,}75\%$ de FLOPs no ramo denso), a concatenação de canais gera `(B, 576, 1152 + 1024) = (B, 576, 2176)` por ladrilho.'
+        - type: paragraph
+          text: '**(b)** Os $5$ ladrilhos geram $5 \times 576 = 2880$ tokens espaciais. Os pares de atenção somam $5 \times 576^2 = 1\,658\,880$, contra $2304^2 = 5\,308\,416$ na grade nativa $672 \times 672$ ($48 \times 48$). O ladrilhamento reduz os pares no ViT a $5/16 = 31{,}25\%$ ($3{,}2\times$ menos).'
+        - type: paragraph
+          text: '**(c)** A fusão une semântica aberta e OCR (SigLIP) à geometria densa e mapas limpos (DINOv2 com registradores), mas entrega $2880$ tokens de dimensão $2176$, exigindo compressão espacial no conector para conter *prefill* e *KV cache*.'
+      audit_points:
+        - 'Verificou grade $24 \times 24 = 576$, descartou `[CLS]` e $R_{\text{reg}} = 4$ e obteve `(B, 576, 2176)`.'
+        - 'Calculou $2880$ tokens e a razão exata $5/16 = 31{,}25\%$ ($3{,}2\times$) frente a $2304^2$.'
+        - 'Conectou a complementaridade visual à pressão de tokens no conector multimodal.'
+      common_pitfall: 'Incluir os $4$ registradores na contagem enviada ao LLM ou esquecer a miniatura global nos $5$ ladrilhos.'
+      sanity_check: 'Cada ladrilho tem $1/4$ dos patches da grade cheia, logo $1/16$ dos pares quadráticos; cinco ladrilhos somam $5/16$.'
+      insight: 'Resolução dinâmica, pré-treinamento visual e conectores de compressão formam um sistema único de engenharia.'
+      verified_by: 'verification/cap03_verify.py::verify_ex_04'
+
+  - type: paragraph
+    text: 'Com patchificação, geometria 2D e pré-treinamento visual autossupervisionado estabelecidos, concluímos o lado puramente visual da arquitetura. Falta responder à pergunta central da Parte II: como construir um espaço vetorial compartilhado em que imagens e frases se alinhem diretamente? No [Capítulo 04](cap04), derivamos o aprendizado contrastivo multimodal do CLIP, a perda InfoNCE na hiperesfera e seus limites composicionais.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: he2021mae
+        context: 'Introduz os *Masked Autoencoders* (MAE) com mascaramento de $75\%$, codificador assimétrico e reconstrução MSE apenas nos patches ocultos.'
+      - cite: oquab2023dinov2
+        context: 'Apresenta o DINOv2, combinando autodestilação professor-aluno por EMA, centralização e objetivo local por patch (iBOT) em larga escala.'
+      - cite: darcet2023registers
+        context: 'Diagnostica os patches de fundo de alta norma em ViTs grandes e introduz *register tokens* descartados na saída.'
+      - cite: tong2024cambrian
+        context: 'Avalia sistematicamente codificadores contrastivos versus autossupervisionados em VLMs e motiva a fusão multicodificador no Cambrian-1.'
+      - cite: dosovitskiy2020vit
+        context: 'Define a arquitetura base do *Vision Transformer* (ViT) usada na contabilidade exata de FLOPs por camada.'
+      - cite: radford2021clip
+        context: 'Estabelece o pré-treinamento contrastivo imagem-texto CLIP, referência para o contraste entre semântica global e geometria densa.'
+      - cite: zhai2023siglip
+        context: 'Introduz o codificador SigLIP com perda sigmoide pareada, frequentemente combinado ao DINOv2 em arquiteturas multicodificador.'

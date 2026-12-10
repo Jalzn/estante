@@ -1,0 +1,732 @@
+id: cap02
+kind: chapter
+number: "02"
+title: 'Posição 2D, Resolução Dinâmica (*NaViT* / *AnyRes*) e RoPE-2D'
+summary: 'Por que grades quadradas fixas destroem texto e proporções, como interpolação bicúbica, ladrilhamento AnyRes e empacotamento NaViT preservam resolução e aspecto, e como o RoPE-2D garante invariância espacial relativa.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Esmague uma folha A4 (`1024×1440` pixels) ou uma captura panorâmica (`1920×1080` pixels) no quadrado `224×224` de um codificador clássico. Na tela panorâmica, a largura encolhe $8{,}57\times$ e a altura $4{,}82\times$: letras de $12$ pixels viram borrões ilegíveis e círculos achatam-se em elipses. Sem geometria 2D, a autoatenção tampouco distingue vizinhos verticais de cantos opostos da página. Como preservar detalhes finos, proporção e vizinhança 2D sem explodir o custo quadrático da atenção?'
+
+  - type: chapter_contract
+    context: 'Estende a patchificação fixa do [Capítulo 01](cap01) para geometrias arbitrárias, preparando conectores ([Capítulo 06](cap06)), leitura de documentos ([Capítulo 14](cap14)) e vídeo 3D ([Capítulo 15](cap15)).'
+    prerequisites:
+      - 'Patchificação em $N_v = (H/P)(W/P)$ patches e autoatenção em *Vision Transformers* ([Capítulo 01](cap01)).'
+      - 'Codificação posicional rotatória (*Rotary Position Embedding*, RoPE) 1D e matrizes ortogonais.'
+      - 'Matrizes bloco-diagonais e identidades trigonométricas de diferença de arcos.'
+    objectives:
+      - 'Formular *embeddings* posicionais 2D (aprendidos e fatorados) e reescalar grades por interpolação bicúbica.'
+      - 'Contrastar contagem de tokens e custo do ladrilhamento *AnyRes* frente ao empacotamento *NaViT* com *PatchMerger* $2\times 2$.'
+      - 'Provar a invariância a translações 2D do RoPE-2D, implementá-lo em PyTorch e ligá-lo ao M-RoPE.'
+    key_terms:
+      - term: 'Interpolação bicúbica'
+        role: 'Reamostragem suave de uma grade posicional $G_0\times G_0$ para $G_1\times G_1$ via vizinhança $4\times 4$.'
+      - term: 'Ladrilhamento *AnyRes*'
+        role: 'Recorte em grade $r\times c$ de blocos fixos mais $1$ miniatura global.'
+      - term: 'Empacotamento *NaViT*'
+        role: 'Concatenação de imagens em resolução nativa com máscara de atenção bloco-diagonal.'
+      - term: 'RoPE-2D'
+        role: 'Rotações ortogonais em duas metades da cabeça dedicadas aos eixos $(y, x)$.'
+
+  - type: heading
+    id: cap02-posicao-2d-interpolacao
+    level: 2
+    text: 'Geometria 2D e interpolação bicúbica'
+
+  - type: paragraph
+    text: 'No [Capítulo 01](cap01), transformamos a imagem em $N_v = G_h \cdot G_w$ patches em $\mathbb{R}^{d_v}$. Como a autoatenção pura é equivariante a permutações, embaralhar patches devolve os mesmos vetores reordenados, apagando quais blocos dividem linha ou coluna.'
+
+  - type: paragraph
+    text: 'No *Vision Transformer* (ViT) original, Dosovitskiy et al. [@dosovitskiy2020vit] somam uma tabela aprendida de *embeddings* posicionais (*Positional Embeddings*, PE) $\mathbf{E}_{\text{pos}} \in \mathbb{R}^{N_v \times d_v}$. Apesar de indexada em 1D, ela aprende a topologia 2D nos dados. Uma variante **2D fatorada** reduz parâmetros usando vetores separados de linha e coluna: na soma $\mathbf{p}_{y,x} = \mathbf{e}^{\text{lin}}_y + \mathbf{e}^{\text{col}}_x$, cai de $G_h G_w d_v$ para $(G_h + G_w)d_v$; na concatenação $[\mathbf{e}^{\text{lin}}_y;\, \mathbf{e}^{\text{col}}_x]$ de metades, cai à metade novamente.'
+
+  - type: paragraph
+    text: 'Quando o ajuste fino sobe a resolução de $G_0 \times G_0$ para $G_1 \times G_1$, a tabela aprendida deixa de casar com a grade. Reorganizamos $\mathbf{E}_{\text{pos}}^{(0)} \in \mathbb{R}^{G_0 \times G_0 \times d_v}$ em superfície 2D e reamostramos cada novo sítio $(u, v)$ por **interpolação bicúbica** [@dosovitskiy2020vit].'
+
+  - type: formula
+    id: cap02-eq-interp-bicubica
+    label: "(2.1)"
+    latex: |
+      \mathbf{E}_{\text{pos}}^{(1)}[u, v]
+      = \sum_{a=-1}^{2}\sum_{b=-1}^{2}
+        w_{\text{bic}}(\delta_y - a)\, w_{\text{bic}}(\delta_x - b)\,
+        \mathbf{E}_{\text{pos}}^{(0)}\!\bigl[\lfloor \tilde{y}\rfloor + a,\, \lfloor \tilde{x}\rfloor + b\bigr]
+    intuition: 'Estica a tabela posicional avaliando uma média cúbica nos 16 vizinhos da grade original.'
+    annotations:
+      - symbol: '\tilde{y} = \frac{u + 0{,}5}{G_1}G_0 - 0{,}5'
+        meaning: 'Coordenada contínua na grade de origem (análogo para $\tilde{x}$).'
+      - symbol: '\delta_y = \tilde{y} - \lfloor \tilde{y}\rfloor'
+        meaning: 'Parte fracionária em $[0, 1)$ dentro da célula de origem.'
+      - symbol: 'w_{\text{bic}}(t)'
+        meaning: 'Núcleo cúbico de Keys ($w_{\text{bic}}(0) = 1$; $w_{\text{bic}}(k) = 0$ para $k \in \{\pm 1, \pm 2\}$).'
+
+  - type: paragraph
+    text: 'Teste o limite $G_1 = G_0$ na [Equação (2.1)](#cap02-eq-interp-bicubica): temos $\tilde{y} = u, \tilde{x} = v$ e $\delta_y = \delta_x = 0$, logo só $(a, b) = (0, 0)$ sobrevive com peso $1$, recuperando $\mathbf{E}_{\text{pos}}^{(0)}$ exatamente.'
+
+  - type: paragraph
+    text: 'Na escala *Prisma-8B* ($P = 14$), dobrar de $224\text{ px}$ ($G_0 = 16, N_v = 256$) para $448\text{ px}$ ($G_1 = 32, N_v = 1\,024$) quadruplica patches e eleva em $16\times$ o custo $O(N_v^2 d_v)$. Acima de $2\times$, a interpolação borra detalhes locais e mantém a distorção de imagens retangulares.'
+
+  - type: callout
+    variant: pitfall
+    id: cap02-pitfall-cls-interpolacao
+    title: 'Separar o token `[CLS]` antes de interpolar'
+    blocks:
+      - type: paragraph
+        text: 'Em ViTs com token `[CLS]` na posição $0$, a tabela tem forma $(1 + G_0^2,\, d_v)$. Separe `[CLS]` antes de remodelar o restante em $(G_0, G_0, d_v)$ e reconcatene-o ao final; interpolar tudo junto quebra a fatoração quadrada ou polui o canto superior esquerdo.'
+
+  - type: heading
+    id: cap02-resolucao-dinamica
+    level: 2
+    text: 'Resolução dinâmica: AnyRes e NaViT'
+
+  - type: paragraph
+    text: 'O reconhecimento óptico de caracteres (*Optical Character Recognition*, OCR) em formulários e gráficos [@lee2022pix2struct] expôs o limite da grade quadrada. Os Modelos Visão-Linguagem (*Vision-Language Models*, VLMs) modernos resolveram o impasse com duas famílias de resolução dinâmica.'
+
+  - type: heading
+    id: cap02-anyres-ladrilhamento
+    level: 3
+    text: 'Ladrilhamento AnyRes e visão global'
+
+  - type: paragraph
+    text: 'Na família *AnyRes* (*Any Resolution*) de LLaVA-1.5-HD / LLaVA-OneVision [@liu2023llava15; @li2024llavaonevision] e no *Dynamic High-Res* do InternVL 1.5 [@chen2024internvl15], reaproveitamos um ViT fixo $S \times S$ (como $S = 336\text{ px}$). O pré-processador escolhe a grade $r \times c$ de recortes (*tiles*) cuja proporção melhor ajusta $H / W$ e redimensiona a imagem para $rS \times cS$.'
+
+  - type: paragraph
+    text: 'Como o ViT processa cada recorte de modo isolado, objetos partidos por bordas perdem contexto. Por isso, o *AnyRes* sempre anexa **uma miniatura global** ($S \times S$), entregando visão de conjunto ao Modelo de Linguagem de Grande Porte (*Large Language Model*, LLM), seguida de fusão espacial $m \times m$ opcional (*pixel unshuffle* ou *PatchMerger*).'
+
+  - type: formula
+    id: cap02-eq-anyres-tokens
+    label: "(2.2)"
+    latex: |
+      N_v^{\text{AnyRes}}(r, c) = (r \cdot c + 1)\left(\frac{S}{P}\right)^2,
+      \qquad
+      N_v^{\prime\,\text{AnyRes}} = \frac{N_v^{\text{AnyRes}}(r, c)}{m^2}
+    intuition: 'Cada recorte custa $(S/P)^2$ patches, o termo $+1$ paga pela miniatura global e $m^2$ comprime blocos contíguos.'
+    annotations:
+      - symbol: 'r \times c'
+        meaning: 'Grade de recortes (*tiles*) $S \times S$ ajustada à razão de aspecto.'
+      - symbol: '(S / P)^2'
+        meaning: 'Patches por visão no ViT base (ex.: $(336/14)^2 = 576$).'
+      - symbol: 'm \in \{1, 2\}'
+        meaning: 'Fator de fusão espacial por lado ($m = 2$ reduz tokens em $4\times$).'
+
+  - type: paragraph
+    text: 'Com $S = 336\text{ px}$ e $P = 14$ na [Equação (2.2)](#cap02-eq-anyres-tokens), uma grade $2 \times 2$ produz $(4 + 1) \cdot 576 = 2\,880$ patches brutos, ou $720$ tokens após fusão $2 \times 2$. Cada visão corre em paralelo no ViT como minilote homogêneo de $576$ tokens.'
+
+  - type: heading
+    id: cap02-navit-nativa
+    level: 3
+    text: 'Resolução nativa, packing e PatchMerger'
+
+  - type: paragraph
+    text: 'A segunda família elimina recortes artificiais. O *NaViT* (*Native Resolution Vision Transformer*) [@dehghani2023navit] e o *Qwen2-VL* [@wang2024qwen2vl] leem a imagem inteira em resolução nativa, arredondando altura e largura apenas ao múltiplo mais próximo de $m \cdot P$ ($2P = 28\text{ px}$ com *PatchMerger* $2 \times 2$ e $P = 14$).'
+
+  - type: formula
+    id: cap02-eq-navit-tokens
+    label: "(2.3)"
+    latex: |
+      H' = \operatorname{round}\!\left(\frac{H}{mP}\right) mP,
+      \quad
+      W' = \operatorname{round}\!\left(\frac{W}{mP}\right) mP,
+      \quad
+      N_v^{\text{nativo}} = \frac{H'}{P}\cdot\frac{W'}{P},
+      \quad
+      N_v' = \frac{N_v^{\text{nativo}}}{m^2}
+    intuition: 'Ajustar lados a múltiplos de $mP$ preserva a razão de aspecto e garante agrupamento espacial $m\times m$ exato.'
+    annotations:
+      - symbol: 'H'', W'''
+        meaning: 'Dimensões arredondadas ao múltiplo de $mP$ (mínimo $mP$).'
+      - symbol: 'N_v^{\text{nativo}}'
+        meaning: 'Total de patches brutos contínuos no codificador visual.'
+      - symbol: 'N_v'''
+        meaning: 'Tokens visuais após compressão espacial $m \times m$.'
+
+  - type: paragraph
+    text: 'Para a foto `672×448` ($P = 14, m = 2$) na [Equação (2.3)](#cap02-eq-navit-tokens), ambos os lados já são múltiplos de $28$, resultando em $32 \times 48 = 1\,536$ patches brutos e $384$ tokens fundidos. Em lotes com tamanhos distintos $N_v^{(b)}$, o *NaViT* usa **empacotamento de sequências (*sequence packing*)**: concatena imagens numa sequência de comprimento $\sum_b N_v^{(b)}$ sob **máscara bloco-diagonal** ($M_{ij} = 0$ na mesma imagem, $-\infty$ entre imagens), executada sem *padding* pelo *FlashAttention* [@dao2022flashattention].'
+
+  - type: paragraph
+    text: 'A [Tabela 2.1](#cap02-tab-estrategias-res) resume os compromissos entre as três abordagens.'
+
+  - type: table
+    id: cap02-tab-estrategias-res
+    variant: comparison
+    caption: 'Comparação estrutural entre grade fixa, ladrilhamento AnyRes e resolução nativa NaViT / Qwen2-VL.'
+    columns:
+      - 'Estratégia'
+      - 'Aspecto'
+      - 'Costuras'
+      - 'Atenção no ViT'
+      - 'OCR denso'
+    align: [left, center, center, left, left]
+    rows:
+      - ['Grade fixa ($336\times 336$) [@dosovitskiy2020vit]', 'Distorcido', 'Não', 'Fixa ($576$ patches)', 'Baixa']
+      - ['*AnyRes* [@li2024llavaonevision; @chen2024internvl15]', 'Via grade $r\times c$', 'Sim (+ miniatura)', 'Por recorte: $(rc+1)O(N_{\text{tile}}^2)$', 'Alta']
+      - ['*NaViT* / *Qwen2-VL* [@dehghani2023navit; @wang2024qwen2vl]', 'Preservado ($2P$)', 'Não', 'Global/janelas com *packing*', 'Muito alta']
+
+  - type: paragraph
+    text: 'Observe no gráfico logarítmico abaixo a distância vertical fixa de $4\times$ entre a curva nativa bruta e a curva com *PatchMerger* $2\times 2$ de $224\text{ px}$ a $2048\text{ px}$, e localize o ponto onde a fusão $2\times 2$ iguala o ViT fixo.'
+
+  - type: chart
+    id: cap02-chart-resolucao
+    title: 'Tokens visuais de $224\text{ px}$ a $2048\text{ px}$ (quadrado, $P = 14$)'
+    kind: line
+    y_scale: log
+    x_label: 'Lado da imagem quadrada (px)'
+    y_label: 'Tokens visuais (escala log)'
+    y_min: 50
+    y_max: 100000
+    labels:
+      - '224 px'
+      - '336 px'
+      - '448 px'
+      - '672 px'
+      - '1024 px'
+      - '1536 px'
+      - '2048 px'
+    series:
+      - name: 'Resolução nativa sem fusão (P=14)'
+        style: solid
+        values: [256, 576, 1024, 2304, 5476, 12100, 21316]
+      - name: 'Resolução nativa + PatchMerger 2×2'
+        style: solid
+        values: [64, 144, 256, 576, 1369, 3025, 5329]
+      - name: 'ViT fixo 336×336 (576 tokens)'
+        style: dashed
+        values: [576, 576, 576, 576, 576, 576, 576]
+    annotations:
+      - axis: x
+        at: '672 px'
+        label: '672 px: fusão 2×2 = ViT fixo'
+      - axis: y
+        at: 576
+        label: 'Teto ViT fixo (576)'
+    caption: 'Contagem exata arredondada a múltiplos de $2P = 28\text{ px}$ ($P = 14$): em $2048\text{ px}$ ($H''=W''=2044$), são $21\,316$ patches brutos contra $5\,329$ fundidos.'
+    alt: 'Gráfico em escala logarítmica comparando tokens visuais de 224 px a 2048 px entre ViT fixo 336x336 (576), resolução nativa sem fusão (256 a 21316) e resolução nativa com PatchMerger 2x2 (64 a 5329).'
+
+  - type: paragraph
+    text: 'Em $672\text{ px}$, a resolução nativa com *PatchMerger* $2\times 2$ cobre $4\times$ mais pixels que o ViT `336×336` pelos mesmos $576$ tokens. Em $2048\text{ px}$, porém, mesmo os $5\,329$ tokens fundidos já superam em $9\times$ o orçamento clássico.'
+
+  - type: paragraph
+    text: 'Explore esses compromissos em proporções retangulares no laboratório interativo abaixo, formulando sua previsão antes de alternar `Estratégia de resolução` e `Fusão espacial 2×2 (PatchMerger)`.'
+
+  - type: interactive_lab
+    id: cap02-lab-patch-res
+    title: 'Laboratório de resolução dinâmica, ladrilhamento AnyRes e PatchMerger'
+    widget: 'patch-resolution-lab'
+    props:
+      width: 1024
+      height: 672
+      patchSize: 14
+      mode: 'anyres'
+      merge2x2: true
+    predict_prompt: 'Preveja tokens e pares de atenção ao selecionar `Documento A4 (1024×1440)` ou `Tela panorâmica (1920×1080)` e trocar `Fusão espacial 2×2 (PatchMerger)` de `Ativada (4× menos tokens)` para `Desativada (1:1)`.'
+    instructions: 'Varie `Largura da imagem (px)`, `Altura da imagem (px)` e `Tamanho do patch (P)` (`14×14 px`, `16×16 px`); teste `Foto padrão (672×448)`, `Documento A4 (1024×1440)` e `Tela panorâmica (1920×1080)` sob `Redimensionar fixo (336×336)`, `Ladrilhamento AnyRes (tiles + miniatura)` e `Resolução nativa (NaViT / Qwen2-VL)`.'
+    fallback_summary: 'Com “Tamanho do patch (P)” em 14×14 px, “Redimensionar fixo (336×336)” trava em 576 patches brutos (144 fundidos) e achata “Documento A4 (1024×1440)” e “Tela panorâmica (1920×1080)”. Em “Ladrilhamento AnyRes (tiles + miniatura)” e “Resolução nativa (NaViT / Qwen2-VL)”, mudar “Fusão espacial 2×2 (PatchMerger)” para “Desativada (1:1)” quadruplica os tokens e eleva em 16× os pares de atenção.'
+
+  - type: paragraph
+    text: 'Trocar `Tamanho do patch (P)` de `14×14 px` para `16×16 px` reduz a grade por $(14/16)^2 \approx 0{,}766$, enquanto `Fusão espacial 2×2 (PatchMerger)` em `Ativada (4× menos tokens)` corta em $16\times$ o custo quadrático de atenção preservando o aspecto.'
+
+  - type: checkpoint
+    id: cap02-chk-anyres-vs-navit
+    title: 'Miniatura global no AnyRes vs. sequência única no NaViT'
+    prompt: 'Por que o *AnyRes* precisa anexar uma miniatura global $336\times 336$ além da grade $r \times c$, enquanto o *NaViT* dispensa essa visão extra?'
+    answer:
+      - type: paragraph
+        text: 'No *AnyRes*, o ViT processa cada recorte separadamente, rompendo a visão entre bordas de *tiles*; a miniatura global restaura o arranjo macroscópico. No *NaViT*, toda a imagem entra como sequência contínua única. Critério: acertou se ligou a miniatura à independência dos recortes no ViT do *AnyRes*.'
+
+  - type: heading
+    id: cap02-rope-2d-mrope
+    level: 2
+    text: 'RoPE-2D e a ponte para M-RoPE'
+
+  - type: paragraph
+    text: 'Com grades $(G_h, G_w)$ variáveis, tabelas posicionais fixas deixam de servir. Assim como o RoPE 1D rotaciona $Q$ e $K$ por $R_2(m\omega_i)$ para depender só de $n - m$, o **RoPE-2D** codifica simultaneamente linha $y$ e coluna $x$.'
+
+  - type: paragraph
+    text: 'Usaremos três submetas unificadas na derivação, no exemplo e no código: **(1) particionar a cabeça em subespaços $(y, x)$**, **(2) rotacionar $Q$ e $K$ pelas coordenadas da grade** e **(3) conferir invariância a translações $(\Delta y, \Delta x)$**. Para $d_k$ múltiplo de $4$, separamos $\mathbf{q} = [\mathbf{q}^{(y)};\, \mathbf{q}^{(x)}]$ e $\mathbf{k} = [\mathbf{k}^{(y)};\, \mathbf{k}^{(x)}]$ em duas metades de dimensão $d_k/2$.'
+
+  - type: formula
+    id: cap02-eq-rope2d-matriz
+    label: "(2.4)"
+    latex: |
+      R_{\Theta;\,(y, x)}^{(2\text{D})}
+      = \operatorname{diag}\!\Bigl(R_{\Theta, y}^{(d_k/2)},\; R_{\Theta, x}^{(d_k/2)}\Bigr),
+      \quad
+      R_{\Theta, u}^{(d_k/2)} = \operatorname{diag}\!\bigl(R_2(u\omega_0), \dots, R_2(u\omega_{d_k/4 - 1})\bigr),
+      \quad
+      \omega_j = \theta^{-4j/d_k}
+    intuition: 'A primeira metade dos canais gira com a linha $y$ e a segunda com a coluna $x$, desacoplando os dois eixos.'
+    annotations:
+      - symbol: 'R_2(\phi) = \bigl[\begin{smallmatrix}\cos\phi & -\sin\phi \\ \sin\phi & \cos\phi\end{smallmatrix}\bigr]'
+        meaning: 'Bloco ortogonal de rotação 2D em cada plano.'
+      - symbol: '\omega_j = \theta^{-4j/d_k}'
+        meaning: 'Frequência angular do plano $j \in \{0, \dots, d_k/4 - 1\}$ em cada eixo.'
+      - symbol: 'd_k \equiv 0 \pmod{4}'
+        meaning: 'Garante $d_k/4$ planos para $y$ e $d_k/4$ planos para $x$.'
+
+  - type: paragraph
+    text: 'Na origem $(0, 0)$ da [Equação (2.4)](#cap02-eq-rope2d-matriz), $R_{\Theta;\,(0,0)}^{(2\text{D})} = I_{d_k}$; em $d_k = 4$, há $1$ plano para $y$ e $1$ para $x$, ambos com $\omega_0 = 1\text{ rad/patch}$. O teorema seguinte prova a invariância espacial.'
+
+  - type: callout
+    variant: theorem
+    id: cap02-thm-rope2d-invariancia
+    title: 'Invariância a translações 2D e preservação de norma do RoPE-2D'
+    blocks:
+      - type: paragraph
+        text: 'Para quaisquer $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$ ($4 \mid d_k$) e posições $(y_1, x_1), (y_2, x_2)$, $R_{\Theta;\,(y, x)}^{(2\text{D})}$ é ortogonal ($\|R_{\Theta;\,(y, x)}^{(2\text{D})}\mathbf{q}\|_2 = \|\mathbf{q}\|_2$) e satisfaz:'
+      - type: formula
+        id: cap02-eq-rope2d-relativo
+        label: "(2.5)"
+        latex: |
+          \bigl(R_{\Theta;\,(y_1, x_1)}^{(2\text{D})}\mathbf{q}\bigr)^\top
+          \bigl(R_{\Theta;\,(y_2, x_2)}^{(2\text{D})}\mathbf{k}\bigr)
+          = (\mathbf{q}^{(y)})^\top R_{\Theta, y_2 - y_1}^{(d_k/2)} \mathbf{k}^{(y)}
+          + (\mathbf{q}^{(x)})^\top R_{\Theta, x_2 - x_1}^{(d_k/2)} \mathbf{k}^{(x)}
+        intuition: 'O produto interno soma duas interações 1D independentes que enxergam apenas $(\Delta y, \Delta x)$.'
+        annotations:
+          - symbol: '\Delta y = y_2 - y_1,\; \Delta x = x_2 - x_1'
+            meaning: 'Deslocamento espacial relativo entre chave e consulta.'
+          - symbol: '\mathbf{q}^{(y)}, \mathbf{q}^{(x)} \in \mathbb{R}^{d_k/2}'
+            meaning: 'Metades vertical e horizontal da consulta.'
+    proof:
+      idea: 'A forma bloco-diagonal separa o produto interno nos subespaços $y$ e $x$; em cada bloco $2\times 2$, $R_2(\alpha)^\top R_2(\beta) = R_2(\beta - \alpha)$ cancela as coordenadas absolutas.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**1. Separação por subespaços:** pela estrutura bloco-diagonal sobre $\mathbf{q} = [\mathbf{q}^{(y)};\, \mathbf{q}^{(x)}]$, o produto interno fatora-se em:'
+        - type: formula
+          numbered: false
+          latex: |
+            (\mathbf{q}^{(y)})^\top \bigl(R_{\Theta, y_1}^{(d_k/2)}\bigr)^\top R_{\Theta, y_2}^{(d_k/2)} \mathbf{k}^{(y)}
+            + (\mathbf{q}^{(x)})^\top \bigl(R_{\Theta, x_1}^{(d_k/2)}\bigr)^\top R_{\Theta, x_2}^{(d_k/2)} \mathbf{k}^{(x)}.
+        - type: paragraph
+          text: '**2. Cancelamento em cada plano:** usando $R_2(\alpha)^\top = R_2(-\alpha)$ e diferença de arcos, $R_2(-\alpha)R_2(\beta) = R_2(\beta - \alpha)$, reduzindo cada metade a $R_{\Theta, y_2 - y_1}^{(d_k/2)}$ e $R_{\Theta, x_2 - x_1}^{(d_k/2)}$.'
+        - type: paragraph
+          text: '**3. Norma e translação:** em $(y_1, x_1) = (y_2, x_2)$, ambos os blocos viram $I_{d_k/2}$, preservando a norma. Sob $(y_i + s_y, x_i + s_x)$, $(\Delta y, \Delta x)$ permanece constante. $\square$'
+
+  - type: paragraph
+    text: 'O **M-RoPE** (*Multimodal Rotary Position Embedding*) do *Qwen2-VL* [@wang2024qwen2vl] generaliza essa partição para três subespaços $(t, y, x)$ no *backbone* de linguagem. Em tokens de texto, atribui-se $t = y = x = m$, colapsando o M-RoPE exatamente ao RoPE 1D; em imagens estáticas, $t$ fica constante enquanto $(y, x)$ varrem a grade; em vídeo, $t$ avança por quadro ([Capítulo 15](cap15)).'
+
+  - type: paragraph
+    text: 'Concretizemos a [Equação (2.5)](#cap02-eq-rope2d-relativo) num cálculo em $\mathbb{R}^4$ com as três submetas.'
+
+  - type: worked_example
+    id: cap02-we-rope2d-4d
+    kind: worked_example
+    title: 'Exemplo 2.1: RoPE-2D em $\mathbb{R}^4$ e translação na grade'
+    setup: 'Com $d_k = 4$, $\theta = 10\,000$, $\mathbf{q} = [1, 0, 1, 0]^\top$ em $(2, 1)$ e $\mathbf{k} = [0, 1, 1, 0]^\top$ em $(3, 3)$, calcule o produto interno sob RoPE-2D e confirme a igualdade após transladar ambos por $(4, 5)$ para $(6, 6)$ e $(7, 8)$.'
+    verified_by: 'verification/cap02_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Subespaços e frequência'
+        subgoal: '1. Particionar a cabeça em subespaços (y, x)'
+        text: 'Cada eixo recebe $2$ canais com $\omega_0 = 1\text{ rad/patch}$: $\mathbf{q}^{(y)} = \mathbf{q}^{(x)} = [1, 0]^\top$, $\mathbf{k}^{(y)} = [0, 1]^\top$ e $\mathbf{k}^{(x)} = [1, 0]^\top$ (ambos de norma $\sqrt{2}$).'
+      - label: 'Passo 2 — Rotacionar em $(2, 1)$ e $(3, 3)$'
+        subgoal: '2. Rotacionar Q e K pelas coordenadas da grade'
+        text: 'Aplicando $R_2(2), R_2(1)$ em $\mathbf{q}$ e $R_2(3), R_2(3)$ em $\mathbf{k}$:'
+        formula: |
+          \begin{aligned}
+            R_{\Theta;\,(2, 1)}^{(2\text{D})}\mathbf{q}
+            &\approx [-0{,}4161,\; 0{,}9093,\; 0{,}5403,\; 0{,}8415]^\top, \\
+            R_{\Theta;\,(3, 3)}^{(2\text{D})}\mathbf{k}
+            &\approx [-0{,}1411,\; -0{,}9900,\; -0{,}9900,\; 0{,}1411]^\top.
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'As contribuições valem $-0{,}8415$ (eixo $y$) e $-0{,}4161$ (eixo $x$), somando $-1{,}2576$, com normas intactas ($\sqrt{2}$).'
+      - label: 'Passo 3 — Conferir em $(6, 6)$ e $(7, 8)$'
+        subgoal: '3. Conferir invariância a translações (Δy, Δx)'
+        faded: true
+        prompt: 'Use a forma relativa com $(\Delta y, \Delta x) = (1, 2)$ para obter o produto interno em $(6, 6)$ e $(7, 8)$ diretamente.'
+        text: 'Com $\Delta y = 1$ e $\Delta x = 2$, obtemos $[1, 0]R_2(1)[0, 1]^\top + [1, 0]R_2(2)[1, 0]^\top = -\sin 1 + \cos 2 \approx -0{,}8415 - 0{,}4161 = -1{,}2576$, idêntico ao Passo 2.'
+    takeaway: 'Transladar um objeto muda todas as coordenadas rotacionadas, mas conserva o produto interno entre seus patches.'
+
+  - type: heading
+    id: cap02-implementacao-verificacao
+    level: 2
+    text: 'Implementação executável em PyTorch'
+
+  - type: paragraph
+    text: 'Implementemos `grid_token_budgets` (*AnyRes* vs. *NaViT* na `Foto padrão (672×448)`) e o núcleo `RoPE2D` em PyTorch para $d_k = 32$, checando a invariância sob $(s_y, s_x) = (7, 11)$ com `torch.allclose`.'
+
+  - type: codewalk
+    id: cap02-code-rope2d-grid
+    title: 'Orçamento AnyRes vs. NaViT e RoPE-2D invariante em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+
+
+      def grid_token_budgets(
+          height: int, width: int, patch_size: int = 14, tile_size: int = 336
+      ) -> dict[str, int]:
+          # AnyRes: grade r x c de tiles SxS + 1 miniatura global (fusao 2x2)
+          rows = max(1, round(height / tile_size))
+          cols = max(1, round(width / tile_size))
+          anyres_raw = (rows * cols + 1) * (tile_size // patch_size) ** 2
+
+          # NaViT / Qwen2-VL: arredonda para multiplo de 2P (fusao 2x2)
+          align = 2 * patch_size
+          h_nat = max(align, round(height / align) * align)
+          w_nat = max(align, round(width / align) * align)
+          navit_raw = (h_nat // patch_size) * (w_nat // patch_size)
+          return {
+              "anyres_merged": anyres_raw // 4,
+              "navit_merged": navit_raw // 4,
+          }
+
+
+      def precompute_rope2d(
+          grid_h: int,
+          grid_w: int,
+          head_dim: int,
+          theta: float = 10000.0,
+          shift_y: int = 0,
+          shift_x: int = 0,
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          assert head_dim % 4 == 0, "head_dim deve ser multiplo de 4"
+          half = head_dim // 2
+          pair_idx = torch.arange(0, half, 2, dtype=torch.float64)
+          inv_freq = 1.0 / (theta ** (pair_idx / half))
+
+          ys = torch.arange(grid_h, dtype=torch.float64) + shift_y
+          xs = torch.arange(grid_w, dtype=torch.float64) + shift_x
+          gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+          ang_y = torch.outer(gy.reshape(-1), inv_freq)
+          ang_x = torch.outer(gx.reshape(-1), inv_freq)
+          angles = torch.cat((ang_y, ang_x), dim=-1)
+          return angles.cos()[None, None, :, :], angles.sin()[None, None, :, :]
+
+
+      def apply_rope2d(
+          x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+      ) -> torch.Tensor:
+          x_even, x_odd = x[..., 0::2], x[..., 1::2]
+          rot_even = x_even * cos - x_odd * sin
+          rot_odd = x_even * sin + x_odd * cos
+          return torch.stack((rot_even, rot_odd), dim=-1).flatten(-2)
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(7)
+          budgets = grid_token_budgets(448, 672, patch_size=14)
+          B, h, gh, gw, d_k = 1, 4, 4, 6, 32
+          N_v = gh * gw
+          q = torch.randn(B, h, N_v, d_k, dtype=torch.float64)
+          k = torch.randn(B, h, N_v, d_k, dtype=torch.float64)
+
+          cos0, sin0 = precompute_rope2d(gh, gw, d_k)
+          cos1, sin1 = precompute_rope2d(gh, gw, d_k, shift_y=7, shift_x=11)
+          q0, k0 = apply_rope2d(q, cos0, sin0), apply_rope2d(k, cos0, sin0)
+          q1, k1 = apply_rope2d(q, cos1, sin1), apply_rope2d(k, cos1, sin1)
+
+          s0 = (q0 @ k0.transpose(-2, -1)) / (d_k ** 0.5)
+          s1 = (q1 @ k1.transpose(-2, -1)) / (d_k ** 0.5)
+          assert torch.allclose(s0, s1, atol=1e-12)
+          assert torch.allclose(q0.norm(dim=-1), q.norm(dim=-1), atol=1e-12)
+          err = (s0 - s1).abs().max().item()
+          print(f"foto_tokens={budgets}, shift_err={err:.2e}")
+    annotations:
+      - lines: "5-21"
+        note: 'Calcula tokens pós-fusão $2\times 2$ em *AnyRes* ($r\times c + 1$) e *NaViT* (múltiplos de $2P$).'
+        shape: '432 vs. 384 (672×448)'
+        eq_ref: '#cap02-eq-anyres-tokens'
+      - lines: "24-43"
+        note: '**1. Particionar a cabeça em subespaços $(y, x)$:** gera $d_k/4$ frequências por eixo e concatena `ang_y` e `ang_x`.'
+        shape: 'cos, sin: (1, 1, gh*gw, 16)'
+        eq_ref: '#cap02-eq-rope2d-matriz'
+      - lines: "46-52"
+        note: '**2. Rotacionar $Q$ e $K$ pelas coordenadas da grade:** aplica rotações $2\times 2$ em $O(d_k)$ sobre `(0::2, 1::2)`.'
+        shape: '(B, h, N_v, 32)'
+        eq_ref: '#cap02-eq-rope2d-matriz'
+      - lines: "63-71"
+        note: '**3. Conferir invariância a translações $(\Delta y, \Delta x)$:** valida igualdade em `(7, 11)` via `torch.allclose`.'
+        shape: 's0, s1: (1, 4, 24, 24)'
+        eq_ref: '#cap02-eq-rope2d-relativo'
+
+  - type: paragraph
+    text: 'Na execução em `float64`, a foto `672×448` gera $432$ tokens em *AnyRes* contra $384$ em *NaViT*, com `shift_err` na escala do épsilon de máquina ($\sim 10^{-15}$), validando o [Teorema](#cap02-thm-rope2d-invariancia).'
+
+  - type: checkpoint
+    id: cap02-chk-rope2d-eixo-nulo
+    title: 'Deslocamento puramente vertical no RoPE-2D'
+    prompt: 'Com $d_k = 32$, um patch em $(4, 10)$ atende a $(6, 10)$. Qual matriz relativa atua em $\mathbf{k}^{(x)}$, e o que muda no *score* ao transladar ambos por $(+3, +7)$?'
+    answer:
+      - type: paragraph
+        text: 'Como $\Delta x = 0$, o bloco horizontal é a identidade $I_{16}$ e só o bloco vertical gira por $\Delta y = 2$. Transladar por $(+3, +7)$ mantém $(\Delta y, \Delta x) = (2, 0)$ e conserva o *score*. Critério: acertou se identificou $I_{16}$ em $x$ e a invariância exata.'
+
+  - type: paragraph
+    text: 'Resolução dinâmica e RoPE-2D preservam proporções e vizinhança 2D, mas os tokens ainda crescem com $O(HW/P^2)$ e a atenção global segue quadrática. Resta saber como pré-treinar o codificador sem rótulos para gerar representações densas e limpas, tema do [Capítulo 03](cap03).'
+
+  - type: heading
+    id: cap02-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap02-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap02
+    title: 'Orçamento de tokens *AnyRes* vs. *NaViT* num documento A4'
+    prompt:
+      - type: paragraph
+        text: 'Para `Documento A4 (1024×1440)` com $P = 14$ e *PatchMerger* $2\times 2$: **(a)** sob *AnyRes* ($S = 336\text{ px}$, grade sem teto $4 \times 3 + 1$ miniatura; o laboratório interativo acima impõe teto de $9$ recortes, resultando em $2 \times 3 + 1$), calcule $N_v$ e $N_v''$ (informe $N_v''$ no verificador); **(b)** sob *NaViT* (arredondando a $2P = 28\text{ px}$), ache $(H'', W'')$, $N_v$ e $N_v''$; **(c)** compare os dois totais.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Conte o total de visões $336\times 336$ em (a) e divida $1\,440$ e $1\,024$ por $28$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (2.2)](#cap02-eq-anyres-tokens) e a [Equação (2.3)](#cap02-eq-navit-tokens).'
+    numeric_check:
+      expected: 1872
+      tol_abs: 0.5
+      unit: 'tokens'
+      placeholder: 'Ex.: 1440,0'
+      traps:
+        - value: 1728
+          tol_abs: 0.5
+          feedback: 'Faltou somar a $+1$ miniatura global aos $12$ recortes.'
+        - value: 7488
+          tol_abs: 0.5
+          feedback: 'Esse é $N_v$ bruto; aplique a redução $4\times$ da fusão $2\times 2$.'
+        - value: 3744
+          tol_abs: 0.5
+          feedback: 'A fusão $2\times 2$ divide por $2^2 = 4$, não por $2$.'
+    solution:
+      strategy: 'Aplicar $(rc + 1)(S/P)^2 / 4$ em (a) e múltiplos de $2P = 28$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a)** São $13$ visões de $24^2 = 576$ patches: $N_v = 7\,488$ e $N_v'' = 7\,488/4 = 1\,872\text{ tokens}$.'
+        - type: paragraph
+          text: '**(b)** Por $28$: $H'' = 51 \times 28 = 1\,428$ ($102$ patches) e $W'' = 37 \times 28 = 1\,036$ ($74$ patches), dando $N_v = 7\,548$ e $N_v'' = 1\,887\text{ tokens}$.'
+        - type: paragraph
+          text: '**(c)** Diferem em $15$ tokens: *AnyRes* redimensiona o miolo para $1\,344\times 1\,008$ e gasta $144$ tokens na miniatura; *NaViT* mantém grade contínua.'
+      audit_points:
+        - 'Usou $13$ visões e dividiu por $4$ ($1\,872$) em (a).'
+        - 'Arredondou para $1\,428\times 1\,036$ ($1\,887$) em (b).'
+        - 'Contrastou miniatura com grade contínua nativa.'
+      common_pitfall: 'Omitir a miniatura global ou arredondar para $P = 14$ em vez de $2P = 28$.'
+      sanity_check: '$N_v'' = 51 \times 37 = 1\,887$ em blocos de $28\times 28$.'
+      insight: 'Contar blocos $2P \times 2P$ estima de cabeça o orçamento do *PatchMerger*.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap02-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap02
+    title: 'Variação no RoPE-2D: translação, troca de eixos e direção'
+    prompt:
+      - type: paragraph
+        text: 'Em $d_k = 4$, $\omega_0 = \pi/4$, $\mathbf{q} = [1, 0, 1, 0]^\top$ e $\mathbf{k} = [0, 1, 1, 0]^\top$: **(a)** calcule o produto interno entre $(1, 2)$ e $(2, 4)$; **(b)** ache o valor em $(11, 9)$ e $(12, 11)$; **(c)** troque $(\Delta y, \Delta x) = (1, 2)$ por $(2, 1)$ e explique a mudança; **(d)** inverta $\Delta y = +1$ para $-1$ (mantendo $\Delta x = 2$) e relacione ao sentido vertical.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Expresse o produto interno em função de $(\Delta y, \Delta x)$ antes de substituir os ângulos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (2.5)](#cap02-eq-rope2d-relativo) e a paridade de seno e cosseno.'
+    solution:
+      strategy: 'Escrever o *score* em $(\Delta y, \Delta x)$ para testar invariância, eixos e sinal.'
+      steps:
+        - type: paragraph
+          text: '**(a)–(b)** Pela [Equação (2.5)](#cap02-eq-rope2d-relativo), o *score* vale $-\sin(\Delta y\,\omega_0) + \cos(\Delta x\,\omega_0)$. Em $(1, 2)$, resulta $-\sin(\pi/4) + \cos(\pi/2) = -\sqrt{2}/2 \approx -0{,}7071$; em $(11, 9)$ e $(12, 11)$, mantém $-\sqrt{2}/2$.'
+        - type: paragraph
+          text: '**(c)** Em $(2, 1)$, resulta $-\sin(\pi/2) + \cos(\pi/4) = -1 + \sqrt{2}/2 \approx -0{,}2929$: como $\mathbf{k}^{(y)} \ne \mathbf{k}^{(x)}$, os dois eixos não se confundem.'
+        - type: paragraph
+          text: '**(d)** Em $(-1, 2)$, resulta $-\sin(-\pi/4) + \cos(\pi/2) = +\sqrt{2}/2$: a imparidade do seno distingue “abaixo” de “acima”.'
+      audit_points:
+        - 'Obteve $-\sqrt{2}/2$ em (a) e (b) via $(\Delta y, \Delta x) = (1, 2)$.'
+        - 'Achou $-1 + \sqrt{2}/2$ em (c) e explicou a assimetria de eixos.'
+        - 'Ligou a troca de sinal em (d) à imparidade do seno.'
+      common_pitfall: 'Supor dependência só da distância euclidiana $\sqrt{\Delta y^2 + \Delta x^2}$.'
+      sanity_check: 'Em $(0, 0)$, $-\sin 0 + \cos 0 = 1 = \mathbf{q}^\top\mathbf{k}$.'
+      insight: 'O seno preserva direção 2D, base para localização no [Capítulo 14](cap14).'
+      verified_by: 'verification/cap02_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap02-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap02
+    title: 'Economia quadrática do *packing* bloco-diagonal no *NaViT*'
+    prompt:
+      - type: paragraph
+        text: 'Um lote nativo ($P = 14$, sem fusão) reúne a Imagem A (`448×448`) e a Imagem B (`896×896`). **(a)** Calcule $N_v^{(A)}$, $N_v^{(B)}$ e o percentual de tokens de *padding* ao preencher ambas até $L_{\max}$; **(b)** compare pares de atenção sob *padding* ($2 L_{\max}^2$) vs. *packing* bloco-diagonal ($(N_v^{(A)})^2 + (N_v^{(B)})^2$) e informe no verificador o percentual exato de pares economizados.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Note que $N_v^{(B)} = 4 N_v^{(A)}$ simplifica todas as frações.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Calcule $1 - \bigl((N_v^{(A)})^2 + (N_v^{(B)})^2\bigr) / \bigl(2 L_{\max}^2\bigr)$.'
+    numeric_check:
+      expected: 46.875
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 25,5'
+      traps:
+        - value: 37.5
+          tol_abs: 0.05
+          feedback: 'Esse é o desperdício linear de tokens ($3/8$), não a economia quadrática de atenção.'
+        - value: 53.125
+          tol_abs: 0.05
+          feedback: 'Essa é a fração de pares mantidos ($17/32$); calcule a fração economizada.'
+        - value: 75.0
+          tol_abs: 0.05
+          feedback: 'Você comparou $N_v^{(A)} / N_v^{(B)}$ ignorando a Imagem B no total.'
+    solution:
+      strategy: 'Fatorar $N_v^{(B)} = 4 N_v^{(A)}$ nas contagens linear e quadrática.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $P = 14$, temos $N_v^{(A)} = 1\,024$ e $N_v^{(B)} = 4\,096$. Até $L_{\max} = 4\,096$, há $3\,072$ tokens de *padding* em $8\,192$ ($3/8 = 37{,}5\%$).'
+        - type: paragraph
+          text: '**(b)** Na atenção, *padding* avalia $2 \times 4\,096^2 = 33\,554\,432$ pares e *packing* avalia $1\,024^2 + 4\,096^2 = 17\,825\,792$ pares:'
+        - type: formula
+          numbered: false
+          latex: |
+            1 - \frac{1\,024^2 + 4\,096^2}{2 \cdot 4\,096^2}
+            = 1 - \frac{1 + 16}{32}
+            = \frac{15}{32}
+            = 46{,}875\%.
+      audit_points:
+        - 'Obteve $1\,024$, $4\,096$ e $37{,}5\%$ de *padding* em (a).'
+        - 'Comparou $33\,554\,432$ vs. $17\,825\,792$ pares em (b).'
+        - 'Concluiu $15/32 = 46{,}875\%$ sem inverter para $53{,}125\%$.'
+      common_pitfall: 'Usar o desperdício linear ($37{,}5\%$) para estimar o ganho quadrático.'
+      sanity_check: 'Com $N_v^{(A)} \to 0$, o limite é $50\%$; em $1:4$, $46{,}875\%$ já está próximo.'
+      insight: 'Em lotes heterogêneos, *packing* poupa proporcionalmente mais FLOPs de atenção do que memória linear.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap02-ex-04
+    number: 4
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap02
+    title: 'Avaliação de teses: PE fatorada aditiva e rotações sobrepostas'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre ou refute com contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Com PE fatorada aditiva ($\mathbf{p}_{y,x} = \mathbf{e}^{\text{lin}}_y + \mathbf{e}^{\text{col}}_x$), a afinidade $P_{(y_1,x_1),(y_2,x_2)} = \mathbf{p}_{y_1,x_1}^\top \mathbf{p}_{y_2,x_2}$ representa qualquer padrão 2D para um alvo fixo $(y_2, x_2)$, como o indicador diagonal $\mathbb{I}[y_1 = x_1]$.”'
+          - title: '(b)'
+            text: '“Aplicar as rotações de $y$ e $x$ em sequência nos **mesmos $d_k$ canais** ($R_{\Theta, y} R_{\Theta, x}$) preserva invariância relativa e continua distinguindo passos verticais de horizontais.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Fixe $\mathbf{u} = \mathbf{p}_{y_2,x_2}$ em (a) e componha $R_2(\alpha)R_2(\beta)$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Teste $f(0,0) - f(0,1) - f(1,0) + f(1,1)$ em (a) e comutatividade em (b).'
+    solution:
+      verdict: 'Ambas são falsas: em (a), afinidades aditivas são separáveis; em (b), rotações sobrepostas colapsam as coordenadas em $y + x$.'
+      strategy: 'Aplicar a diferença mista em (a) e $R_{\Theta, y} R_{\Theta, x} = R_{\Theta, y+x}$ em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Fixando o alvo $\mathbf{u} = \mathbf{p}_{y_2,x_2}$, a afinidade escreve-se como soma separável $f(y_1, x_1) = a(y_1) + b(x_1)$, cuja diferença mista $f(0,0) - f(0,1) - f(1,0) + f(1,1)$ zera identicamente. Contudo, o indicador diagonal $\mathbb{I}[y_1 = x_1]$ resulta em $1 - 0 - 0 + 1 = 2 \ne 0$, inviabilizando a representação.'
+        - type: paragraph
+          text: '**(b) Falsa.** Em cada plano $2\times 2$ compartilhado, as rotações comutam e somam ângulos: $R_2(y\omega_i)R_2(x\omega_i) = R_2((y + x)\omega_i)$, donde $R_{\Theta, y} R_{\Theta, x} = R_{\Theta, y + x}$. O produto interno passa a depender apenas da soma $\Delta y + \Delta x$, confundindo o deslocamento antidiagonal $(+1, -1)$ com o passo nulo $(0, 0)$ e confundindo $(1, 0)$ com $(0, 1)$.'
+      audit_points:
+        - 'Reduziu $f$ a $a(y_1) + b(x_1)$ e provou $0 \ne 2$ em (a).'
+        - 'Deduziu $R_{\Theta, y} R_{\Theta, x} = R_{\Theta, y + x}$ em (b).'
+        - 'Exibiu passos distintos com *scores* idênticos em (b).'
+      common_pitfall: 'Achar que a invariância a translações quebra em (b); o que quebra é distinguir $y$ de $x$.'
+      sanity_check: 'Em $d_k = 2, \omega_0 = 1$, $(1, -1)$ dá $R_2(0) = I_2$, igual a $(0, 0)$.'
+      insight: 'Particionar canais ortogonais evita interferência entre eixos no RoPE-2D e no M-RoPE.'
+      verified_by: 'verification/cap02_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap02-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Síntese ViT + Resolução Dinâmica: FLOPs na tela `1920×1080`'
+    prompt:
+      - type: paragraph
+        text: 'Unindo patchificação `Conv2d` e atenção do [Capítulo 01](cap01) às estratégias deste capítulo no *Prisma-8B* ($d_v = 1\,152, L_v = 27, P = 14, C = 3$) para `Tela panorâmica (1920×1080)`: **(a)** arredonde para múltiplos de $28\text{ px}$, ache $N_v$ e os FLOPs (*Floating-Point Operations*) da patchificação ($2 N_v C P^2 d_v$); **(b)** compare os FLOPs de atenção ($4 L_v N^2 d_v$) entre *AnyRes* ($4\times 6 + 1 = 25$ visões independentes de $576$ patches) e atenção global *NaViT* sobre $N_v$; **(c)** explique o paradoxo e sua mitigação.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'No *AnyRes*, cada uma das $25$ visões percorre o ViT isoladamente.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $4 L_v \cdot 25 \cdot 576^2 d_v$ contra $4 L_v N_v^2 d_v$.'
+    solution:
+      strategy: 'Calcular a grade nativa, separar custo linear de patchificação e comparar soma de quadrados (*AnyRes*) com quadrado global (*NaViT*).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Arredondando a $28\text{ px}$: $H'' = 39\times 28 = 1\,092$ ($78$ patches) e $W'' = 69\times 28 = 1\,932$ ($138$ patches), dando $N_v = 10\,764$ patches ($2\,691$ pós-fusão). A `Conv2d` custa $2 \times 10\,764 \times 3 \times 196 \times 1\,152 \approx 14{,}58\text{ GFLOPs}$, linear e desprezível.'
+        - type: paragraph
+          text: '**(b)** Nas $27$ camadas, *AnyRes* consome $25 \times 4 \times 27 \times 576^2 \times 1\,152 \approx 1{,}032\text{ TFLOPs}$, enquanto *NaViT* global consome $4 \times 27 \times 10\,764^2 \times 1\,152 \approx 14{,}415\text{ TFLOPs}$ ($13{,}97\times$ mais).'
+        - type: paragraph
+          text: '**(c)** Embora *AnyRes* produza mais patches brutos totais ($14\,400 > 10\,764$), sua atenção no ViT é confinada a blocos de $576\times 576$, evitando o termo quadrático global $10\,764^2$. Codificadores nativos modernos mitigam esse custo combinando **atenção em janelas locais** na maioria das camadas do ViT com atenção global seletiva e *PatchMerger* $2\times 2$.'
+      audit_points:
+        - 'Obteve $N_v = 10\,764$ e $\approx 14{,}58\text{ GFLOPs}$ de patchificação em (a).'
+        - 'Calculou $\approx 1{,}032\text{ TFLOPs}$ vs. $\approx 14{,}415\text{ TFLOPs}$ (razão $13{,}97\times$) em (b).'
+        - 'Ligou o paradoxo à atenção por recorte e citou atenção em janelas.'
+      common_pitfall: 'Avaliar $(14\,400)^2$ no *AnyRes* como se todos os recortes atendessem entre si dentro do ViT.'
+      sanity_check: '$10\,764^2 / (25 \times 576^2) = 13{,}969$, independente de $L_v$ e $d_v$.'
+      insight: 'O gargalo quadrático dos tokens visuais volta com ainda mais força no *backbone* LLM no [Capítulo 10](cap10).'
+      verified_by: 'verification/cap02_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com resolução dinâmica e RoPE-2D, o codificador lê imagens de qualquer formato sem perder geometria 2D. O passo seguinte é aprender representações visuais densas e livres de artefatos sem supervisão manual: o [Capítulo 03](cap03) analisa MAE, DINOv2 e *register tokens*.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: dosovitskiy2020vit
+        context: 'Introduz *embeddings* posicionais 1D aprendidos no ViT e interpolação bicúbica.'
+      - cite: dehghani2023navit
+        context: 'Propõe *NaViT* com resolução nativa e *packing* sob máscara bloco-diagonal.'
+      - cite: liu2023llava15
+        context: 'Estabelece receitas de alta resolução base para o *AnyRes*.'
+      - cite: li2024llavaonevision
+        context: 'Formaliza *AnyRes* combinando grade $r\times c$ de recortes e miniatura global.'
+      - cite: chen2024internvl15
+        context: 'Introduz no InternVL 1.5 o *Dynamic High-Res*, combinando ladrilhamento dinâmico de alta resolução com compressão $2\times 2$.'
+      - cite: wang2024qwen2vl
+        context: 'Integra resolução nativa (múltiplos de $2P$), *PatchMerger* $2\times 2$ e M-RoPE.'
+      - cite: lee2022pix2struct
+        context: 'Demonstra o valor da razão de aspecto variável em documentos e OCR.'
+      - cite: dao2022flashattention
+        context: 'Viabiliza atenção exata de comprimento variável em sequências empacotadas.'

@@ -1,0 +1,707 @@
+id: cap01
+kind: chapter
+number: "01"
+title: 'Imagens como Tensores, Patchificação e o *Vision Transformer* (ViT)'
+summary: 'Do gargalo quadrático da autoatenção em pixels à patchificação linear, equivalência com Conv2d, bloco ViT, grade espacial em VLMs e código executável do Prisma-Nano.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Alimente uma foto modesta de `224 × 224` pixels diretamente em um Transformer, tratando cada pixel como um *token*. A imagem gera $50\,176$ posições e $2{,}52 \times 10^9$ escores de atenção por cabeça. Em `BF16`, doze cabeças de uma única camada consomem $56{,}3\text{ GiB}$ de memória apenas nessa matriz, antes da segunda camada ou de um lote real. Como converter uma grade bidimensional de pixels em uma sequência compacta sem destruir a estrutura visual?'
+
+  - type: chapter_contract
+    context: 'A partir da taxonomia e das duas escalas do *Prisma-VLM* ([Capítulo 00](cap00)), construímos aqui o codificador visual do sistema.'
+    prerequisites:
+      - 'Autoatenção escalada multicabeça, normalização de camada e blocos Transformer *decoder-only*.'
+      - 'Tensores 3D/4D, produto matricial e convolução 2D em PyTorch e NumPy.'
+    objectives:
+      - 'Converter um tensor $(B, C, H, W)$ em $N_v = (H/P)(W/P)$ *embeddings* de *patches* em $\mathbb{R}^{d_v}$.'
+      - 'Demonstrar a equivalência exata entre `unfold` + `Linear` e `Conv2d` de núcleo e passo $P$, contabilizando parâmetros e FLOPs.'
+      - 'Montar o bloco *Vision Transformer* (ViT) bidirecional e justificar a preservação da grade espacial em VLMs.'
+      - 'Implementar e validar `PatchEmbed`, `ViTBlock` e `PrismaVisionEncoder` em PyTorch para o *Prisma-Nano*.'
+    key_terms:
+      - term: '*Patch* visual ($P \times P$)'
+        role: 'Bloco contíguo de pixels convertido em *token* contínuo de entrada.'
+      - term: 'Projeção `PatchEmbed`'
+        role: 'Mapa linear de $\mathbb{R}^{P^2 C}$ em $\mathbb{R}^{d_v}$, idêntico a `Conv2d` sem sobreposição.'
+      - term: 'Atenção bidirecional'
+        role: 'Autoatenção sem máscara causal; cada *patch* consulta toda a imagem.'
+      - term: '`[CLS]` vs. grade espacial'
+        role: 'Vetor único para classificação contra os $N_v$ *patches* preservados em VLMs.'
+
+  - type: heading
+    id: cap01-tensor-patchificacao
+    level: 2
+    text: 'De pixels a *patches* lineares'
+
+  - type: paragraph
+    text: 'Uma imagem colorida é um tensor $I \in \mathbb{R}^{H \times W \times C}$ com altura $H$, largura $W$ e $C = 3$ canais *Red-Green-Blue* (RGB). Em lotes no PyTorch, usamos o arranjo *channels-first* $\mathbf{X} \in \mathbb{R}^{B \times C \times H \times W}$.'
+
+  - type: paragraph
+    text: 'Aplicando a autoatenção de Vaswani et al. [@vaswani2017attention] pixel a pixel ($P = 1$), temos $N = H W$. Em `224 × 224`, $N = 50\,176$ produz $2\,517\,630\,976$ escores por cabeça. Em `BF16` ($2\text{ bytes}$), $h_v = 12$ cabeças exigem $56{,}27\text{ GiB}$ de *High Bandwidth Memory* (HBM) em uma única camada.'
+
+  - type: paragraph
+    text: 'Para quebrar essa barreira quadrática, o *Vision Transformer* (ViT) de Dosovitskiy et al. [@dosovitskiy2020vit] divide a imagem em quadrados disjuntos de lado $P$, os *patches*. Funciona como uma grade de janelas traduzindo blocos de pixels em “palavras visuais” contínuas; diferente de subpalavras discretas, porém, *patches* impõem fronteiras rígidas e carregam forte continuidade estatística local.'
+
+  - type: paragraph
+    text: 'Seguimos quatro submetas fixas ao longo do capítulo: **(1) fatiar imagem em grade de *patches***, **(2) projetar *patches* para a dimensão visual**, **(3) adicionar posição e aplicar blocos ViT** e **(4) auditar parâmetros, FLOPs e memória**. Supondo $P \mid H$ e $P \mid W$, formalizamos as duas primeiras.'
+
+  - type: formula
+    id: cap01-eq-patchificacao
+    label: "(1.1)"
+    latex: |
+      \mathbf{Z}_0 = \mathbf{X}_p \mathbf{E}_{\text{patch}} + \mathbf{1}_{N_v}\mathbf{b}_{\text{patch}}^\top + \mathbf{E}_{\text{pos}},
+      \qquad
+      N_v = G_H \cdot G_W = \frac{H}{P}\cdot\frac{W}{P}
+    intuition: 'Cada quadrado $P \times P \times C$ é achatado em $\mathbb{R}^{P^2 C}$, projetado em $\mathbb{R}^{d_v}$ e marcado com sua posição.'
+    annotations:
+      - symbol: '\mathbf{X}_p \in \mathbb{R}^{N_v \times (P^2 C)}'
+        meaning: 'Matriz cujas $N_v$ linhas são os *patches* achatados da grade $G_H \times G_W$.'
+      - symbol: '\mathbf{E}_{\text{patch}} \in \mathbb{R}^{(P^2 C) \times d_v}'
+        meaning: 'Projeção linear compartilhada pelos *patches*, com viés $\mathbf{b}_{\text{patch}} \in \mathbb{R}^{d_v}$.'
+      - symbol: '\mathbf{E}_{\text{pos}} \in \mathbb{R}^{N_v \times d_v}'
+        meaning: 'Codificação posicional somada para romper a simetria de permutação.'
+
+  - type: paragraph
+    text: 'Testemos extremos na [Equação (1.1)](#cap01-eq-patchificacao). Em $P = 1$, volta a atenção por pixel ($N_v = H W$). Em $224 \times 224$ com $P = 16$, a grade cai para $14 \times 14$ ($N_v = 196$): a matriz de atenção reduz-se de $2{,}52 \times 10^9$ para $38\,416$ entradas por cabeça (fator $P^4 = 65\,536\times$), ocupando $0{,}88\text{ MiB}$ nas $12$ cabeças em `BF16`. Em $P = H = W$, resta $N_v = 1$ vetor global.'
+
+  - type: paragraph
+    text: 'Acompanhe no diagrama abaixo o percurso dos *shapes*, desde `(B, C, H, W)` até a sequência `(B, N_v, d_v)` entregue às camadas de atenção.'
+
+  - type: diagram
+    id: cap01-diag-vit-patches
+    title: 'Da grade de pixels à sequência de *tokens* visuais'
+    engine: svg_asset
+    src: 'assets/diagrams/vit-patchificacao.svg'
+    caption: 'Fluxo da [Equação (1.1)](#cap01-eq-patchificacao): partição $(C, H, W) \to$ grade $G_H \times G_W$ de *patches* $P \times P \to$ projeção `Conv2d` $\to$ sequência `(N_v, d_v)`.'
+    alt: 'Diagrama vetorial mostrando uma imagem RGB de dimensão C por H por W dividida em grade de patches P por P, projetada por convolução de núcleo e passo P em vetores d_v e linearizada em N_v tokens.'
+
+  - type: paragraph
+    text: 'O diagrama mostra o preço da linearização: ao achatar a grade em lista 1D, a vizinhança bidimensional desaparece da topologia do tensor e passa a depender de $\mathbf{E}_{\text{pos}}$ ([Capítulo 02](cap02)).'
+
+  - type: heading
+    id: cap01-equivalencia-conv2d
+    level: 2
+    text: 'Equivalência exata com convolução 2D'
+
+  - type: paragraph
+    text: 'Em PyTorch, raramente construímos $\mathbf{X}_p$ por recortes manuais: `PatchEmbed` usa uma única camada `nn.Conv2d(C, d_v, kernel_size=P, stride=P)`. Trata-se de uma identidade algébrica exata, acompanhada de um cancelamento notável no custo em *Floating-Point Operations* (FLOPs).'
+
+  - type: callout
+    variant: proposition
+    id: cap01-prop-conv-patch
+    title: 'Equivalência entre patchificação linear e `Conv2d` sem sobreposição'
+    blocks:
+      - type: paragraph
+        text: 'Seja $\mathbf{X} \in \mathbb{R}^{C \times H \times W}$ com $P \mid H$, $P \mid W$, e uma convolução 2D (`padding=0`, núcleo $P$, passo $P$) com pesos $\mathbf{W}_{\text{conv}} \in \mathbb{R}^{d_v \times C \times P \times P}$ e viés $\mathbf{b} \in \mathbb{R}^{d_v}$. Reordenando cada filtro $m$ na coluna $m$ de $\mathbf{E}_{\text{patch}} \in \mathbb{R}^{(P^2 C) \times d_v}$ sob a mesma bijeção $(c, u, v)$ do achatamento de $\mathbf{x}_p^{(r,s)}$, a saída $\mathbf{Y} \in \mathbb{R}^{d_v \times G_H \times G_W}$ satisfaz:'
+      - type: formula
+        id: cap01-eq-conv-equiv
+        label: "(1.2)"
+        latex: |
+          Y_{m,r,s}
+          = b_m + \sum_{c=0}^{C-1}\sum_{u=0}^{P-1}\sum_{v=0}^{P-1} W_{m,c,u,v}\, X_{c,\,rP+u,\,sP+v}
+          = \bigl(\mathbf{x}_p^{(r,s)}\bigr)^\top (\mathbf{E}_{\text{patch}})_{:,m} + b_m.
+        intuition: 'Deslizar $d_v$ filtros $P \times P$ com passo $P$ calcula o mesmo produto interno de achatar blocos disjuntos e multiplicar por $\mathbf{E}_{\text{patch}}$.'
+        annotations:
+          - symbol: 'Y_{m,r,s}'
+            meaning: 'Componente $m$ do *embedding* no *patch* da linha $r$ e coluna $s$.'
+          - symbol: 'W_{m,c,u,v}'
+            meaning: 'Peso do filtro $m$ no canal $c$ e coordenada interna $(u, v)$.'
+      - type: paragraph
+        text: 'Ambas as formulações possuem idênticos parâmetros $\Theta_{\text{patch}}$ e FLOPs de multiplicação-acumulação ($B = 1$):'
+      - type: formula
+        id: cap01-eq-patch-custo
+        label: "(1.3)"
+        latex: |
+          \Theta_{\text{patch}} = d_v\,(P^2 C + 1),
+          \qquad
+          \operatorname{FLOPs}_{\text{patch}} = 2\,N_v\,(P^2 C)\,d_v = 2\,H W C\,d_v.
+        intuition: 'Ao multiplicar $N_v = HW/P^2$ por $2 P^2 C d_v$, o fator $P^2$ cancela e os FLOPs da projeção independem de $P$.'
+    proof:
+      idea: 'Com passo igual ao núcleo e `padding=0`, as janelas particionam $H \times W$ sem sobreposição; a bijeção $\phi(c, u, v) = cP^2 + uP + v$ identifica a soma tripla com o produto interno de $\mathbf{x}_p^{(r,s)}$ por $(\mathbf{E}_{\text{patch}})_{:,m}$, e $N_v \cdot P^2$ cancela $P^2$ nos FLOPs.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Partição disjunta.** Com núcleo e passo $P$ e `padding=0`, temos $G_H = H/P$ e $G_W = W/P$. Cada saída $(r, s)$ lê o bloco $[rP, rP+P-1] \times [sP, sP+P-1]$, disjunto para pares distintos e cobrindo exatamente os $H \times W$ pixels.'
+        - type: paragraph
+          text: '**Passo 2 — Produto interno.** Sob $\phi(c, u, v) = cP^2 + uP + v$, ponha $(\mathbf{x}_p^{(r,s)})_{\phi} = X_{c, rP+u, sP+v}$ e $(\mathbf{E}_{\text{patch}})_{\phi, m} = W_{m,c,u,v}$. A soma tripla vira $\sum_{k=0}^{P^2 C - 1} (\mathbf{E}_{\text{patch}})_{k,m} (\mathbf{x}_p^{(r,s)})_k + b_m$. Transpondo $(d_v, G_H, G_W) \to (N_v, d_v)$ recupera-se $\mathbf{X}_p \mathbf{E}_{\text{patch}} + \mathbf{1}_{N_v}\mathbf{b}^\top$.'
+        - type: paragraph
+          text: '**Passo 3 — Parâmetros e FLOPs.** $\mathbf{W}_{\text{conv}}$ soma $d_v P^2 C$ pesos e $\mathbf{b}$ soma $d_v$ vieses. Cada *patch* executa $2 P^2 C d_v$ FLOPs ($1$ multiplicação e $1$ soma por termo); multiplicando por $N_v = HW/P^2$, $P^2$ cancela e obtemos $2 H W C d_v$.'
+
+  - type: paragraph
+    text: 'A [Equação (1.3)](#cap01-eq-patch-custo) revela um fato pouco óbvio: fixos $H \times W$ e $d_v$, reduzir $P$ de $16$ para $14$ não muda os FLOPs de `PatchEmbed`. O custo extra surge depois, no aumento de $N_v = HW/P^2$ dentro das camadas de atenção.'
+
+  - type: paragraph
+    text: 'Acompanhe na animação abaixo os quatro passos: recorte da grade $P \times P$, projeção por `Conv2d` em $\mathbb{R}^{d_v}$, linearização em sequência e soma posicional.'
+
+  - type: animation
+    id: cap01-anim-patchificacao
+    title: 'Da grade de *patches* à sequência com posição 2D'
+    engine: manim_video
+    src: 'assets/animations/vit-patches-sequencia.mp4'
+    poster: 'assets/animations/vit-patches-sequencia-poster.png'
+    caption: 'Fluxo animado da [Equação (1.2)](#cap01-eq-conv-equiv): recorte $P \times P$, projeção `Conv2d`, linearização em $N_v$ *tokens* e soma de $\mathbf{E}_{\text{pos}}$.'
+    alt: 'Animação em cinco etapas mostrando a imagem RGB de entrada, a divisão em grade 4×4 de patches P por P, a linearização em sequência 1D, a projeção convolucional em vetores d_v e a soma posicional 2D com o token [CLS].'
+    steps:
+      - time_s: 0.0
+        label: '1. Tensor RGB de entrada'
+        note: 'Imagem de entrada $(3, 64, 64)$ ($12\,288$ escalares) no *Prisma-Nano*.'
+      - time_s: 3.5
+        label: '2. Fatiar em grade 4×4'
+        note: 'Particiona a imagem em $N_v = 16$ *patches* disjuntos de $16 \times 16$ ($768$ valores cada).'
+      - time_s: 7.5
+        label: '3. Linearizar em sequência 1D'
+        note: 'Organiza os *patches* linha por linha na matriz $(16, 768)$.'
+      - time_s: 11.5
+        label: '4. Projetar via Conv2d'
+        note: 'Aplica $W_E \in \mathbb{R}^{768 \times 96} \equiv \text{Conv2d}(3, 96, k=16, s=16)$, produzindo $(16, 96)$.'
+      - time_s: 15.1
+        label: '5. Somar posição 2D e [CLS]'
+        note: 'Soma $\mathbf{E}_{\text{pos}}(r, c)$ e anexa `[CLS]`, formando $Z_0 \in \mathbb{R}^{17 \times 96}$ para os blocos ViT.'
+
+  - type: paragraph
+    text: 'Depois do passo 3, todos os pixels internos ao bloco $P \times P$ já foram fundidos em um único vetor em $\mathbb{R}^{d_v}$; o Transformer nunca mais acessa pixels isolados diretamente.'
+
+  - type: checkpoint
+    id: cap01-chk-patch-escala
+    title: 'Efeito de reduzir $P$ à metade sobre atenção, FLOPs e pesos'
+    prompt: 'Com imagem $224 \times 224$ ($C = 3$) e $d_v = 768$ fixos, reduzimos $P$ de $16$ para $8$. Por qual fator cresce $N_v^2$ na matriz de atenção, e o que ocorre com $\operatorname{FLOPs}_{\text{patch}}$ e com os pesos $d_v P^2 C$?'
+    answer:
+      - type: paragraph
+        text: 'Dividir $P$ por $2$ dobra $G_H$ e $G_W$ ($14 \to 28$), quadruplica $N_v$ ($196 \to 784$) e multiplica $N_v^2$ por $\mathbf{16\times}$. Pela [Equação (1.3)](#cap01-eq-patch-custo), $\operatorname{FLOPs}_{\text{patch}} = 2 H W C d_v$ fica **inalterado** ($1\times$), enquanto os pesos $d_v P^2 C$ caem **$4\times$**. Critério de autoavaliação: acertou se apontou $16\times$ em $N_v^2$, invariância nos FLOPs da projeção e queda de $4\times$ nos pesos.'
+
+  - type: heading
+    id: cap01-arquitetura-bloco-vit
+    level: 2
+    text: 'Arquitetura do bloco *Vision Transformer*'
+
+  - type: paragraph
+    text: 'A sequência $\mathbf{Z}_0 \in \mathbb{R}^{N_v \times d_v}$ percorre $L_v$ blocos residuais *Pré-LayerNorm* (*Pre-LN*) [@vaswani2017attention; @dosovitskiy2020vit]. Cada bloco combina autoatenção multicabeça com um *Multi-Layer Perceptron* (MLP) de duas camadas e ativação *Gaussian Error Linear Unit* (GELU) de largura interna $d_{\text{ff}}$ ($4 d_v$ no ViT clássico, ou $4\,304$ no SigLIP-SO400M [@zhai2023siglip]).'
+
+  - type: formula
+    id: cap01-eq-vit-bloco
+    label: "(1.4)"
+    latex: |
+      \begin{aligned}
+      \mathbf{Z}'_\ell &= \mathbf{Z}_{\ell-1} + \operatorname{MHSA}_{\text{bidir}}\!\bigl(\operatorname{LN}_1(\mathbf{Z}_{\ell-1})\bigr), \\
+      \mathbf{Z}_\ell &= \mathbf{Z}'_\ell + \operatorname{MLP}\!\bigl(\operatorname{LN}_2(\mathbf{Z}'_\ell)\bigr),
+      \qquad \ell = 1, \dots, L_v
+      \end{aligned}
+    intuition: 'Cada camada promove troca global entre todos os *patches*, seguida de refinamento não linear independente por posição.'
+    annotations:
+      - symbol: '\operatorname{MHSA}_{\text{bidir}}'
+        meaning: 'Autoatenção multicabeça ($h_v$ cabeças de dimensão $d_k = d_v / h_v$) **sem máscara causal**.'
+      - symbol: '\operatorname{LN}_1, \operatorname{LN}_2'
+        meaning: 'Normalizações de camada antes de cada ramo residual (*Pre-LN*).'
+      - symbol: '\operatorname{MLP}'
+        meaning: 'Projeção $d_v \to d_{\text{ff}} \to d_v$ com ativação GELU.'
+
+  - type: paragraph
+    text: 'Ao contrário de um *Large Language Model* (LLM) *decoder-only*, a [Equação (1.4)](#cap01-eq-vit-bloco) não usa máscara triangular $-\infty$: o *patch* superior esquerdo enxerga o inferior direito já na camada $\ell = 1$. Se as subcamadas iniciarem perto de zero, os atalhos residuais reduzem o bloco à identidade $\mathbf{Z}_\ell \approx \mathbf{Z}_{\ell-1}$, estabilizando o treino até $L_v = 27$ camadas.'
+
+  - type: paragraph
+    text: 'No ViT original de classificação [@dosovitskiy2020vit], um *token* `[CLS]` era prefixado à sequência ($T = N_v + 1$) para resumir a imagem em um único vetor; alternativas usam *Global Average Pooling* (GAP) ou *pooling* por atenção [@zhai2023siglip]. Em Modelos Visão-Linguagem (*Vision-Language Models*, VLMs), porém, colapsar a foto em um único vetor destrói posições, contagens e texto miúdo; por isso LLaVA [@liu2023llava], PaliGemma [@beyer2024paligemma] e Qwen2-VL [@wang2024qwen2vl] preservam os $N_v$ *patches* espaciais para o conector multimodal ([Capítulo 06](cap06)).'
+
+  - type: paragraph
+    text: 'Compare na tabela abaixo como o viés indutivo do ViT contrasta com o de uma *Rede Neural Convolucional* (CNN) clássica.'
+
+  - type: table
+    id: cap01-tab-cnn-vit
+    variant: comparison
+    row_headers: true
+    caption: 'Contraste estrutural entre uma *Rede Neural Convolucional* (CNN) e o *Vision Transformer* (ViT) [@dosovitskiy2020vit].'
+    columns:
+      - 'Propriedade'
+      - 'CNN clássica'
+      - '*Vision Transformer* (ViT)'
+    align:
+      - left
+      - left
+      - left
+    rows:
+      - - 'Campo receptivo ($\ell = 1$)'
+        - 'Local ($k \times k$); cresce com a profundidade'
+        - 'Global ($N_v$ *patches*) desde a camada 1'
+      - - 'Simetria estrutural'
+        - 'Equivariância à translação nos filtros'
+        - 'Equivariância à permutação de *patches* (quebrada por $\mathbf{E}_{\text{pos}}$)'
+      - - 'Custo por camada'
+        - 'Linear em pixels: $O(H W k^2 C_{\text{in}} C_{\text{out}})$'
+        - 'Linear $O(N_v d_v^2)$ + quadrático $O(N_v^2 d_v)$'
+      - - 'Regime de dados'
+        - 'Alta eficiência em bases pequenas'
+        - 'Escala superior com pré-treinamento massivo'
+    source: 'Baseado em Dosovitskiy et al. [@dosovitskiy2020vit].'
+
+  - type: paragraph
+    text: 'Trocar o viés local da CNN por acoplamento global unifica a arquitetura visual à do LLM, mas abre espaço para dois bugs clássicos ao reaproveitar módulos de texto.'
+
+  - type: callout
+    variant: pitfall
+    id: cap01-pitfall-mascara-cls
+    title: 'Armadilha: máscara causal vazada ou colapso em `[CLS]`'
+    blocks:
+      - type: paragraph
+        text: 'Reaproveitar atenção de LLM com `is_causal=True` não gera erro de *shape*, mas impede que *patches* iniciais observem regiões abaixo deles na imagem.'
+      - type: paragraph
+        text: 'Entregar apenas o vetor `[CLS]` ao projetor comprime toda a cena em um único *token* de $\mathbb{R}^{d_v}$, degradando contagem, localização e leitura de documentos.'
+
+  - type: paragraph
+    text: 'Verifique esses dois modos de falha em um diagnóstico rápido antes da contabilidade de FLOPs.'
+
+  - type: checkpoint
+    id: cap01-chk-mascara-cls
+    title: 'Diagnóstico de máscara causal vazada e gargalo do `[CLS]`'
+    prompt: 'Em uma grade $4 \times 4$ de *patches* indexados linha a linha ($0$ a $15$), um bug deixa `is_causal=True` ativo no ViT. Quantos outros *patches* o índice $0$ enxerga após $L_v = 12$ camadas? Corrigido o bug, por que enviar só `[CLS]` ao conector prejudica leitura de recibos?'
+    answer:
+      - type: paragraph
+        text: 'Sob máscara causal, o índice $0$ atende apenas a $j \le 0$ em todas as camadas, observando **zero** outros *patches* mesmo após $L_v = 12$. Já enviar apenas `[CLS]` comprime toda a grade espacial em um vetor único de $\mathbb{R}^{d_v}$, apagando posições de texto e contagens. Critério de autoavaliação: acertou se respondeu $0$ vizinhos independentemente de $L_v$ e ligou o limite do `[CLS]` à perda de resolução espacial.'
+
+  - type: heading
+    id: cap01-contabilidade-codigo-vit
+    level: 2
+    text: 'Escala, FLOPs e código do *Prisma-Nano*'
+
+  - type: paragraph
+    text: 'Fechamos a quarta submeta contabilizando parâmetros e FLOPs de multiplicação matricial (*forward*, $B = 1$) de um ViT sem `[CLS]` (com `[CLS]`, substitua $N_v$ por $T = N_v + 1$ nos blocos e em $\mathbf{E}_{\text{pos}}$). Cada bloco reúne atenção ($4 d_v^2 + 4 d_v$), MLP ($2 d_v d_{\text{ff}} + d_{\text{ff}} + d_v$) e duas `LayerNorm` ($4 d_v$).'
+
+  - type: formula
+    id: cap01-eq-vit-flops
+    label: "(1.5)"
+    latex: |
+      \begin{aligned}
+      \Theta_{\text{bloco}} &= 4 d_v^2 + 2 d_v d_{\text{ff}} + d_{\text{ff}} + 9 d_v, \\
+      \Theta_{\text{ViT}} &= d_v(P^2 C + 1) + N_v d_v + L_v \Theta_{\text{bloco}} + 2 d_v, \\
+      \operatorname{FLOPs}_{\text{ViT}} &= 2 H W C d_v + L_v \Bigl[\,\underbrace{N_v\bigl(8 d_v^2 + 4 d_v d_{\text{ff}}\bigr)}_{\text{projeções e MLP}} + \underbrace{4 N_v^2 d_v}_{\text{atenção } QK^\top\text{ e }PV}\,\Bigr].
+      \end{aligned}
+    intuition: 'Cada bloco soma uma parcela linear em $N_v$ (projeções e MLP) e uma parcela quadrática $4 N_v^2 d_v$ (produtos de atenção).'
+    annotations:
+      - symbol: '\Theta_{\text{bloco}}'
+        meaning: 'Pesos e vieses exatos de um bloco ViT com `LayerNorm` dupla.'
+      - symbol: '4 N_v^2 d_v'
+        meaning: 'Soma de $Q K^\top$ ($2 N_v^2 d_v$) e $P V$ ($2 N_v^2 d_v$) em todas as cabeças.'
+      - symbol: 'N_v^\star = 2 d_v + d_{\text{ff}}'
+        meaning: 'Limiar de *patches* no qual a atenção iguala as projeções lineares.'
+
+  - type: paragraph
+    text: 'Igualando $4 N_v^2 d_v = N_v(8 d_v^2 + 4 d_v d_{\text{ff}})$ na [Equação (1.5)](#cap01-eq-vit-flops), sai o ponto de cruzamento $N_v^\star = 2 d_v + d_{\text{ff}}$ ($6 d_v$ quando $d_{\text{ff}} = 4 d_v$). Abaixo de $N_v^\star$, projeções lineares dominam o custo.'
+
+  - type: paragraph
+    text: 'Apliquemos as quatro submetas às duas escalas do *Prisma-VLM*: o *Prisma-Nano* e o codificador SigLIP-SO400M do *Prisma-8B* [@zhai2023siglip].'
+
+  - type: worked_example
+    id: cap01-we-prisma-escala
+    kind: worked_example
+    title: 'Exemplo 1.1: Tokens, parâmetros e FLOPs no *Prisma-Nano* e no *Prisma-8B*'
+    setup: 'Compare o *Prisma-Nano* ($64 \times 64$, $C = 3$, $P = 16$, $d_v = 96$, $d_{\text{ff}} = 384$, $L_v = 2$, $h_v = 4$) com o codificador SigLIP-SO400M do *Prisma-8B* ($384 \times 384$ com `padding=0`, $C = 3$, $P = 14$, $d_v = 1\,152$, $d_{\text{ff}} = 4\,304$, $L_v = 27$, $h_v = 16$), ambos sem `[CLS]` e com `LayerNorm` final.'
+    verified_by: 'verification/cap01_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Grade de *patches*'
+        subgoal: '1. Fatiar imagem em grade de patches'
+        text: 'No *Prisma-Nano*, $64/16 = 4 \Rightarrow N_v = 16$ *patches* de dimensão $P^2 C = 768$. No *Prisma-8B* ($384 \times 384$, `padding=0`), $\lfloor 384/14 \rfloor = 27 \Rightarrow N_v = 729$ *patches* de dimensão $588$ (cobrindo $378 \times 378$ pixels efetivos e descartando $6$ pixels de borda; em $336 \times 336$, a divisão é exata: $24 \times 24 = 576$ *patches*).'
+      - label: 'Passo 2 — Camada `PatchEmbed`'
+        subgoal: '2. Projetar patches para a dimensão visual'
+        text: 'Pela [Equação (1.3)](#cap01-eq-patch-custo), o *Prisma-Nano* usa $\Theta_{\text{patch}} = 96 \times 769 = 73\,824$ parâmetros e $2{,}36\text{ MFLOPs}$. O *Prisma-8B* usa $1\,152 \times 589 = 678\,528$ parâmetros e $987{,}61\text{ MFLOPs}$ ($\approx 0{,}99\text{ GFLOPs}$).'
+      - label: 'Passo 3 — Pilha completa do *Prisma-Nano*'
+        subgoal: '3. Adicionar posição e aplicar blocos ViT'
+        text: 'Somando $\mathbf{E}_{\text{pos}}$ ($1\,536$), $2$ blocos ($111\,840$ cada) e `LayerNorm` final ($192$), temos $\Theta_{\text{Nano}} = 299\,232$ ($\approx 0{,}30\text{ M}$). Cada bloco custa $3{,}54\text{ MFLOPs}$ lineares e $98\,304$ de atenção ($2{,}70\%$); o total é $9{,}63\text{ MFLOPs}$ ($2{,}04\%$ na atenção).'
+        formula: |
+          \Theta_{\text{Nano}} = 73\,824 + 1\,536 + 2(111\,840) + 192 = 299\,232,
+          \qquad
+          \operatorname{FLOPs}_{\text{Nano}} = 9\,633\,792 \approx 9{,}63\text{ MFLOPs}
+      - label: 'Passo 4 — Auditar o *Prisma-8B* (SigLIP-SO400M@384)'
+        subgoal: '4. Auditar parâmetros, FLOPs e memória'
+        faded: true
+        prompt: 'Calcule $\Theta_{\text{ViT}}$, $\operatorname{FLOPs}_{\text{ViT}}$, $N_v^\star$ e a fração de atenção para o *Prisma-8B* ($N_v = 729, d_v = 1\,152, d_{\text{ff}} = 4\,304, L_v = 27$).'
+        text: 'Cada bloco tem $\Theta_{\text{bloco}} = 15\,239\,504$ parâmetros; com $\mathbf{E}_{\text{pos}}$ ($839\,808$), `PatchEmbed` ($678\,528$) e `LayerNorm` ($2\,304$), obtemos $\Theta_{\text{8B}} = 412\,987\,248 \approx 412{,}99\text{ M}$. Cada bloco consome $22{,}20\text{ GFLOPs}$ lineares e $2{,}45\text{ GFLOPs}$ de atenção ($24{,}65\text{ GFLOPs}$/bloco), somando $666{,}45\text{ GFLOPs}$ ($515{,}61\text{ GFLOPs}$ em $336 \times 336$). Como $N_v = 729 \ll N_v^\star = 6\,608$, a atenção fica em $9{,}92\%$.'
+    takeaway: 'Do *Prisma-Nano* ao *Prisma-8B*, parâmetros crescem $1\,380\times$ e FLOPs $69\,178\times$; ainda assim, em $384 \times 384$, projeções e MLPs dominam $90\%$ da conta.'
+
+  - type: paragraph
+    text: 'Implementemos agora o *Prisma-Nano* em PyTorch retomando as submetas do [Exemplo 1.1](#cap01-we-prisma-escala). Repare em três verificações embutidas: paridade `torch.allclose` entre `Conv2d` e `F.unfold + F.linear`, *shapes* `(2, 3, 64, 64) -> (2, 16, 96)` e exatos `299_232` parâmetros.'
+
+  - type: codewalk
+    id: cap01-code-prisma-vit
+    title: '`PatchEmbed`, `ViTBlock` e `PrismaVisionEncoder` em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      class PatchEmbed(nn.Module):
+          """Fatia (B, C, H, W) em patches P x P e projeta para d_v via Conv2d."""
+
+          def __init__(self, in_chans: int, d_v: int, patch_size: int) -> None:
+              super().__init__()
+              self.patch_size = patch_size
+              self.proj = nn.Conv2d(in_chans, d_v, kernel_size=patch_size, stride=patch_size)
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              y = self.proj(x)                        # (B, d_v, H/P, W/P)
+              return y.flatten(2).transpose(1, 2)     # (B, N_v, d_v)
+
+
+      def unfold_linear_patch_embed(x: torch.Tensor, conv: nn.Conv2d) -> torch.Tensor:
+          """Referencia explicita: F.unfold + F.linear com os mesmos pesos de Conv2d."""
+          p = conv.kernel_size[0]
+          patches = F.unfold(x, kernel_size=p, stride=p).transpose(1, 2)  # (B, N_v, P^2*C)
+          weight_flat = conv.weight.flatten(1)                            # (d_v, P^2*C)
+          return F.linear(patches, weight_flat, conv.bias)                # (B, N_v, d_v)
+
+
+      class ViTBlock(nn.Module):
+          """Bloco Pre-LN com atencao bidirecional (sem mascara causal) e MLP GELU."""
+
+          def __init__(self, d_v: int, n_heads: int, d_ff: int) -> None:
+              super().__init__()
+              self.ln1 = nn.LayerNorm(d_v)
+              self.attn = nn.MultiheadAttention(d_v, n_heads, batch_first=True)
+              self.ln2 = nn.LayerNorm(d_v)
+              self.mlp = nn.Sequential(nn.Linear(d_v, d_ff), nn.GELU(), nn.Linear(d_ff, d_v))
+
+          def forward(self, z: torch.Tensor) -> torch.Tensor:
+              h = self.ln1(z)
+              attn_out, _ = self.attn(h, h, h, need_weights=False)
+              z = z + attn_out
+              return z + self.mlp(self.ln2(z))
+
+
+      class PrismaVisionEncoder(nn.Module):
+          """Codificador visual do Prisma-Nano preservando todos os N_v patches."""
+
+          def __init__(self, img_size: int = 64, patch_size: int = 16, in_chans: int = 3,
+                       d_v: int = 96, n_heads: int = 4, d_ff: int = 384, n_layers: int = 2) -> None:
+              super().__init__()
+              n_patches = (img_size // patch_size) ** 2
+              self.patch_embed = PatchEmbed(in_chans, d_v, patch_size)
+              self.pos_embed = nn.Parameter(torch.zeros(1, n_patches, d_v))
+              self.blocks = nn.ModuleList([ViTBlock(d_v, n_heads, d_ff) for _ in range(n_layers)])
+              self.ln_final = nn.LayerNorm(d_v)
+
+          def forward(self, x: torch.Tensor) -> torch.Tensor:
+              z = self.patch_embed(x) + self.pos_embed
+              for blk in self.blocks:
+                  z = blk(z)
+              return self.ln_final(z)
+
+
+      torch.manual_seed(7)
+      enc = PrismaVisionEncoder().eval()
+      imgs = torch.randn(2, 3, 64, 64)
+      with torch.no_grad():
+          z_conv = enc.patch_embed(imgs)
+          z_unfold = unfold_linear_patch_embed(imgs, enc.patch_embed.proj)
+          assert torch.allclose(z_conv, z_unfold, atol=1e-6, rtol=1e-5)
+          feats = enc(imgs)
+      n_params = sum(p.numel() for p in enc.parameters())
+      assert feats.shape == (2, 16, 96) and n_params == 299_232
+      print(f"Entrada={tuple(imgs.shape)} -> Saida={tuple(feats.shape)} | Params={n_params:,}")
+    annotations:
+      - lines: "14-18"
+        note: '**1–2. Fatiar e projetar via `Conv2d`:** projeta cada bloco $P \times P$ em $\mathbb{R}^{d_v}$ e lineariza a grade.'
+        shape: '(B, 3, 64, 64) -> (B, 96, 4, 4) -> (B, 16, 96)'
+        eq_ref: '#cap01-eq-patchificacao'
+      - lines: "21-26"
+        note: '**[Proposição 1.1](#cap01-prop-conv-patch):** extrai *patches* com `F.unfold` e aplica `F.linear` com os mesmos pesos de `Conv2d`.'
+        shape: '(B, 3, 64, 64) -> (B, 16, 768) -> (B, 16, 96)'
+        eq_ref: '#cap01-eq-conv-equiv'
+      - lines: "39-43"
+        note: '**3. Bloco ViT bidirecional:** `MultiheadAttention` sem máscara causal seguida do MLP GELU.'
+        shape: '(B, 16, 96) -> (B, 16, 96)'
+        eq_ref: '#cap01-eq-vit-bloco'
+      - lines: "65-75"
+        note: '**4. Auditoria:** confirma `torch.allclose`, *shape* `(2, 16, 96)` e exatamente `299_232` parâmetros.'
+        shape: '(2, 3, 64, 64) -> (2, 16, 96)'
+        eq_ref: '#cap01-eq-vit-flops'
+
+  - type: paragraph
+    text: 'A saída `Entrada=(2, 3, 64, 64) -> Saida=(2, 16, 96) | Params=299,232` confirma a paridade numérica até o arredondamento de `float32` ($\sim 10^{-7}$) e a contagem exata da [Equação (1.5)](#cap01-eq-vit-flops).'
+
+  - type: paragraph
+    text: 'O limite desse codificador está no tensor `pos_embed` de *shape* fixo `(1, N_v, d_v)`: qualquer documento retangular ou página densa fora da resolução nativa precisa ser distorcido ou recortado, degradando detalhes finos.'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap01-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap01-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 7
+    title: 'Contagem de *patches* e memória da atenção em `BF16`'
+    prompt:
+      - type: paragraph
+        text: 'Um ViT sem `[CLS]` processa uma imagem ($B = 1$) de $256 \times 256$ ($C = 3$) com $P = 16$ e $h_v = 12$ cabeças. Calcule: (a) $(G_H, G_W)$ e $N_v$; (b) a memória em **MiB** ($2^{20}\text{ bytes}$) das matrizes de escores $\mathbf{S}$ das $12$ cabeças de uma camada em `BF16` ($2\text{ bytes}$). Informe o valor em MiB.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escreva $G_H$ e $N_v$ como potências de $2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (1.1)](#cap01-eq-patchificacao) e converta $2 h_v N_v^2$ para $2^{20}\text{ bytes}$.'
+    numeric_check:
+      expected: 1.5
+      tol_abs: 0.001
+      unit: 'MiB'
+      placeholder: 'Ex.: 2,25'
+      traps:
+        - value: 0.75
+          tol_abs: 0.001
+          feedback: 'Faltou multiplicar pelos $2\text{ bytes}$ do formato `BF16`.'
+        - value: 3.0
+          tol_abs: 0.001
+          feedback: 'Valor em `FP32` ($4\text{ bytes}$), não em `BF16` ($2\text{ bytes}$).'
+        - value: 0.125
+          tol_abs: 0.001
+          feedback: 'Custo de apenas $1$ cabeça; multiplique por $h_v = 12$.'
+        - value: 1.572864
+          tol_abs: 0.005
+          feedback: 'Dividiu por $10^6$ (MB) em vez de $2^{20}$ (MiB).'
+    solution:
+      strategy: 'Usar potências de $2$ para obter diretamente o múltiplo exato de $2^{20}\text{ bytes}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Dividindo altura e largura pelo lado do *patch*, obtemos $G_H = G_W = 256/16 = 16 = 2^4$, resultando em $N_v = 16 \times 16 = 256 = 2^8$ *tokens* visuais.'
+        - type: paragraph
+          text: '**(b)** Cada cabeça gera $N_v^2 = 2^{16}$ entradas; em `BF16` ($2\text{ bytes}$ por entrada), uma cabeça ocupa $2^{17}\text{ bytes} = 0{,}125\text{ MiB}$. Multiplicando pelas $h_v = 12$ cabeças da camada, chegamos exatamente a $12 \times 2^{17} = 1{,}5 \times 2^{20}\text{ bytes} = \mathbf{1{,}50\text{ MiB}}$.'
+      audit_points:
+        - 'Obteve $N_v = 256$ e $N_v^2 = 2^{16}$ entradas por cabeça.'
+        - 'Multiplicou por $h_v = 12$ e $2\text{ bytes}$, convertendo por $2^{20}$ para $1{,}5\text{ MiB}$.'
+      common_pitfall: 'Omitir $h_v = 12$ ou trocar `BF16` ($2\text{ bytes}$) por `FP32` ($4\text{ bytes}$).'
+      sanity_check: 'Sobre $0{,}88\text{ MiB}$ de $224 \times 224$, $(256/224)^4 \approx 1{,}706$ dá $0{,}88 \times 1{,}706 \approx 1{,}50\text{ MiB}$.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap01-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    title: 'Orçamento de FLOPs do ViT-Base ($224 \times 224$) com `[CLS]`'
+    prompt:
+      - type: paragraph
+        text: 'No ViT-Base [@dosovitskiy2020vit] sobre $224 \times 224$ ($C = 3$, $P = 16$, $d_v = 768$, $d_{\text{ff}} = 3\,072$, $L_v = 12$) **com** `[CLS]` ($T = N_v + 1$ nos blocos), calcule em *forward* ($B = 1$): (a) $\operatorname{FLOPs}_{\text{patch}}$; (b) as parcelas linear e de atenção por bloco; (c) o total em **GFLOPs** ($10^9\text{ FLOPs}$). Informe o total em GFLOPs.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: '`PatchEmbed` opera nos $N_v = 196$ *patches*; os blocos usam $T = 197$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine as [Equações (1.3)](#cap01-eq-patch-custo) e [(1.5)](#cap01-eq-vit-flops) com $T = 197$.'
+    numeric_check:
+      expected: 35.1261
+      tol_abs: 0.05
+      unit: 'GFLOPs'
+      placeholder: 'Ex.: 24,50'
+      traps:
+        - value: 34.9418
+          tol_abs: 0.05
+          feedback: 'Usou $N_v = 196$ nos blocos; inclua o `[CLS]` ($T = 197$).'
+        - value: 17.5631
+          tol_abs: 0.05
+          feedback: 'Valor em GMACs; multiplique por $2$ para FLOPs.'
+        - value: 3.1391
+          tol_abs: 0.05
+          feedback: 'Somou apenas $1$ bloco; multiplique por $L_v = 12$.'
+        - value: 33.6955
+          tol_abs: 0.05
+          feedback: 'Faltou o termo quadrático $4 T^2 d_v$ da atenção.'
+    solution:
+      strategy: 'Somar `PatchEmbed` ($N_v = 196$) com $12$ blocos avaliados em $T = 197$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Na projeção inicial sobre os pixels de entrada, $\operatorname{FLOPs}_{\text{patch}} = 2 \times 224^2 \times 3 \times 768 = 231\,211\,008 \approx 0{,}231\text{ GFLOPs}$.'
+        - type: paragraph
+          text: '**(b)** Em cada bloco ($d_{\text{ff}} = 4 d_v$), a parcela linear das projeções e do MLP vale $24 \times 197 \times 768^2 \approx 2{,}789\text{ GFLOPs}$ e a parcela quadrática da atenção vale $4 \times 197^2 \times 768 \approx 0{,}119\text{ GFLOPs}$, somando $2{,}908\text{ GFLOPs}$ por bloco.'
+        - type: paragraph
+          text: '**(c)** Multiplicando o custo do bloco pelas doze camadas e somando a projeção inicial, chegamos ao total de $0{,}231 + 12 \times 2{,}9079 = \mathbf{35{,}13\text{ GFLOPs}}$ ($35\,126\,120\,448\text{ FLOPs}$).'
+      audit_points:
+        - 'Separou $N_v = 196$ em `PatchEmbed` de $T = 197$ nos blocos.'
+        - 'Obteve $2{,}789$ + $0{,}119\text{ GFLOPs}$ por bloco e $35{,}13\text{ GFLOPs}$ no total.'
+      common_pitfall: 'Confundir GMACs ($17{,}56$) com GFLOPs ou omitir `[CLS]`.'
+      sanity_check: 'A fração de atenção $0{,}119/2{,}908 \approx 4{,}10\%$ bate com $197/(197 + 4\,608)$.'
+      insight: 'Os $35{,}1\text{ GFLOPs}$ do ViT-B/16@224 custam cerca de $19\times$ menos que o SigLIP-SO400M@384 do *Prisma-8B*.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap01-ex-03
+    number: 3
+    level: application
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 12
+    title: '*Patches* sobrepostos e quebra da conservação de FLOPs'
+    prompt:
+      - type: paragraph
+        text: 'Substitua o passo $P$ de `PatchEmbed` por $S = P/2$ ($P$ par, $P \mid H$, $P \mid W$, `padding=0`):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Deduza $N_v^{\text{ov}}$ em função de $H, W, P$ e mostre que $N_v^{\text{ov}} \sim 4 N_v$ para $H, W \gg P$.'
+          - title: '(b)'
+            text: 'Mostre a quebra de $\operatorname{FLOPs}_{\text{patch}} = 2 H W C d_v$ ([Proposição 1.1](#cap01-prop-conv-patch)) e ache a razão assintótica.'
+          - title: '(c)'
+            text: 'Em $224 \times 224$ ($P = 16$), compare $N_v$, $N_v^{\text{ov}}$ e $(N_v^{\text{ov}} / N_v)^2$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $G = \lfloor (H - P)/S \rfloor + 1$ com $S = P/2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare $2 N_v^{\text{ov}} P^2 C d_v$ com a [Equação (1.3)](#cap01-eq-patch-custo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Por quantas janelas sobrepostas cada pixel interior passa a ser lido?'
+    solution:
+      strategy: 'Calcular a nova grade de saída da convolução e propagar $N_v^{\text{ov}}$ para FLOPs e atenção.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $G_H^{\text{ov}} = \frac{H - P}{P/2} + 1 = \frac{2H}{P} - 1$ e $G_W^{\text{ov}} = \frac{2W}{P} - 1$, logo $N_v^{\text{ov}} = \bigl(\frac{2H}{P}-1\bigr)\bigl(\frac{2W}{P}-1\bigr) = 4 N_v - 2(H/P + W/P) + 1 \sim 4 N_v$.'
+        - type: paragraph
+          text: '**(b)** Como cada *patch* ainda custa $2 P^2 C d_v$, $\operatorname{FLOPs}_{\text{patch}}^{\text{ov}} / \operatorname{FLOPs}_{\text{patch}} = N_v^{\text{ov}} / N_v = (2 - P/H)(2 - P/W) \to \mathbf{4\times}$ ($8 H W C d_v$): cada pixel interior entra em $4$ janelas.'
+        - type: paragraph
+          text: '**(c)** Em $224 \times 224$, $P = 16$: $N_v = 196$ vs. $N_v^{\text{ov}} = 27^2 = 729$ ($3{,}72\times$ *tokens*), elevando a matriz de atenção em $(729/196)^2 \approx \mathbf{13{,}83\times}$ ($531\,441$ vs. $38\,416$).'
+      audit_points:
+        - 'Obteve $G_H^{\text{ov}} = 2H/P - 1$ sem omitir o $-1$ de borda.'
+        - 'Provou o limite $4\times$ em FLOPs e calculou $N_v^{\text{ov}} = 729$ e $13{,}83\times$ na atenção.'
+      common_pitfall: 'Escrever $G^{\text{ov}} = 2H/P$ ignorando `padding=0`.'
+      sanity_check: 'Para $H = W = P$, $(2-1)(2-1) = 1$ único *patch*.'
+      insight: 'O salto de $13{,}8\times$ na atenção explica por que VLMs mantêm passo $P$ e tratam continuidade nos conectores ([Capítulo 06](cap06)).'
+      verified_by: 'verification/cap01_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap01-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    title: 'Avaliação de afirmação: permutação e translação no ViT'
+    prompt:
+      - type: paragraph
+        text: 'Avalie: “Um ViT com $\mathbf{E}_{\text{pos}} = \mathbf{0}$ é invariante a qualquer permutação de pixels; ao somar $\mathbf{E}_{\text{pos}}$ aprendível, torna-se equivariante a translações arbitrárias em pixels como uma CNN.” Indique o que falha em cada metade com contraexemplos mínimos.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe transformações sobre **blocos $P \times P$** de transformações sobre **pixels individuais**.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Analise a ação de $\mathbf{E}_{\text{patch}}$ ([Equação (1.1)](#cap01-eq-patchificacao)) e dos blocos ([Equação (1.4)](#cap01-eq-vit-bloco)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O que muda em $\mathbf{x}_p \mathbf{E}_{\text{patch}}$ ao trocar dois pixels dentro do mesmo *patch* ou deslocar a imagem em $1$ pixel?'
+    solution:
+      verdict: 'Falsa nas duas metades: sem $\mathbf{E}_{\text{pos}}$, há apenas equivariância (não invariância) a permutações de *patches* inteiros; com $\mathbf{E}_{\text{pos}}$ aprendível, quebra-se essa simetria sem obter equivariância translacional.'
+      strategy: 'Exibir contraexemplos mínimos em $P = 2$ para permutação intra-*patch* e deslocamento de $1$ pixel.'
+      steps:
+        - type: paragraph
+          text: '**Primeira metade:** sem $\mathbf{E}_{\text{pos}}$, os blocos ViT são *equivariantes* (só viram invariantes após `[CLS]`/GAP) exclusivamente a permutações de *patches* inteiros. Para pixels, tome um *patch* $1 \times 2$ ($C = 1$), $\mathbf{x}_p = [1, 0]$ e $\mathbf{E}_{\text{patch}} = [1, 3]^\top$: a projeção dá $1$, mas permutar os pixels para $[0, 1]$ dá $3$.'
+        - type: paragraph
+          text: '**Segunda metade:** somar $\mathbf{E}_{\text{pos}}$ aprendível não dá equivariância translacional. Um deslocamento de $1$ pixel atravessa bordas de *patch* (em $P = 2$, $[0, 1, 1, 0]$ vira $[0, 0, 1, 1]$, alterando todos os blocos), e até um salto múltiplo de $P$ soma um vetor diferente $\mathbf{E}_{\text{pos}}[r, s+1] \ne \mathbf{E}_{\text{pos}}[r, s]$.'
+      audit_points:
+        - 'Distinguiu equivariância de invariância e restringiu a simetria a *patches* inteiros.'
+        - 'Exibiu contraexemplos para permutação de pixels e deslocamento de $1$ pixel (além de $\mathbf{E}_{\text{pos}}$ distinto).'
+      common_pitfall: 'Afirmar “invariância a permutações” sem especificar *patches* vs. pixels.'
+      sanity_check: 'Para toda permutação de *patches* $\Pi$, $\operatorname{ViT}_{\mathbf{E}_{\text{pos}}=0}(\Pi \mathbf{Z}_0) = \Pi \operatorname{ViT}_{\mathbf{E}_{\text{pos}}=0}(\mathbf{Z}_0)$.'
+      insight: 'A ausência de equivariância translacional motiva codificações relativas 2D como RoPE-2D no [Capítulo 02](cap02).'
+      verified_by: 'verification/cap01_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap01-ex-05
+    number: 5
+    level: proof
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 15
+    title: 'Cadeia de variação: limiar $N_v^\star$ e custo de reduzir $P$'
+    prompt:
+      - type: paragraph
+        text: 'A partir da [Equação (1.5)](#cap01-eq-vit-flops), investigue o regime quadrático do ViT:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive $N_v^\star = 2 d_v + d_{\text{ff}}$ e prove que a fração de atenção do bloco vale $\rho(N_v) = \frac{u}{1 + u}$, com $u = N_v / N_v^\star$.'
+          - title: '(b)'
+            text: 'Avalie $N_v^\star$ e $\rho(N_v)$ no *Prisma-8B* ($d_v = 1\,152, d_{\text{ff}} = 4\,304, P = 14$) em $336 \times 336$ e $1\,148 \times 1\,148$.'
+          - title: '(c)'
+            text: 'Fixando $H, W, d_v, d_{\text{ff}}, L_v$ e trocando $P \mapsto P/k$ ($k > 1$), prove as leis de escala em $k$ das três parcelas de FLOPs.'
+          - title: '(d)'
+            text: 'Explique por que VLMs evitam reduzir $P$ de $14$ para $4$ para ler documentos densos.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), ponha $4 N_v d_v$ em evidência no numerador e no denominador de $\rho$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (c), substitua $\tilde{N}_v = k^2 N_v$ na [Equação (1.5)](#cap01-eq-vit-flops).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Avalie $k^2$ e $k^4$ em $k = 14/4 = 3{,}5$ e o impacto no número de *tokens* enviados ao LLM.'
+    solution:
+      strategy: 'Fatorar $4 N_v d_v$ para obter $\rho(u) = u/(1+u)$, avaliar nas duas resoluções e propagar $\tilde{N}_v = k^2 N_v$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Como $\operatorname{FLOPs}_{\text{lin}} = 4 N_v d_v(2 d_v + d_{\text{ff}}) = 4 N_v d_v N_v^\star$ e $\operatorname{FLOPs}_{\text{attn}} = 4 N_v^2 d_v$, cancelando $4 N_v d_v$ obtemos $\rho(N_v) = \frac{N_v}{N_v^\star + N_v} = \frac{u}{1 + u}$.'
+        - type: paragraph
+          text: '**(b)** $N_v^\star = 6\,608$. Em $336 \times 336$, $N_v = 24^2 = 576 \Rightarrow \rho = 576/7\,184 \approx 8{,}02\%$. Em $1\,148 \times 1\,148$, $N_v = 82^2 = 6\,724 \Rightarrow \rho = 6\,724/13\,332 \approx 50{,}44\%$.'
+        - type: paragraph
+          text: '**(c)** Trocando $P \mapsto P/k$, temos $\tilde{N}_v = k^2 N_v$: $\operatorname{FLOPs}_{\text{patch}} \propto \mathbf{k^0}$, $\operatorname{FLOPs}_{\text{lin}} \propto \mathbf{k^2}$ e $\operatorname{FLOPs}_{\text{attn}} \propto \mathbf{k^4}$.'
+        - type: paragraph
+          text: '**(d)** Para $k = 3{,}5$, $k^2 = 12{,}25\times$ (em $336 \times 336$, $N_v$ salta de $576$ para $7\,056$ *tokens* no *prefill* e *KV cache*) e $k^4 = 150{,}06\times$ na atenção. Por isso VLMs mantêm $P = 14$ e usam ladrilhamento dinâmico ([Capítulo 02](cap02)) e compressão no conector ([Capítulo 06](cap06)).'
+      audit_points:
+        - 'Provou $N_v^\star = 2 d_v + d_{\text{ff}}$ e $\rho = u/(1+u)$.'
+        - 'Obteve $8{,}02\%$ ($336$) e $50{,}44\%$ ($1\,148$), além das leis $k^0, k^2, k^4$.'
+        - 'Quantificou $k^2 = 12{,}25\times$ e $k^4 = 150{,}06\times$ ligando ao orçamento de *tokens* no LLM.'
+      common_pitfall: 'Supor que $N_v$ escala linearmente com $k$ (esquecendo ambos os eixos espaciais).'
+      sanity_check: 'Em $u = 1$ ($N_v = N_v^\star$), $\rho(1) = 0{,}50$; para $u \to 0$, $\rho \to 0$; para $u \to \infty$, $\rho \to 1$.'
+      insight: 'A lei $k^4$ explica a convergência prática em $P \in \{14, 16\}$ nos codificadores visuais modernos.'
+      verified_by: 'verification/cap01_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com o codificador do *Prisma-Nano* validado em forma fechada e em PyTorch, já convertemos uma grade fixa em $N_v$ *tokens* visuais. No [Capítulo 02](cap02), removemos a rigidez da resolução única com interpolação bicúbica, empacotamento *NaViT*, ladrilhamento *AnyRes* e RoPE-2D.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: dosovitskiy2020vit
+        context: 'Introduz o *Vision Transformer* (ViT), patchificação via `Conv2d`, `[CLS]` e contraste com CNNs.'
+      - cite: vaswani2017attention
+        context: 'Define a arquitetura Transformer e a autoatenção escalada multicabeça.'
+      - cite: zhai2023siglip
+        context: 'Define o codificador SigLIP-SO400M ($d_v = 1\,152, d_{\text{ff}} = 4\,304, L_v = 27, P = 14$) do *Prisma-8B*.'
+      - cite: liu2023llava
+        context: 'Consolida o uso da grade completa de *patches* espaciais no conector multimodal.'
+      - cite: beyer2024paligemma
+        context: 'Emprega SigLIP-SO400M preservando todos os *tokens* espaciais para transferência multimodal.'
+      - cite: wang2024qwen2vl
+        context: 'Preserva a geometria espacial dos *patches* para leitura densa e resolução dinâmica.'

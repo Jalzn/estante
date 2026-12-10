@@ -1,0 +1,740 @@
+id: cap10
+kind: chapter
+number: "10"
+title: 'Contabilidade de FLOPs, Memória e o Gargalo Quadrático dos Tokens Visuais'
+summary: 'Decomposição fechada de FLOPs de um VLM (ViT, conector e LLM) no Prisma-8B, transição para o regime quadrático em alta resolução, memória de ativações na HBM e empacotamento sem padding com FlashAttention em PyTorch.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Uma única página escaneada em alta resolução despeja mais *tokens* no *prefill* do que várias páginas de texto denso. Reúna quatro documentos de tamanhos distintos no mesmo lote preenchendo as amostras curtas até o maior comprimento, e a memória para guardar as matrizes de atenção salta para dezenas de gigabytes antes do primeiro gradiente. Onde exatamente essa conta explode e como contê-la sem perder nitidez visual?'
+
+  - type: chapter_contract
+    context: 'Unimos a contabilidade do ViT ([Capítulo 01](cap01#cap01-eq-vit-flops)), a resolução dinâmica ([Capítulo 02](cap02#cap02-tab-estrategias-res)), os conectores ([Capítulo 06](cap06#cap06-we-orcamento-prisma8b)) e a máscara híbrida ([Capítulo 07](cap07#cap07-eq-mascara-hibrida)) ao orçamento físico do *Prisma-8B*.'
+    prerequisites:
+      - 'Especificações do *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)) e FLOPs do ViT ([Capítulo 01](cap01#cap01-eq-vit-flops)).'
+      - 'Resolução dinâmica ([Capítulo 02](cap02#cap02-tab-estrategias-res)) e *PatchMerger* $2 \times 2$ ([Capítulo 06](cap06#cap06-we-orcamento-prisma8b)).'
+      - 'Regra $6ND$, autoatenção com *FlashAttention* e unidades binárias (`BF16`/`FP32`).'
+    objectives:
+      - 'Derivar $C_{\text{VLM}} = C_{\text{ViT}} + C_{\text{proj}} + C_{\text{LLM}}$ para *forward* e treino no *Prisma-8B*.'
+      - 'Determinar os limiares $N_v^\star$ e $T^\star$ em que a atenção quadrática supera projeções lineares e FFN.'
+      - 'Quantificar o desperdício de *padding* na HBM e a economia do *FlashAttention* com `cu_seqlens`.'
+      - 'Implementar `pack_varlen_multimodal` em PyTorch com paridade exata contra execução isolada.'
+    key_terms:
+      - term: 'Pesos matriciais ativos ($N_{\text{eff}}$)'
+        role: 'Parâmetros que executam multiplicações de matriz por *token*, excluindo tabelas de busca.'
+      - term: 'Limiares quadráticos ($N_v^\star, T^\star$)'
+        role: 'Comprimentos onde $Q K^\top$ e $P V$ igualam o custo linear das projeções e FFN.'
+      - term: 'Empacotamento *varlen* (`cu_seqlens`)'
+        role: 'Concatenação 1D de amostras sem *padding*, delimitada por prefixos acumulados.'
+      - term: 'Atenção bloco-diagonal'
+        role: 'Restrição de pares $(i, j)$ ao intervalo de cada amostra, zerando vazamentos.'
+
+  - type: heading
+    id: cap10-decomposicao-flops-vlm
+    level: 2
+    text: 'Decomposição de FLOPs no Prisma-8B'
+
+  - type: paragraph
+    text: 'Em LLMs textuais, a aproximação $C_{\text{treino}} \approx 6 N D$ resume quase todo o orçamento: $2 N$ FLOPs por *token* no *forward* e $4 N$ no *backward*. Em um VLM modular, essa regra única quebra por duas razões físicas.'
+
+  - type: paragraph
+    text: 'Primeiro, três submodelos operam sobre comprimentos distintos na mesma amostra: o ViT lê $N_v$ *patches*, o *PatchMerger* $2 \times 2$ reduz para $N_v'' = N_v / 4$, e o LLM processa $T_{\text{tot}} = N_v'' + T_{\text{txt}}$. Segundo, ViT e LLM possuem termos quadráticos próprios que deixam de ser marginais em alta resolução.'
+
+  - type: paragraph
+    text: 'Reutilizaremos três submetas fixas no capítulo: **(1) decompor FLOPs por componente (ViT, conector, LLM)**, **(2) avaliar a transição linear-quadrática** e **(3) auditar ativações HBM e economia de *packing* *varlen***. Somando os três compartimentos no *forward* ($B = 1$), obtemos a decomposição fechada.'
+
+  - type: formula
+    id: cap10-eq-flops-vlm
+    label: "(10.1)"
+    latex: |
+      \begin{aligned}
+        C_{\text{VLM}} &= C_{\text{ViT}} + C_{\text{proj}} + C_{\text{LLM}}, \\
+        C_{\text{ViT}} &= 2 N_{\text{ViT}}^{\text{mat}} N_v + 4 L_v N_v^2 d_v, \qquad
+        C_{\text{proj}} = 2 N_{\text{proj}} N_v', \\
+        C_{\text{LLM}} &= 2 N_{\text{LLM}}^{\text{mat}} T_{\text{tot}} + 4 \eta_{\text{mask}} L T_{\text{tot}}^2 d, \qquad
+        C_{\text{treino}} = 3\, C_{\text{VLM}}
+      \end{aligned}
+    intuition: 'Cada submodelo paga $2 N_{\text{eff}}$ FLOPs lineares por posição, somados à atenção quadrática no ViT ($N_v^2$) e no LLM ($T_{\text{tot}}^2$); o treino multiplica o *forward* por três.'
+    annotations:
+      - symbol: 'N_{\text{ViT}}^{\text{mat}},\; N_{\text{proj}},\; N_{\text{LLM}}^{\text{mat}}'
+        meaning: 'Pesos matriciais ativos do ViT (`PatchEmbed` + blocos), do conector e dos $L$ blocos GQA + SwiGLU.'
+      - symbol: 'T_{\text{tot}} = N_v'' + T_{\text{txt}}'
+        meaning: 'Sequência fundida entregue ao LLM após a compressão espacial.'
+      - symbol: '\eta_{\text{mask}} \in [\tfrac{1}{2}, 1]'
+        meaning: 'Fração ativa na atenção do LLM: $1$ (densa), $\tfrac{1}{2}$ (causal) ou $A_{\text{hib}} / T_{\text{tot}}^2 \to 1$ (híbrida com $N_v'' \gg T_{\text{txt}}$).'
+
+  - type: paragraph
+    text: 'Testemos extremos na [Equação (10.1)](#cap10-eq-flops-vlm). Sem imagem ($N_v = 0$), volta a contabilidade de LLM puro. Com $224 \times 224$ ($N_v = 256 \to N_v'' = 64$, $T_{\text{txt}} = 128$, $\eta_{\text{mask}} = 1$), o *Prisma-8B* gasta $2{,}923\text{ TFLOPs}$ no *forward*: ViT $7{,}49\%$ ($< 10\%$), projetor $0{,}16\%$ e LLM linear $91{,}69\%$.'
+
+  - type: paragraph
+    text: 'No *Prisma-8B* ($L = 32, d = 4\,096, h = 32, n_{\text{kv}} = 8, d_{\text{ff}} = 14\,336$), os blocos somam $N_{\text{LLM}}^{\text{mat}} = 6{,}979\text{ B}$; somando `tok_embed`, `lm_head` ($|V| = 128\,256$) e `RMSNorm`, chega-se a $8{,}030\text{ B}$. Como `tok_embed` é busca em tabela ($0$ FLOPs) e `lm_head` atua só na resposta ([Capítulo 07](cap07#cap07-eq-perda-mascarada)), cada *token* nos blocos custa $13{,}96\text{ GFLOPs}$.'
+
+  - type: paragraph
+    text: 'A [Tabela 10.1](#cap10-tab-prisma8b-constantes) reúne as constantes dos três compartimentos para conferência direta no papel.'
+
+  - type: table
+    id: cap10-tab-prisma8b-constantes
+    variant: data
+    row_headers: true
+    caption: 'Constantes de FLOPs de *forward* ($B = 1$) no *Prisma-8B* (ViT SigLIP-SO400M [@zhai2023siglip], *PatchMerger* $2 \times 2$ [@wang2024qwen2vl] e LLM 8B GQA + SwiGLU).'
+    columns:
+      - 'Componente'
+      - 'Comprimento'
+      - 'Pesos ($N_{\text{eff}}$)'
+      - 'Linear ($2 N_{\text{eff}}$)'
+      - 'Quadrático'
+    align: [left, center, right, right, right]
+    rows:
+      - - '**ViT** ($L_v=27, d_v=1\,152, d_{\text{ff},v}=4\,304$)'
+        - '$N_v = 4 N_v''$'
+        - '$411{,}75\text{ M}$'
+        - '$0{,}8235\text{ GFLOPs}$'
+        - '$124\,416\, N_v^2$'
+      - - '***PatchMerger* $2\times 2$** ($4 d_v \to d \to d$)'
+        - '$N_v''$'
+        - '$35{,}65\text{ M}$'
+        - '$0{,}0713\text{ GFLOPs}$'
+        - '$0$'
+      - - '**LLM 8B** ($L=32, d=4\,096, n_{\text{kv}}=8$)'
+        - '$T_{\text{tot}}$'
+        - '$6{,}979\text{ B}$'
+        - '$13{,}9586\text{ GFLOPs}$'
+        - '$524\,288\,\eta T_{\text{tot}}^2$'
+    source: 'Derivado de [Capítulo 00](cap00#cap00-tab-prisma-specs), [Capítulo 01](cap01#cap01-eq-vit-flops) e [Capítulo 06](cap06#cap06-we-orcamento-prisma8b).'
+
+  - type: paragraph
+    text: 'Cada *token* custa $16{,}95\times$ mais em operações lineares no LLM do que no ViT, mas o ViT global vê $4\times$ mais *patches* antes da fusão $2 \times 2$. Igualando as parcelas quadrática e linear em cada submodelo, localizamos os pontos de cruzamento.'
+
+  - type: formula
+    id: cap10-eq-limiares-quadraticos
+    label: "(10.2)"
+    latex: |
+      N_v^\star = 2 d_v + d_{\text{ff},v} = 6\,608 \;\;(\Longleftrightarrow N_v' = 1\,652),
+      \qquad
+      T^\star = \frac{N_{\text{LLM}}^{\text{mat}}}{2 \eta_{\text{mask}} L d}
+      = \begin{cases}
+        26\,624, & \eta_{\text{mask}} = 1 \text{ (densa/híbrida)}, \\
+        53\,248, & \eta_{\text{mask}} = \tfrac{1}{2} \text{ (causal).}
+      \end{cases}
+    intuition: 'Em uma imagem nativa gigante, a atenção explode primeiro no ViT ($N_v > 6\,608$); em sequências multi-imagem ou vídeo, o gargalo migra para o LLM ($T_{\text{tot}} > 26\,624$).'
+    annotations:
+      - symbol: 'N_v^\star = 6\,608'
+        meaning: 'Limiar do ViT ([Capítulo 01](cap01#cap01-eq-vit-flops)), equivalente a $N_v'' = 1\,652$ sob fusão $2\times 2$.'
+      - symbol: 'T^\star'
+        meaning: 'Comprimento no LLM em que a atenção iguala projeções e FFN.'
+
+  - type: paragraph
+    text: 'A [Equação (10.2)](#cap10-eq-limiares-quadraticos) explica duas escolhas arquiteturais. Em imagens 2K–4K nativas, $N_v = 4 N_v''$ cruza $N_v^\star$ cedo, motivando atenção por janelas na maior parte do ViT [@wang2024qwen2vl]. Já ao empilhar recortes *AnyRes* ou quadros de vídeo, cada vista fica abaixo de $576$ *patches* no ViT, mas $T_{\text{tot}}$ cresce até cruzar $T^\star$ no LLM.'
+
+  - type: paragraph
+    text: 'No gráfico abaixo, observe a participação percentual dos FLOPs de *forward* no *Prisma-8B* ($\eta_{\text{mask}} = 1$, $T_{\text{txt}} = 128$) para $N_v''$ de $64$ a $4\,096$. Compare a queda da fração linear do LLM com o avanço do ViT e da atenção do LLM.'
+
+  - type: chart
+    id: cap10-chart-flops-vlm
+    title: 'Fração dos FLOPs de forward no Prisma-8B por componente (T_txt = 128)'
+    kind: line
+    y_scale: linear
+    x_label: 'Tokens visuais após PatchMerger 2×2 (N_v'')'
+    y_label: 'Fração dos FLOPs de forward'
+    y_unit: '%'
+    y_min: 0
+    y_max: 118
+    labels:
+      - '64'
+      - '144'
+      - '256'
+      - '576'
+      - '1024'
+      - '2048'
+      - '4096'
+    series:
+      - name: 'LLM (projeções + FFN)'
+        style: solid
+        values: [91.69, 87.05, 83.37, 77.46, 72.08, 63.15, 51.05]
+      - name: 'Codificador ViT'
+        style: dashed
+        values: [7.49, 11.82, 15.14, 20.16, 24.48, 31.38, 40.60]
+      - name: 'LLM (atenção quadrática)'
+        style: dotted
+        values: [0.66, 0.89, 1.20, 2.05, 3.12, 5.16, 8.10]
+    annotations:
+      - axis: x
+        at: '64'
+        label: 'ViT barato (< 10%)'
+      - axis: x
+        at: '2048'
+        label: 'ViT cruza Nv* (1652)'
+    caption: 'Fração percentual exata dos FLOPs de *forward* no *Prisma-8B* com ViT global ($N_v = 4 N_v''$), *PatchMerger* $2 \times 2$ (omitido por ficar entre $0{,}16\%$ e $0{,}33\%$) e atenção densa no LLM ($\eta_{\text{mask}} = 1$).'
+    alt: 'Gráfico de linhas mostrando a porcentagem dos FLOPs de forward no Prisma-8B para N_v linha entre 64 e 4096: LLM projeções mais FFN cai de 91,69% para 51,05%; Codificador ViT sobe de 7,49% para 40,60%; atenção quadrática do LLM sobe de 0,66% para 8,10%. Duas anotações marcam ViT barato em 64 e o cruzamento de Nv estrela próximo a 2048.'
+    source: 'Verificado em `verification/cap10_verify.py::verify_chart_series`.'
+
+  - type: paragraph
+    text: 'De $N_v'' = 64$ a $4\,096$ ($115{,}50\text{ TFLOPs}$ no *forward*), o ViT salta de $7{,}49\%$ para $40{,}60\%$ ($28{,}9\%$ só em sua atenção interna) e a atenção do LLM sobe $12{,}3\times$ (de $0{,}66\%$ para $8{,}10\%$), enquanto o projetor nunca passa de $0{,}33\%$.'
+
+  - type: checkpoint
+    id: cap10-chk-cruzamento-vit-llm
+    title: 'Onde o termo quadrático domina primeiro'
+    prompt: 'Com o mesmo total $N_v'' \approx 4\,096$ no *Prisma-8B*, compare: (a) uma única imagem nativa de $16\,384$ *patches* no ViT global; (b) $28$ páginas $336 \times 336$ ($576$ *patches* cada) processadas separadamente no ViT e concatenadas no LLM. Em qual cenário o ViT explode e o que ocorre com a atenção do LLM?'
+    answer:
+      - type: paragraph
+        text: 'Em **(a)**, o ViT global avalia $16\,384^2$ pares (acima de $N_v^\star$), levando o ViT a $40{,}6\%$. Em **(b)**, o ViT paga $28 \times 576^2$ pares ($28{,}9\times$ menos), ficando linear no número de páginas, mas a atenção do LLM continua igual ($T_{\text{tot}}^2$) e domina acima de $T^\star = 26\,624$. Critério: acertou se ligou (a) a $N_v = 4 N_v''$ no ViT e mostrou que separar vistas alivia o ViT mas não o LLM.'
+
+  - type: heading
+    id: cap10-memoria-flash-packing
+    level: 2
+    text: 'Ativações HBM e *packing* sem *padding*'
+
+  - type: paragraph
+    text: 'FLOPs mostram só metade do gargalo. No treinamento, a GPU guarda ativações de cada camada na HBM para o *backward*. Ativações lineares escalam em $O(L T_{\text{tot}} d)$, mas a atenção padrão materializa a matriz $\mathbf{P} \in \mathbb{R}^{h \times T_{\text{tot}} \times T_{\text{tot}}}$ (além de $\mathbf{S}$ no *forward*), custando $O(L h T_{\text{tot}}^2)$.'
+
+  - type: paragraph
+    text: 'Em lotes multimodais heterogêneos, o ***padding* até $T_{\max}$** agrava esse custo. Juntar quatro amostras `[256, 512, 1024, 2048]` em `(4, 2048, d)` desperdiça $4\,352$ *tokens* ($53{,}13\%$) e infla os pares de atenção de $\sum_b T_b^2$ para $B T_{\max}^2$.'
+
+  - type: paragraph
+    text: 'A resposta moderna une o **empacotamento de sequências (*sequence packing*)** do *NaViT* [@dehghani2023navit] aos ***kernels* *varlen* do *FlashAttention*** [@dao2022flashattention]. Concatenamos as $B$ amostras em um tensor 1D sem folgas de comprimento $T_{\text{pack}} = \sum_{b=1}^B T_b$, guiado pelo vetor de prefixos acumulados `cu_seqlens` $= [0, T_1, T_1 + T_2, \dots, T_{\text{pack}}]$.'
+
+  - type: paragraph
+    text: 'Na **SRAM** (*Static Random-Access Memory*, memória estática de acesso rápido no chip), o *FlashAttention* *varlen* processa blocos restritos a `[cu_seqlens[b], cu_seqlens[b+1])`. Sem gravar $\mathbf{S}$ ou $\mathbf{P}$ na HBM, retém apenas `logsumexp` em `FP32` ($4\text{ bytes}$ por posição e cabeça) para o *backward*.'
+
+  - type: formula
+    id: cap10-eq-packing-economia
+    label: "(10.3)"
+    latex: |
+      \begin{aligned}
+        \rho_{\text{quad}} &= 1 - \frac{\sum_{b=1}^{B} T_b^2}{B\, T_{\max}^2},
+        \qquad
+        \rho_{\text{lin}} = 1 - \frac{\sum_{b=1}^{B} T_b}{B\, T_{\max}}, \\
+        M_{\mathbf{P}}^{\text{pad}} &= L h \bigl(B T_{\max}^2\bigr) b_{\text{act}},
+        \qquad
+        M_{\text{Flash}}^{\text{pack}} = L h \Bigl(\sum_{b=1}^{B} T_b\Bigr) b_{\text{lse}}
+      \end{aligned}
+    intuition: 'O *packing* remove o desperdício quadrático de *padding* ($\sum T_b^2 \ll B T_{\max}^2$), enquanto o *FlashAttention* reduz a memória auxiliar da atenção de $O(B T_{\max}^2)$ para $O(\sum T_b)$.'
+    annotations:
+      - symbol: '\rho_{\text{quad}},\; \rho_{\text{lin}}'
+        meaning: 'Economias relativas nos FLOPs de atenção e nos *tokens* lineares frente ao *padding*.'
+      - symbol: 'b_{\text{act}} = 2\text{ B},\; b_{\text{lse}} = 4\text{ B}'
+        meaning: 'Largura de $\mathbf{P}$ (`BF16`) versus `logsumexp` (`FP32`).'
+      - symbol: '\text{cu\_seqlens}[b]'
+        meaning: 'Deslocamento inicial da amostra $b$ no tensor empacotado.'
+
+  - type: paragraph
+    text: 'Chequemos extremos na [Equação (10.3)](#cap10-eq-packing-economia). Se todas as amostras têm tamanho igual ($T_b = T_{\max}$), $\rho_{\text{lin}} = \rho_{\text{quad}} = 0$, mas o *FlashAttention* ainda reduz a memória de atenção por fator $T_{\max}/2$. Com uma imagem 2K junto a três textos de $128$ *tokens*, $\rho_{\text{quad}}$ supera $74\%$.'
+
+  - type: paragraph
+    text: 'A proposição abaixo garante que concatenar amostras heterogêneas sob máscara bloco-diagonal preserva exatamente saídas e gradientes.'
+
+  - type: callout
+    variant: proposition
+    id: cap10-prop-equivalencia-varlen
+    title: 'Equivalência exata do empacotamento `cu_seqlens` sob máscara bloco-diagonal'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\mathbf{Q}^{(b)}, \mathbf{K}^{(b)}, \mathbf{V}^{(b)} \in \mathbb{R}^{T_b \times d_k}$ ($b = 1, \dots, B$) empacotados em $\mathbf{Q}_{\text{pack}}, \mathbf{K}_{\text{pack}}, \mathbf{V}_{\text{pack}} \in \mathbb{R}^{T_{\text{pack}} \times d_k}$ com fronteiras $c_0 = 0, c_b = \sum_{r=1}^b T_r$. Sob máscara bloco-diagonal ($M^{\text{blk}}_{i,j} = -\infty$ se $i, j$ estão em segmentos distintos, preservando dentro do bloco a máscara $\mathbf{M}^{(b)}$):'
+      - type: formula
+        id: cap10-eq-equivalencia-varlen
+        label: "(10.4)"
+        latex: |
+          \mathbf{O}_{\text{pack}}\bigl[c_{b-1}:c_b,\;:\bigr]
+          = \operatorname{Attention}\!\bigl(\mathbf{Q}^{(b)}, \mathbf{K}^{(b)}, \mathbf{V}^{(b)};\, \mathbf{M}^{(b)}\bigr),
+          \qquad
+          \frac{\partial \mathbf{O}_{\text{pack}}[c_{b-1}:c_b]}{\partial \mathbf{X}^{(r)}} = \mathbf{0} \;\; (r \ne b).
+        intuition: 'Os zeros da *softmax* fora da diagonal de blocos desacoplam as amostras no *forward* e no *backward*.'
+    proof:
+      idea: 'Como $M^{\text{blk}}_{i,j} = -\infty$ fora dos segmentos de `cu_seqlens`, a *softmax* produz uma matriz bloco-diagonal $\operatorname{diag}(\mathbf{P}^{(1)}, \dots, \mathbf{P}^{(B)})$, desacoplando multiplicação por $\mathbf{V}_{\text{pack}}$ e derivadas parciais.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Blocos isolados na *softmax*.** Para $i \in [c_{b-1}, c_b)$ e $j \notin [c_{b-1}, c_b)$, $\exp(-\infty) = 0$; logo o denominador da linha $i$ soma apenas sobre $[c_{b-1}, c_b)$, igualando a *softmax* isolada da amostra $b$.'
+        - type: paragraph
+          text: '**Passo 2 — Saída por bloco.** Como $\mathbf{P}_{\text{pack}} = \operatorname{diag}(\mathbf{P}^{(1)}, \dots, \mathbf{P}^{(B)})$, vale $(\mathbf{P}_{\text{pack}} \mathbf{V}_{\text{pack}})[c_{b-1}:c_b] = \mathbf{P}^{(b)} \mathbf{V}^{(b)}$.'
+        - type: paragraph
+          text: '**Passo 3 — Gradientes cruzados nulos.** Como $\mathbf{O}_{\text{pack}}[c_{b-1}:c_b]$ depende apenas de $(\mathbf{Q}^{(b)}, \mathbf{K}^{(b)}, \mathbf{V}^{(b)})$, toda derivada parcial em relação a $r \ne b$ anula-se identicamente. $\square$'
+
+  - type: paragraph
+    text: 'Na implementação real, porém, esquecer de propagar `cu_seqlens` tanto para a máscara quanto para as posições gera bugs silenciosos sem exceção de *shape*.'
+
+  - type: callout
+    variant: pitfall
+    id: cap10-pitfall-vazamento-packing
+    title: 'Armadilha: omitir máscara bloco-diagonal ou reinício de RoPE'
+    blocks:
+      - type: paragraph
+        text: 'Rodar `is_causal=True` sobre `(1, h, T_pack, d_k)` sem `cu_seqlens` faz a amostra $b$ atender às amostras anteriores, corrompendo gradientes e elevando o custo de $\sum_b T_b^2 / 2$ para $(\sum_b T_b)^2 / 2$.'
+      - type: paragraph
+        text: 'Aplicar RoPE/M-RoPE com contador contínuo `0 .. T_pack - 1` em vez de reiniciar em `0` a cada `cu_seqlens[b]` desloca artificialmente as coordenadas das amostras finais.'
+
+  - type: paragraph
+    text: 'Antes de fechar o orçamento completo, teste rapidamente o impacto quadrático desse vazamento.'
+
+  - type: checkpoint
+    id: cap10-chk-packing-vazamento
+    title: 'Pares ativos: bloco-diagonal vs. empacotado sem máscara'
+    prompt: 'Com $B = 4$ amostras de tamanho $T = 512$ empacotadas em $T_{\text{pack}} = 2\,048$, compare os pares densos em (i) bloco-diagonal e (ii) atenção global sem máscara sobre $2\,048$. Por qual fator (ii) excede (i)?'
+    answer:
+      - type: paragraph
+        text: 'Em **(i)** são $4 \times 512^2 = 1\,048\,576$ pares; em **(ii)** são $2\,048^2 = 4\,194\,304$ pares, exatamente **$4\times$ mais** ($3\,145\,728$ pares cruzados ilegais, razão $(BT)^2 / (BT^2) = B$). Critério: acertou se chegou a $4\times$ e explicou os pares cruzados.'
+
+  - type: heading
+    id: cap10-orcamento-codigo-varlen
+    level: 2
+    text: 'Orçamento completo e código *varlen*'
+
+  - type: paragraph
+    text: 'Aplicamos as três submetas ao *Prisma-8B*, unindo FLOPs de treino em $672 \times 672$ com a economia de HBM em um lote heterogêneo.'
+
+  - type: worked_example
+    id: cap10-we-orcamento-prisma8b
+    kind: worked_example
+    title: 'Exemplo 10.1: FLOPs de treino e *packing* HBM no Prisma-8B'
+    setup: 'No *Prisma-8B* ([Tabela 10.1](#cap10-tab-prisma8b-constantes)): **(a)** calcule FLOPs de *forward* e treino (`3×`) para $N_v = 2\,304 \to N_v'' = 576$ e $T_{\text{txt}} = 128$ ($T_{\text{tot}} = 704$, $\eta_{\text{mask}} = 1$); **(b)** audite economia de FLOPs e memória HBM (`L = 32, h = 32`) no lote `[256, 512, 1024, 2048]`.'
+    verified_by: 'verification/cap10_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — ViT, conector e LLM linear'
+        subgoal: '1. Decompor FLOPs por componente (ViT, conector, LLM)'
+        text: 'Pela [Equação (10.1)](#cap10-eq-flops-vlm) com $N_v = 2\,304$, $N_v'' = 576$ e $T_{\text{tot}} = 704$:'
+        formula: |
+          \begin{aligned}
+            C_{\text{ViT}} &= 2\,304 \cdot 0{,}8235\text{ G} + 124\,416 \cdot 2\,304^2 = 1\,897{,}33 + 660{,}45 = 2\,557{,}79\text{ GFLOPs}, \\
+            C_{\text{proj}} &= 576 \cdot 0{,}07130\text{ G} = 41{,}07\text{ GFLOPs}, \\
+            C_{\text{LLM,lin}} &= 704 \cdot 13{,}9586\text{ G} = 9\,826{,}89\text{ GFLOPs}.
+          \end{aligned}
+      - label: 'Passo 2 — Atenção do LLM e total de treino'
+        subgoal: '2. Avaliar a transição linear-quadrática'
+        text: 'A atenção densa do LLM soma $524\,288 \cdot 704^2 = 259{,}85\text{ GFLOPs}$ (sob *kernel* adaptado à máscara híbrida de [Capítulo 07](cap07#cap07-eq-mascara-hibrida), cai para $83{,}48\%$, isto é, $216{,}93\text{ GFLOPs}$). Somando:'
+        formula: |
+          C_{\text{fwd}} = 12\,685{,}59\text{ GFLOPs} \approx 12{,}69\text{ TFLOPs},
+          \qquad
+          C_{\text{treino}} = 3\, C_{\text{fwd}} \approx 38{,}06\text{ TFLOPs}.
+        blocks:
+          - type: paragraph
+            text: 'Participações: LLM linear $77{,}46\%$, ViT $20{,}16\%$, LLM atenção $2{,}05\%$ e projetor $0{,}32\%$.'
+      - label: 'Passo 3 — Economia de *packing* e HBM no lote `[256, 512, 1024, 2048]`'
+        subgoal: '3. Auditar ativações HBM e economia de packing varlen'
+        faded: true
+        prompt: 'Calcule $\rho_{\text{lin}}$, $\rho_{\text{quad}}$, a memória `BF16` de $\mathbf{P}$ com *padding* vs. empacotada e o espaço `FP32` de `logsumexp` no *FlashAttention*.'
+        text: 'Os *tokens* caem de $8\,192$ para $3\,840$ ($\rho_{\text{lin}} = \mathbf{53{,}13\%}$) e os pares de $16\,777\,216$ para $5\,570\,560$ ($\rho_{\text{quad}} = \mathbf{66{,}80\%}$, fator $3{,}01\times$). Na HBM ($1\,024$ mapas), $\mathbf{P}$ em `BF16` cai de $\mathbf{32{,}00\text{ GiB}}$ (*padding*) para $\mathbf{10{,}625\text{ GiB}}$ (*packing* materializado) e para $\mathbf{15{,}00\text{ MiB}}$ de `logsumexp` `FP32` no *FlashAttention* (**$-2\,184{,}5\times$**).'
+    takeaway: 'O *packing* `cu_seqlens` + *FlashAttention* elimina $66{,}80\%$ dos FLOPs de atenção e comprime $32{,}00\text{ GiB}$ de matrizes $\mathbf{P}$ em $15{,}00\text{ MiB}$.'
+
+  - type: paragraph
+    text: 'Implementemos `pack_varlen_multimodal` e a atenção bloco-diagonal em PyTorch na escala de cabeças do *Prisma-Nano* ($h = 4, d_k = 32$) com comprimentos `[16, 32, 64, 128]` (mesma razão $1:2:4:8$), conferindo paridade `< 1e-6` contra execução isolada.'
+
+  - type: codewalk
+    id: cap10-code-packing-varlen
+    title: 'Empacotamento `pack_varlen_multimodal` e atenção bloco-diagonal em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn.functional as F
+
+
+      def pack_varlen_multimodal(
+          seqs: list[torch.Tensor],
+      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          """Empacota lista de tensores (T_b, h, d_k) em (T_pack, h, d_k) sem padding."""
+          lengths = [s.size(0) for s in seqs]
+          cu_seqlens = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0)
+          packed = torch.cat(seqs, dim=0)
+          pos_ids = torch.cat([torch.arange(t, dtype=torch.long) for t in lengths])
+          return packed, cu_seqlens, pos_ids
+
+
+      def build_block_diag_mask(cu_seqlens: torch.Tensor, causal: bool = False) -> torch.Tensor:
+          """Constroi mascara aditiva bloco-diagonal (T_pack, T_pack) a partir de cu_seqlens."""
+          t_pack = int(cu_seqlens[-1].item())
+          mask = torch.full((t_pack, t_pack), float("-inf"))
+          for b in range(cu_seqlens.numel() - 1):
+              s, e = int(cu_seqlens[b].item()), int(cu_seqlens[b + 1].item())
+              blk = torch.zeros((e - s, e - s))
+              if causal:
+                  blk = torch.triu(torch.full((e - s, e - s), float("-inf")), diagonal=1)
+              mask[s:e, s:e] = blk
+          return mask
+
+
+      def varlen_block_attention(
+          q_pack: torch.Tensor,
+          k_pack: torch.Tensor,
+          v_pack: torch.Tensor,
+          cu_seqlens: torch.Tensor,
+          causal: bool = False,
+      ) -> torch.Tensor:
+          """Aplica SDPA restrita aos blocos [c_b, c_{b+1}), evitando pares cruzados."""
+          mask = build_block_diag_mask(cu_seqlens, causal=causal).to(q_pack.device)
+          q = q_pack.transpose(0, 1).unsqueeze(0)  # (1, h, T_pack, d_k)
+          k = k_pack.transpose(0, 1).unsqueeze(0)
+          v = v_pack.transpose(0, 1).unsqueeze(0)
+          out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+          return out.squeeze(0).transpose(0, 1)    # (T_pack, h, d_k)
+
+
+      torch.manual_seed(10)
+      lengths, h, dk = [16, 32, 64, 128], 4, 32
+      q_list = [torch.randn(t, h, dk) for t in lengths]
+      k_list = [torch.randn(t, h, dk) for t in lengths]
+      v_list = [torch.randn(t, h, dk) for t in lengths]
+
+      q_p, cu, pos = pack_varlen_multimodal(q_list)
+      k_p, _, _ = pack_varlen_multimodal(k_list)
+      v_p, _, _ = pack_varlen_multimodal(v_list)
+
+      out_packed = varlen_block_attention(q_p, k_p, v_p, cu, causal=False)
+      out_ref = torch.cat(
+          [
+              F.scaled_dot_product_attention(
+                  q.transpose(0, 1).unsqueeze(0),
+                  k.transpose(0, 1).unsqueeze(0),
+                  v.transpose(0, 1).unsqueeze(0),
+              ).squeeze(0).transpose(0, 1)
+              for q, k, v in zip(q_list, k_list, v_list)
+          ],
+          dim=0,
+      )
+      max_err = (out_packed - out_ref).abs().max().item()
+      assert torch.allclose(out_packed, out_ref, atol=1e-6), f"Erro {max_err}"
+
+      pairs_pad = len(lengths) * (max(lengths) ** 2)
+      pairs_pack = sum(t * t for t in lengths)
+      red_pct = 100.0 * (1.0 - pairs_pack / pairs_pad)
+      print(f"cu_seqlens={cu.tolist()} | max_err={max_err:.2e} | reducao_attn={red_pct:.2f}%")
+    annotations:
+      - lines: "6-14"
+        note: '**3. Empacotamento `varlen`:** concatena sem *padding*, gera `cu_seqlens` e reinicia `pos_ids` em `0`.'
+        shape: 'list[(T_b, 4, 32)] -> (240, 4, 32)'
+        eq_ref: '#cap10-eq-packing-economia'
+      - lines: "17-27"
+        note: '**Máscara bloco-diagonal:** libera apenas blocos `[s:e, s:e]` na diagonal.'
+        shape: '(240, 240)'
+        eq_ref: '#cap10-eq-equivalencia-varlen'
+      - lines: "30-43"
+        note: '**Atenção empacotada:** em GPU, `flash_attn_varlen_func` consome `cu_seqlens` em SRAM sem materializar `(240, 240)`.'
+        shape: '(1, 4, 240, 32) -> (240, 4, 32)'
+        eq_ref: '#cap10-eq-equivalencia-varlen'
+      - lines: "55-74"
+        note: '**Auditoria:** confirma `torch.allclose` em `< 1e-6` e redução de $66{,}80\%$ nos pares.'
+        shape: '65536 -> 21760 pares'
+        eq_ref: '#cap10-eq-packing-economia'
+
+  - type: paragraph
+    text: 'O protótipo verifica a [Proposição 10.1](#cap10-prop-equivalencia-varlen) com erro na ordem de $10^{-7}$ e $66{,}80\%$ de economia de pares. O limite restante é entre GPUs: *packing* remove *padding* local, mas não impede ociosidade quando um trabalhador recebe imagens 2K e outro recebe texto curto.'
+
+  - type: heading
+    id: cap10-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap10-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap01
+      - cap10
+    title: 'FLOPs de *forward* em $448 \times 448$ no *Prisma-8B*'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B* ([Tabela 10.1](#cap10-tab-prisma8b-constantes)), uma imagem $448 \times 448$ ($P = 14 \Rightarrow N_v = 1\,024$) passa pelo *PatchMerger* $2 \times 2$ ($N_v'' = 256$) e junta-se a $T_{\text{txt}} = 128$ ($\eta_{\text{mask}} = 1$). Calcule $C_{\text{ViT}}$, $C_{\text{proj}}$, $C_{\text{LLM,lin}}$, $C_{\text{LLM,attn}}$ e informe o **total de *forward* em TFLOPs**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $N_v = 1\,024$, $N_v'' = 256$ e $T_{\text{tot}} = 384$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (10.1)](#cap10-eq-flops-vlm) e a [Tabela 10.1](#cap10-tab-prisma8b-constantes).'
+    numeric_check:
+      expected: 6.4294
+      tol_abs: 0.03
+      unit: 'TFLOPs'
+      placeholder: 'Ex.: 9,50'
+      traps:
+        - value: 19.2882
+          tol_abs: 0.08
+          feedback: 'Você multiplicou por $3$ (FLOPs de treino em vez de *forward*).'
+        - value: 17.8229
+          tol_abs: 0.08
+          feedback: 'Parece ter enviado $N_v = 1\,024$ *patches* ao LLM sem o *PatchMerger* $2 \times 2$.'
+        - value: 5.4557
+          tol_abs: 0.05
+          feedback: 'Você omitiu o custo do codificador ViT.'
+        - value: 7.2365
+          tol_abs: 0.05
+          feedback: 'Você usou $8{,}03\text{ B}$ totais em vez dos $6{,}979\text{ B}$ pesos matriciais ativos.'
+    solution:
+      strategy: 'Aplicar a [Equação (10.1)](#cap10-eq-flops-vlm) com as constantes da [Tabela 10.1](#cap10-tab-prisma8b-constantes) para $(N_v, N_v'', T_{\text{tot}}) = (1\,024, 256, 384)$.'
+      steps:
+        - type: paragraph
+          text: '**1. Decompor FLOPs por componente:** avaliamos o ViT em $N_v = 1\,024$ *patches* (somando linear e atenção quadrática), o *PatchMerger* em $N_v'' = 256$ e os $32$ blocos lineares do LLM em $T_{\text{tot}} = 384$:'
+        - type: formula
+          numbered: false
+          latex: |
+            \begin{aligned}
+              C_{\text{ViT}} &= 1\,024 \cdot 0{,}8235\text{ G} + 124\,416 \cdot 1\,024^2 = 843{,}26 + 130{,}46 = 973{,}72\text{ GFLOPs}, \\
+              C_{\text{proj}} &= 256 \cdot 0{,}07130\text{ G} = 18{,}25\text{ GFLOPs}, \\
+              C_{\text{LLM,lin}} &= 384 \cdot 13{,}9586\text{ G} = 5\,360{,}12\text{ GFLOPs}.
+            \end{aligned}
+        - type: paragraph
+          text: '**2. Atenção do LLM e total:** $C_{\text{LLM,attn}} = 524\,288 \cdot 384^2 = 77{,}31\text{ GFLOPs}$. Somando os quatro termos e dividindo por $10^3$, fechamos em $6\,429{,}40\text{ GFLOPs} \approx \mathbf{6{,}43\text{ TFLOPs}}$.'
+      audit_points:
+        - 'Aplicou $N_v = 1\,024$ no ViT (com $130{,}46\text{ GFLOPs}$ de atenção) e $N_v'' = 256$ no conector.'
+        - 'Usou $13{,}9586\text{ GFLOPs/token}$ sobre $T_{\text{tot}} = 384$ sem incluir `tok_embed`.'
+        - 'Chegou a $6{,}43\text{ TFLOPs}$ de *forward* sem multiplicar por $3$.'
+      common_pitfall: 'Avaliar o ViT em $N_v'' = 256$ em vez de $N_v = 1\,024$, subestimando o codificador em mais de $4\times$.'
+      sanity_check: 'As frações $15{,}14\%$ (ViT), $83{,}37\%$ (LLM linear) e $1{,}20\%$ (LLM atenção) batem com a coluna $256$ do gráfico.'
+      insight: 'Em $448 \times 448$, o custo cai à metade frente ao [Exemplo 10.1](#cap10-we-orcamento-prisma8b), com $83\%$ concentrados no LLM linear.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap10-ex-02
+    number: 2
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap01
+      - cap02
+      - cap10
+    title: 'Cadeia de variação: ViT global, *AnyRes* e cruzamento multi-imagem'
+    prompt:
+      - type: paragraph
+        text: 'Analise no *Prisma-8B* ([Tabela 10.1](#cap10-tab-prisma8b-constantes)) como o gargalo quadrático migra sob [resolução dinâmica](cap02#cap02-tab-estrategias-res):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $N_v = 9\,216$ *patches*, compare a atenção no ViT global versus $16$ recortes *AnyRes* de $576$ *patches* ($336 \times 336$). Por qual fator ela cai?'
+          - title: '(b)'
+            text: 'Empilhe $M$ imagens $336 \times 336$ ($N_v'' = 144$ cada) com $T_{\text{txt}} = 128$ ($T_{\text{tot}} = 144 M + 128$). Como escalam com $M$ o ViT e a atenção do LLM?'
+          - title: '(c)'
+            text: 'Com $\eta_{\text{mask}} = 1$, ache o número exato de imagens $M^\star$ onde a atenção do LLM iguala os FLOPs lineares do LLM.'
+          - title: '(d)'
+            text: 'Por que VLMs nativos usam atenção por janelas na maioria das camadas do ViT?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare $N_v^2$ com $K(N_v/K)^2$ em (a) e separe ViT por imagem do LLM em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $T^\star = 26\,624$ ([Equação (10.2)](#cap10-eq-limiares-quadraticos)) em (c).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual custo cai $K\times$ ao fatiar o ViT e qual segue igual no LLM?'
+    solution:
+      strategy: 'Fatorar $K$ blocos disjuntos em (a), distinguir $\Theta(M)$ vs. $\Theta(M^2)$ em (b), resolver $T_{\text{tot}} = T^\star$ em (c) e sintetizar em (d).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Global: $124\,416 \times 9\,216^2 = \mathbf{10{,}57\text{ TFLOPs}}$. Em $16$ recortes: $16 \times 124\,416 \times 576^2 = \mathbf{0{,}660\text{ TFLOPs}}$. Como $K(N_v/K)^2 = N_v^2/K$, a queda é de exatos **$16\times$**.'
+        - type: paragraph
+          text: '**(b)** O ViT processa cada imagem separadamente ($\Theta(M)$), enquanto o LLM concatena todas em $T_{\text{tot}} = 144 M + 128$, fazendo sua atenção escalar em $\Theta(M^2)$.'
+        - type: paragraph
+          text: '**(c)** Igualando $144 M^\star + 128 = 26\,624$ ([Equação (10.2)](#cap10-eq-limiares-quadraticos)), temos $144 M^\star = 26\,496 \Rightarrow M^\star = \mathbf{184}$ imagens.'
+        - type: paragraph
+          text: '**(d)** Janelas de tamanho $W_p$ reduzem o ViT de $O(N_v^2)$ para $O(N_v W_p)$ sem costuras rígidas, preservando contexto global em poucas camadas.'
+      audit_points:
+        - 'Obteve $10{,}57$ vs. $0{,}660\text{ TFLOPs}$ e fator líquido $K = 16\times$.'
+        - 'Contrastou $\Theta(M)$ no ViT com $\Theta(M^2)$ na atenção do LLM.'
+        - 'Determinou $M^\star = 184$ e justificou atenção por janelas no ViT.'
+      common_pitfall: 'Achar que $16$ recortes cortam a atenção em $16^2 = 256\times$, esquecendo de multiplicar pelos $16$ recortes.'
+      sanity_check: 'Em $M = 184$, $T_{\text{tot}} = 26\,624$ e ambos os termos do LLM valem $371{,}63\text{ TFLOPs}$.'
+      insight: 'Janelas domam o ViT em 4K, mas em vídeo e longas sessões multi-imagem o gargalo quadrático transfere-se integralmente ao LLM.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap10-ex-03
+    number: 3
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap06
+      - cap10
+    title: 'Economia de FLOPs e HBM com *packing* `cu_seqlens`'
+    prompt:
+      - type: paragraph
+        text: 'Um minilote do *Prisma-8B* ($L = 32, h = 32$) reúne $B = 5$ amostras de comprimentos $T = [128, 256, 512, 512, 2\,048]$. **(a)** Calcule a redução percentual $\rho_{\text{quad}}$ (%) nos FLOPs de atenção ao trocar *padding* por *packing* `cu_seqlens`. **(b)** Calcule os `GiB` economizados ao trocar $\mathbf{P}$ (`BF16`, *padding*) por `logsumexp` (`FP32`, *FlashAttention* empacotado). Informe **(a)** no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare $\sum T_b^2$ com $5 T_{\max}^2$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (10.3)](#cap10-eq-packing-economia) ($1\text{ GiB} = 2^{30}\text{ B}$).'
+    numeric_check:
+      expected: 77.11
+      tol_abs: 0.08
+      unit: '%'
+      placeholder: 'Ex.: 62,50'
+      traps:
+        - value: 22.89
+          tol_abs: 0.08
+          feedback: 'Você informou a fração mantida em vez da redução ($1 - \text{fração}$).'
+        - value: 66.25
+          tol_abs: 0.08
+          feedback: 'Você calculou a redução linear de *tokens* ($\rho_{\text{lin}}$), não $\rho_{\text{quad}}$.'
+        - value: 43.05
+          tol_abs: 0.08
+          feedback: 'Você usou $(\sum T_b)^2$ (sem máscara bloco-diagonal) em vez de $\sum T_b^2$.'
+    solution:
+      strategy: 'Aplicar a [Equação (10.3)](#cap10-eq-packing-economia) para razão quadrática e memória HBM.'
+      steps:
+        - type: paragraph
+          text: '**(a) Redução nos FLOPs de atenção:** com preenchimento uniforme temos $B T_{\max}^2 = 5 \times 2\,048^2 = 20\,971\,520$ pares, contra $\sum T_b^2 = 128^2 + 256^2 + 2\cdot 512^2 + 2\,048^2 = 4\,800\,512$ pares no *packing*, dando economia $\rho_{\text{quad}} = 1 - 4\,800\,512 / 20\,971\,520 = \mathbf{77{,}11\%}$ ($\rho_{\text{lin}} = 66{,}25\%$).'
+        - type: paragraph
+          text: '**(b) Economia de memória HBM:** sobre $L h = 1\,024$ mapas, a matriz materializada ocupa $M_{\mathbf{P}}^{\text{pad}} = 1\,024 \times 20\,971\,520 \times 2 = \mathbf{40{,}00\text{ GiB}}$. Já o *FlashAttention* empacotado sobre $T_{\text{pack}} = 3\,456$ guarda apenas $M_{\text{Flash}}^{\text{pack}} = 1\,024 \times 3\,456 \times 4 = \mathbf{13{,}50\text{ MiB}}$, liberando $\mathbf{39{,}99\text{ GiB}}$.'
+      audit_points:
+        - 'Incluiu ambas as amostras de $512$, obtendo $\sum T_b^2 = 4\,800\,512$ e $\rho_{\text{quad}} = 77{,}11\%$.'
+        - 'Obteve $40{,}00\text{ GiB}$ (`BF16`) vs. $13{,}50\text{ MiB}$ (`FP32`) e economia de $39{,}99\text{ GiB}$.'
+      common_pitfall: 'Omitir uma das duas amostras de $512$ ou usar $2\text{ B}$ no `logsumexp` `FP32`.'
+      sanity_check: 'Mesmo zerando as quatro amostras menores, o teto de economia seria $4/5 = 80\%$; $77{,}11\%$ logo abaixo é coerente.'
+      insight: 'Em lotes multimodais assimétricos, a maior imagem domina o *padding*, permitindo ganhos acima de $75\%$ nos FLOPs de atenção.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap10-ex-04
+    number: 4
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap07
+      - cap10
+    title: 'Avaliação de tese: a máscara híbrida quase dobra o custo do VLM?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a afirmação abaixo no *Prisma-8B*, provando ou exibindo contraexemplo:'
+      - type: quote
+        text: '“Em alta resolução ($N_v'' \gg T_{\text{txt}}$), trocar a máscara causal estrita pela máscara híbrida visual ([Capítulo 07](cap07#cap07-eq-mascara-hibrida)) quase dobra o custo total de treinamento do VLM.”'
+        attribution: 'Afirmação a auditar'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe pares de atenção do LLM do custo total $C_{\text{VLM}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine [Equação (7.4)](cap07#cap07-eq-pares-ativos) e [Equação (10.1)](#cap10-eq-flops-vlm).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quanto sobe $C_{\text{VLM}}$ ao dobrar uma fatia de $1\%$–$4\%$?'
+    solution:
+      verdict: 'Falsa em regimes práticos de imagem única (condicional ao regime extremo $T_{\text{tot}} \gg T^\star$ com ViT ladrilhado): embora a máscara híbrida quase dobre a *atenção do LLM*, o custo total do VLM sobe menos de $4\%$ até $N_v'' = 4\,096$.'
+      strategy: 'Comparar $\Delta C_{\text{LLM,attn}}$ com $\Delta C_{\text{VLM}}$ em $N_v'' = 576$ e $N_v'' = 4\,096$.'
+      steps:
+        - type: paragraph
+          text: '**1. $N_v'' = 576, T_{\text{txt}} = 128$:** pela [Equação (7.4)](cap07#cap07-eq-pares-ativos), os pares sobem $+66{,}73\%$ ($130{,}11 \to 216{,}93\text{ GFLOPs}$), mas como ViT + conector + LLM linear somam $12\,425{,}74\text{ GFLOPs}$, o total passa de $12{,}556$ para $12{,}643\text{ TFLOPs}$ (**$+0{,}69\%$**).'
+        - type: paragraph
+          text: '**2. $N_v'' = 4\,096, T_{\text{txt}} = 128$:** os pares sobem $+93{,}99\%$ ($4{,}678 \to 9{,}075\text{ TFLOPs}$), mas o total vai de $110{,}82$ para $115{,}22\text{ TFLOPs}$ (**$+3{,}97\%$**). O custo total só se aproxima de dobrar quando $T_{\text{tot}} \gg T^\star = 53\,248$ com ViT barato.'
+      audit_points:
+        - 'Refutou a generalização e qualificou a condição $T_{\text{tot}} \gg T^\star$.'
+        - 'Quantificou o contraste entre $+66{,}73\%$ / $+93{,}99\%$ na atenção e $+0{,}69\%$ / $+3{,}97\%$ no total.'
+        - 'Mostrou que ViT e LLM linear amortecem a troca da máscara.'
+      common_pitfall: 'Confundir $\Delta_{\text{rel}} \to 100\%$ da atenção com dobra do custo total do VLM.'
+      sanity_check: 'Dobrar uma parcela de $4{,}2\%$ eleva o total em no máximo $+4{,}2\%$, jamais $100\%$.'
+      insight: 'A preferência por máscara causal ou híbrida em VLMs 8B depende mais de *prefix caching* e *kernels* na inferência do que de FLOPs de treino.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap10-ex-05
+    number: 5
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap02
+      - cap06
+      - cap10
+    title: 'Auditoria de implementação defeituosa de *packing* multimodal'
+    prompt:
+      - type: paragraph
+        text: 'Audite o protótipo abaixo sobre `[256, 512, 1024, 2048]` ($T_{\text{pack}} = 3\,840$), cujo autor alega ter eliminado o *padding* e dimensionou a GPU usando apenas os $128\text{ KiB/token}$ do *KV cache*:'
+      - type: codewalk
+        title: 'Protótipo de *packing* submetido à auditoria'
+        language: python
+        executable: false
+        code: |
+          def forward_packed_candidate(q_list, k_list, v_list, rope_fn):
+              q = torch.cat(q_list, dim=0)            # (T_pack, h, d_k)
+              k = torch.cat(k_list, dim=0)
+              v = torch.cat(v_list, dim=0)
+              pos = torch.arange(q.size(0))           # 0 .. T_pack - 1
+              q, k = rope_fn(q, pos), rope_fn(k, pos)
+              q, k, v = [t.transpose(0, 1).unsqueeze(0) for t in (q, k, v)]
+              return F.scaled_dot_product_attention(q, k, v, is_causal=True)
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Identifique os **três defeitos** (dois no código e um na memória) e seus mecanismos de falha.'
+          - title: '(b)'
+            text: 'Calcule os pares ativos sob o bug (`is_causal=True` global) vs. bloco-diagonal causal, quantificando pares vazados e sobrecusto.'
+          - title: '(c)'
+            text: 'Indique a correção mínima em `pos`, na atenção e no orçamento de memória.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Inspecione `pos`, `is_causal=True` e o uso do *KV cache* no treino.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique $T(T+1)/2$ ([Equação (7.4)](cap07#cap07-eq-pares-ativos)) em $T_{\text{pack}}$ vs. $\sum_b T_b(T_b+1)/2$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Onde começa a amostra $4$ em `pos`, e quantos *tokens* anteriores ela enxerga?'
+    solution:
+      strategy: 'Diagnosticar vazamento causal, deriva de RoPE e confusão KV cache vs. treino; contar pares por $T(T+1)/2$; corrigir com `cu_seqlens`.'
+      steps:
+        - type: paragraph
+          text: '**(a)** **(1) Vazamento na atenção:** `is_causal=True` sem `cu_seqlens` faz cada amostra atender às anteriores, violando a [Equação (10.4)](#cap10-eq-equivalencia-varlen). **(2) RoPE sem reinício:** `arange(T_pack)` atribui $[1\,792, 3\,839]$ à quarta amostra em vez de $[0, 2\,047]$, quebrando o M-RoPE ([Capítulo 02](cap02)). **(3) Memória subestimada:** o *KV cache* ignora ativações lineares de treino e estados do otimizador.'
+        - type: paragraph
+          text: '**(b)** Bloco-diagonal causal: $\sum_b T_b(T_b+1)/2 = \mathbf{2\,787\,200}$ pares. Bug global: $3\,840 \times 3\,841 / 2 = \mathbf{7\,374\,720}$ pares — são $\mathbf{4\,587\,520}$ **pares vazados** (fator **$2{,}65\times$**).'
+        - type: paragraph
+          text: '**(c)** Gerar `cu_seqlens = [0, 256, 768, 1792, 3840]`, reiniciar `pos` por segmento, usar *FlashAttention* `varlen` (ou máscara bloco-diagonal causal) e dimensionar HBM pelas ativações completas de treino.'
+      audit_points:
+        - 'Apontou vazamento causal, ausência de reinício em `pos` e confusão entre *KV cache* e ativações.'
+        - 'Calculou $2\,787\,200$ válidos, $7\,374\,720$ no bug, $4\,587\,520$ vazados e razão $2{,}65\times$.'
+        - 'Propagou `cu_seqlens` para posições e atenção.'
+      common_pitfall: 'Detectar apenas `is_causal=True` e deixar passar `torch.arange(T_pack)` no RoPE.'
+      sanity_check: 'Os pares vazados igualam $\sum_{a < b} T_a T_b = 256(3\,584) + 512(3\,072) + 1\,024(2\,048) = 4\,587\,520$.'
+      insight: 'O *packing* *varlen* só é exato quando `cu_seqlens` sincroniza posições, atenção e deslocamento de rótulos.'
+      verified_by: 'verification/cap10_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Fechamos a contabilidade de FLOPs, limiares quadráticos e *packing* *varlen* em uma GPU. Ao distribuir esse treino entre dezenas de GPUs recebendo texto, imagens 2K e vídeos, as mais rápidas ficam ociosas à espera das mais lentas; o [Capítulo 11](cap11) resolve esse gargalo com balanceamento de carga e paralelismo heterogêneo.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Base da autoatenção escalada e da complexidade quadrática $O(T^2 d)$ analisada no ViT e no LLM.'
+      - cite: dosovitskiy2020vit
+        context: 'Define o Vision Transformer cuja contabilidade de FLOPs compõe $C_{\text{ViT}}$.'
+      - cite: zhai2023siglip
+        context: 'Fornece a arquitetura SigLIP-SO400M ($L_v=27, d_v=1\,152, d_{\text{ff},v}=4\,304$) usada no Prisma-8B.'
+      - cite: dehghani2023navit
+        context: 'Consolida o sequence packing com máscara bloco-diagonal para imagens de resoluções variáveis.'
+      - cite: dao2022flashattention
+        context: 'Introduz atenção exata consciente de HBM/SRAM com kernels varlen em memória $O(T)$.'
+      - cite: chen2023internvl
+        context: 'Documenta pixel unshuffle e contabilidade de recortes de alta resolução em escala.'
+      - cite: wang2024qwen2vl
+        context: 'Combina resolução nativa, PatchMerger 2×2 e atenção por janelas no ViT para conter $O(N_v^2)$.'
+      - cite: beyer2024paligemma
+        context: 'Emprega a máscara híbrida visual cujo impacto sobre $C_{\text{VLM}}$ é auditado no Exercício 4.'

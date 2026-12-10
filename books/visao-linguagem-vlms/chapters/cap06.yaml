@@ -1,0 +1,651 @@
+id: cap06
+kind: chapter
+number: "06"
+title: 'Conectores Multimodais: Projetores MLP, *PatchMerger*, Perceiver e Q-Former'
+summary: 'Projeção linear e MLP de duas camadas, fusão espacial 2×2 (PatchMerger / pixel unshuffle), reamostradores por atenção cruzada (Perceiver Resampler e Q-Former), orçamento no Prisma-8B e código PyTorch no Prisma-Nano.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Você tem um codificador visual SigLIP falando em $\mathbb{R}^{1152}$ com $1\,024$ *patches* e um LLM de $8\text{ B}$ falando em $\mathbb{R}^{4096}$. As dimensões não batem, e os espaços foram treinados separadamente. Injetar os $1\,024$ vetores no decodificador gasta $128\text{ MiB}$ de *KV cache* e mais de um milhão de pares de atenção por camada; espremê-los em poucos vetores fixos, porém, apaga o texto miúdo de um documento. Como construir a ponte sem explodir *tokens* nem perder detalhe?'
+
+  - type: chapter_contract
+    context: 'Liga a resolução dinâmica ([Capítulo 02](cap02)) e os codificadores contrastivos ([Capítulo 04](cap04) e [Capítulo 05](cap05)) ao *backbone* LLM, preparando o *Prisma-Nano* completo no [Capítulo 07](cap07).'
+    prerequisites:
+      - 'Patchificação em grade $G_h \times G_w$ e resolução dinâmica em múltiplos de $2P$ ([Capítulo 01](cap01#cap01-eq-patchificacao) e [Capítulo 02](cap02#cap02-tab-estrategias-res)).'
+      - 'Especificações do *Prisma-Nano* e do *Prisma-8B*, com $128\text{ KiB/token}$ de *KV cache* ([Capítulo 00](cap00#cap00-tab-prisma-specs)).'
+      - 'Atenção cruzada multicabeça, redes *feed-forward* e projeções lineares em PyTorch.'
+    objectives:
+      - 'Derivar equações e contagem exata de parâmetros para projetores MLP, *PatchMerger* $2\times 2$, *Perceiver Resampler* e Q-Former.'
+      - 'Comparar orçamento de *tokens* $N_v''$, pares de atenção, *KV cache* e fidelidade OCR no *Prisma-8B*.'
+      - 'Implementar e auditar `PatchMerger2x2` e `PerceiverResampler` em PyTorch na escala do *Prisma-Nano*.'
+    key_terms:
+      - term: 'Projetor MLP'
+        role: 'Ponte *token* a *token* de $\mathbb{R}^{d_v}$ para $\mathbb{R}^{d}$ preservando $N_v'' = N_v$.'
+      - term: '*PatchMerger* $2\times 2$'
+        role: 'Concatenação espacial (*pixel unshuffle*) em $\mathbb{R}^{4 d_v}$ + MLP, reduzindo $N_v'' = N_v / 4$.'
+      - term: '*Perceiver Resampler*'
+        role: 'Atenção cruzada com $Q$ consultas aprendidas que fixa a saída em $N_v'' = Q$.'
+      - term: 'Q-Former'
+        role: 'Transformer de consultas pré-treinado em ITC, ITM e ITG entre ViT e LLM congelados.'
+
+  - type: heading
+    id: cap06-projecao-mlp
+    level: 2
+    text: 'Projeção direta: linear e MLP'
+
+  - type: paragraph
+    text: 'Um conector multimodal atua como tradutor de espaço vetorial e compressor de largura de banda: mapeia $\mathbf{H}_v \in \mathbb{R}^{N_v \times d_v}$ para o fluxo residual $\mathbb{R}^{N_v'' \times d}$ do LLM controlando $N_v''$. A metáfora ajuda até certo ponto, pois compressão excessiva apaga caracteres pequenos e coordenadas que nenhum tradutor posterior recupera.'
+
+  - type: paragraph
+    text: 'Reutilizaremos três submetas unificadas nas equações, no exemplo e no código: **(1) mapear dimensão e sequência visual**, **(2) contabilizar parâmetros do conector** e **(3) auditar custo no LLM (atenção e *KV cache*)**.'
+
+  - type: paragraph
+    text: 'Na família direta, cada *patch* vira um *token* ($N_v'' = N_v$). No LLaVA original, Liu et al. [@liu2023llava] usaram uma única camada linear $\mathbf{z}_i = \mathbf{W}_1 \mathbf{h}_i + \mathbf{b}_1$, com $d(d_v + 1)$ parâmetros ($4{,}72\text{ M}$ no *Prisma-8B*). Como uma transformação afim só rotaciona e reescala, ela não deforma os cones geométricos do espaço contrastivo ([Capítulo 04](cap04) e [Capítulo 05](cap05)).'
+
+  - type: paragraph
+    text: 'No LLaVA-1.5, Liu et al. [@liu2023llava15] adotaram um projetor MLP de duas camadas com ativação **GELU** (*Gaussian Error Linear Unit*, unidade linear de erro gaussiano), dobrando a expressividade não linear com custo paramétrico ainda pequeno.'
+
+  - type: formula
+    id: cap06-eq-projetor-mlp
+    label: "(6.1)"
+    latex: |
+      \mathbf{z}_i = \mathbf{W}_2\,\operatorname{GELU}(\mathbf{W}_1 \mathbf{h}_i + \mathbf{b}_1) + \mathbf{b}_2,
+      \qquad
+      \Theta_{\text{MLP}} = d_{\text{mid}}(d_v + 1) + d(d_{\text{mid}} + 1)
+    intuition: 'Cada *patch* atravessa um filtro não linear independente até $\mathbb{R}^{d}$, mantendo a contagem $N_v$ intacta.'
+    annotations:
+      - symbol: '\mathbf{h}_i \in \mathbb{R}^{d_v},\; \mathbf{z}_i \in \mathbb{R}^{d}'
+        meaning: 'Vetor do $i$-ésimo *patch* do ViT e seu *token* projetado no fluxo residual.'
+      - symbol: '\mathbf{W}_1 \in \mathbb{R}^{d_{\text{mid}} \times d_v},\; \mathbf{W}_2 \in \mathbb{R}^{d \times d_{\text{mid}}}'
+        meaning: 'Pesos das duas projeções lineares (no LLaVA-1.5, $d_{\text{mid}} = d$).'
+      - symbol: '\Theta_{\text{MLP}}'
+        meaning: 'Parâmetros exatos incluindo vieses $\mathbf{b}_1 \in \mathbb{R}^{d_{\text{mid}}}$ e $\mathbf{b}_2 \in \mathbb{R}^{d}$.'
+
+  - type: paragraph
+    text: 'Testemos a [Equação (6.1)](#cap06-eq-projetor-mlp) no *Prisma-8B* ($d_v = 1\,152$, $d_{\text{mid}} = d = 4\,096$): $\Theta_{\text{MLP}} = d_v d + d^2 + 2d = 21\,504\,000$ parâmetros ($0{,}27\%$ do LLM). Mesmo com $d_{\text{mid}} = d_v$ ($6{,}05\text{ M}$), o gargalo real permanece: preservar $N_v'' = 1\,024$ gera $1\,048\,576$ pares de atenção por camada e $128\text{ MiB}$ de *KV cache*.'
+
+  - type: heading
+    id: cap06-fusao-espacial
+    level: 2
+    text: 'Fusão espacial 2×2 e PatchMerger'
+
+  - type: paragraph
+    text: 'Como o custo no LLM escala com $(N_v'')^2$ e *patches* vizinhos de $14 \times 14$ pixels exibem forte redundância local, a segunda família usa **fusão espacial $2 \times 2$**: *pixel unshuffle* + MLP no InternVL 1.5 [@chen2024internvl15] e ***PatchMerger*** no Qwen2-VL [@wang2024qwen2vl].'
+
+  - type: paragraph
+    text: 'Em vez de tirar médias que borram bordas, rearranjamos a saída normalizada na grade 2D $\mathcal{H} \in \mathbb{R}^{G_h \times G_w \times d_v}$ e concatenamos cada quadrado $2 \times 2$ em um vetor de largura $4 d_v$.'
+
+  - type: formula
+    id: cap06-eq-patchmerger
+    label: "(6.2)"
+    latex: |
+      \tilde{\mathbf{h}}_{r,c} = \bigl[\mathcal{H}_{2r,2c};\; \mathcal{H}_{2r,2c+1};\; \mathcal{H}_{2r+1,2c};\; \mathcal{H}_{2r+1,2c+1}\bigr] \in \mathbb{R}^{4 d_v},
+      \qquad
+      N_v' = \frac{G_h}{2}\cdot\frac{G_w}{2} = \frac{N_v}{4}
+    intuition: 'Converte resolução espacial em largura de canal sem perda linear, delegando a compressão adaptativa ao MLP.'
+    annotations:
+      - symbol: '\mathcal{H} \in \mathbb{R}^{G_h \times G_w \times d_v}'
+        meaning: 'Grade 2D normalizada do ViT com $G_h$ e $G_w$ pares.'
+      - symbol: '\tilde{\mathbf{h}}_{r,c} \in \mathbb{R}^{4 d_v}'
+        meaning: 'Concatenação ordenada dos quatro *patches* no bloco $(r, c)$.'
+      - symbol: 'N_v'' = N_v / 4'
+        meaning: 'Sequência $4\times$ menor, cortando os pares de atenção $(N_v'')^2$ em $16\times$.'
+
+  - type: paragraph
+    text: 'Um MLP de duas camadas ($4 d_v \to d_{\text{mid}} \to d$) com GELU projeta cada $\tilde{\mathbf{h}}_{r,c}$ para $\mathbb{R}^{d}$. Incluindo a *LayerNorm* (*Layer Normalization*, normalização de camada) pré-fusão em $\mathbb{R}^{d_v}$, os parâmetros somam $\Theta_{\text{PM}} = 2 d_v + d_{\text{mid}}(4 d_v + 1) + d(d_{\text{mid}} + 1)$.'
+
+  - type: paragraph
+    text: 'No limite $m = 1$ da [Equação (6.2)](#cap06-eq-patchmerger), volta o projetor MLP direto. Com $m = 2$ no *Prisma-8B* ($N_v = 1\,024$), a saída cai para $256$ *tokens*, o *KV cache* para $32\text{ MiB}$ e os pares para $65\,536$ ($-16\times$). Com $d_{\text{mid}} = d$, $\Theta_{\text{PM}} = 35\,662\,080$; com $d_{\text{mid}} = 4 d_v$ (Qwen2-VL), sobe para $40\,119\,040$.'
+
+  - type: paragraph
+    text: 'O ganho estrutural está na **preservação estrita da topologia 2D**: cada *token* corresponde biunivocamente a uma célula $(r, c)$ da grade $(G_h/2, G_w/2)$, mantendo compatibilidade exata com M-RoPE ([Capítulo 02](cap02)) e alta nitidez em OCR. A implementação, contudo, tem uma armadilha clássica de indexação.'
+
+  - type: callout
+    variant: pitfall
+    id: cap06-pitfall-reshape-2d
+    title: 'Nunca agrupe $2\times 2$ diretamente na lista 1D achatada'
+    blocks:
+      - type: paragraph
+        text: 'Executar `h_v.reshape(B, N_v // 4, 4 * d_v)` compila com o mesmo *shape* final, mas junta quatro *patches* da **mesma linha horizontal** (`[0, 1, 2, 3]`) em vez de um quadrado $2\times 2$ (`[0, 1, G_w, G_w + 1]`). Sempre passe por `view(B, G_h // 2, 2, G_w // 2, 2, d_v)` e `permute(0, 1, 3, 2, 4, 5)` antes do `reshape`.'
+
+  - type: paragraph
+    text: 'Teste rapidamente a contabilidade de grade e a razão quadrática antes de passar aos compressores de comprimento fixo.'
+
+  - type: checkpoint
+    id: cap06-chk-mlp-vs-patchmerger
+    title: 'Redução de pares e geometria no PatchMerger 2×2'
+    prompt: 'Uma imagem retangular gera grade $48 \times 32$ no ViT. Quantos *tokens* $N_v''$ entram no LLM após *PatchMerger* $2\times 2$, por qual fator caem os pares $(N_v'')^2$ frente ao MLP e por que `reshape` direto sobre `1536` falha?'
+    answer:
+      - type: paragraph
+        text: 'A grade reduz para $24 \times 16$, emitindo $N_v'' = 384$ *tokens* (contra $1\,536$), reduzindo pares $(N_v'')^2$ em $4^2 = 16\times$. Um `reshape` 1D uniria quatro *patches* horizontais da mesma linha em vez de um bloco $2\times 2$. Critério: acertou se deu $384$, fator $16\times$ e explicou a mistura horizontal.'
+
+  - type: heading
+    id: cap06-perceiver-qformer
+    level: 2
+    text: 'Atenção cruzada: Perceiver e Q-Former'
+
+  - type: paragraph
+    text: 'Em documentos multi-imagem ou vídeo, mesmo $N_v / 4$ explode o contexto. A terceira família desacopla $N_v''$ da resolução usando **atenção cruzada com $Q$ consultas aprendidas**, fixando a saída em $N_v'' = Q$.'
+
+  - type: paragraph
+    text: 'No Flamingo, Alayrac et al. [@alayrac2022flamingo] propuseram o ***Perceiver Resampler***: uma tabela treinável $\mathbf{L}_0 \in \mathbb{R}^{Q \times d_c}$ ($Q = 64$) consulta os $N_v$ *patches* visuais em $L_c$ camadas de atenção cruzada (no Flamingo, concatenando $[\mathbf{H}_v; \mathbf{L}_{\ell-1}]$ em chaves e valores), seguidas de **FFN** (*Feed-Forward Network*, rede *feed-forward*) e projeção final para $\mathbb{R}^{d}$.'
+
+  - type: formula
+    id: cap06-eq-perceiver
+    label: "(6.3)"
+    latex: |
+      \begin{aligned}
+        \mathbf{Q}_\ell &= \operatorname{LN}(\mathbf{L}_{\ell-1})\mathbf{W}_Q^{(\ell)}, \quad
+        \mathbf{K}_\ell = \operatorname{LN}(\mathbf{H}_v)\mathbf{W}_K^{(\ell)}, \quad
+        \mathbf{V}_\ell = \operatorname{LN}(\mathbf{H}_v)\mathbf{W}_V^{(\ell)}, \\
+        \tilde{\mathbf{L}}_\ell &= \mathbf{L}_{\ell-1} + \operatorname{MultiHeadAttn}(\mathbf{Q}_\ell, \mathbf{K}_\ell, \mathbf{V}_\ell), \qquad
+        \operatorname{FLOPs}_{\text{xattn}} = 4 L_c Q N_v d_c, \qquad N_v' = Q
+      \end{aligned}
+    intuition: 'As $Q$ consultas varrem todos os $N_v$ *patches* com custo linear $O(Q N_v d_c)$ e entregam um resumo de largura fixa.'
+    annotations:
+      - symbol: '\mathbf{L}_0 \in \mathbb{R}^{Q \times d_c}'
+        meaning: 'Consultas latentes aprendidas em dimensão interna $d_c$ ($Q \ll N_v$).'
+      - symbol: '4 L_c Q N_v d_c'
+        meaning: 'FLOPs de $\mathbf{Q}_\ell \mathbf{K}_\ell^\top$ e $\mathbf{A}_\ell \mathbf{V}_\ell$ nas $L_c$ camadas, lineares em $N_v$.'
+      - symbol: 'N_v'' = Q'
+        meaning: 'Número constante de *tokens* visuais entregues ao LLM.'
+
+  - type: paragraph
+    text: 'Na [Equação (6.3)](#cap06-eq-perceiver), quadruplicar $N_v$ ($1\,024 \to 4\,096$) com $Q = 64$, $L_c = 2$ e $d_c = 1\,152$ eleva a atenção cruzada linearmente ($0{,}604 \to 2{,}416\text{ GFLOPs}$), mas trava o *KV cache* no LLM em $8\text{ MiB}$. Com três *LayerNorms*, projeções $(W_Q, W_K, W_V, W_O)$, FFN $d_c \to 4 d_c \to d_c$ e projeção $d_c \to d$, os parâmetros valem $\Theta_{\text{Perc}} = Q d_c + L_c(10 d_c^2 + 2 d_v d_c + 13 d_c + 2 d_v) + d(d_c + 1)$.'
+
+  - type: paragraph
+    text: 'No BLIP-2, Li et al. [@li2023blip2] introduziram o **Q-Former** (*Querying Transformer*, Transformer de consultas), inicializado de um **BERT** (*Bidirectional Encoder Representations from Transformers*) de $12$ camadas ($d_q = 768$, $\approx 188\text{ M}$ parâmetros). Um ramo de $Q = 32$ consultas compartilha autoatenção com o ramo textual e faz atenção cruzada com o ViT congelado a cada duas camadas, treinado no Estágio 1 sob três máscaras distintas:'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'ITC (*Image–Text Contrastive*, contraste imagem-texto)'
+        text: 'Máscara unimodal separando consultas e texto; alinha a consulta de maior similaridade cosseno ao `[CLS]` textual.'
+      - title: 'ITM (*Image–Text Matching*, correspondência imagem-texto)'
+        text: 'Máscara bidirecional completa entre consultas e texto para classificação binária com negativos difíceis.'
+      - title: 'ITG (*Image-grounded Text Generation*, geração condicionada à imagem)'
+        text: 'Máscara prefixo-causal onde o texto atende às $32$ consultas, forçando-as a carregar os detalhes da legenda.'
+
+  - type: paragraph
+    text: 'No Estágio 2 do BLIP-2, descarta-se o ramo textual e uma camada linear projeta as $32$ consultas para o LLM congelado ($4\text{ MiB}$ de *KV cache* no *Prisma-8B*). Ablações no Idefics2 [@laurencon2024idefics2] e no Cambrian-1 [@tong2024cambrian] mostram, porém, que comprimir páginas densas em $32$–$64$ *slots* globais destrói a topologia 2D e degrada OCR e localização fina.'
+
+  - type: paragraph
+    text: 'Siga no diagrama abaixo o fluxo dos tensores da saída do ViT até o LLM nas quatro arquiteturas, contrastando preservação da grade 2D com reamostragem em consultas fixas.'
+
+  - type: diagram
+    id: cap06-diag-conectores
+    title: 'Comparação estrutural das famílias de conectores multimodais'
+    engine: svg_asset
+    src: 'assets/diagrams/conectores-multimodais.svg'
+    caption: 'Fluxo de `(N_v, d_v)` até `(N_v'', d)` para Projetor MLP direto, *PatchMerger* $2\times 2$, *Perceiver Resampler* e Q-Former.'
+    alt: 'Diagrama comparativo em quatro colunas mostrando a transformação de (N_v, d_v) em (N_v'', d): Projetor MLP direto mantendo N_v tokens 1:1; PatchMerger 2x2 agrupando blocos 2x2 em 4d_v via pixel unshuffle para emitir N_v/4 tokens preservando a grade 2D; Perceiver Resampler usando Q consultas aprendidas em atenção cruzada sobre os patches; Q-Former combinando consultas com autoatenção compartilhada de texto sob ITC, ITM e ITG.'
+
+  - type: paragraph
+    text: 'O diagrama explica por que VLMs generalistas (InternVL, Qwen2-VL e *Prisma-VLM*) convergiram para o *PatchMerger* $2\times 2$: ele elimina $16\times$ dos pares de atenção sem abrir mão da grade 2D. A [Tabela 6.1](#cap06-tab-conectores) resume os números no *Prisma-8B*.'
+
+  - type: table
+    id: cap06-tab-conectores
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação dos conectores no *Prisma-8B* ($d_v = 1\,152$, $d = 4\,096$, $128\text{ KiB/token}$) para $N_v = 1\,024$ *patches*.'
+    columns:
+      - 'Conector'
+      - 'Parâmetros'
+      - 'Saída $N_v''$'
+      - 'Espaço 2D / OCR'
+      - '*KV cache* (pares)'
+    align: [left, right, right, left, right]
+    rows:
+      - - '**Projetor MLP** [@liu2023llava15]'
+        - '$21{,}50\text{ M}$'
+        - '$1\,024$'
+        - 'Máxima; grade integral'
+        - '$128\text{ MiB}$ ($1\,048\,576$)'
+      - - '***PatchMerger* $2\times 2$** [@chen2024internvl15; @wang2024qwen2vl]'
+        - '$35{,}66\text{ M}$'
+        - '$256$'
+        - 'Alta; forte OCR [@tong2024cambrian]'
+        - '$32\text{ MiB}$ ($65\,536$)'
+      - - '***Perceiver*** ($Q=64$) [@alayrac2022flamingo]'
+        - '$36{,}68\text{ M}$'
+        - '$64$'
+        - 'Baixa em texto miúdo [@laurencon2024idefics2]'
+        - '$8\text{ MiB}$ ($4\,096$)'
+      - - '**Q-Former** ($Q=32$) [@li2023blip2]'
+        - '$\sim 188\text{ M}$'
+        - '$32$'
+        - 'Baixa em OCR denso'
+        - '$4\text{ MiB}$ ($1\,024$)'
+
+  - type: paragraph
+    text: 'Teste esses compromissos no laboratório abaixo, formulando sua previsão antes de alternar `Arquitetura do conector multimodal`.'
+
+  - type: interactive_lab
+    id: cap06-lab-connector
+    title: 'Laboratório de orçamento de conectores multimodais'
+    widget: 'connector-budget-lab'
+    props:
+      connector: 'patch_merger'
+      rawPatches: 1024
+      queryCount: 64
+    predict_prompt: 'Com `Patches brutos do ViT (Nᵥ)` em $1\,024$, preveja *tokens*, pares de *prefill* e *KV cache* ao alternar `Arquitetura do conector multimodal` de `Projetor MLP direto (LLaVA)` para `PatchMerger 2×2 (Qwen2-VL / InternVL)` e para `Perceiver Resampler (Flamingo)` com `Consultas aprendidas (Q)` em $64$.'
+    instructions: 'Alterne `Arquitetura do conector multimodal` entre `Projetor MLP direto (LLaVA)`, `PatchMerger 2×2 (Qwen2-VL / InternVL)`, `Perceiver Resampler (Flamingo)` e `Q-Former (BLIP-2)`; ajuste `Patches brutos do ViT (Nᵥ)` e `Consultas aprendidas (Q)` ou compare `LLaVA alta resolução (MLP)`, `Qwen2-VL (PatchMerger 2×2)` e `BLIP-2 / Flamingo (64 consultas)`.'
+    fallback_summary: 'Com “Patches brutos do ViT (Nᵥ)” em 1024, “Projetor MLP direto (LLaVA)” emite 1024 tokens (128 MiB), “PatchMerger 2×2 (Qwen2-VL / InternVL)” reduz para 256 tokens (32 MiB e 16× menos pares preservando a grade 2D), e “Perceiver Resampler (Flamingo)” ou “Q-Former (BLIP-2)” travam a saída em “Consultas aprendidas (Q)” (64 = 8 MiB), penalizando OCR em alta resolução.'
+
+  - type: paragraph
+    text: 'Entre `LLaVA alta resolução (MLP)`, `Qwen2-VL (PatchMerger 2×2)` e `BLIP-2 / Flamingo (64 consultas)`, subir `Patches brutos do ViT (Nᵥ)` eleva quadraticamente o *prefill* nos dois primeiros, enquanto os reamostradores congelam a saída em `Consultas aprendidas (Q)` à custa de saturação informacional.'
+
+  - type: checkpoint
+    id: cap06-chk-perceiver-ocr
+    title: 'Quando $Q = 64$ brilha e quando falha'
+    prompt: 'Por que um *Perceiver Resampler* ($Q = 64$) resume bem um clipe de vídeo de $16$ quadros, mas falha ao transcrever uma planilha financeira densa em alta resolução?'
+    answer:
+      - type: paragraph
+        text: 'Ações em vídeo têm alta redundância espaço-temporal, cabendo em $64$ *slots* com custo constante no LLM. Já uma planilha tem centenas de números independentes em coordenadas 2D; comprimi-los em $64$ vetores sem grade rígida causa perda de dígitos e alucinação. Critério: acertou se contrastou redundância global com entropia espacial fina sob $Q$ fixo.'
+
+  - type: heading
+    id: cap06-orcamento-implementacao
+    level: 2
+    text: 'Orçamento no Prisma-8B e código'
+
+  - type: paragraph
+    text: 'Apliquemos as três submetas unificadas a um orçamento completo no *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)).'
+
+  - type: worked_example
+    id: cap06-we-orcamento-prisma8b
+    kind: worked_example
+    title: 'Exemplo 6.1: Três conectores no Prisma-8B ($N_v = 1\,024$)'
+    setup: 'No *Prisma-8B* ($d_v = 1\,152$, $d = 4\,096$, $128\text{ KiB/token}$) com $N_v = 1\,024$ ($32 \times 32$), compare **(i) MLP 2 camadas** ($d_{\text{mid}} = d$), **(ii) *PatchMerger* $2\times 2$** (`LN(d_v)` + $4 d_v \to d \to d$) e **(iii) *Perceiver*** ($L_c = 2$, $d_c = 1\,152$, $Q = 64$).'
+    verified_by: 'verification/cap06_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1: Sequência de saída'
+        subgoal: '1. Mapear dimensão e sequência visual'
+        text: 'Todos projetam para $d = 4\,096$: MLP mantém $N_v'' = 1\,024$; *PatchMerger* $2\times 2$ gera $16 \times 16 = 256$ *tokens*; *Perceiver* fixa $N_v'' = Q = 64$.'
+      - label: 'Passo 2: Parâmetros exatos'
+        subgoal: '2. Contabilizar parâmetros do conector'
+        text: 'Pelas fórmulas fechadas com vieses e *LayerNorm*:'
+        formula: |
+          \begin{aligned}
+            \Theta_{\text{MLP}} &= 4\,096(1\,153) + 4\,096(4\,097) = 21\,504\,000 \approx 21{,}50\text{ M}, \\
+            \Theta_{\text{PM}} &= 2\,304 + 4\,096(4\,609) + 4\,096(4\,097) = 35\,662\,080 \approx 35{,}66\text{ M}, \\
+            \Theta_{\text{Perc}} &= 64(1\,152) + 2(12\cdot 1\,152^2 + 15\cdot 1\,152) + 4\,096(1\,153) = 36\,681\,472 \approx 36{,}68\text{ M}.
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'Os três ficam abaixo de $0{,}5\%$ do LLM de $8\text{ B}$; *PatchMerger* e *Perceiver* têm praticamente o mesmo peso ($35{,}66\text{ M}$ vs. $36{,}68\text{ M}$).'
+      - label: 'Passo 3: Pares de atenção e KV cache'
+        subgoal: '3. Auditar custo no LLM (atenção e KV cache)'
+        faded: true
+        prompt: 'Calcule os pares $(N_v'')^2$ e o *KV cache* em `MiB` (a $0{,}125\text{ MiB/token}$) para os três conectores.'
+        text: '**MLP:** $1\,048\,576$ pares e $128\text{ MiB}$; ***PatchMerger*:** $65\,536$ pares ($-16\times$) e $32\text{ MiB}$ ($-4\times$); ***Perceiver*:** $4\,096$ pares ($-256\times$) e $8\text{ MiB}$ ($-16\times$).'
+    takeaway: 'O custo paramétrico do conector é pequeno; o que governa latência e HBM no LLM é $N_v''$.'
+
+  - type: paragraph
+    text: 'Implementemos `PatchMerger2x2` (conector oficial do *Prisma-Nano*: `(B, 16, 96) -> (B, 4, 128)`) e `PerceiverResampler` (`(B, 16, 96) -> (B, 6, 128)`) em PyTorch, auditando *shapes* e `numel()`.'
+
+  - type: codewalk
+    id: cap06-code-conectores
+    title: 'PatchMerger2x2 e PerceiverResampler executáveis no Prisma-Nano'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn as nn
+
+
+      class PatchMerger2x2(nn.Module):
+          def __init__(self, d_v: int, d: int, d_mid: int | None = None) -> None:
+              super().__init__()
+              mid = d if d_mid is None else d_mid
+              self.norm = nn.LayerNorm(d_v)
+              self.mlp = nn.Sequential(
+                  nn.Linear(4 * d_v, mid),
+                  nn.GELU(),
+                  nn.Linear(mid, d),
+              )
+
+          def forward(self, h_v: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
+              assert gh % 2 == 0 and gw % 2 == 0, "Grade deve ter lados pares"
+              b, n_v, d_v = h_v.shape
+              assert n_v == gh * gw
+              x = self.norm(h_v).view(b, gh // 2, 2, gw // 2, 2, d_v)
+              x = x.permute(0, 1, 3, 2, 4, 5).reshape(b, (gh // 2) * (gw // 2), 4 * d_v)
+              return self.mlp(x)
+
+
+      class PerceiverResampler(nn.Module):
+          def __init__(
+              self, d_v: int, d_c: int, d: int, num_queries: int, num_heads: int = 4
+          ) -> None:
+              super().__init__()
+              self.queries = nn.Parameter(torch.randn(1, num_queries, d_c) * 0.02)
+              self.ln_q = nn.LayerNorm(d_c)
+              self.ln_kv = nn.LayerNorm(d_v)
+              self.attn = nn.MultiheadAttention(
+                  embed_dim=d_c, num_heads=num_heads, kdim=d_v, vdim=d_v, batch_first=True
+              )
+              self.ln_ffn = nn.LayerNorm(d_c)
+              self.ffn = nn.Sequential(
+                  nn.Linear(d_c, 4 * d_c),
+                  nn.GELU(),
+                  nn.Linear(4 * d_c, d_c),
+              )
+              self.proj_out = nn.Linear(d_c, d)
+
+          def forward(self, h_v: torch.Tensor) -> torch.Tensor:
+              q = self.queries.expand(h_v.size(0), -1, -1)
+              kv = self.ln_kv(h_v)
+              attn_out, _ = self.attn(self.ln_q(q), kv, kv, need_weights=False)
+              latents = q + attn_out
+              latents = latents + self.ffn(self.ln_ffn(latents))
+              return self.proj_out(latents)
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(42)
+          B, gh, gw, d_v, d = 2, 4, 4, 96, 128
+          h_v = torch.randn(B, gh * gw, d_v)  # Prisma-Nano: (2, 16, 96)
+
+          merger = PatchMerger2x2(d_v=d_v, d=d)
+          z_pm = merger(h_v, gh=gh, gw=gw)
+          assert z_pm.shape == (B, 4, d)
+
+          perceiver = PerceiverResampler(d_v=d_v, d_c=d_v, d=d, num_queries=6, num_heads=4)
+          z_perc = perceiver(h_v)
+          assert z_perc.shape == (B, 6, d)
+
+          n_pm = sum(p.numel() for p in merger.parameters())
+          n_perc = sum(p.numel() for p in perceiver.parameters())
+          assert n_pm == 2 * d_v + d * (4 * d_v + 1) + d * (d + 1)
+          assert n_perc == 6 * d_v + (12 * d_v**2 + 15 * d_v) + d * (d_v + 1)
+          print(f"PatchMerger: {tuple(z_pm.shape)}, params={n_pm}")
+          print(f"Perceiver:   {tuple(z_perc.shape)}, params={n_perc}")
+    annotations:
+      - lines: "17-23"
+        note: '**1. Mapear dimensão e sequência visual:** reorganiza `(2, 16, 96)` em blocos $2\times 2$ de largura `384` antes do MLP.'
+        shape: '(2, 16, 96) -> (2, 4, 128)'
+        eq_ref: '#cap06-eq-patchmerger'
+      - lines: "45-51"
+        note: '**1. Mapear dimensão e sequência visual:** expande $Q = 6$ consultas, faz atenção cruzada sobre `h_v` e projeta para $d = 128$.'
+        shape: '(2, 16, 96) -> (2, 6, 128)'
+        eq_ref: '#cap06-eq-perceiver'
+      - lines: "67-70"
+        note: '**2. Contabilizar parâmetros do conector:** confere `numel()` contra as fórmulas exatas ($65\,984$ vs. $125\,024$).'
+        shape: '65984 vs. 125024'
+        eq_ref: '#cap06-eq-patchmerger'
+
+  - type: paragraph
+    text: 'Na execução, `PatchMerger2x2` produz `(2, 4, 128)` com $65\,984$ parâmetros e `PerceiverResampler` produz `(2, 6, 128)` com $125\,024$. Projetar *tokens* para $\mathbb{R}^{d}$, porém, ainda deixa aberta a máscara de atenção quando imagem e texto convivem no decodificador, problema do [Capítulo 07](cap07).'
+
+  - type: heading
+    id: cap06-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap06-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap06
+    title: 'Parâmetros do *PatchMerger* estilo *Qwen2-VL* ($d_{\text{mid}} = 4 d_v$)'
+    prompt:
+      - type: paragraph
+        text: 'Em um VLM compacto ($d_v = 768$, $d = 2\,048$) com *PatchMerger* $2\times 2$ estilo *Qwen2-VL* (`LayerNorm(d_v)` + MLP $4 d_v \to 4 d_v \to d$ com vieses): **(a)** calcule $4 d_v$ e os parâmetros de cada subcamada; **(b)** informe o total em milhões no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe normalização, primeira linear quadrada e projeção final.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique $\Theta_{\text{PM}}$ da [Equação (6.2)](#cap06-eq-patchmerger) com $d_{\text{mid}} = 4 d_v$.'
+    numeric_check:
+      expected: 15.7353
+      tol_abs: 0.02
+      unit: 'M parâmetros'
+      placeholder: 'Ex.: 12,50'
+      traps:
+        - value: 2.17
+          tol_abs: 0.05
+          feedback: 'Faltou o fator $4\times$ da concatenação $2\times 2$ (esse é um MLP $d_v \to d_v \to d$).'
+        - value: 10.49
+          tol_abs: 0.05
+          feedback: 'Você usou $d_{\text{mid}} = d$; na convenção Qwen2-VL, $d_{\text{mid}} = 4 d_v$.'
+        - value: 5.51
+          tol_abs: 0.05
+          feedback: 'A fusão $2\times 2$ concatena $2^2 = 4$ *patches* ($4 d_v$), não $2 d_v$.'
+    solution:
+      strategy: 'Avaliar $4 d_v = 3\,072$ e somar os parâmetros de `LayerNorm`, primeira linear e segunda linear.'
+      steps:
+        - type: paragraph
+          text: '**(a)** A concatenação $2\times 2$ quadruplica a largura visual para $4 d_v = 3\,072$, usada como entrada e camada oculta. A normalização de camada soma $2 \times 768 = 1\,536$ escalares; a primeira projeção linear soma $3\,072 \times 3\,073 = 9\,440\,256$; a segunda projeção soma $2\,048 \times 3\,073 = 6\,293\,504$.'
+        - type: paragraph
+          text: '**(b)** Somando as três subcamadas, obtemos o total exato de $15\,735\,296$ parâmetros, equivalente a $15{,}74\text{ M}$.'
+      audit_points:
+        - 'Obteve $4 d_v = 3\,072$.'
+        - 'Calculou `1 536`, `9 440 256` e `6 293 504`.'
+        - 'Somou $15{,}74\text{ M}$ com $d_{\text{mid}} = 4 d_v$.'
+      common_pitfall: 'Usar $d_{\text{mid}} = d$ ($10{,}49\text{ M}$) ou multiplicar $d_v$ por $2$.'
+      sanity_check: 'Sem vieses: $3\,072 \times 5\,120 = 15\,728\,640 \approx 15{,}73\text{ M}$.'
+      insight: '$d_{\text{mid}} = 4 d_v$ amplia o conector quando $4 d_v > d$.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap06-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap06
+    title: 'Variação no *Perceiver*: $N_v$, $Q$ e cruzamento'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B* ($L = 32$, $d = 4\,096$) com *Perceiver* ($L_c = 2$, $d_c = 1\,152$) vs. MLP: **(a)** expresse FLOPs de atenção cruzada e de atenção visual no LLM; **(b)** em $N_v \to 4 N_v$ ($Q = 64$), ache os fatores de crescimento; **(c)** em $N_v = 2\,304$ e $Q: 64 \to 256$, ache os fatores de *Perceiver*, *KV cache* e atenção no LLM; **(d)** ache $Q$ igualando o *PatchMerger* $2\times 2$ e explique o OCR.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare expoentes lineares e quadráticos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use as [Equações (6.2)](#cap06-eq-patchmerger) e [(6.3)](#cap06-eq-perceiver).'
+    solution:
+      strategy: 'Comparar expoentes de $N_v$ e $Q$ em FLOPs e *KV cache*.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Atenção cruzada: $4 L_c Q N_v d_c$. No LLM: $4 L N_v^2 d$ (MLP) contra $4 L Q^2 d$ (*Perceiver*).'
+        - type: paragraph
+          text: '**(b)** Em $N_v \to 4 N_v$ ($Q = 64$), o *Perceiver* cresce $4\times$, o LLM com MLP cresce $16\times$ e o LLM com *Perceiver* fica em $1\times$.'
+        - type: paragraph
+          text: '**(c)** Em $Q: 64 \to 256$ ($4\times$), *Perceiver* e *KV cache* sobem $4\times$ ($8 \to 32\text{ MiB}$), mas a atenção visual no LLM sobe $16\times$.'
+        - type: paragraph
+          text: '**(d)** Cruzam em $Q = 2\,304 / 4 = 576$. Mesmo ali, o *PatchMerger* preserva grade 2D ($24 \times 24$) para M-RoPE e OCR, enquanto o *Perceiver* agrega globalmente.'
+      audit_points:
+        - 'Escreveu $4 L_c Q N_v d_c$ e $4 L (N_v'')^2 d$.'
+        - 'Obteve ($4\times, 16\times, 1\times$) e ($4\times, 4\times, 16\times$).'
+        - 'Achou $Q = 576$ e justificou o OCR.'
+      common_pitfall: 'Tratar a atenção no LLM como linear em $Q$.'
+      sanity_check: 'Em $Q = N_v$, $4 L_c Q N_v d_c = 4 L_c N_v^2 d_c$.'
+      insight: 'Linear em $N_v$ e quadrático em $Q$, o *Perceiver* brilha em vídeo longo ([Capítulo 15](cap15)).'
+      verified_by: 'verification/cap06_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap06-ex-03
+    number: 3
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap02
+      - cap06
+    title: '*KV cache* em documento *AnyRes* $3\times 2$ no *Prisma-8B*'
+    prompt:
+      - type: paragraph
+        text: 'Unindo *AnyRes* ([Capítulo 02](cap02)) aos conectores no *Prisma-8B* ($S = 336\text{ px}$, $P = 14$, $128\text{ KiB/token}$), um relatório usa grade $3 \times 2$ mais $1$ miniatura. **(a)** Calcule $N_v$ e o *KV cache* (`MiB`) para MLP, *PatchMerger* $2\times 2$ e *Perceiver* ($Q = 64$), informando o ***PatchMerger*** no verificador; **(b)** em $4\,096\text{ MiB}$, quantas imagens cabem em paralelo e qual vence em tabelas?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Conte as $3\times 2 + 1$ visões de $24^2$ *patches*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $0{,}125\text{ MiB/token}$ ([Capítulo 00](cap00#cap00-tab-prisma-specs)) e [Equação (6.2)](#cap06-eq-patchmerger).'
+    numeric_check:
+      expected: 126
+      tol_abs: 0.5
+      unit: 'MiB'
+      placeholder: 'Ex.: 256,0'
+      traps:
+        - value: 108
+          tol_abs: 0.5
+          feedback: 'Faltou a $+1$ miniatura global aos $6$ recortes.'
+        - value: 504
+          tol_abs: 0.5
+          feedback: 'Esse é o MLP direto; divida por $4$ (*PatchMerger*).'
+        - value: 252
+          tol_abs: 0.5
+          feedback: 'A fusão $2\times 2$ divide por $4$, não por $2$.'
+        - value: 63
+          tol_abs: 0.5
+          feedback: 'Faltou o fator $2$ de chaves e valores ($128\text{ KiB/token}$).'
+    solution:
+      strategy: 'Contar $7$ visões *AnyRes*, converter $N_v''$ em `MiB` e dividir $4\,096\text{ MiB}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** São $7$ visões de $576$ *patches*, somando $N_v = 4\,032$. A $0{,}125\text{ MiB/token}$, o MLP consome $504\text{ MiB}$, o *PatchMerger* ($1\,008$ *tokens*) consome $126\text{ MiB}$ e o *Perceiver* ($64$) consome $8\text{ MiB}$.'
+        - type: paragraph
+          text: '**(b)** Em $4\,096\text{ MiB}$ cabem $8$ imagens (MLP), $32$ (*PatchMerger*) e $512$ (*Perceiver*). Para tabelas numéricas, o *PatchMerger* vence por quadruplicar o lote preservando a grade 2D.'
+      audit_points:
+        - 'Contou $7$ visões ($N_v = 4\,032$).'
+        - 'Obteve $504$, $126$ e $8\text{ MiB}$.'
+        - 'Calculou $8$, $32$ e $512$ imagens e justificou o OCR.'
+      common_pitfall: 'Omitir a miniatura ($108\text{ MiB}$) ou usar base $1\,000$.'
+      sanity_check: 'Cada visão fundida custa $18\text{ MiB}$; $7 \times 18 = 126\text{ MiB}$.'
+      insight: 'O conector dita a concorrência no servidor ([Capítulo 16](cap16) e [Capítulo 17](cap17)).'
+      verified_by: 'verification/cap06_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap06-ex-04
+    number: 4
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap06
+    title: 'Avaliação de teses: média $2\times 2$ e objetivo único no Q-Former'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre ou refute com contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Trocar a concatenação $2\times 2$ do *PatchMerger* por média espacial $2\times 2$ (*average pooling* em $\mathbb{R}^{d_v}$) + MLP reduz parâmetros sem perder informação distinguível por um projetor linear.”'
+          - title: '(b)'
+            text: '“No Estágio 1 do Q-Former, treinar as $Q$ consultas apenas com ITC (máscara unimodal) garante retenção de detalhes finos para legendas densas no Estágio 2.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escreva a média como matriz $\mathbf{M}: \mathbb{R}^{4 d_v} \to \mathbb{R}^{d_v}$ e examine quais consultas recebem gradiente no ITC.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use posto-nulidade em $\mathbf{M}$ e compare as máscaras ITC, ITM e ITG.'
+    solution:
+      verdict: 'Ambas são falsas: a média $2\times 2$ tem núcleo de dimensão $3 d_v$ que apaga contrastes locais, e o ITC alinha apenas uma consulta máxima global.'
+      strategy: 'Calcular $\dim \ker(\mathbf{M})$ com padrão xadrez em (a) e contrastar ITC vs. ITM/ITG em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** A média aplica $\mathbf{M} = \tfrac{1}{4}[\mathbf{I}_{d_v}\;\mathbf{I}_{d_v}\;\mathbf{I}_{d_v}\;\mathbf{I}_{d_v}] \in \mathbb{R}^{d_v \times 4 d_v}$, de posto $d_v$ e nulidade $3 d_v$. Para qualquer $\mathbf{u} \neq \mathbf{0}$, os blocos xadrez $\mathbf{x}_A = [\mathbf{u}; -\mathbf{u}; -\mathbf{u}; \mathbf{u}]$ e $\mathbf{x}_B = [-\mathbf{u}; \mathbf{u}; \mathbf{u}; -\mathbf{u}]$ colapsam ambos em $\mathbf{M}\mathbf{x}_A = \mathbf{M}\mathbf{x}_B = \mathbf{0}$, mas no *PatchMerger* são antipodais ($\mathbf{x}_A = -\mathbf{x}_B$, norma $2\|\mathbf{u}\|_2$) e linearmente separáveis.'
+        - type: paragraph
+          text: '**(b) Falsa.** No ITC unimodal, a perda alinha o `[CLS]` textual apenas à consulta de maior similaridade, bastando reter semântica global discriminativa. Sem o objetivo ITG com máscara prefixo-causal (e o ITM bidirecional), nada força o conjunto das consultas a codificar detalhes textuais ou espaciais exigidos na geração.'
+      audit_points:
+        - 'Provou $\dim \ker(\mathbf{M}) = 3 d_v$.'
+        - 'Exibiu dois blocos $2\times 2$ distintos com mesma média.'
+        - 'Justificou o papel do ITG e do ITM além do ITC.'
+      common_pitfall: 'Alegar apenas que a média “borra” sem provar a perda algébrica de $3 d_v$ graus de liberdade.'
+      sanity_check: 'Para $d_v = 8$, $\mathbf{M} \in \mathbb{R}^{8 \times 32}$ tem posto $8$ e nulidade $24$.'
+      insight: '*Pixel unshuffle* evita filtragem passa-baixas fixa e delega a compressão ao MLP.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap06-ex-05
+    number: 5
+    level: interleaved
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap02
+      - cap06
+    title: 'Projeto de *PatchMerger* $m \times m$ na escala *Prisma-Nano*'
+    prompt:
+      - type: paragraph
+        text: 'Unindo patchificação `Conv2d` ([Capítulo 01](cap01#cap01-eq-patchificacao)), múltiplos de grade ([Capítulo 02](cap02)) e `PatchMerger2x2`: **(a)** generalize para fator $m \ge 1$ (`PatchMergerMxM`), dando `view`/`permute`/`reshape`, divisibilidade de $(H, W)$ e $\Theta_{\text{PM}}(m)$ com `LN(d_v)` + MLP $m^2 d_v \to d \to d$; **(b)** em `96×96` ($P = 16$, $d_v = 96$, $d = 128$), compare $N_v''$, redução de pares e $\Theta_{\text{PM}}(m)$ para $m = 2$ vs. $m = 3$; **(c)** explique o custo oculto de $m \ge 3$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cada bloco $m \times m$ une $m^2$ *patches* de $P \times P$ pixels.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Troque $2$ por $m$ no `view` 6D e na [Equação (6.2)](#cap06-eq-patchmerger).'
+    solution:
+      strategy: 'Generalizar a fatoração espacial $(G_h/m, m, G_w/m, m)$ e contrastar redução $m^4$ de pares com crescimento $m^2$ da entrada.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Como cada bloco cobre $m$ *patches* por lado, exige-se $m P \mid H$ e $m P \mid W$. O tensor segue `norm(h_v).view(B, gh//m, m, gw//m, m, d_v).permute(0, 1, 3, 2, 4, 5).reshape(B, (gh//m)*(gw//m), m**2 * d_v)`, com $\Theta_{\text{PM}}(m) = 2 d_v + d(m^2 d_v + 1) + d(d + 1)$.'
+        - type: paragraph
+          text: '**(b)** Em `96×96` com $P = 16$, a grade vale $6 \times 6$ ($N_v = 36$), divisível por $2$ e por $3$. Para $m = 2$, obtemos $N_v'' = 9$, redução de $16\times$ nos pares e $\Theta_{\text{PM}}(2) = 65\,984$. Para $m = 3$, obtemos $N_v'' = 4$, redução de $81\times$ nos pares e $\Theta_{\text{PM}}(3) = 127\,424$ ($1{,}93\times$ mais parâmetros).'
+        - type: paragraph
+          text: '**(c)** Os pares caem por $m^4$, mas a entrada $m^2 d_v$ incha $\mathbf{W}_1$ ($16 d_v = 18\,432$ para $m = 4$ no *Prisma-8B*) e funde $mP \times mP$ pixels em um *token*, misturando linhas de texto pequeno.'
+      audit_points:
+        - 'Impôs $m P \mid H, W$ e escreveu o `view`/`permute`/`reshape` 6D.'
+        - 'Calculou $(9, -16\times, 65\,984)$ e $(4, -81\times, 127\,424)$.'
+        - 'Contrastou ganho $m^4$ com entrada $m^2 d_v$ e impacto em OCR.'
+      common_pitfall: 'Supor crescimento linear em $m$ na entrada do MLP em vez de $m^2$.'
+      sanity_check: 'Em $m = 1$, $\Theta_{\text{PM}}(1) = 2 d_v + d(d_v + 1) + d(d + 1)$ recupera o MLP 1:1 com norma.'
+      insight: 'O fator $m = 2$ equilibra corte $16\times$ na atenção com boa resolução efetiva de $2P \times 2P$ pixels.'
+      verified_by: 'verification/cap06_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com projetor MLP, *PatchMerger* $2\times 2$, *Perceiver Resampler* e Q-Former formalizados e auditados, o [Capítulo 07](cap07) une o codificador visual, o `PatchMerger2x2` e o *backbone* LLM sob máscara de atenção híbrida para rodar o *Prisma-Nano* de ponta a ponta.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: liu2023llava
+        context: 'Introduz o LLaVA com projetor linear conectando um ViT ao fluxo residual do LLM.'
+      - cite: liu2023llava15
+        context: 'Mostra no LLaVA-1.5 o ganho do projetor MLP de duas camadas com GELU.'
+      - cite: chen2024internvl15
+        context: 'Consolida no InternVL 1.5 a fusão espacial $2\times 2$ (*pixel unshuffle* + MLP) em alta resolução.'
+      - cite: wang2024qwen2vl
+        context: 'Formaliza o *PatchMerger* $2\times 2$ integrado à resolução nativa e ao M-RoPE.'
+      - cite: alayrac2022flamingo
+        context: 'Propõe o *Perceiver Resampler* com consultas aprendidas de comprimento fixo.'
+      - cite: li2023blip2
+        context: 'Introduz o Q-Former com objetivos ITC, ITM e ITG entre ViT e LLM congelados.'
+      - cite: laurencon2024idefics2
+        context: 'Avalia em ablações controladas o compromisso de reamostradores em visão e OCR.'
+      - cite: tong2024cambrian
+        context: 'Compara conectores espaciais e reamostradores sob benchmarks centrados em visão.'

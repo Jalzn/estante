@@ -1,0 +1,741 @@
+id: cap13
+kind: chapter
+number: "13"
+title: 'Alinhamento de Preferências Visuais e Raciocínio Multimodal (mDPO e RLVR/GRPO)'
+summary: 'Por que o DPO padrão ignora a imagem sob priors linguísticos fortes, derivação completa do mDPO (CoPO e âncora de recompensa), RLVR/GRPO visual sem rede crítica, laboratório interativo e implementação executável em PyTorch.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Aplique o ajuste padrão de preferências a um Modelo Visão-Linguagem com pares de resposta fiel ($y_w$) e alucinada ($y_l$) para a mesma imagem $I$. A perda despenca e a margem abre-se com folga, mas o modelo continua inventando objetos ausentes na cena. Como $I$ fica congelada nos dois lados da comparação, a política descobre um atalho mais barato que ler os *patches*: premiar estilo verbal e *priors* linguísticos ignorando a evidência óptica [@rafailov2023direct; @wang2024mdpo].'
+
+  - type: chapter_contract
+    context: 'Estende o SFT visual do [Capítulo 12](cap12) (Estágio 3 da [Tabela 9.1](cap09#cap09-tab-estagios)) para alinhamento visual e raciocínio verificável, preparando *grounding* ([Capítulo 14](cap14)) e auditoria de alucinações ([Capítulo 18](cap18)).'
+    prerequisites:
+      - 'Perda mascarada ([Capítulo 07](cap07#cap07-eq-perda-mascarada)), estágios ([Capítulo 09](cap09#cap09-tab-estagios)) e SFT visual $\pi_{\text{ref}}$ ([Capítulo 12](cap12)).'
+      - 'Limites composicionais do CLIP ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)) e bases textuais de DPO e GRPO.'
+    objectives:
+      - 'Provar como o DPO padrão satura sob invariância visual e sofre *likelihood displacement*.'
+      - 'Derivar os três termos e gradientes do mDPO (DPO, CoPO e âncora de recompensa).'
+      - 'Formular RLVR com GRPO sem rede crítica para contagem, gráficos, geometria e *grounding* por IoU.'
+      - 'Implementar e auditar `mdpo_loss` e `grpo_visual_step` em PyTorch.'
+    key_terms:
+      - term: 'Recompensa implícita'
+        role: 'Razão escalonada $\hat{r}_\theta(I, x, y) = \beta \log(\pi_\theta / \pi_{\text{ref}})$.'
+      - term: 'CoPO'
+        role: 'Preferência condicional exigindo maior verossimilhança de $y_w$ em $I$ que em $\tilde{I}$.'
+      - term: 'Âncora de recompensa'
+        role: 'Piso $\delta_{\text{anc}} > 0$ contra queda simultânea de $y_w$ e $y_l$.'
+      - term: 'RLVR com GRPO'
+        role: 'Vantagem normalizada em grupo guiada por verificadores determinísticos.'
+
+  - type: heading
+    id: cap13-dpo-ignora-imagem
+    level: 2
+    text: 'Quando o DPO ignora a imagem'
+
+  - type: paragraph
+    text: 'Ao fim do ajuste fino visual ([Capítulo 12](cap12)), a política de referência $\pi_{\text{ref}}(y \mid I, x)$ segue instruções, mas ainda confirma objetos ausentes sob perguntas sugestivas. Para estruturar o pós-treino, fixamos três submetas: **(1) decompor margens de preferência**, **(2) medir ancoragem visual condicional** e **(3) normalizar vantagens e penalizar divergência KL**.'
+
+  - type: paragraph
+    text: 'Na **otimização direta de preferências** (**DPO**, *Direct Preference Optimization*) [@rafailov2023direct], eliminamos o modelo de recompensa explícito sob regularização de divergência **KL** (*Kullback–Leibler*) com coeficiente $\beta > 0$. A log-verossimilhança $\ell_\theta(I, x, y) = \sum_{t \in \mathcal{R}} \log \pi_\theta(y_t \mid I, x, y_{<t})$ soma apenas sobre *tokens* de resposta sob a máscara da [Equação (7.2)](cap07#cap07-eq-perda-mascarada).'
+
+  - type: formula
+    id: cap13-eq-dpo-padrao
+    label: "(13.1)"
+    latex: |
+      \hat{r}_\theta(I, x, y) = \beta \log \frac{\pi_\theta(y \mid I, x)}{\pi_{\text{ref}}(y \mid I, x)},
+      \qquad
+      \Delta_{\text{resp}} = \hat{r}_\theta(I, x, y_w) - \hat{r}_\theta(I, x, y_l),
+      \qquad
+      \mathcal{L}_{\text{DPO}}(\theta) = -\log \sigma(\Delta_{\text{resp}})
+    intuition: 'O DPO exige apenas que a resposta preferida $y_w$ supere a rejeitada $y_l$ mantendo a imagem $I$ fixa.'
+    annotations:
+      - symbol: '\hat{r}_\theta(I, x, y)'
+        meaning: 'Recompensa implícita multimodal de $y$ em relação a $\pi_{\text{ref}}$.'
+      - symbol: '\Delta_{\text{resp}}'
+        meaning: 'Margem entre $y_w$ e $y_l$ com imagem $I$ fixa.'
+      - symbol: '\beta > 0'
+        meaning: 'Penalidade KL que limita o desvio frente a $\pi_{\text{ref}}$.'
+
+  - type: paragraph
+    text: 'Testemos dois extremos da [Equação (13.1)](#cap13-eq-dpo-padrao). Em $\theta = \theta_{\text{ref}}$, temos $\Delta_{\text{resp}} = 0$ e $\mathcal{L}_{\text{DPO}} = \ln 2 \approx 0{,}6931$. Já com $\Delta_{\text{resp}} = +4{,}0$, a perda cai a $0{,}0181$ e o peso de gradiente $\sigma(-\Delta_{\text{resp}}) \approx 0{,}0180$ praticamente paralisa o treino.'
+
+  - type: paragraph
+    text: 'Para detectar cegueira óptica, substitua $I$ por uma versão degradada $\tilde{I}$ e defina a **sensibilidade visual líquida** $S_{\text{vis}}(\theta) = \ell_\theta(I, x, y_w) - \ell_\theta(\tilde{I}, x, y_w)$. Se $\pi_\theta(y_w \mid I, x) \approx \pi_\theta(y_w \mid \tilde{I}, x)$, então $S_{\text{vis}}(\theta) \approx 0$, mesmo sob margem textual alta.'
+
+  - type: callout
+    variant: proposition
+    id: cap13-prop-invariancia-visual
+    title: 'Cegueira visual do DPO padrão e deslocamento de verossimilhança'
+    blocks:
+      - type: paragraph
+        text: 'Decomponha $\ell_\theta(I, x, y) = u_{\text{txt}}(\theta_{\text{txt}}; x, y) + s_{\text{vis}}(\theta_{\text{vis}}; I, x, y)$ com $s_{\text{vis}}(\theta_{\text{vis}}; \tilde{I}, x, y_w) = 0$. Sob a [Equação (13.1)](#cap13-eq-dpo-padrao):'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Saturação sem visão:** mesmo com $s_{\text{vis}} \equiv 0$ ($S_{\text{vis}} = 0$), fazer $u_{\text{txt}}(y_w) - u_{\text{txt}}(y_l) \to +\infty$ leva $\mathcal{L}_{\text{DPO}} \to 0$.'
+          - text: '**Gradiente visual nulo:** se $\nabla_{\theta_{\text{vis}}} \ell_\theta(I, x, y_w) = \nabla_{\theta_{\text{vis}}} \ell_\theta(I, x, y_l)$, então $\nabla_{\theta_{\text{vis}}} \mathcal{L}_{\text{DPO}} = \mathbf{0}$.'
+          - text: '***Likelihood displacement*:** $\Delta_{\text{resp}} > 0$ admite queda de $\ell_\theta(I, x, y_w) < \ell_{\text{ref}}(I, x, y_w)$ se $\ell_\theta(I, x, y_l)$ cair ainda mais.'
+    proof:
+      idea: 'Pela regra da cadeia, $\nabla_\theta\mathcal{L}_{\text{DPO}} = -\beta\,\sigma(-\Delta_{\text{resp}})(\mathbf{g}_w - \mathbf{g}_l)$, cuja magnitude e direção dependem só da diferença entre $y_w$ e $y_l$ com $I$ fixa.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1)** Com $s_{\text{vis}} \equiv 0$, $\Delta_{\text{resp}} = \beta[(u_{\text{txt}}(y_w) - u_{\text{txt}}(y_l)) - (\ell_{\text{ref}}(I, x, y_w) - \ell_{\text{ref}}(I, x, y_l))] \to +\infty \implies \mathcal{L}_{\text{DPO}} \to 0$.'
+        - type: paragraph
+          text: '**(2)** Como $\frac{d}{dz}(-\log\sigma(z)) = -\sigma(-z)$, temos $\nabla_{\theta_{\text{vis}}}\mathcal{L}_{\text{DPO}} = -\beta\,\sigma(-\Delta_{\text{resp}})(\nabla_{\theta_{\text{vis}}}\ell_\theta(I,x,y_w) - \nabla_{\theta_{\text{vis}}}\ell_\theta(I,x,y_l)) = \mathbf{0}$.'
+        - type: paragraph
+          text: '**(3)** Escolhendo $\hat{r}_w = -0{,}2$ e $\hat{r}_l = -3{,}2$, resulta $\Delta_{\text{resp}} = +3{,}0 > 0$ com $\ell_\theta(I, x, y_w) < \ell_{\text{ref}}(I, x, y_w)$.'
+
+  - type: paragraph
+    text: 'A [Proposição 13.1](#cap13-prop-invariancia-visual) explica por que VLMs afinados com DPO textual parecem convergir mas ainda alucinam em benchmarks como **POPE** (*Polling-based Object Probing Evaluation*, avaliação de alucinação de objetos por sondagem) [@li2023pope; @wang2024mdpo]: o modelo evita o estilo de $y_l$ enquanto a verossimilhança fiel $y_w$ desliza para baixo.'
+
+  - type: heading
+    id: cap13-derivacao-mdpo
+    level: 2
+    text: 'Derivação do mDPO e âncora visual'
+
+  - type: paragraph
+    text: 'Para eliminar a cegueira condicional e o *likelihood displacement*, Wang et al. [@wang2024mdpo] criaram o **mDPO** (*Multimodal Direct Preference Optimization*, otimização direta de preferências multimodal). Além de comparar $y_w$ contra $y_l$ em $I$, comparamos $I$ contra uma imagem degradada $\tilde{I}$ (tipicamente recorte aleatório) mantendo $y_w$ fixa.'
+
+  - type: paragraph
+    text: 'Esse contraste forma a **otimização de preferência condicional** (**CoPO**, *Conditional Preference Optimization*): apagar evidência visual em $\tilde{I}$ deve derrubar a recompensa implícita de $y_w$. Um terceiro termo ancora $\hat{r}_\theta(I, x, y_w)$ acima do piso $\delta_{\text{anc}} > 0$, barrando a queda conjunta de $y_w$ e $y_l$.'
+
+  - type: formula
+    id: cap13-eq-mdpo-total
+    label: "(13.2)"
+    latex: |
+      \begin{aligned}
+      \Delta_{\text{img}} &= \hat{r}_\theta(I, x, y_w) - \hat{r}_\theta(\tilde{I}, x, y_w)
+      = \beta \log \frac{\pi_\theta(y_w \mid I, x)}{\pi_{\text{ref}}(y_w \mid I, x)}
+      - \beta \log \frac{\pi_\theta(y_w \mid \tilde{I}, x)}{\pi_{\text{ref}}(y_w \mid \tilde{I}, x)}, \\[6pt]
+      \mathcal{L}_{\text{CoPO}}(\theta) &= -\log \sigma(\Delta_{\text{img}}),
+      \qquad
+      \mathcal{L}_{\text{anc}}(\theta) = -\log \sigma\!\bigl(\hat{r}_\theta(I, x, y_w) - \delta_{\text{anc}}\bigr), \\[6pt]
+      \mathcal{L}_{\text{mDPO}}(\theta) &= \mathcal{L}_{\text{DPO}}(\theta) + \mathcal{L}_{\text{CoPO}}(\theta) + \mathcal{L}_{\text{anc}}(\theta)
+      \end{aligned}
+    intuition: 'O mDPO exige simultaneamente preferir $y_w$ a $y_l$, depender da imagem $I$ frente a $\tilde{I}$ e manter $\hat{r}_\theta(I, x, y_w)$ acima de $\delta_{\text{anc}}$.'
+    annotations:
+      - symbol: '\tilde{I}'
+        meaning: 'Imagem corrompida ou recortada que remove evidência visual de $y_w$.'
+      - symbol: '\Delta_{\text{img}}'
+        meaning: 'Margem condicional de imagem para a resposta fiel $y_w$.'
+      - symbol: '\delta_{\text{anc}} > 0'
+        meaning: 'Limiar da âncora de recompensa que protege $\log \pi_\theta(y_w \mid I, x)$.'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (13.2)](#cap13-eq-mdpo-total), se a política ignora a imagem ($\Delta_{\text{img}} = 0$), $\mathcal{L}_{\text{CoPO}}$ permanece travada em $\ln 2 \approx 0{,}6931$ mesmo com $\mathcal{L}_{\text{DPO}} \approx 0$. Se $\hat{r}_w$ cair abaixo de zero, $\mathcal{L}_{\text{anc}}$ ultrapassa $\log(1 + e^{\delta_{\text{anc}}})$. Diferenciando com $\mathbf{g}_w = \nabla_\theta\ell_\theta(I,x,y_w)$, $\mathbf{g}_l = \nabla_\theta\ell_\theta(I,x,y_l)$ e $\tilde{\mathbf{g}}_w = \nabla_\theta\ell_\theta(\tilde{I},x,y_w)$, obtemos o gradiente completo.'
+
+  - type: formula
+    id: cap13-eq-mdpo-gradiente
+    label: "(13.3)"
+    latex: |
+      \nabla_\theta \mathcal{L}_{\text{mDPO}}(\theta)
+      = -\beta\Bigl[
+        \underbrace{\sigma(-\Delta_{\text{resp}})(\mathbf{g}_w - \mathbf{g}_l)}_{\text{preferência de resposta}}
+        + \underbrace{\sigma(-\Delta_{\text{img}})(\mathbf{g}_w - \tilde{\mathbf{g}}_w)}_{\text{ancoragem condicional (CoPO)}}
+        + \underbrace{\sigma(\delta_{\text{anc}} - \hat{r}_w)\,\mathbf{g}_w}_{\text{âncora de recompensa}}
+      \Bigr]
+    intuition: 'Mesmo com $\sigma(-\Delta_{\text{resp}}) \to 0$, os pesos $\sigma(-\Delta_{\text{img}})$ e $\sigma(\delta_{\text{anc}} - \hat{r}_w)$ mantêm o gradiente vivo na direção visual.'
+    annotations:
+      - symbol: '\mathbf{g}_w - \tilde{\mathbf{g}}_w'
+        meaning: 'Contraste puramente visual onde termos linguísticos independentes de $I$ se cancelam.'
+      - symbol: '\sigma(\delta_{\text{anc}} - \hat{r}_w)'
+        meaning: 'Peso superior a $0{,}5$ sempre que $\hat{r}_w < \delta_{\text{anc}}$.'
+
+  - type: paragraph
+    text: 'Quando $\Delta_{\text{resp}} = 3{,}0$ e $\Delta_{\text{img}} = 0$, o peso DPO cai a $0{,}0474$, enquanto o peso CoPO permanece em $0{,}5000$ ($10{,}5\times$ maior). Inspecione essa dinâmica no laboratório abaixo alternando **Objetivo de alinhamento visual** entre `DPO padrão (só texto preferido vs. rejeitado)` e `mDPO (com âncora condicional de imagem)` sob diferentes níveis de **Viés do prior linguístico (sem imagem)**.'
+
+  - type: interactive_lab
+    id: cap13-lab-visual-dpo
+    title: 'Laboratório: DPO padrão versus mDPO sob prior linguístico forte'
+    widget: visual-preference-lab
+    props:
+      method: mdpo
+      beta: 0.10
+      priorBias: 2.4
+      imageSignal: 1.4
+    predict_prompt: 'Preveja antes de ajustar os controles: em “Prior textual dominante (falha do DPO)”, a perda do DPO padrão fica alta ou baixa, e como muda o gradiente visual ao ativar “Âncora condicional ativa (mDPO)”?'
+    instructions: 'Alterne **Objetivo de alinhamento visual** entre “DPO padrão (só texto preferido vs. rejeitado)” e “mDPO (com âncora condicional de imagem)”. Teste os presets “Prior textual dominante (falha do DPO)”, “Âncora condicional ativa (mDPO)” e “Imagem ambígua sob β alto”, ajustando **Coeficiente de penalidade KL (β)**, **Viés do prior linguístico (sem imagem)** e **Evidência visual a favor da resposta fiel**.'
+    fallback_summary: 'Simulador comparando DPO padrão (só texto preferido vs. rejeitado) e mDPO (com âncora condicional de imagem) via Coeficiente de penalidade KL (β), Viés do prior linguístico (sem imagem) e Evidência visual a favor da resposta fiel.'
+
+  - type: paragraph
+    text: 'No simulador acima, que modela a competição direta entre *prior* linguístico e evidência óptica ($\Delta_{\text{resp}} = \beta(s_{\text{img}} - b_{\text{prior}})$), o *preset* `Prior textual dominante (falha do DPO)` ($\beta = 0{,}30$, $b_{\text{prior}} = 3{,}4$, $s_{\text{img}} = 1{,}2$) deixa o viés verbal superar o sinal visual, gerando margem negativa ($\Delta_{\text{resp}} = -0{,}66$), perda elevada ($\mathcal{L}_{\text{DPO}} = 1{,}08$) e probabilidade de alucinação de $65{,}9\%$. Ativar o mDPO nesse regime injeta a margem condicional de imagem ($\Delta_{\text{img}} = +0{,}36$) e a âncora ($\delta_{\text{anc}} = 0{,}25$), reduzindo a alucinação para $57{,}4\%$ (e para $34{,}1\%$ em `Âncora condicional ativa (mDPO)`, onde $\Delta_{\text{img}} = +0{,}72$ reverte $\Delta_{\text{resp}} = -0{,}06$ para margem efetiva $+0{,}66$). Convém distinguir esse cenário de conflito *prior* versus evidência do regime de atalho verbal da [Proposição 13.1](#cap13-prop-invariancia-visual), no qual um atalho puramente linguístico produz $\Delta_{\text{resp}} \gg 0$ fazendo $\mathcal{L}_{\text{DPO}} \to 0$ sem ler a imagem; já em `Imagem ambígua sob β alto`, evidência óptica quase nula ($s_{\text{img}} = 0{,}2$) mantém alucinação alta ($75{,}0\%$) mesmo sob mDPO.'
+
+  - type: checkpoint
+    id: cap13-chk-invariancia-visual
+    title: 'Termo dominante do mDPO sob invariância visual'
+    prompt: 'Com $\delta_{\text{anc}} = 0{,}50$, $\hat{r}_\theta(I, x, y_w) = +1{,}50$, $\hat{r}_\theta(I, x, y_l) = -1{,}50$ e $\hat{r}_\theta(\tilde{I}, x, y_w) = +1{,}50$, qual termo ($\mathcal{L}_{\text{DPO}}$, $\mathcal{L}_{\text{CoPO}}$ ou $\mathcal{L}_{\text{anc}}$) domina $\mathcal{L}_{\text{mDPO}}$ e quanto ele vale em nats?'
+    answer:
+      - type: paragraph
+        text: 'Domina $\mathcal{L}_{\text{CoPO}} = -\ln\sigma(0) = \ln 2 \approx \mathbf{0{,}6931\text{ nats}}$, pois $\Delta_{\text{img}} = 0$, enquanto $\mathcal{L}_{\text{DPO}} = -\ln\sigma(3{,}0) \approx 0{,}0486$ e $\mathcal{L}_{\text{anc}} = -\ln\sigma(1{,}0) \approx 0{,}3133$. Critério: acertou se apontou $\mathcal{L}_{\text{CoPO}}$ pela invariância visual e chegou a $\ln 2 \approx 0{,}6931$.'
+
+  - type: heading
+    id: cap13-rlvr-grpo-multimodal
+    level: 2
+    text: 'RLVR e GRPO para raciocínio multimodal'
+
+  - type: paragraph
+    text: 'Para raciocínio multimodal em múltiplos passos, pares estáticos de preferência não bastam. Em contagem de objetos, leitura de gráficos, geometria fechada no benchmark **MMMU** (*Massive Multi-discipline Multimodal Understanding*, avaliação multidisciplinar massiva de compreensão multimodal [@yue2023mmmu]) e localização espacial medida por **IoU** (*Intersection over Union*, interseção sobre união), verificadores determinísticos substituem juízes humanos.'
+
+  - type: paragraph
+    text: 'No **RLVR** (*Reinforcement Learning with Verifiable Rewards*, aprendizado por reforço com recompensas verificáveis), aplicar **PPO** (*Proximal Policy Optimization*, otimização proximal de política) em um VLM $8\text{ B}$ duplicaria a memória com uma rede crítica neural. Shao et al. [@shao2024deepseekmath] eliminaram a rede crítica no **GRPO** (*Group Relative Policy Optimization*, otimização de política relativa em grupo), amostrando $G$ gerações $\{o_1, \dots, o_G\}$ de $\pi_{\text{old}}(\cdot \mid I, x)$ e normalizando as recompensas dentro do grupo.'
+
+  - type: table
+    id: cap13-tab-verificadores-rlvr
+    variant: comparison
+    row_headers: true
+    caption: 'Verificadores determinísticos para RLVR multimodal com GRPO.'
+    columns:
+      - 'Tarefa visual'
+      - 'Saída verificada ($o_i$)'
+      - 'Recompensa $R_{\text{exat}}$'
+      - 'Risco sem controle'
+    align: [left, left, left, left]
+    rows:
+      - - '**Contagem**'
+        - 'Inteiro final extraído'
+        - '$\mathbb{I}[\hat{n}_i = n^*] \in \{0, 1\}$'
+        - 'Chute pelo *prior* da classe'
+      - - '**Gráficos/tabelas**'
+        - 'Número ou rótulo'
+        - '$\mathbb{I}[|\hat{v}_i - v^*| \le \tau_{\text{rel}}|v^*|]$'
+        - 'Erro de leitura mascarado por margem'
+      - - '**Geometria / MMMU [@yue2023mmmu]**'
+        - 'Expressão ou opção'
+        - 'Equivalência simbólica $\in \{0, 1\}$'
+        - 'Cadeia errada com resposta certa por acaso'
+      - - '***Grounding* espacial**'
+        - 'Caixa $[\hat{x}_1, \hat{y}_1, \hat{x}_2, \hat{y}_2]$'
+        - '$\operatorname{IoU}(\hat{B}_i, B^*) \in [0, 1]$'
+        - 'Caixa inflada cobrindo meia cena'
+    source: 'Formulação GRPO [@shao2024deepseekmath] aplicada a tarefas multimodais verificáveis [@yue2023mmmu].'
+
+  - type: paragraph
+    text: 'Combinamos exatidão e verificação de formato em $R_i = w_{\text{exat}}\,R_{\text{exat}}(o_i, y^*) + w_{\text{fmt}}\,R_{\text{fmt}}(o_i)$ com $w_{\text{exat}} > w_{\text{fmt}}$ (ex.: $0{,}8$ e $0{,}2$). Em seguida, padronizamos cada recompensa pela média e pelo desvio-padrão populacional do grupo.'
+
+  - type: formula
+    id: cap13-eq-grpo-vantagem
+    label: "(13.4)"
+    latex: |
+      \bar{R} = \frac{1}{G}\sum_{j=1}^{G} R_j,
+      \qquad
+      \sigma_R = \sqrt{\frac{1}{G}\sum_{j=1}^{G}(R_j - \bar{R})^2},
+      \qquad
+      A_i = \frac{R_i - \bar{R}}{\sigma_R + \epsilon}
+    intuition: 'Cada trajetória compete com as $G - 1$ irmãs sobre a mesma imagem: acertos acima da média ganham vantagem positiva e dispensam a rede crítica.'
+    annotations:
+      - symbol: 'G'
+        meaning: 'Tamanho do grupo amostrado de $\pi_{\text{old}}(\cdot \mid I, x)$.'
+      - symbol: '\sigma_R'
+        meaning: 'Desvio-padrão populacional das recompensas (divisor $G$).'
+      - symbol: '\epsilon'
+        meaning: 'Constante positiva mínima (ex.: $10^{-8}$) evitando $0/0$.'
+
+  - type: paragraph
+    text: 'Na [Equação (13.4)](#cap13-eq-grpo-vantagem), as vantagens somam zero ($\sum_i A_i = 0$) e permanecem invariantes a reescalonamentos afins positivos de $R_i$. O escalar $A_i$ é aplicado a cada *token* $t$ de $o_i$ no objetivo recortado com o estimador KL não negativo de Schulman [@shao2024deepseekmath].'
+
+  - type: formula
+    id: cap13-eq-grpo-objetivo
+    label: "(13.5)"
+    latex: |
+      \begin{aligned}
+      \rho_{i,t}(\theta) &= \frac{\pi_\theta(o_{i,t} \mid I, x, o_{i,<t})}{\pi_{\text{old}}(o_{i,t} \mid I, x, o_{i,<t})},
+      \qquad
+      \widehat{\mathbb{D}}_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})
+      = \frac{\pi_{\text{ref}}}{\pi_\theta} - \log \frac{\pi_{\text{ref}}}{\pi_\theta} - 1 \ge 0, \\[6pt]
+      \mathcal{J}_{\text{GRPO}}(\theta) &= \frac{1}{G}\sum_{i=1}^{G}\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}
+      \Bigl[
+        \min\!\bigl(\rho_{i,t}(\theta) A_i,\; \operatorname{clip}(\rho_{i,t}(\theta),\, 1-\varepsilon_{\text{clip}},\, 1+\varepsilon_{\text{clip}}) A_i\bigr)
+        - \beta_{\text{KL}}\,\widehat{\mathbb{D}}_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})
+      \Bigr]
+      \end{aligned}
+    intuition: 'O recorte contém passos longe de $\pi_{\text{old}}$ enquanto $q - \log q - 1 \ge 0$ impõe penalidade KL estritamente não negativa por *token*.'
+    annotations:
+      - symbol: '\rho_{i,t}(\theta)'
+        meaning: 'Razão de importância entre $\pi_\theta$ e $\pi_{\text{old}}$ no *token* $t$.'
+      - symbol: '\varepsilon_{\text{clip}}'
+        meaning: 'Raio do recorte (tipicamente $0{,}20$).'
+      - symbol: '\widehat{\mathbb{D}}_{\text{KL}}'
+        meaning: 'Estimador não negativo ($e^u - u - 1 \ge 0$ para $u = \log(\pi_{\text{ref}}/\pi_\theta)$).'
+
+  - type: paragraph
+    text: 'Checando limites da [Equação (13.5)](#cap13-eq-grpo-objetivo): no passo inicial ($\pi_\theta = \pi_{\text{old}}$), $\rho_{i,t} = 1$; se $A_i > 0$ e $\rho_{i,t} > 1 + \varepsilon_{\text{clip}}$, o mínimo trava em $(1 + \varepsilon_{\text{clip}})A_i$; se $\pi_\theta = \pi_{\text{ref}}$, então $\widehat{\mathbb{D}}_{\text{KL}} = 0$.'
+
+  - type: callout
+    variant: pitfall
+    id: cap13-pitfall-reward-hacking
+    title: 'Armadilhas do GRPO visual: atalho de formato e grupo unânime'
+    blocks:
+      - type: paragraph
+        text: 'Se $w_{\text{fmt}}$ se aproximar de $w_{\text{exat}}$, respostas erradas com *tags* válidas superam acertos mal formatados e o modelo otimiza só a sintaxe. Além disso, se todas as $G$ trajetórias empatam ($R_i \equiv 0$ ou $R_i \equiv 1$), $\sigma_R$ zera e o grupo gera zero sinal de recompensa.'
+
+  - type: paragraph
+    text: 'Verifique esse efeito de empate unânime no *checkpoint* a seguir.'
+
+  - type: checkpoint
+    id: cap13-chk-grpo-colapso-grupo
+    title: 'Gradiente quando o grupo acerta por unanimidade'
+    prompt: 'Numa cena de contagem fácil com GRPO ($G = 4$), todas as quatro saídas recebem $R_i = 1{,}0$. Quanto valem $A_1, \dots, A_4$ pela [Equação (13.4)](#cap13-eq-grpo-vantagem) e qual termo da [Equação (13.5)](#cap13-eq-grpo-objetivo) ainda gera gradiente?'
+    answer:
+      - type: paragraph
+        text: 'Com $\bar{R} = 1{,}0$, cada numerador $R_i - \bar{R} = 0$, logo $A_1 = A_2 = A_3 = A_4 = \mathbf{0}$. O termo recortado anula-se e resta apenas $-\beta_{\text{KL}}\,\widehat{\mathbb{D}}_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})$. Critério: acertou se concluiu $A_i = 0$ e apontou que apenas a penalidade KL sobrevive.'
+
+  - type: heading
+    id: cap13-exemplo-e-codigo
+    level: 2
+    text: 'Exemplo resolvido e laboratório em PyTorch'
+
+  - type: paragraph
+    text: 'Apliquemos as três submetas fixas em um cálculo passo a passo integrando mDPO e GRPO.'
+
+  - type: worked_example
+    id: cap13-we-mdpo-grpo
+    kind: worked_example
+    title: 'Exemplo 13.1: DPO vs. mDPO sob cegueira visual e vantagens GRPO ($G = 4$)'
+    setup: 'Em **(a)**, um VLM ($\beta = 0{,}10$, $\delta_{\text{anc}} = 0{,}50$) ignora a imagem: $\ell_\theta(I, x, y_w) = \ell_\theta(\tilde{I}, x, y_w) = -12{,}0$ e $\ell_\theta(I, x, y_l) = -42{,}0$, com todas as log-verossimilhanças de $\pi_{\text{ref}}$ iguais a $-10{,}0$. Perturbamos a sensibilidade visual via $\ell_\theta(I, x, y_w) = -12{,}0 + s_v$ em $s_v = 0$. Em **(b)**, um grupo GRPO ($G = 4$, $\epsilon = 10^{-8}$) usa $R_i = 0{,}8\,R_{\text{exat}} + 0{,}2\,R_{\text{fmt}}$ com $o_1$ (exata+formato), $o_2$ (exata), $o_3$ (formato) e $o_4$ (nenhum).'
+    verified_by: 'verification/cap13_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1: Margem textual no DPO'
+        subgoal: '1. Decompor margens de preferência'
+        text: 'Pela [Equação (13.1)](#cap13-eq-dpo-padrao), $\ell_\theta(I, x, y_w)$ caiu abaixo de $\pi_{\text{ref}}$, mas a queda maior de $y_l$ cria margem $+3{,}00$ e quase zera $\mathcal{L}_{\text{DPO}}$:'
+        formula: |
+          \hat{r}_w = -0{,}20, \quad
+          \hat{r}_l = -3{,}20, \quad
+          \Delta_{\text{resp}} = +3{,}00 \implies \mathcal{L}_{\text{DPO}} = -\ln\sigma(3{,}00) \approx 0{,}0486.
+      - label: 'Passo 2: CoPO, âncora e perda total mDPO'
+        subgoal: '2. Medir ancoragem visual condicional'
+        text: 'Com $\hat{r}_{\tilde{I},w} = -0{,}20$, temos $\Delta_{\text{img}} = 0$ e $\hat{r}_w - \delta_{\text{anc}} = -0{,}70$ na [Equação (13.2)](#cap13-eq-mdpo-total):'
+        formula: |
+          \mathcal{L}_{\text{CoPO}} = \ln 2 \approx 0{,}6931, \qquad
+          \mathcal{L}_{\text{anc}} = -\ln\sigma(-0{,}70) \approx 1{,}1032, \qquad
+          \mathcal{L}_{\text{mDPO}} \approx 1{,}8449.
+      - label: 'Passo 3: Gradiente de sensibilidade visual'
+        subgoal: '2. Medir ancoragem visual condicional'
+        text: 'Em $s_v = 0$ pela [Equação (13.3)](#cap13-eq-mdpo-gradiente), o peso DPO é $\sigma(-3{,}00) \approx 0{,}0474$, enquanto o mDPO soma $0{,}0474 + 0{,}5000 + 0{,}6682 = 1{,}2156$ (**$25{,}6\times$** maior):'
+        formula: |
+          \frac{\partial \mathcal{L}_{\text{DPO}}}{\partial s_v} = -0{,}00474,
+          \qquad
+          \frac{\partial \mathcal{L}_{\text{mDPO}}}{\partial s_v} = -0{,}12156.
+      - label: 'Passo 4: Vantagens do grupo GRPO ($G = 4$)'
+        subgoal: '3. Normalizar vantagens e penalizar divergência KL'
+        faded: true
+        prompt: 'Para $R = [1{,}0,\; 0{,}8,\; 0{,}2,\; 0{,}0]$, calcule $\bar{R}$, $\sigma_R$ populacional e $A_1, \dots, A_4$ pela [Equação (13.4)](#cap13-eq-grpo-vantagem), verificando $\sum_i A_i = 0$.'
+        text: 'Temos $\bar{R} = 0{,}50$, desvios $[+0{,}5,\; +0{,}3,\; -0{,}3,\; -0{,}5]$, variância $0{,}68/4 = 0{,}17$ e $\sigma_R \approx 0{,}4123$. Assim $A_1 \approx +1{,}2127$, $A_2 \approx +0{,}7276$, $A_3 \approx -0{,}7276$ e $A_4 \approx -1{,}2127$ (soma zero): a resposta errada bem formatada ($o_3$) recebe vantagem negativa.'
+    takeaway: 'O mDPO amplia em $25{,}6\times$ o gradiente visual sob cegueira do DPO, enquanto o GRPO pune atalhos de formato pela média do grupo.'
+
+  - type: paragraph
+    text: 'O módulo PyTorch abaixo executa o [Exemplo 13.1](#cap13-we-mdpo-grpo) em 60 linhas, auditando via `autograd` a razão $25{,}6\times$ em `s_vis` e a não negatividade da penalidade KL.'
+
+  - type: codewalk
+    id: cap13-code-mdpo-grpo
+    title: 'Implementação executável de mDPO e GRPO visual em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+
+      import torch
+      import torch.nn.functional as F
+
+
+      def dpo_loss(lp_w, lp_l, ref_w, ref_l, beta=0.1):
+          r_w = beta * (lp_w - ref_w)
+          r_l = beta * (lp_l - ref_l)
+          return -F.logsigmoid(r_w - r_l).mean()
+
+
+      def mdpo_loss(lp_w, lp_l, lp_w_corrupt, ref_w, ref_l, ref_w_corrupt,
+                    beta=0.1, delta_anc=0.5):
+          r_w = beta * (lp_w - ref_w)
+          r_l = beta * (lp_l - ref_l)
+          r_w_c = beta * (lp_w_corrupt - ref_w_corrupt)
+          l_dpo = -F.logsigmoid(r_w - r_l).mean()
+          l_copo = -F.logsigmoid(r_w - r_w_c).mean()
+          l_anc = -F.logsigmoid(r_w - delta_anc).mean()
+          return l_dpo + l_copo + l_anc, l_dpo, l_copo, l_anc
+
+
+      def grpo_visual_step(lp_new, lp_old, lp_ref, rewards,
+                           eps_clip=0.2, beta_kl=0.04, eps=1e-8):
+          adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + eps)
+          rho = torch.exp(lp_new - lp_old)
+          adv_col = adv.unsqueeze(-1)
+          clipped = torch.clamp(rho, 1.0 - eps_clip, 1.0 + eps_clip) * adv_col
+          log_ratio_ref = lp_ref - lp_new
+          kl = torch.exp(log_ratio_ref) - log_ratio_ref - 1.0
+          obj = torch.minimum(rho * adv_col, clipped) - beta_kl * kl
+          return -obj.mean(), adv, kl.mean()
+
+
+      if __name__ == "__main__":
+          s_vis = torch.tensor(0.0, requires_grad=True)
+          lp_w, lp_l = -12.0 + s_vis, torch.tensor(-42.0)
+          lp_w_c = torch.tensor(-12.0)
+          ref = torch.tensor(-10.0)
+
+          l_dpo = dpo_loss(lp_w, lp_l, ref, ref, beta=0.1)
+          g_dpo = torch.autograd.grad(l_dpo, s_vis, retain_graph=True)[0]
+
+          l_mdpo, l_d, l_c, l_a = mdpo_loss(
+              lp_w, lp_l, lp_w_c, ref, ref, ref, beta=0.1, delta_anc=0.5
+          )
+          g_mdpo = torch.autograd.grad(l_mdpo, s_vis)[0]
+          ratio = abs(g_mdpo.item()) / abs(g_dpo.item())
+          print(f"DPO={l_dpo:.4f} (g={g_dpo:.5f}) | mDPO={l_mdpo:.4f} (g={g_mdpo:.5f}, {ratio:.1f}x)")
+
+          lp_old = torch.tensor([[-0.8, -0.6, -0.5], [-0.9, -0.7, -0.6],
+                                 [-1.1, -0.8, -0.7], [-1.2, -0.9, -0.8]])
+          lp_new = lp_old + torch.tensor([[0.10, 0.05, 0.00], [0.05, 0.00, -0.05],
+                                          [-0.10, -0.05, 0.00], [-0.15, -0.10, -0.05]])
+          lp_ref = lp_old - 0.05
+          rewards = torch.tensor([1.0, 0.8, 0.2, 0.0])
+          loss_grpo, adv, kl_m = grpo_visual_step(lp_new, lp_old, lp_ref, rewards)
+          assert abs(adv.sum().item()) < 1e-6 and kl_m.item() >= 0.0
+          print(f"GRPO loss={loss_grpo:.4f} | adv={[round(x, 4) for x in adv.tolist()]} | kl={kl_m:.5f}")
+    annotations:
+      - lines: "7-10"
+        note: '**1. Decompor margens de preferência:** calcula $-\log\sigma(\Delta_{\text{resp}})$ de forma estável.'
+        shape: '(B,) -> escalar'
+        eq_ref: '#cap13-eq-dpo-padrao'
+      - lines: "13-21"
+        note: '**2. Medir ancoragem visual condicional:** soma `l_dpo`, `l_copo` ($I$ vs. $\tilde{I}$) e `l_anc`.'
+        shape: '(B,) -> 4 escalares'
+        eq_ref: '#cap13-eq-mdpo-total'
+      - lines: "24-33"
+        note: '**3. Normalizar vantagens e penalizar divergência KL:** `std(unbiased=False)`, recorte em `rho` e $e^u - u - 1 \ge 0$.'
+        shape: '(G, T) -> escalar, (G,), escalar'
+        eq_ref: '#cap13-eq-grpo-objetivo'
+      - lines: "36-50"
+        note: 'Audita `autograd.grad` em `s_vis`: `-0.00474` no DPO contra `-0.12156` no mDPO (`25.6x`).'
+        shape: 'razão 25,6×'
+        eq_ref: '#cap13-eq-mdpo-gradiente'
+
+  - type: paragraph
+    text: 'Em CPU, a saída imprime `DPO=0.0486 (g=-0.00474) | mDPO=1.8449 (g=-0.12156, 25.6x)` e `GRPO loss=-0.0532`, `adv=[1.2127, 0.7276, -0.7276, -1.2127]`, `kl=0.00265`, reproduzindo exatamente `verification/cap13_verify.py`.'
+
+  - type: heading
+    id: cap13-fronteira-alinhamento
+    level: 2
+    text: 'Fronteira e limites do alinhamento visual'
+
+  - type: paragraph
+    text: 'Nem mDPO nem RLVR/GRPO criam informação apagada na entrada: se o codificador congelado colapsou relações espaciais em *bag-of-words* ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)) ou se a resolução destruiu glifos miúdos, o pós-treino reduz alucinações mas não recupera o sinal perdido.'
+
+  - type: paragraph
+    text: 'Há também custo físico de sistema: o mDPO acrescenta um passe visual por $\tilde{I}$ ($\approx 50\%$ mais *prefill*), enquanto o GRPO exige amostrar $G \in \{4, 8, 16\}$ cadeias por imagem e depende de verificadores imunes a brechas, deixando tarefas abertas para auditoria dedicada ([Capítulo 18](cap18)).'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap13-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap13-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap13
+    title: 'Perda CoPO e razão de pesos sob baixa ancoragem'
+    prompt:
+      - type: paragraph
+        text: 'No mDPO ($\beta = 0{,}20$, $\delta_{\text{anc}} = 0{,}40$), um par gera $\log(\pi_\theta/\pi_{\text{ref}})$ igual a $+2{,}0$ em $(I, y_w)$, $-8{,}0$ em $(I, y_l)$ e $+1{,}5$ em $(\tilde{I}, y_w)$. **(a)** Ache $\hat{r}_w$, $\hat{r}_l$ e $\hat{r}_{\tilde{I},w}$. **(b)** Calcule $\mathcal{L}_{\text{CoPO}}$ (em nats, $4$ casas no verificador) e a razão $\sigma(-\Delta_{\text{img}}) / \sigma(-\Delta_{\text{resp}})$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Escalone por $\beta = 0{,}20$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(13.2)](#cap13-eq-mdpo-total) e [(13.3)](#cap13-eq-mdpo-gradiente).'
+    numeric_check:
+      expected: 0.6444
+      tol_abs: 0.005
+      unit: 'nats'
+      placeholder: 'Ex.: 0,5200'
+      traps:
+        - value: 0.4741
+          tol_abs: 0.005
+          feedback: 'Esqueceu de multiplicar $2{,}0 - 1{,}5$ por $\beta = 0{,}20$.'
+        - value: 0.5250
+          tol_abs: 0.005
+          feedback: 'Calculou $\sigma(\Delta_{\text{img}})$ sem aplicar $-\ln(\cdot)$.'
+        - value: 0.7444
+          tol_abs: 0.005
+          feedback: 'Inverteu o sinal de $\Delta_{\text{img}}$.'
+        - value: 0.1269
+          tol_abs: 0.005
+          feedback: 'Calculou $\mathcal{L}_{\text{DPO}}$ em vez de $\mathcal{L}_{\text{CoPO}}$.'
+    solution:
+      strategy: 'Escalonar por $\beta$, formar $\Delta_{\text{resp}}$ e $\Delta_{\text{img}}$ e avaliar $-\ln\sigma(\Delta_{\text{img}})$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Multiplicando cada razão logarítmica pelo coeficiente $\beta = 0{,}20$, encontramos as três recompensas implícitas $\hat{r}_w = +0{,}40$, $\hat{r}_l = -1{,}60$ e $\hat{r}_{\tilde{I},w} = +0{,}30$, resultando nas margens $\Delta_{\text{resp}} = +2{,}00$ e $\Delta_{\text{img}} = +0{,}10$.'
+        - type: paragraph
+          text: '**(b)** Avaliando a perda condicional na margem visual, obtemos $\mathcal{L}_{\text{CoPO}} = -\ln\sigma(0{,}10) = \ln(1 + e^{-0{,}10}) \approx \mathbf{0{,}6444\text{ nats}}$. Os pesos sigmoides valem $\sigma(-0{,}10) \approx 0{,}4750$ contra $\sigma(-2{,}00) \approx 0{,}1192$, logo o termo condicional aplica gradiente **$3{,}99\times$** mais forte que o termo DPO.'
+      audit_points:
+        - 'Obteve $\hat{r}_w = 0{,}40$, $\hat{r}_l = -1{,}60$ e $\hat{r}_{\tilde{I},w} = 0{,}30$.'
+        - 'Chegou a $\mathcal{L}_{\text{CoPO}} \approx 0{,}6444$ e razão $3{,}99\times$.'
+      common_pitfall: 'Omitir $\beta$ em $\Delta_{\text{img}}$ ou devolver $\sigma(\Delta_{\text{img}})$ sem $-\ln$.'
+      sanity_check: 'Para $\Delta_{\text{img}} = 0{,}10 > 0$, $\mathcal{L}_{\text{CoPO}} \approx 0{,}6444$ fica logo abaixo de $\ln 2 \approx 0{,}6931$.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap13-ex-02
+    number: 2
+    level: application
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap13
+    title: 'Objetivo recortado GRPO com recompensa IoU'
+    prompt:
+      - type: paragraph
+        text: 'Em *grounding*, um grupo GRPO ($G = 4$, $\varepsilon_{\text{clip}} = 0{,}20$, $\beta_{\text{KL}} = 0{,}05$, $\epsilon = 10^{-8}$) recebe recompensas IoU $R = [0{,}90,\; 0{,}50,\; 0{,}30,\; 0{,}30]$. Num *token* de $o_1$, vale $\rho_{1,t} = 1{,}35$ e $\pi_{\text{ref}} / \pi_\theta = 0{,}80$. **(a)** Ache $\bar{R}$, $\sigma_R$ e $A_1$. **(b)** Calcule a contribuição desse *token* em $\mathcal{J}_{\text{GRPO}}$ ($4$ casas no verificador).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use desvio-padrão populacional (divisor $G = 4$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(13.4)](#cap13-eq-grpo-vantagem) e [(13.5)](#cap13-eq-grpo-objetivo) com teto $1 + \varepsilon_{\text{clip}}$.'
+    numeric_check:
+      expected: 1.9584
+      tol_abs: 0.005
+      placeholder: 'Ex.: 1,5000'
+      traps:
+        - value: 2.2034
+          tol_abs: 0.005
+          feedback: 'Esqueceu de recortar $\rho_{1,t} = 1{,}35$ em $1{,}20$.'
+        - value: 1.6959
+          tol_abs: 0.005
+          feedback: 'Usou desvio amostral ($G - 1 = 3$) em vez do populacional ($G = 4$).'
+        - value: 1.6330
+          tol_abs: 0.005
+          feedback: 'Informou apenas $A_1$ sem o fator recortado nem a KL.'
+        - value: 0.4788
+          tol_abs: 0.005
+          feedback: 'Não dividiu $R_1 - \bar{R}$ por $\sigma_R$.'
+    solution:
+      strategy: 'Padronizar $A_1$ com divisor $G$, aplicar o recorte $1{,}20$ e subtrair $\beta_{\text{KL}}\,\widehat{\mathbb{D}}_{\text{KL}}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** A média do grupo é $\bar{R} = 0{,}50$, gerando desvios $[+0{,}40,\; 0{,}00,\; -0{,}20,\; -0{,}20]$ e variância populacional $(0{,}16 + 0 + 0{,}04 + 0{,}04)/4 = 0{,}06$. Tomando a raiz quadrada, $\sigma_R \approx 0{,}24495$ e a vantagem do primeiro *rollout* vale $A_1 = 0{,}40 / 0{,}24495 \approx \mathbf{1{,}6330}$.'
+        - type: paragraph
+          text: '**(b)** Como a vantagem é positiva e $\rho_{1,t} = 1{,}35$ ultrapassa o teto $1 + \varepsilon_{\text{clip}} = 1{,}20$, o termo substituto trava em $1{,}20 \times 1{,}63299 \approx 1{,}95959$. Para $q = 0{,}80$, o estimador de divergência KL resulta em $0{,}80 - \ln(0{,}80) - 1 \approx 0{,}02314$ e penalidade $0{,}05 \times 0{,}02314 \approx 0{,}00116$, deixando a contribuição final em $\mathbf{1{,}9584}$.'
+      audit_points:
+        - 'Obteve $\sigma_R = \sqrt{0{,}06}$ e $A_1 \approx 1{,}6330$.'
+        - 'Recortou $\rho_{1,t}$ em $1{,}20$ e avaliou $\widehat{\mathbb{D}}_{\text{KL}} \approx 0{,}02314$.'
+        - 'Chegou à contribuição final $1{,}9584$.'
+      common_pitfall: 'Dividir por $G - 1$ ou esquecer o recorte quando $\rho_{1,t} > 1 + \varepsilon_{\text{clip}}$.'
+      sanity_check: 'A aproximação $(q - 1)^2/2 = 0{,}020$ confirma $\widehat{\mathbb{D}}_{\text{KL}} \approx 0{,}0231$.'
+      insight: 'Recompensas contínuas de IoU reduzem empates no grupo e preparam a codificação de caixas do [Capítulo 14](cap14).'
+      verified_by: 'verification/cap13_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap13-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap13
+    title: 'Avaliação de teses: queda de $\mathcal{L}_{\text{DPO}}$ e codificador congelado'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação no papel, provando-a ou exibindo contraexemplo e mecanismo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Se $\mathcal{L}_{\text{DPO}}$ cai de $0{,}69$ para $0{,}02$, então $\pi_\theta$ necessariamente elevou $\log \pi_\theta(y_w \mid I, x)$ acima de $\pi_{\text{ref}}$ e tornou-se sensível à imagem $I$.”'
+          - title: '(b)'
+            text: '“Aplicar mDPO só ao LLM com CLIP congelado elimina falhas relacionais (*“cubo vermelho à esquerda da esfera azul”*), mesmo se o CLIP produzir *embeddings* quase iguais para as duas cenas.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste sinais de $\hat{r}_w$ e $\hat{r}_l$ em (a) e o fluxo visual em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Proposição 13.1](#cap13-prop-invariancia-visual) e o [Capítulo 04](cap04#cap04-zeroshot-gap-composicao).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'E se $\hat{r}_w$ e $\hat{r}_l$ forem negativos? Que sinal chega ao LLM se $f_{\text{ViT}}(I_1) \approx f_{\text{ViT}}(I_2)$?'
+    solution:
+      verdict: 'Ambas são falsas: $\mathcal{L}_{\text{DPO}} < 0{,}02$ admite queda de $y_w$ com $\Delta_{\text{img}} = 0$, e mDPO só no LLM não recupera relações já colapsadas no codificador.'
+      strategy: 'Construir contraexemplo explícito em (a) e aplicar o limite *bag-of-words* do codificador congelado em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Escolhendo $\hat{r}_w = \hat{r}_{\tilde{I},w} = -0{,}50$ e $\hat{r}_l = -4{,}50$, a margem textual sobe para $\Delta_{\text{resp}} = 4{,}00$ e derruba a perda para $\mathcal{L}_{\text{DPO}} \approx 0{,}0181 < 0{,}02$. Ainda assim, a verossimilhança de $y_w$ ficou abaixo de $\pi_{\text{ref}}$ e a sensibilidade visual permaneceu rigorosamente nula ($\Delta_{\text{img}} = 0$).'
+        - type: paragraph
+          text: '**(b) Falsa.** Como mostramos no [Capítulo 04](cap04#cap04-zeroshot-gap-composicao), codificadores contrastivos frequentemente operam como *bag-of-words* [@yuksekgonul2022aro]. Quando o codificador congelado gera representações quase indistinguíveis ($f_{\text{ViT}}(I_1) \approx f_{\text{ViT}}(I_2)$), nenhuma perda aplicada somente ao decodificador de linguagem consegue reconstruir a relação espacial perdida na entrada.'
+      audit_points:
+        - 'Exibiu contraexemplo com $\mathcal{L}_{\text{DPO}} \le 0{,}02$, $\hat{r}_w < 0$ e $\Delta_{\text{img}} = 0$.'
+        - 'Ligou (b) ao gargalo *bag-of-words* do codificador congelado.'
+      common_pitfall: 'Supor que mDPO compensa resolução baixa ou codificador cego a relações.'
+      sanity_check: 'Para $\Delta_{\text{resp}} = 4{,}0$, $\ln(1 + e^{-4}) \approx 0{,}0181 < 0{,}02$ mesmo com $\hat{r}_w = -0{,}50$.'
+      insight: 'O alinhamento amplifica sinais presentes nas características ópticas; o codificador ainda fixa o teto perceptivo.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap13-ex-04
+    number: 4
+    level: interleaved
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap07
+      - cap09
+      - cap12
+      - cap13
+    title: 'Cadeia de variação: referência SFT, recorte $\tilde{I}$ e máscara de resposta'
+    prompt:
+      - type: paragraph
+        text: 'Analise no papel como quatro escolhas de pipeline afetam mDPO e GRPO:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Por que usar $\pi_{\text{ref}}$ vinda do SFT visual ([Capítulo 12](cap12), Estágio 3 da [Tabela 9.1](cap09#cap09-tab-estagios)) em vez do Estágio 1?'
+          - title: '(b)'
+            text: 'Em $\tilde{I}$ para $\mathcal{L}_{\text{CoPO}}$, compare preservar $2\%$ versus $95\%$ dos pixels da imagem. Como reage $\Delta_{\text{img}}$?'
+          - title: '(c)'
+            text: 'Se um bug omitir a máscara da [Equação (7.2)](cap07#cap07-eq-perda-mascarada) e somar os *tokens* da pergunta $x$ em $\ell_\theta(I, x, y)$, por que o erro cancela em $\mathcal{L}_{\text{DPO}}$ mas corrompe $\mathcal{L}_{\text{CoPO}}$ e $\mathcal{L}_{\text{anc}}$?'
+          - title: '(d)'
+            text: 'Em contagem com GRPO ($G = 8$) sob $2\%$ de acerto inicial, compare $R_i \in \{0, 1\}$ contra $0{,}8\,R_{\text{exat}} + 0{,}2\,R_{\text{fmt}}$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (c), escreva $\ell_\theta(I, x, y) = \ell_\theta^{\text{prompt}}(I, x) + \ell_\theta^{\text{resp}}(I, x, y)$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Tabela 9.1](cap09#cap09-tab-estagios), a [Equação (7.2)](cap07#cap07-eq-perda-mascarada) e as [Equações (13.2)](#cap13-eq-mdpo-total) e [(13.4)](#cap13-eq-grpo-vantagem).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O termo $\ell_\theta^{\text{prompt}}(I, x)$ depende de $y$? E muda quando $I$ vira $\tilde{I}$?'
+    solution:
+      strategy: 'Conectar calibração de $\pi_{\text{ref}}$, separabilidade de $\tilde{I}$, cancelamento algébrico do prompt e variância de grupo.'
+      steps:
+        - type: paragraph
+          text: '**(a)** No Estágio 1, o LLM congelado gera fora da distribuição de $(y_w, y_l)$ e a penalidade KL puxa a política para legendas curtas; o SFT visual ([Capítulo 12](cap12)) posiciona $\pi_{\text{ref}}$ no domínio das respostas.'
+        - type: paragraph
+          text: '**(b)** Preservar $95\%$ mantém o objeto visível e gera falsos negativos ao punir $y_w$ em $\tilde{I}$; preservar $2\%$ apaga o objeto mas facilita atalhos globais de cor/borda. Recortes intermediários ($0\%\text{–}20\%$ [@wang2024mdpo]) equilibram contraste sem artefatos triviais.'
+        - type: paragraph
+          text: '**(c)** Em $\Delta_{\text{resp}}$ ($I$ fixa), $\ell_\theta^{\text{prompt}}(I, x)$ cancela-se entre $y_w$ e $y_l$. Em $\Delta_{\text{img}}$, sobrevive $\beta[\ell_\theta^{\text{prompt}}(I, x) - \ell_\theta^{\text{prompt}}(\tilde{I}, x)]$, criando margem ilusória sem ancorar $y_w$; o mesmo viés contamina $\hat{r}_w$ em $\mathcal{L}_{\text{anc}}$.'
+        - type: paragraph
+          text: '**(d)** Com $2\%$ de acerto e $G = 8$, $0{,}98^8 \approx 85{,}1\%$ dos grupos zeram $\sigma_R$ sob recompensa binária. O bônus $0{,}2\,R_{\text{fmt}}$ gera gradiente inicial de estruturação mantendo $w_{\text{fmt}} \ll w_{\text{exat}}$.'
+      audit_points:
+        - 'Explicou desalinhamento de $\pi_{\text{ref}}$ no Estágio 1 e contraste $95\%$ vs. $2\%$ em $\tilde{I}$.'
+        - 'Mostrou o cancelamento de $\ell_\theta^{\text{prompt}}$ em $\mathcal{L}_{\text{DPO}}$ e sua permanência em $\mathcal{L}_{\text{CoPO}}$ e $\mathcal{L}_{\text{anc}}$.'
+        - 'Calculou $0{,}98^8 \approx 85{,}1\%$ de grupos sem sinal sob recompensa binária.'
+      common_pitfall: 'Achar que incluir $x$ em $\ell_\theta$ é inofensivo no mDPO porque se cancela no DPO.'
+      sanity_check: 'Com $\ell_\theta^{\text{prompt}}(I, x) = -5{,}0$, $\ell_\theta^{\text{prompt}}(\tilde{I}, x) = -9{,}0$ e resposta invariante, o bug fabrica $\Delta_{\text{img}} = +0{,}40$ onde o valor real é $0{,}00$.'
+      insight: 'A máscara de resposta da [Equação (7.2)](cap07#cap07-eq-perda-mascarada) é condição necessária para a validade algébrica do CoPO.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap13-ex-05
+    number: 5
+    level: engineering
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap07
+      - cap13
+    title: 'Auditoria de código: dois bugs silenciosos em mDPO e GRPO'
+    prompt:
+      - type: paragraph
+        text: 'As funções abaixo executam sem erro, mas têm **dois bugs silenciosos**. Identifique-os, explique o sintoma numérico e corrija o código.'
+      - type: codewalk
+        id: cap13-code-bugs-alinhamento
+        title: 'Funções de alinhamento sob auditoria'
+        language: python
+        executable: false
+        code: |
+          def mdpo_loss_candidate(lp_w, lp_l, lp_w_c, ref_w, ref_l, ref_w_c,
+                                  beta=0.1, delta_anc=0.5):
+              r_w = beta * (lp_w - ref_w)
+              r_l = beta * (lp_l - ref_l)
+              r_w_c = beta * (lp_w_c - ref_w_c)
+              l_dpo = -F.logsigmoid(r_w - r_l).mean()
+              l_copo = -F.logsigmoid(r_w - r_w_c).mean()
+              l_anc = -F.logsigmoid(r_w + delta_anc).mean()
+              return l_dpo + l_copo + l_anc
+
+          def grpo_loss_candidate(lp_new, lp_old, lp_ref, rewards, eps_clip=0.2, beta_kl=0.04):
+              adv = (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+              rho = torch.exp(lp_new - lp_old)
+              clipped = torch.clamp(rho, 1.0 - eps_clip, 1.0 + eps_clip) * adv.unsqueeze(-1)
+              kl = lp_ref - lp_new
+              return -(torch.minimum(rho * adv.unsqueeze(-1), clipped) - beta_kl * kl).mean()
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste `mdpo_loss_candidate` em `r_w = -0.40`, `delta_anc = 0.50` e `grpo_loss_candidate` quando `lp_new > lp_ref`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare com as [Equações (13.2)](#cap13-eq-mdpo-total) e [(13.5)](#cap13-eq-grpo-objetivo) e o [codewalk](#cap13-code-mdpo-grpo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual piso impõe `r_w + delta_anc >= 0`? E `lp_ref - lp_new` é sempre $\ge 0$?'
+    solution:
+      strategy: 'Auditar o sinal do limiar da âncora e a não negatividade do estimador KL.'
+      steps:
+        - type: paragraph
+          text: '**Bug 1 (`r_w + delta_anc`):** desloca o piso de $+\delta_{\text{anc}}$ para $-\delta_{\text{anc}}$. Em `r_w = -0.40` e `delta_anc = 0.50`, `l_anc` cai para `0.6444` (em vez de `1.2412`), reabrindo *likelihood displacement*. **Correção:** `-F.logsigmoid(r_w - delta_anc).mean()`.'
+        - type: paragraph
+          text: '**Bug 2 (`kl = lp_ref - lp_new`):** fica negativo quando `lp_new > lp_ref` (`-1.5` para `-2.0` vs. `-0.5`), transformando `-beta_kl * kl` em bônus de divergência e colapsando a política. **Correção:** `log_r = lp_ref - lp_new; kl = torch.exp(log_r) - log_r - 1.0`.'
+      audit_points:
+        - 'Apontou a inversão `r_w + delta_anc` e o piso negativo resultante.'
+        - 'Mostrou que `lp_ref - lp_new` fica negativo e vira bônus de afastamento.'
+        - 'Corrigiu com `r_w - delta_anc` e `torch.exp(log_r) - log_r - 1.0`.'
+      common_pitfall: 'Achar que `lp_ref - lp_new` serve como penalidade por *token* por ter esperança correta.'
+      sanity_check: 'Em `lp_ref = -2.0` e `lp_new = -0.5`, o bug dá `-1.50` enquanto o estimador corrigido dá $+0{,}7231 > 0$.'
+      insight: 'Qualquer penalidade sem cota inferior zero vira alvo de exploração para o gradiente em RL.'
+      verified_by: 'verification/cap13_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com o mDPO restaurando a ancoragem visual e o RLVR/GRPO guiando raciocínio verificável sem rede crítica, encerramos o núcleo de alinhamento pós-SFT. Como recompensas de IoU pressupõem representar coordenadas exatas e ler texto miúdo, o [Capítulo 14](cap14) constrói o *grounding* espacial por caixas discretizadas e o OCR em alta resolução.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: rafailov2023direct
+        context: 'Deriva a recompensa implícita e a perda DPO sob regularização KL.'
+      - cite: wang2024mdpo
+        context: 'Introduz o mDPO com preferência condicional de imagem (CoPO) e âncora de recompensa.'
+      - cite: shao2024deepseekmath
+        context: 'Formula o GRPO com vantagem em grupo e estimador KL não negativo sem rede crítica.'
+      - cite: yue2023mmmu
+        context: 'Benchmark multidisciplinar MMMU de raciocínio multimodal verificável.'
+      - cite: li2023pope
+        context: 'Protocolo POPE para medição controlada de alucinação de objetos em VLMs.'
+      - cite: yuksekgonul2022aro
+        context: 'Documenta o limite composicional *bag-of-words* em codificadores contrastivos.'

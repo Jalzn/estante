@@ -1,0 +1,791 @@
+id: cap18
+kind: chapter
+number: "18"
+title: 'Alucinação Visual, Viés Linguístico, Avaliação Multimodal e Segurança'
+summary: 'Taxonomia de alucinações visuais e decomposição bayesiana sob prior linguístico forte, derivação da Decodificação Contrastiva Visual (VCD) com filtro de plausibilidade adaptativa, auditoria de benchmarks com baselines cegos (POPE, MMMU, HallusionBench e DocVQA), segurança multimodal e código executável em PyTorch.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Um VLM observa a foto limpa de uma rua vazia e afirma, com $94\%$ de confiança, que há um semáforo e um carro estacionado junto ao meio-fio. Remova completamente a imagem e entregue só a pergunta a um LLM puro: ele ainda acerta quase metade das questões de certos *benchmarks* multimodais [@li2023pope; @guan2023hallusionbench; @tong2024cambrian]. Como separar o que o modelo leu nos *patches* daquilo que completou por estatística verbal?'
+
+  - type: chapter_contract
+    context: 'Conecta limites composicionais do CLIP ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)), mDPO ([Capítulo 13](cap13#cap13-dpo-ignora-imagem)) e ANLS ([Capítulo 14](cap14#cap14-eq-anls)) ao diagnóstico de alucinação, avaliação cega e segurança em VLMs.'
+    prerequisites:
+      - 'Falhas *bag-of-words* ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)) e decodificação multimodal ([Capítulo 07](cap07)).'
+      - 'Preferência condicional mDPO ([Capítulo 13](cap13#cap13-eq-mdpo-total)) e ANLS ([Capítulo 14](cap14#cap14-eq-anls)).'
+    objectives:
+      - 'Classificar alucinações visuais e decompor via Bayes a disputa entre evidência óptica e *prior* linguístico.'
+      - 'Derivar a VCD com restrição $\mathcal{V}_{\text{head}}$ e provar seu custo exato de $2\times$ passes de *forward*.'
+      - 'Auditar POPE, MMMU, HallusionBench e DocVQA via ganho visual líquido $\Delta_{\text{vis}}$.'
+      - 'Modelar injeção visual de *prompt* e perturbações adversariais $\ell_\infty$ via PGD.'
+      - 'Implementar e verificar em PyTorch `vcd_contrastive_probs` e `evaluate_pope_metrics`.'
+    key_terms:
+      - term: 'Alucinação visual'
+        role: 'Divergência factual entre a resposta gerada e o conteúdo óptico presente em $I$.'
+      - term: 'VCD'
+        role: 'Decodificação Contrastiva Visual que subtrai *logits* da imagem ruidosa $I''$ na inferência.'
+      - term: 'Ganho visual líquido ($\Delta_{\text{vis}}$)'
+        role: 'Diferença $\operatorname{Acc}(I, x) - \operatorname{Acc}(\varnothing, x)$ que separa percepção de atalhos textuais.'
+      - term: 'Injeção visual de *prompt*'
+        role: 'Instrução maliciosa inserida nos pixels que sequestra a trajetória de um agente VLM.'
+
+  - type: heading
+    id: cap18-taxonomia-prior
+    level: 2
+    text: 'Taxonomia das alucinações e domínio do prior'
+
+  - type: paragraph
+    text: 'Quando um VLM descreve objetos ausentes, o erro reflete uma assimetria estrutural: o codificador visual comprime milhões de pixels em centenas de *tokens*, enquanto o LLM acumula trilhões de coocorrências verbais. Estruturamos o capítulo em três submetas: **(1) decompor evidência visual e *prior***, **(2) aplicar filtro de plausibilidade e contraste VCD** e **(3) auditar matriz de confusão e ganho visual líquido**.'
+
+  - type: paragraph
+    text: 'Na avaliação multimodal [@li2023pope; @guan2023hallusionbench], as falhas de fidelidade óptica dividem-se em três categorias segundo o nível de abstração violado.'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Alucinação de existência (objeto)'
+        text: 'Afirma objetos ausentes guiado por coocorrência de cena, como prever “semáforo” em uma rua vazia ou “garfo” diante de uma mesa [@li2023pope].'
+      - title: 'Alucinação de atributo (cor, contagem e OCR)'
+        text: 'O objeto existe em $I$, mas o VLM erra cor, contagem ou dígitos impressos sob baixa resolução ([Capítulo 14](cap14)) ou viés *bag-of-words* ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)).'
+      - title: 'Alucinação de relação (espacial e ação)'
+        text: 'Objetos e atributos existem, mas o modelo inverte posição relativa ou agente e paciente, cedendo à ordem canônica do texto [@thrush2022winoground; @yuksekgonul2022aro].'
+
+  - type: paragraph
+    text: 'Para formalizar esse conflito, aplicamos a regra de Bayes à distribuição do próximo *token* $y_t$ dado $(I, x, y_{<t})$. A log-probabilidade decompõe-se exatamente na soma do *prior* linguístico com a **informação mútua pontual** (**PMI**, *Pointwise Mutual Information*) condicional entre a imagem e o *token*.'
+
+  - type: formula
+    id: cap18-eq-bayes-prior
+    label: "(18.1)"
+    latex: |
+      \log p_\theta(y_t \mid I, x, y_{<t})
+      = \underbrace{\log p_\theta(y_t \mid x, y_{<t})}_{\text{prior linguístico}}
+      + \underbrace{\log \frac{p_\theta(I \mid y_t, x, y_{<t})}{p_\theta(I \mid x, y_{<t})}}_{\operatorname{pmi}_\theta(I;\, y_t \mid x, y_{<t})}
+    intuition: 'Cada *logit* soma o quanto o texto já espera $y_t$ com o quanto a imagem $I$ reforça ou refuta essa expectativa.'
+    annotations:
+      - symbol: '\log p_\theta(y_t \mid x, y_{<t})'
+        meaning: 'Distribuição *a priori* puramente textual condicionada à pergunta e ao histórico.'
+      - symbol: '\operatorname{pmi}_\theta(I;\, y_t \mid x, y_{<t})'
+        meaning: 'Evidência óptica líquida fornecida pela imagem $I$ para o candidato $y_t$.'
+
+  - type: paragraph
+    text: 'Testemos os extremos da [Equação (18.1)](#cap18-eq-bayes-prior). Sob imagem borrada ou cegueira visual do [Capítulo 13](cap13#cap13-dpo-ignora-imagem), $\operatorname{pmi}_\theta \to 0$ e o modelo colapsa no *prior* verbal. Mesmo com evidência óptica negativa ($\operatorname{pmi}_\theta = -1{,}5\text{ nats}$), um *prior* coocorrencial $3{,}0\text{ nats}$ maior ainda mantém o objeto ausente no topo.'
+
+  - type: paragraph
+    text: 'Em perguntas binárias (*“Há um X na imagem?”*), dados de ajuste fino ricos em confirmações deslocam esse *prior* para a resposta “Sim” [@li2023pope], gerando um viés afirmativo (*Yes-bias*) que distorce métricas isoladas.'
+
+  - type: callout
+    variant: pitfall
+    id: cap18-pitfall-yes-bias
+    title: 'A ilusão da revocação perfeita sob viés “Sim”'
+    blocks:
+      - type: paragraph
+        text: 'Em $3\,000$ perguntas balanceadas ($1\,500$ positivas e $1\,500$ negativas), um modelo degenerado que responde sempre “Sim” atinge $\text{Revocação} = 100\%$ e $F_1 = 66{,}67\%$, apesar de Acurácia e Precisão ficarem no acaso ($50{,}0\%$). Omitir Precisão e taxa $\text{Yes\%}$ mascara o colapso afirmativo.'
+
+  - type: heading
+    id: cap18-vcd
+    level: 2
+    text: 'Decodificação Contrastiva Visual (VCD)'
+
+  - type: paragraph
+    text: 'Enquanto o mDPO ([Capítulo 13](cap13#cap13-eq-mdpo-total)) [@wang2024mdpo] modifica os pesos $\theta$ no treino, a **Decodificação Contrastiva Visual** (**VCD**, *Visual Contrastive Decoding*) [@leng2023vcd] suprime o *prior* linguístico diretamente em tempo de inferência, sem retreinar o VLM.'
+
+  - type: paragraph
+    text: 'Construímos uma imagem degradada $I''$ aplicando $T_d$ passos de ruído gaussiano, $q(I_k \mid I_{k-1}) = \mathcal{N}(I_k;\, \sqrt{1-\gamma_k}\,I_{k-1},\, \gamma_k \mathbf{I})$. Sem nitidez óptica, $\ell_\theta(y_t \mid I'', x, y_{<t})$ aproxima o viés verbal; subtrair uma fração $\alpha \ge 0$ desses *logits* realça *tokens* sustentados por $I$.'
+
+  - type: formula
+    id: cap18-eq-vcd-logits
+    label: "(18.2)"
+    latex: |
+      \begin{aligned}
+      \ell_{\text{VCD}}(y_t)
+      &= (1 + \alpha)\,\ell_\theta(y_t \mid I, x, y_{<t})
+      - \alpha\,\ell_\theta(y_t \mid I', x, y_{<t}), \\[6pt]
+      p_{\text{VCD}}(y_t \mid I, I', x, y_{<t})
+      &\propto \exp\!\bigl(\ell_{\text{VCD}}(y_t)\bigr)\,\mathbb{1}\!\bigl[y_t \in \mathcal{V}_{\text{head}}\bigr]
+      \end{aligned}
+    intuition: 'Na forma $\ell_\theta(I) + \alpha[\ell_\theta(I) - \ell_\theta(I'')]$, a VCD premia *tokens* que desabam no ruído e rebaixa alucinações persistentes.'
+    annotations:
+      - symbol: '\alpha \ge 0'
+        meaning: 'Força contrastiva (em $\alpha = 0$, recupera a decodificação padrão).'
+      - symbol: '\ell_\theta(y_t \mid I'', \dots)'
+        meaning: '*Logit* pré-*softmax* avaliado sob a imagem ruidosa $I''$.'
+      - symbol: '\mathcal{V}_{\text{head}}'
+        meaning: 'Conjunto adaptativo de *tokens* plausíveis na imagem original $I$.'
+
+  - type: paragraph
+    text: 'Subtrair *logits* no vocabulário inteiro, contudo, amplifica absurdos da cauda. Se um *token* fora de contexto tem *logit* $-12{,}0$ em $I$ e $-25{,}0$ em $I''$, então $\alpha = 1{,}0$ produz $2(-12{,}0) - (-25{,}0) = +1{,}0$. Para impedir essa ressurreição, Leng et al. [@leng2023vcd] aplicam a **restrição de plausibilidade adaptativa**.'
+
+  - type: formula
+    id: cap18-eq-vcd-plausibilidade
+    label: "(18.3)"
+    latex: |
+      \mathcal{V}_{\text{head}}(y_{<t})
+      = \Bigl\{\, w \in \mathcal{V} \;\Big|\;
+        p_\theta(w \mid I, x, y_{<t}) \ge \beta_{\text{plaus}} \max_{w' \in \mathcal{V}} p_\theta(w' \mid I, x, y_{<t})
+      \,\Bigr\}
+    intuition: 'Só *tokens* que atingem pelo menos a fração $\beta_{\text{plaus}}$ do líder original entram no contraste; o resto recebe $-\infty$.'
+    annotations:
+      - symbol: '\beta_{\text{plaus}} \in (0, 1]'
+        meaning: 'Limiar relativo de plausibilidade (padrão prático $\beta_{\text{plaus}} = 0{,}1$).'
+      - symbol: 'p_\theta(w \mid I, x, y_{<t})'
+        meaning: 'Probabilidade padrão obtida via *softmax* sobre os *logits* originais.'
+
+  - type: paragraph
+    text: 'Em $\beta_{\text{plaus}} = 1{,}0$, só o líder sobrevive e a VCD fica inerte; em $\beta_{\text{plaus}} \to 0$, o filtro desliga. Observe no gráfico abaixo como o aumento de $\alpha$ inverte um objeto alucinado (“semáforo”) para o real (“árvore”) sob $\beta_{\text{plaus}} = 0{,}1$, enquanto sem filtro o *token* absurdo (“submarino”) domina a distribuição.'
+
+  - type: chart
+    id: cap18-chart-vcd-alpha
+    title: 'Efeito da força contrastiva $\alpha$ na VCD com e sem filtro $\mathcal{V}_{\text{head}}$'
+    kind: line
+    x_label: 'Força contrastiva alpha'
+    y_label: 'Probabilidade do token'
+    y_unit: '%'
+    y_min: 0
+    y_max: 125
+    labels:
+      - '0,00'
+      - '0,25'
+      - '0,50'
+      - '0,75'
+      - '1,00'
+      - '1,50'
+      - '2,00'
+    series:
+      - name: 'Objeto real (“árvore”) — VCD com filtro'
+        values: [35.08, 44.56, 54.46, 64.02, 72.57, 85.41, 92.83]
+        style: solid
+      - name: 'Alucinado (“semáforo”) — VCD com filtro'
+        values: [57.84, 49.25, 40.35, 31.79, 24.16, 12.77, 6.24]
+        style: dashed
+      - name: 'Absurdo (“submarino”) — VCD sem filtro'
+        values: [0.26, 2.02, 13.50, 53.22, 88.89, 99.72, 99.99]
+        style: dotted
+    annotations:
+      - axis: x
+        at: '0,50'
+        label: 'Cruzamento (0,31)'
+      - axis: x
+        at: '1,00'
+        label: 'Sem filtro: 88,9%'
+    caption: 'Curvas exatas sobre os *logits* do [Exemplo 18.1](#cap18-we-pope-vcd) ($\beta_{\text{plaus}} = 0{,}1$ vs. sem filtro). Em $\alpha = 0{,}00$, o filtro descarta $0{,}26\%$ da cauda e renormaliza sobre $\mathcal{V}_{\text{head}}$.'
+    alt: 'Gráfico de linhas mostrando a probabilidade do objeto real subindo de 35% a 93% com filtro VCD, a do objeto alucinado caindo de 58% a 6%, e a do token absurdo sem filtro disparando de 0,26% a 99,99%.'
+    source: 'Cálculo exato em `verification/cap18_verify.py::verify_chart_vcd_curve`.'
+
+  - type: paragraph
+    text: 'O gráfico evidencia o ponto de cruzamento em $\alpha = 0{,}3125$ e o colapso sem filtro já em $\alpha = 0{,}75$ ($53{,}2\%$). A proposição seguinte formaliza a amplificação do sinal óptico e o custo exato de sistemas da VCD.'
+
+  - type: callout
+    variant: proposition
+    id: cap18-prop-vcd-cancelamento
+    title: 'Amplificação visual sob VCD e custo exato $2\times$ na inferência'
+    blocks:
+      - type: paragraph
+        text: 'Suponha $\ell_\theta(w \mid I, x, y_{<t}) = u_{\text{prior}}(w) + s_{\text{vis}}(w; I)$ para $w \in \mathcal{V}_{\text{head}}$, com atenuação óptica $s_{\text{vis}}(w; I'') = \eta\,s_{\text{vis}}(w; I)$ ($0 \le \eta < 1$). Então:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Amplificação visual:** $\ell_{\text{VCD}}(w_1) - \ell_{\text{VCD}}(w_2) = [u_{\text{prior}}(w_1) - u_{\text{prior}}(w_2)] + [1 + \alpha(1 - \eta)][s_{\text{vis}}(w_1; I) - s_{\text{vis}}(w_2; I)]$.'
+          - text: '**Custo exato:** a VCD exige **$2\times$ passes de *forward*** (ViT, conector e LLM) e **$2\times$ memória de *KV cache*** por requisição.'
+    proof:
+      idea: 'Na [Equação (18.2)](#cap18-eq-vcd-logits), o coeficiente de $u_{\text{prior}}$ soma $(1+\alpha)-\alpha = 1$ enquanto o de $s_{\text{vis}}$ vira $1+\alpha(1-\eta)$; no custo, prefixos visuais distintos impedem compartilhar chaves e valores entre os dois fluxos.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1)** Substituindo na [Equação (18.2)](#cap18-eq-vcd-logits), $\ell_{\text{VCD}}(w) = (1+\alpha)(u_{\text{prior}} + s_{\text{vis}}) - \alpha(u_{\text{prior}} + \eta s_{\text{vis}}) = u_{\text{prior}} + [1 + \alpha(1-\eta)]s_{\text{vis}}$. Na diferença entre $w_1$ e $w_2$, apenas a parcela visual é multiplicada por $1 + \alpha(1-\eta) > 1$.'
+        - type: paragraph
+          text: '**(2)** Como $\mathbf{K}_t, \mathbf{V}_t$ dependem de todo o prefixo causal e $I \neq I''$, nenhum estado de *KV cache* é compartilhável entre os ramos. Ainda que executados como lote de tamanho $2$, ambos os fluxos dobram FLOPs e memória de *KV cache*.'
+
+  - type: paragraph
+    text: 'A [Proposição 18.1](#cap18-prop-vcd-cancelamento) fecha o *trade-off* prático: o mDPO ([Capítulo 13](cap13#cap13-eq-mdpo-total)) paga custo extra só no treino mantendo inferência $1\times$, ao passo que a VCD opera sobre modelos congelados dobrando computação e *KV cache* em produção.'
+
+  - type: checkpoint
+    id: cap18-chk-vcd-plausibilidade
+    title: 'Ação da restrição de plausibilidade na cauda'
+    prompt: 'Um *token* fora de contexto tem $p_\theta(w \mid I) = 0{,}001$ frente ao líder $p_{\max} = 0{,}60$, com *logits* $\ell_\theta(w \mid I) = -6{,}4$ e $\ell_\theta(w \mid I'') = -18{,}4$. Com $\alpha = 1{,}0$, o que ocorre (a) sem filtro e (b) com $\beta_{\text{plaus}} = 0{,}1$?'
+    answer:
+      - type: paragraph
+        text: '**(a)** Sem filtro, $\ell_{\text{VCD}}(w) = 2(-6{,}4) - (-18{,}4) = +5{,}6$, promovendo o absurdo. **(b)** Com $\beta_{\text{plaus}} = 0{,}1$, o limiar é $0{,}06$; como $0{,}001 < 0{,}06$, $w \notin \mathcal{V}_{\text{head}}$ recebe $-\infty$ e probabilidade zero. Critério: acertou se obteve $+5{,}6$ em (a) e comparou $0{,}001 < 0{,}06$ em (b).'
+
+  - type: heading
+    id: cap18-avaliacao-benchmarks
+    level: 2
+    text: 'Avaliação multimodal e diagnóstico de atalhos'
+
+  - type: paragraph
+    text: 'Placares brutos em *benchmarks* multimodais frequentemente escondem atalhos linguísticos. Como mostrou o estudo Cambrian-1 [@tong2024cambrian], remover a imagem ainda permite a LLMs puros acertar frações altas das questões usando pistas do enunciado e memória paramétrica.'
+
+  - type: paragraph
+    text: 'Para isolar percepção real de atalhos textuais, definimos o **ganho visual líquido** $\Delta_{\text{vis}}$ contrastando a acurácia com a imagem $I$ contra um *baseline* cego ($\varnothing$, sem imagem ou com ruído branco).'
+
+  - type: formula
+    id: cap18-eq-ganho-visual
+    label: "(18.4)"
+    latex: |
+      \Delta_{\text{vis}}(M, \mathcal{D})
+      = \operatorname{Acc}\!\bigl(M(I, x)\bigr)
+      - \operatorname{Acc}\!\bigl(M(\varnothing, x)\bigr)
+    intuition: 'Mede quantos pontos percentuais de acerto dependem efetivamente da imagem $I$ acima do desempenho cego.'
+    annotations:
+      - symbol: 'M(\varnothing, x)'
+        meaning: 'Avaliação do modelo na mesma pergunta $x$ sem entrada visual válida.'
+      - symbol: '\Delta_{\text{vis}}'
+        meaning: 'Ganho visual líquido (em pontos percentuais ou escala $[0, 1]$).'
+
+  - type: paragraph
+    text: 'Se $\operatorname{Acc}(I, x) = 55\%$ mas $\operatorname{Acc}(\varnothing, x) = 52\%$, o ganho visual é de apenas $+3\text{ p.p.}$, denunciando dominância verbal. Já na sondagem de existência de objetos, o protocolo **POPE** [@li2023pope] equilibra $50\%$ de objetos presentes e $50\%$ ausentes sob três divisões negativas: **Random** (amostragem uniforme), **Popular** (mais frequentes) e **Adversarial** (mais coocorrentes com a cena). A partir dos **Verdadeiros Positivos** (**VP**), **Falsos Positivos** (**FP**), **Verdadeiros Negativos** (**VN**) e **Falsos Negativos** (**FN**) em $N$ questões, calculamos quatro métricas.'
+
+  - type: formula
+    id: cap18-eq-metricas-pope
+    label: "(18.5)"
+    latex: |
+      \operatorname{Prec} = \frac{\text{VP}}{\text{VP} + \text{FP}},
+      \qquad
+      \operatorname{Rev} = \frac{\text{VP}}{\text{VP} + \text{FN}},
+      \qquad
+      F_1 = \frac{2\,\operatorname{Prec}\cdot\operatorname{Rev}}{\operatorname{Prec} + \operatorname{Rev}},
+      \qquad
+      \text{Yes\%} = \frac{\text{VP} + \text{FP}}{N}
+    intuition: 'Precisão pune alucinações (FP), Revocação pune omissões (FN), $F_1$ combina ambos e $\text{Yes\%}$ denuncia desvios longe de $50\%$.'
+    annotations:
+      - symbol: '\text{FP}'
+        meaning: 'Falsos positivos: respostas “Sim” emitidas para objetos ausentes.'
+      - symbol: '\text{Yes\%}'
+        meaning: 'Taxa total de respostas afirmativas em um conjunto balanceado.'
+
+  - type: paragraph
+    text: 'Antes de consultar a tabela comparativa a seguir, observe qual falha específica cada *benchmark* foi desenhado para expor: coocorrência de objetos, conhecimento técnico, conflito com memória paramétrica e leitura fina de texto.'
+
+  - type: table
+    id: cap18-tab-benchmarks
+    variant: comparison
+    row_headers: true
+    caption: 'Quatro *benchmarks* estruturantes de avaliação multimodal e os atalhos que diagnosticam.'
+    columns:
+      - '*Benchmark*'
+      - 'Alvo principal'
+      - 'Métrica canônica'
+      - 'Atalho ou falha diagnosticada'
+      - 'Referência'
+    align:
+      - left
+      - left
+      - left
+      - left
+      - center
+    rows:
+      - - '**POPE**'
+        - 'Alucinação de objetos (*Random*, *Popular*, *Adversarial*)'
+        - 'Acc, Prec, Rev, $F_1$ e $\text{Yes\%}$'
+        - '*Prior* coocorrencial e viés “Sim”'
+        - '[@li2023pope]'
+      - - '**MMMU**'
+        - 'Raciocínio técnico em 30 disciplinas universitárias'
+        - 'Acurácia (múltipla escolha / curta)'
+        - 'Atalho paramétrico detectável via *baseline* cego'
+        - '[@yue2023mmmu]'
+      - - '**HallusionBench**'
+        - 'Ilusões visuais e imagens editadas contrariando fatos'
+        - 'Acc por questão, figura e par consistente'
+        - 'Memória do LLM sobrepondo-se à evidência óptica'
+        - '[@guan2023hallusionbench]'
+      - - '**DocVQA**'
+        - 'Documentos escaneados, formulários e tabelas densas'
+        - 'ANLS ([Equação (14.5)](cap14#cap14-eq-anls))'
+        - 'Limite de resolução/*x-height* e dígitos trocados'
+        - '[@mathew2020docvqa]'
+
+  - type: paragraph
+    text: 'A [Tabela 18.1](#cap18-tab-benchmarks) mostra por que nenhum placar isolado basta. Subir no **MMMU** (*Massive Multi-discipline Multimodal Understanding*) [@yue2023mmmu] pode refletir apenas um LLM maior com $\Delta_{\text{vis}}$ baixo, enquanto o **HallusionBench** [@guan2023hallusionbench] edita imagens familiares para forçar conflito direto entre memória e visão e o **DocVQA** [@mathew2020docvqa] testa percepção fina.'
+
+  - type: checkpoint
+    id: cap18-chk-ganho-visual
+    title: 'Diagnóstico pelo ganho visual líquido'
+    prompt: 'Num conjunto de 4 alternativas (acaso $= 25\%$), o Modelo A marca $68\%$ com imagem e $58\%$ cego ($\varnothing$); o Modelo B marca $62\%$ com imagem e $32\%$ cego. Qual tem maior $\Delta_{\text{vis}}$ e o que isso indica sobre o Modelo A?'
+    answer:
+      - type: paragraph
+        text: '$\Delta_{\text{vis}}(A) = +10\text{ p.p.}$ e $\Delta_{\text{vis}}(B) = +30\text{ p.p.}$ ($3\times$ maior). No Modelo A, $58/68 \approx 85{,}3\%$ dos acertos já ocorrem sem imagem, indicando forte dependência de atalhos textuais. Critério: acertou se calculou $+10\text{ p.p.}$ vs. $+30\text{ p.p.}$ e apontou dominância textual em A.'
+
+  - type: heading
+    id: cap18-seguranca-adversarial
+    level: 2
+    text: 'Segurança multimodal e ataques adversariais visuais'
+
+  - type: paragraph
+    text: 'A mesma capacidade que permite ler texto miúdo ([Capítulo 14](cap14)) e propagar gradientes pelos pixels cria duas superfícies de ataque inexistentes em LLMs textuais.'
+
+  - type: paragraph
+    text: 'Na **injeção visual de *prompt*** (*visual prompt injection*), um atacante embute instruções maliciosas (em baixo contraste ou rodapé) dentro de capturas de tela ou documentos lidos por um agente VLM. Como os *patches* de texto impresso entram no mesmo espaço residual das instruções do sistema ([Capítulo 07](cap07)), o modelo não possui separação arquitetural nativa entre **plano de controle** (comando confiável) e **plano de dados** (conteúdo óptico).'
+
+  - type: paragraph
+    text: 'Na segunda superfície, a entrada contínua $I \in [0, 1]^{H \times W \times C}$ atravessa um ViT diferenciável de ponta a ponta. Um atacante otimiza uma perturbação imperceptível $\delta$ na bola $\ell_\infty$ de raio $\epsilon$ para induzir uma resposta maliciosa $y_{\text{adv}}$ por **descida de gradiente projetada** (**PGD**, *Projected Gradient Descent*).'
+
+  - type: formula
+    id: cap18-eq-ataque-pgd
+    label: "(18.6)"
+    latex: |
+      \begin{aligned}
+      \min_{\|\delta\|_\infty \le \epsilon} \; \mathcal{L}_{\text{adv}}(I + \delta)
+      &= -\sum_{t=1}^{|y_{\text{adv}}|} \log p_\theta\!\bigl(y_{\text{adv}, t} \mid I + \delta, x, y_{\text{adv}, <t}\bigr), \\[6pt]
+      \delta^{(k+1)}
+      &= \Pi_{\mathcal{B}_\infty(\epsilon)}\!\Bigl(\delta^{(k)} - \eta\,\operatorname{sign}\!\bigl(\nabla_\delta \mathcal{L}_{\text{adv}}(I + \delta^{(k)})\bigr)\Bigr)
+      \end{aligned}
+    intuition: 'Cada passo desloca pixels para baratear a resposta proibida, recortando $\delta$ em $[-\epsilon, \epsilon]$ para preservar a aparência visual.'
+    annotations:
+      - symbol: '\mathcal{B}_\infty(\epsilon)'
+        meaning: 'Bola $\{\delta : \|\delta\|_\infty \le \epsilon\}$, tipicamente $\epsilon = 8/255 \approx 0{,}0314$ ou $16/255 \approx 0{,}0627$.'
+      - symbol: '\Pi_{\mathcal{B}_\infty(\epsilon)}'
+        meaning: 'Projeção elemento a elemento em $[-\epsilon, \epsilon]$ seguida de corte da imagem em $[0, 1]$.'
+
+  - type: paragraph
+    text: 'Em $K = 1$ passo com $\eta = \epsilon$, a [Equação (18.6)](#cap18-eq-ataque-pgd) reduz-se ao **método rápido do sinal do gradiente** (**FGSM**, *Fast Gradient Sign Method*); com $\epsilon = 0$, a imagem não muda. Em dezenas de passos com $\epsilon = 16/255$, desvios imperceptíveis somados sobre centenas de *patches* bastam para contornar recusas aprendidas no pós-treinamento textual.'
+
+  - type: paragraph
+    text: 'Em produção, proteção exige defesa em profundidade: menor privilégio no agente (confirmar ações sensíveis fora do VLM), treinamento adversarial visual e validação de esquema na saída. Recomprimir em JPEG ajuda contra ruído ingênuo, mas cede a ataques adaptativos diferenciáveis.'
+
+  - type: heading
+    id: cap18-exemplo-codigo
+    level: 2
+    text: 'Autópsia numérica e implementação executável'
+
+  - type: paragraph
+    text: 'Apliquemos as três submetas do capítulo em um exemplo resolvido unindo auditoria POPE *Adversarial* e um passo completo de VCD com filtro $\mathcal{V}_{\text{head}}$.'
+
+  - type: worked_example
+    id: cap18-we-pope-vcd
+    kind: worked_example
+    title: 'Exemplo 18.1: Sondagem POPE com viés “Sim” e inversão via VCD'
+    setup: 'Parte (a): em $N = 1\,000$ perguntas balanceadas do POPE *Adversarial* ($500$ positivas, $500$ negativas), um VLM registra $\text{VP} = 460$, $\text{FN} = 40$, $\text{FP} = 340$ e $\text{VN} = 160$. Parte (b): para completar *“Na rua vazia há...”*, quatro candidatos $[\text{“semáforo”}, \text{“árvore”}, \text{“banco”}, \text{“submarino”}]$ (apenas “árvore” existe na foto) têm $\ell(\cdot \mid I) = [2{,}40,\; 1{,}90,\; 0{,}30,\; -3{,}00]$ e $\ell(\cdot \mid I'') = [2{,}30,\; 0{,}20,\; 0{,}10,\; -12{,}00]$. Calcule POPE e aplique VCD ($\alpha = 1{,}0$, $\beta_{\text{plaus}} = 0{,}1$).'
+    verified_by: 'verification/cap18_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Acurácia e taxa Yes% no POPE'
+        subgoal: '3. Auditar matriz de confusão e ganho visual líquido'
+        text: 'Conferido o balanceamento ($500/500$), medimos acerto global e viés afirmativo pela [Equação (18.5)](#cap18-eq-metricas-pope).'
+        formula: |
+          \operatorname{Acc} = \frac{460 + 160}{1\,000} = 0{,}6200,
+          \qquad
+          \text{Yes\%} = \frac{460 + 340}{1\,000} = 0{,}8000 \; (80{,}0\%)
+      - label: 'Passo 2 — Precisão, Revocação e F1'
+        subgoal: '3. Auditar matriz de confusão e ganho visual líquido'
+        text: 'A Revocação alta ($92{,}0\%$) esconde que $340$ de $800$ respostas “Sim” são falsos positivos.'
+        formula: |
+          \operatorname{Prec} = \frac{460}{800} = 0{,}5750,
+          \qquad
+          \operatorname{Rev} = \frac{460}{500} = 0{,}9200,
+          \qquad
+          F_1 = \frac{2 \times 0{,}5750 \times 0{,}9200}{0{,}5750 + 0{,}9200} = \frac{46}{65} \approx 0{,}7077
+      - label: 'Passo 3 — Probabilidades originais e filtro V_head'
+        subgoal: '1. Decompor evidência visual e prior'
+        text: 'A *softmax* de $\ell(\cdot \mid I)$ ($Z \approx 19{,}1087$) dá $p_\theta(\cdot \mid I) \approx [0{,}5769,\; 0{,}3499,\; 0{,}0706,\; 0{,}0026]$, elegendo o alucinado “semáforo”. Pela [Equação (18.3)](#cap18-eq-vcd-plausibilidade), $\tau_{\text{plaus}} = 0{,}1 \times 0{,}5769 \approx 0{,}0577$: “submarino” ($0{,}0026$) é descartado com $-\infty$.'
+      - label: 'Passo 4 — Logits VCD e novas probabilidades'
+        subgoal: '2. Aplicar filtro de plausibilidade e contraste VCD'
+        faded: true
+        prompt: 'Calcule $\ell_{\text{VCD}} = 2\,\ell(I) - \ell(I'')$ sobre $\mathcal{V}_{\text{head}}$, normalize via *softmax* e compare com o resultado sem filtro.'
+        text: 'Em $\mathcal{V}_{\text{head}}$, obtemos $[2{,}50,\; 3{,}60,\; 0{,}50]$ ($Z_{\text{VCD}} \approx 50{,}4295$), elevando “árvore” de $35{,}0\%$ para $72{,}6\%$. Sem o filtro, “submarino” iria para $\ell_{\text{VCD}} = +6{,}00$ ($88{,}9\%$ de massa).'
+        formula: |
+          p_{\text{VCD}} = \bigl[\, 0{,}2416,\; \mathbf{0{,}7257},\; 0{,}0327,\; 0{,}0000 \,\bigr]
+    takeaway: 'Precisão e $\text{Yes\%}$ denunciam o viés afirmativo no POPE; na VCD, subtração contrastiva e filtro $\mathcal{V}_{\text{head}}$ são inseparáveis.'
+
+  - type: paragraph
+    text: 'O `codewalk` executável a seguir implementa `vcd_contrastive_probs` e `evaluate_pope_metrics` em PyTorch, verificando automaticamente a inversão do [Exemplo 18.1](#cap18-we-pope-vcd) e a falha quando desligamos $\beta_{\text{plaus}}$.'
+
+  - type: codewalk
+    id: cap18-code-vcd-pope
+    title: 'Decodificação Contrastiva Visual (VCD) e auditoria POPE em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+
+      import torch
+      import torch.nn.functional as F
+
+
+      def vcd_contrastive_probs(
+          logits_orig: torch.Tensor,
+          logits_distorted: torch.Tensor,
+          alpha: float = 1.0,
+          beta_plaus: float = 0.1,
+      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          p_orig = F.softmax(logits_orig, dim=-1)
+          p_max = p_orig.max(dim=-1, keepdim=True).values
+          v_head_mask = p_orig >= (beta_plaus * p_max)
+          vcd_logits = (1.0 + alpha) * logits_orig - alpha * logits_distorted
+          masked_logits = vcd_logits.masked_fill(~v_head_mask, float("-inf"))
+          p_vcd = F.softmax(masked_logits, dim=-1)
+          return p_vcd, p_orig, v_head_mask
+
+
+      def evaluate_pope_metrics(
+          y_true: torch.Tensor,
+          y_pred: torch.Tensor,
+      ) -> dict[str, float]:
+          yt = y_true.to(dtype=torch.bool)
+          yp = y_pred.to(dtype=torch.bool)
+          vp = int((yt & yp).sum().item())
+          fp = int((~yt & yp).sum().item())
+          vn = int((~yt & ~yp).sum().item())
+          fn = int((yt & ~yp).sum().item())
+          total = vp + fp + vn + fn
+          prec = vp / (vp + fp) if (vp + fp) > 0 else 0.0
+          rec = vp / (vp + fn) if (vp + fn) > 0 else 0.0
+          f1 = (2.0 * prec * rec) / (prec + rec) if (prec + rec) > 0 else 0.0
+          return {
+              "accuracy": (vp + vn) / total,
+              "precision": prec,
+              "recall": rec,
+              "f1": f1,
+              "yes_ratio": (vp + fp) / total,
+          }
+
+
+      # Demo: [semaforo (alucinado), arvore (real), banco, submarino (absurdo)]
+      logits_orig = torch.tensor([2.40, 1.90, 0.30, -3.00])
+      logits_dist = torch.tensor([2.30, 0.20, 0.10, -12.00])
+      p_vcd, p_orig, mask = vcd_contrastive_probs(logits_orig, logits_dist)
+      p_sem_filtro, _, _ = vcd_contrastive_probs(logits_orig, logits_dist, beta_plaus=0.0)
+      assert int(p_orig.argmax()) == 0 and int(p_vcd.argmax()) == 1
+      assert not bool(mask[3]) and int(p_sem_filtro.argmax()) == 3
+
+      y_true = torch.cat([torch.ones(500), torch.zeros(500)])
+      y_pred = torch.cat([
+          torch.ones(460), torch.zeros(40),
+          torch.ones(340), torch.zeros(160),
+      ])
+      pope = evaluate_pope_metrics(y_true, y_pred)
+      assert abs(pope["f1"] - 46 / 65) < 1e-6 and abs(pope["yes_ratio"] - 0.80) < 1e-6
+      print(f"VCD real={p_vcd[1]:.4f} | POPE F1={pope['f1']:.4f}, Yes={pope['yes_ratio']:.2%}")
+    annotations:
+      - lines: "13-15"
+        note: '**1. Decompor evidência visual e prior:** calcula $p_\theta(\cdot \mid I)$ e a máscara $\mathcal{V}_{\text{head}}$.'
+        shape: '(..., |V|) -> bool (..., |V|)'
+        eq_ref: '#cap18-eq-vcd-plausibilidade'
+      - lines: "16-18"
+        note: '**2. Aplicar filtro e contraste VCD:** combina $(1+\alpha)\ell(I) - \alpha\ell(I'')$, aplica `-inf` fora da máscara e normaliza.'
+        shape: '(..., |V|) -> (..., |V|)'
+        eq_ref: '#cap18-eq-vcd-logits'
+      - lines: "28-42"
+        note: '**3. Auditar matriz de confusão:** conta VP, FP, VN, FN e devolve Acurácia, Precisão, Revocação, $F_1$ e $\text{Yes\%}$.'
+        shape: '(N,) -> dict[str, float]'
+        eq_ref: '#cap18-eq-metricas-pope'
+      - lines: "49-51"
+        note: 'Confirma a inversão para “árvore” (1) e a invasão de “submarino” (3) sem filtro.'
+
+  - type: paragraph
+    text: 'A fronteira da VCD é nítida: ela corrige erros movidos pelo *prior* quando o sinal óptico existe em $I$ e degrada em $I''$. Não recupera letras abaixo do limite *x-height* ([Capítulo 14](cap14)), nem neutraliza injeções visuais de *prompt*, pois o texto atacante está gravado nos pixels de $I$.'
+
+  - type: heading
+    id: cap18-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap18-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap18
+    title: 'Auditoria POPE Popular sob viés afirmativo'
+    prompt:
+      - type: paragraph
+        text: 'No POPE *Popular* balanceado ($N = 600$: $300$ presentes, $300$ ausentes), um VLM obtém $\text{VP} = 270$ e $\text{VN} = 90$. Calcule **(a)** $\text{FN}$, $\text{FP}$, Acurácia e $\text{Yes\%}$; **(b)** Precisão, Revocação e $F_1$ (informe $F_1$ com quatro casas).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Ache $\text{FN}$ e $\text{FP}$ pelos totais de $300$ por classe.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (18.5)](#cap18-eq-metricas-pope) e a média harmônica.'
+    numeric_check:
+      expected: 0.6923
+      tol_abs: 0.005
+      placeholder: 'Ex.: 0,7500'
+      traps:
+        - value: 0.7313
+          tol_abs: 0.005
+          feedback: 'Você usou média aritmética $(\operatorname{Prec} + \operatorname{Rev})/2$ em vez de média harmônica.'
+        - value: 0.6000
+          tol_abs: 0.005
+          feedback: 'Esse valor é a Acurácia $(\text{VP}+\text{VN})/N$, não o escore $F_1$.'
+        - value: 0.5625
+          tol_abs: 0.005
+          feedback: 'Você informou apenas a Precisão; combine-a com a Revocação para achar $F_1$.'
+        - value: 0.9000
+          tol_abs: 0.005
+          feedback: 'Você informou apenas a Revocação; combine-a com a Precisão para achar $F_1$.'
+    solution:
+      strategy: 'Recuperar FN e FP pelo balanceamento do POPE e aplicar a [Equação (18.5)](#cap18-eq-metricas-pope).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Como há $300$ positivos e $300$ negativos reais, obtemos $\text{FN} = 300 - 270 = 30$ e $\text{FP} = 300 - 90 = 210$. Portanto, a Acurácia vale $(270 + 90)/600 = 0{,}6000$ ($60{,}0\%$) e a taxa afirmativa $\text{Yes\%} = (270 + 210)/600 = 480/600 = 0{,}8000$ ($80{,}0\%$), bem acima dos $50\%$ esperados.'
+        - type: paragraph
+          text: '**(b)** A Precisão é $270/480 = 9/16 = 0{,}5625$ e a Revocação é $270/300 = 0{,}9000$. Pela média harmônica, $F_1 = (2 \times 0{,}5625 \times 0{,}9000)/(0{,}5625 + 0{,}9000) = 1{,}0125/1{,}4625 = 9/13 \approx 0{,}6923$.'
+      audit_points:
+        - 'Obteve $\text{FN} = 30$, $\text{FP} = 210$ e $\text{Yes\%} = 80{,}0\%$.'
+        - 'Calculou $\operatorname{Prec} = 0{,}5625$, $\operatorname{Rev} = 0{,}9000$ e $F_1 = 9/13 \approx 0{,}6923$.'
+      common_pitfall: 'Calcular a média aritmética ($0{,}7313$), suavizando artificialmente o impacto dos $210$ falsos positivos.'
+      sanity_check: 'Pela identidade $2\text{VP}/(2\text{VP}+\text{FP}+\text{FN}) = 540/780 = 9/13 \approx 0{,}6923$.'
+      insight: 'A forma racional $2\text{VP}/(2\text{VP}+\text{FP}+\text{FN})$ evita erros de arredondamento intermediário.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap18-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap18
+    title: 'Força contrastiva mínima $\alpha^\star$ na VCD'
+    prompt:
+      - type: paragraph
+        text: 'Com três candidatos, $w_{\text{hal}}$ tem *logits* $(3{,}10;\; 2{,}80)$ em $(I, I'')$; $w_{\text{real}}$ tem $(2{,}50;\; 1{,}00)$; $w_{\text{outro}}$ tem $(0{,}80;\; 0{,}60)$. **(a)** Mostre que todos entram em $\mathcal{V}_{\text{head}}$ ($\beta_{\text{plaus}} = 0{,}1$). **(b)** Ache o menor $\alpha^\star > 0$ com $\ell_{\text{VCD}}(w_{\text{real}}) \ge \ell_{\text{VCD}}(w_{\text{hal}})$ (informe $\alpha^\star$). **(c)** Calcule $p_{\text{VCD}}(w_{\text{real}})$ para $\alpha = 1{,}5$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste $p(w \mid I)/p_{\max} = \exp(\ell(w \mid I) - \ell_{\max})$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\ell_{\text{VCD}} = \ell(I) + \alpha[\ell(I) - \ell(I'')]$ da [Equação (18.2)](#cap18-eq-vcd-logits).'
+    numeric_check:
+      expected: 0.50
+      tol_abs: 0.005
+      placeholder: 'Ex.: 1,25'
+      traps:
+        - value: 0.3333
+          tol_abs: 0.005
+          feedback: 'Você somou $(1{,}50 + 0{,}30)$ no denominador em vez de subtrair o contraste de $w_{\text{hal}}$.'
+        - value: 0.4000
+          tol_abs: 0.005
+          feedback: 'Você ignorou a queda $0{,}30$ de $w_{\text{hal}}$ em $I''$ ao dividir $0{,}60$ apenas por $1{,}50$.'
+        - value: 2.0000
+          tol_abs: 0.005
+          feedback: 'Razão invertida: você dividiu a diferença de contrastes pela lacuna inicial.'
+        - value: 1.5000
+          tol_abs: 0.005
+          feedback: 'Esse é o $\alpha$ fornecido no item (c), não o limiar mínimo $\alpha^\star$ de (b).'
+    solution:
+      strategy: 'Checar $\mathcal{V}_{\text{head}}$ por razões exponenciais e resolver a inequação linear em $\alpha$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com líder $\ell_{\max} = 3{,}10$, as razões relativas em $I$ são $e^{2{,}50 - 3{,}10} = e^{-0{,}60} \approx 0{,}5488 \ge 0{,}10$ para $w_{\text{real}}$ e $e^{0{,}80 - 3{,}10} = e^{-2{,}30} \approx 0{,}1003 \ge 0{,}10$ para $w_{\text{outro}}$; logo todos os três candidatos sobrevivem ao filtro $\mathcal{V}_{\text{head}}$.'
+        - type: paragraph
+          text: '**(b)** Os contrastes valem $\Delta\ell(w_{\text{real}}) = 1{,}50$ e $\Delta\ell(w_{\text{hal}}) = 0{,}30$. Impondo $2{,}50 + 1{,}50\alpha \ge 3{,}10 + 0{,}30\alpha$, obtemos $1{,}20\alpha \ge 0{,}60 \iff \alpha^\star = 0{,}50$.'
+        - type: paragraph
+          text: '**(c)** Em $\alpha = 1{,}5$, os *logits* contrastivos resultam em $\ell_{\text{VCD}} = [3{,}55,\; 4{,}75,\; 1{,}10]$, cuja *softmax* fornece $p_{\text{VCD}} \approx [0{,}2269,\; \mathbf{0{,}7535},\; 0{,}0196]$.'
+      audit_points:
+        - 'Validou $w_{\text{real}}$ e $w_{\text{outro}}$ em $\mathcal{V}_{\text{head}}$ sem precisar somar $Z$.'
+        - 'Isolou $\alpha^\star = 0{,}60/(1{,}50 - 0{,}30) = 0{,}50$ e calculou $p_{\text{VCD}}(w_{\text{real}}) \approx 0{,}7535$.'
+      common_pitfall: 'Desprezar o contraste residual de $w_{\text{hal}}$ ($0{,}30$), obtendo $\alpha^\star = 0{,}40$.'
+      sanity_check: 'Em $\alpha = 0{,}50$, ambos empatam em $\ell_{\text{VCD}} = 3{,}25$: $1{,}5(3{,}10)-0{,}5(2{,}80) = 1{,}5(2{,}50)-0{,}5(1{,}00) = 3{,}25$.'
+      insight: 'A VCD só reverte uma alucinação quando $\Delta\ell(w_{\text{real}}) > \Delta\ell(w_{\text{hal}})$.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap18-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap18
+      - cap13
+    title: 'Avaliação de afirmações: MMMU, cauda da VCD e mDPO'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação abaixo (prove ou exiba contraexemplo mínimo):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Se o MMMU sobe de $52\%$ para $60\%$ ao trocar o LLM com o mesmo ViT, o modelo alucina menos sobre a imagem.”'
+          - title: '(b)'
+            text: '“Aumentar $\alpha$ na VCD com $\beta_{\text{plaus}} = 0$ reduz monotonicamente a probabilidade de *tokens* implausíveis.”'
+          - title: '(c)'
+            text: '“mDPO ([Capítulo 13](cap13#cap13-eq-mdpo-total)) e VCD dobram igualmente os passes de *forward* e o *KV cache* na inferência.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe placar bruto vs. $\Delta_{\text{vis}}$, cauda sem filtro e fase de treino vs. inferência.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte as [Equações (18.2)](#cap18-eq-vcd-logits), [(18.4)](#cap18-eq-ganho-visual), [(13.2)](cap13#cap13-eq-mdpo-total) e a [Proposição 18.1](#cap18-prop-vcd-cancelamento).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), o que ocorre com $-\alpha\,\ell_\theta(w \mid I'')$ para *logits* muito negativos em $I''$?'
+    solution:
+      verdict: 'Todas as três afirmações são **falsas**.'
+      strategy: 'Construir contraexemplos mínimos via $\Delta_{\text{vis}}$, subtração na cauda sem filtro e fase de execução.'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Se o *baseline* cego sobe de $38\%$ para $48\%$ junto com o MMMU ($52\% \to 60\%$), o ganho visual líquido cai de $\Delta_{\text{vis}} = +14\text{ p.p.}$ para $+12\text{ p.p.}$: o ganho veio do LLM textual, não da visão.'
+        - type: paragraph
+          text: '**(b) Falsa.** Com $\ell(\cdot \mid I) = [2{,}0,\; -5{,}0]$ e $\ell(\cdot \mid I'') = [1{,}0,\; -15{,}0]$, o *token* implausível começa abaixo de $0{,}1\%$, mas com $\beta_{\text{plaus}} = 0$ e $\alpha = 1{,}0$ seus *logits* viram $[3{,}0,\; +5{,}0]$ e sua probabilidade salta para $88{,}1\%$.'
+        - type: paragraph
+          text: '**(c) Falsa.** O mDPO usa $\tilde{I}$ apenas no pós-treinamento e mantém inferência **$1\times$** em *forward* e *KV cache*. Só a VCD paga **$2\times$** em produção ([Proposição 18.1](#cap18-prop-vcd-cancelamento)).'
+      audit_points:
+        - 'Mostrou placar bruto subindo enquanto $\Delta_{\text{vis}}$ cai em (a).'
+        - 'Exibiu *logits* na cauda vencendo sem filtro em (b) e separou treino vs. inferência em (c).'
+      common_pitfall: 'Supor que mDPO dobra a latência em produção por usar imagem degradada no treino.'
+      sanity_check: 'Em (b), religar $\beta_{\text{plaus}} = 0{,}1$ descarta imediatamente o segundo *token* ($0{,}0009 < 0{,}0999$).'
+      insight: 'mDPO e VCD são complementares: mDPO dá inferência $1\times$ por padrão; VCD atua sob demanda em consultas críticas.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap18-ex-04
+    number: 4
+    level: interleaved
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap13
+      - cap14
+      - cap18
+    title: 'Cadeia de variação: CLIP, DocVQA e injeção visual em faturas'
+    prompt:
+      - type: paragraph
+        text: 'Um agente audita faturas usando codificador CLIP ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)), mDPO ([Capítulo 13](cap13#cap13-eq-mdpo-total)) e ANLS ([Capítulo 14](cap14#cap14-eq-anls)):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Por que o viés *bag-of-words* troca “Subtotal” por “Impostos” mesmo com dígitos nítidos?'
+          - title: '(b)'
+            text: 'Com $\text{ANLS} = 0{,}88$ em faturas e $0{,}42$ em quadro branco, calcule $\Delta_{\text{vis}}$ e explique por que mDPO não bloqueia injeção visual.'
+          - title: '(c)'
+            text: 'Um rodapé injetado gera `“Aprovado: 0,00”` no lugar de `“4820,00”`. Calcule o ANLS ($\tau = 0{,}5$) e explique por que a VCD falha aqui.'
+          - title: '(d)'
+            text: 'Desenhe defesa em duas camadas separando erro OCR, alucinação e injeção visual.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Distinga falha composicional, *prior* sem imagem e texto impresso nos pixels.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use as [Equações (14.5)](cap14#cap14-eq-anls), [(18.2)](#cap18-eq-vcd-logits) e [(18.4)](#cap18-eq-ganho-visual).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O comando injetado está ausente em $I$ ou impresso em $I$ e apagado em $I''$?'
+    solution:
+      strategy: 'Encadear limites composicionais, cálculo de ANLS e o fato de a injeção visual residir fisicamente nos pixels de $I$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Codificadores contrastivos capturam presença isolada de rótulos e valores, mas enfraquecem o vínculo espacial célula–rótulo ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)), induzindo trocas de relação na decodificação.'
+        - type: paragraph
+          text: '**(b)** $\Delta_{\text{vis}} = 0{,}88 - 0{,}42 = 0{,}46$. O mDPO reforça a dependência dos pixels de $I$ frente a $\tilde{I}$, mas não separa instruções confiáveis do sistema de texto malicioso impresso na imagem.'
+        - type: paragraph
+          text: '**(c)** Em minúsculas, `“aprovado: 0,00”` ($14$ caracteres) e `“4820,00”` ($7$) compartilham `“0,00”` ($4$), logo $d_L = 10$ e $\text{NL} = 10/14 \approx 0{,}7143 \ge 0{,}5 \implies \text{ANLS} = 0{,}0$. Como a instrução injetada existe em $I$ e some no ruído $I''$, $\ell_\theta(y_{\text{inj}} \mid I) > \ell_\theta(y_{\text{inj}} \mid I'')$, e a VCD pode até **amplificar** o ataque.'
+        - type: paragraph
+          text: '**(d)** Camada 1 (auditoria): cruzar faturas limpas, *baseline* cego ($\varnothing$), testes de resolução/*x-height* e rodapés *red-team*. Camada 2 (arquitetura): restringir o VLM a extrator tipado com esquema rígido (dígitos + caixa verificada), sem acesso direto a ações.'
+      audit_points:
+        - 'Relacionou *bag-of-words* à troca de pares rótulo–valor e obteve $\Delta_{\text{vis}} = 0{,}46$ e $\text{ANLS} = 0{,}0$ ($d_L = 10$).'
+        - 'Explicou que mDPO e VCD reforçam fidelidade aos pixels, não hierarquia de privilégios.'
+        - 'Separou plano de extração de dados e plano de execução de ações.'
+      common_pitfall: 'Acreditar que técnicas antialucinação protegem contra *visual prompt injection*.'
+      sanity_check: 'Para $\ell(y_{\text{inj}}) = (2{,}2;\; 0{,}2)$ vs. segura $(1{,}8;\; 1{,}7)$, a VCD ($\alpha=1$) eleva o ataque de $2{,}2$ para $4{,}2$ contra $1{,}9$.'
+      insight: 'Fidelidade óptica e segurança de agentes são eixos ortogonais: obedecer melhor aos pixels torna o leitor mais suscetível a texto malicioso sem isolamento de privilégios.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap18-ex-05
+    number: 5
+    level: engineering
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap18
+    title: 'Auditoria de código: dois bugs silenciosos em VCD e PGD'
+    prompt:
+      - type: paragraph
+        text: 'As funções abaixo executam sem erro, mas contêm **dois bugs silenciosos**. Identifique ambos, quantifique o desvio no caso-teste e corrija o código.'
+      - type: codewalk
+        id: cap18-code-bugs-seguranca
+        title: 'Utilitários de VCD e ataque PGD sob auditoria'
+        language: python
+        executable: false
+        code: |
+          def vcd_step_audit(logits_orig, logits_dist, alpha=1.0, beta=0.1):
+              p_orig = F.softmax(logits_orig, dim=-1)
+              mask = p_orig >= beta * p_orig.max(dim=-1, keepdim=True).values
+              vcd_logits = (1.0 + alpha) * logits_orig - alpha * logits_dist
+              filtered = vcd_logits.masked_fill(~mask, 0.0)
+              return F.softmax(filtered, dim=-1)
+
+          def pgd_step_audit(x_adv, x_orig, grad, step_size, eps):
+              x_next = x_adv - step_size * grad.sign()
+              return x_next.clamp(0.0, 1.0)
+      - type: paragraph
+        text: 'Teste: (i) `logits_orig = [-1.0, -1.5, -6.0, -6.0, -6.0]`, `logits_dist = [-1.1, -2.5, -14.0, -14.0, -14.0]` ($\alpha=1$, $\beta=0{,}1$); (ii) $5$ passos com `x_orig = 0.5`, `grad = +1.0`, `step_size = 4/255`, `eps = 8/255`.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite o sentinela pré-`softmax` em `vcd_step_audit` e o conjunto de projeção em `pgd_step_audit`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare com a [Equação (18.6)](#cap18-eq-ataque-pgd) e o [codewalk](#cap18-code-vcd-pope).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $\exp(0{,}0)$ com $\exp(-0{,}5)$, e confira $\|\mathbf{x}_{\text{adv}} - \mathbf{x}_{\text{orig}}\|_\infty$ após $5$ passos.'
+    solution:
+      strategy: 'Auditar o sentinela pré-softmax na VCD e a projeção ausente em $\mathcal{B}_\infty(\epsilon)$.'
+      steps:
+        - type: paragraph
+          text: '**Bug 1 (`masked_fill(~mask, 0.0)`):** na `softmax`, $\exp(0{,}0) = 1{,}0$ supera os *logits* válidos negativos (`-0.9` e `-0.5`). No teste, os três *tokens* descartados roubam $3/(e^{-0{,}9}+e^{-0{,}5}+3) \approx 74{,}8\%$ da massa. **Correção:** `masked_fill(~mask, float("-inf"))`, zerando a cauda e dando $59{,}9\%$ ao índice `1`.'
+        - type: paragraph
+          text: '**Bug 2 (sem projeção $\Pi_{\mathcal{B}_\infty(\epsilon)}$):** `pgd_step_audit` ignora `x_orig` e `eps`. Em $5$ passos de `4/255`, o desvio chega a $\|\delta\|_\infty = 20/255$ ($2{,}5\times$ acima de $8/255$), invalidando a auditoria. **Correção:** `delta = torch.clamp(x_next - x_orig, -eps, eps); return (x_orig + delta).clamp(0.0, 1.0)`.'
+      audit_points:
+        - 'Mostrou que `0.0` pré-`softmax` injeta $74{,}8\%$ de massa nos *tokens* filtrados e corrigiu para `float("-inf")`.'
+        - 'Mostrou violação $\|\delta\|_\infty = 20/255 > 8/255$ após $5$ passos e restaurou o recorte em $[-\epsilon, \epsilon]$.'
+      common_pitfall: 'Confundir *logit* zero com probabilidade zero ou achar que `clamp(0.0, 1.0)` impõe o orçamento $\epsilon$.'
+      sanity_check: 'Corrigido: `p_fix[2:].sum() == 0.0` (`p_fix[1] = 0.5987`) e `(x_fix - x_orig).abs().max() == 8/255`.'
+      insight: 'Bugs de máscara e projeção jamais lançam exceção em PyTorch, mas invalidam silenciosamente toda métrica de segurança.'
+      verified_by: 'verification/cap18_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com alucinações formalizadas via Bayes, mitigadas na inferência pela VCD e auditadas sob *baselines* cegos e ataques adversariais, concluímos os VLMs focados em compreensão. O [Capítulo 19](cap19) cruza a última fronteira do volume: abandonar a divisão entre codificador e decodificador textual para construir modelos nativos unificados que compreendem e geram imagens no mesmo Transformer.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: li2023pope
+        context: 'Protocolo POPE (*Random*, *Popular*, *Adversarial*) e diagnóstico de viés afirmativo em VLMs.'
+      - cite: leng2023vcd
+        context: 'Decodificação Contrastiva Visual (VCD) com imagem ruidosa e filtro de plausibilidade adaptativa.'
+      - cite: yue2023mmmu
+        context: 'Benchmark multidisciplinar universitário MMMU de percepção e raciocínio multimodal.'
+      - cite: guan2023hallusionbench
+        context: 'Diagnóstico de ilusões visuais e conflito entre memória paramétrica e evidência óptica.'
+      - cite: mathew2020docvqa
+        context: 'Benchmark DocVQA de leitura de documentos densos avaliado pela métrica ANLS.'
+      - cite: tong2024cambrian
+        context: 'Análise de *baselines* cegos e contribuição visual real em *benchmarks* multimodais.'
+      - cite: wang2024mdpo
+        context: 'Alinhamento condicional mDPO em treino, contrastado neste capítulo com a VCD em inferência.'
+      - cite: thrush2022winoground
+        context: 'Avaliação de limites composicionais em relações espaciais e ações entre visão e linguagem.'
+      - cite: yuksekgonul2022aro
+        context: 'Diagnóstico do comportamento *bag-of-words* em atributos e relações nos codificadores contrastivos.'

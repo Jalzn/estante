@@ -1,0 +1,731 @@
+id: cap11
+kind: chapter
+number: "11"
+title: 'Treinamento Distribuído Heterogêneo: Balanceamento de Carga e Paralelismo Multimodal'
+summary: 'Eficiência de passo sob cargas multimodais assimétricas, empacotamento guloso LPT, desacoplamento ViT/LLM com All-to-All, paralelismo assimétrico FSDP/TP e paralelismo de contexto comparando DeepSpeed-Ulysses e Ring Attention.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Em um *cluster* de $64$ placas gráficas treinando um VLM sobre lotes mistos, a placa $0$ sorteia um texto puro ($256$ *tokens*, zero imagens), enquanto a placa $7$ sorteia um vídeo com $16$ quadros ($4\,608$ *tokens* visuais e $16$ passagens pelo codificador visual). Em frações de segundo, as outras $63$ placas terminam seu passo e ficam ociosas na barreira de sincronização, esperando a única placa retardatária antes de trocar gradientes.'
+
+  - type: chapter_contract
+    context: 'Estendemos a contabilidade de FLOPs do [Capítulo 10](cap10) para *clusters* multi-GPU, ligando o empacotamento *NaViT* ([Capítulo 02](cap02#cap02-navit-nativa)) às escalas do *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)) e do *Prisma-VLM* ([Capítulo 07](cap07#cap07-diag-prisma-vlm)).'
+    prerequisites:
+      - 'Contabilidade de FLOPs, ativações e atenção quadrática em VLMs ([Capítulo 10](cap10)).'
+      - 'Arquitetura modular do *Prisma-VLM* e empacotamento em resolução dinâmica ([Capítulo 02](cap02#cap02-navit-nativa) e [Capítulo 07](cap07#cap07-diag-prisma-vlm)).'
+      - 'Atenção em blocos (*FlashAttention*) [@dao2022flashattention] e sincronização de gradientes.'
+    objectives:
+      - 'Formular a eficiência de passo $\eta_{\text{step}}$ sob cargas heterogêneas (ViT + LLM).'
+      - 'Projetar o empacotamento guloso LPT e o desacoplamento ViT/LLM via *All-to-All*.'
+      - 'Comparar paralelismo assimétrico e de contexto (*DeepSpeed-Ulysses* vs. *Ring Attention*) sob GQA.'
+      - 'Validar em PyTorch o escalonador LPT multimodal e a *Ring Attention* com *softmax online*.'
+    key_terms:
+      - term: 'Eficiência de passo ($\eta_{\text{step}}$)'
+        role: 'Razão entre o tempo médio e o tempo máximo antes da barreira síncrona.'
+      - term: 'Retardatário (*straggler*)'
+        role: 'Processo mais lento do lote que dita o tempo total do passo.'
+      - term: 'Desacoplamento ViT/LLM'
+        role: 'Repartição uniforme de quadros no ViT seguida de *All-to-All* dos *embeddings*.'
+      - term: 'Paralelismo de contexto'
+        role: 'Fatiamento da sequência $T$ entre GPUs via *Ulysses* ou *Ring Attention*.'
+
+  - type: heading
+    id: cap11-anatomia-desequilibrio
+    level: 2
+    text: 'Anatomia do desequilíbrio de carga multimodal'
+
+  - type: paragraph
+    text: 'Em texto puro sob **DP** (*Data Parallelism*, paralelismo de dados), cada **GPU** (*Graphics Processing Unit*, unidade de processamento gráfico) recebe o mesmo comprimento fixo de *tokens*. Com operações idênticas, todos os *ranks* alcançam juntos a coletiva *All-Reduce*.'
+
+  - type: paragraph
+    text: 'Em VLMs treinados sobre texto, imagens únicas, documentos intercalados [@laurencon2023obelics] e vídeo [@li2024llavaonevision], essa simetria quebra. Cada *rank* $r \in \{0, \dots, G-1\}$ executa $K_r$ passagens no ViT [@dosovitskiy2020vit] e processa $T_r = N_{v,r}'' + T_{\text{txt},r}$ *tokens* no LLM.'
+
+  - type: paragraph
+    text: 'Seguimos quatro submetas fixas: **(1) estimar o custo multimodal (ViT + LLM)**, **(2) equilibrar microlotes e desacoplar o ViT**, **(3) dimensionar a comunicação de sequência** e **(4) verificar equivalência numérica e limites**. Modelamos primeiro a carga de treino (*forward* mais *backward*, fator $3\times$) no *rank* $r$.'
+
+  - type: formula
+    id: cap11-eq-custo-rank
+    label: "(11.1)"
+    latex: |
+      C_r = \alpha K_r + \beta T_r + \gamma \sum_{s \in \mathcal{B}_r} T_s^2
+    intuition: 'A carga de cada GPU soma o trabalho do ViT em $K_r$, as projeções lineares do LLM em $T_r$ e a atenção quadrática de cada sequência empacotada.'
+    annotations:
+      - symbol: '\alpha, K_r'
+        meaning: 'FLOPs de treino por quadro (ViT + conector) e número de quadros no *rank* $r$.'
+      - symbol: '\beta, T_r'
+        meaning: 'FLOPs lineares por *token* no LLM e soma $T_r = \sum_{s \in \mathcal{B}_r} T_s$.'
+      - symbol: '\gamma'
+        meaning: 'Coeficiente quadrático causal no LLM ($\gamma = 6Ld$ em treino).'
+
+  - type: paragraph
+    text: 'No *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)), um quadro de $448 \times 504$ pixels ($N_v = 1152$ *patches* de $14 \times 14$, comprimidos para $N_v'' = 288$ *tokens*) custa $\alpha \approx 3{,}40\text{ TFLOPs/quadro}$ no ViT estilo SigLIP [@zhai2023siglip] mais conector. No LLM ($L = 32, d = 4096, n_{\text{kv}} = 8, d_{\text{ff}} = 14336$), temos $\beta \approx 0{,}04188\text{ TFLOPs/token}$ e $\gamma = 6Ld \approx 7{,}864 \times 10^{-7}\text{ TFLOPs/token}^2$.'
+
+  - type: paragraph
+    text: 'Conferindo os extremos da [Equação (11.1)](#cap11-eq-custo-rank): em texto curto ($K_r = 0, T_r = 256$), o custo é apenas $10{,}77\text{ TFLOPs}$. Em um vídeo de $16$ quadros ($K_r = 16, T_r = 4864$), o ViT soma $54{,}40\text{ TFLOPs}$ e a atenção quadrática $18{,}61\text{ TFLOPs}$, passando de $276\text{ TFLOPs}$.'
+
+  - type: paragraph
+    text: 'Como a barreira síncrona aguarda o processo mais lento ($\max_r t_r$), a fração útil do *cluster* sob $t_r \propto C_r$ é medida pela **eficiência de passo**.'
+
+  - type: formula
+    id: cap11-eq-eficiencia-passo
+    label: "(11.2)"
+    latex: |
+      \eta_{\text{step}}
+      = \frac{\bar{t}}{\max_{0 \le r < G} t_r}
+      = \frac{\sum_{r=0}^{G-1} C_r}{G \max_{0 \le r < G} C_r},
+      \qquad
+      \text{ociosidade} = 1 - \eta_{\text{step}}
+    intuition: 'Mede quanto do tempo agregado do cluster executa cálculo útil em vez de esperar o retardatário.'
+    annotations:
+      - symbol: 'G'
+        meaning: 'Número de GPUs sincronizadas no grupo de dados.'
+      - symbol: '\max_r C_r'
+        meaning: 'Carga do *rank* retardatário (*makespan* do passo).'
+
+  - type: paragraph
+    text: 'Se todas as placas recebem carga igual, $\eta_{\text{step}} = 1$. Se uma única GPU concentra quase todo o trabalho e as outras $G - 1$ têm carga desprezível, $\eta_{\text{step}} \to 1/G$: com $G = 64$, apenas $1{,}56\%$ do hardware trabalha de fato.'
+
+  - type: callout
+    variant: proposition
+    id: cap11-prop-cota-desequilibrio
+    title: 'Concentração de carga e garantia do escalonamento LPT'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $G \ge 2$ GPUs síncronas e $M$ amostras multimodais com custos positivos $c_1, \dots, c_M$ da [Equação (11.1)](#cap11-eq-custo-rank).'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Concentração:** se o retardatário absorve fração $\rho = C_{\max}/\sum_r C_r \in [1/G, 1]$, então $\eta_{\text{step}} = 1/(G\rho)$.'
+          - text: '**Garantia LPT:** ordenar custos em ordem decrescente e atribuir cada item ao *rank* menos carregado — regra **LPT** (*Longest Processing Time*, maior tempo primeiro) — satisfaz $C_{\max}^{\text{LPT}} \le \bigl(\frac{4}{3} - \frac{1}{3G}\bigr) C_{\max}^*$, logo $\eta_{\text{step}}^{\text{LPT}} > 0{,}75\,\eta_{\text{step}}^*$.'
+    proof:
+      idea: 'A primeira parte divide numerador e denominador pela soma global $C_{\text{tot}}$. Na segunda, o último item $k$ inserido no retardatário limita o excesso sobre a média por $(1 - 1/G)c_k$, com $c_k \le C_{\max}^*/3$ nos casos não triviais.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1)** Pela [Equação (11.2)](#cap11-eq-eficiencia-passo), com $C_{\text{tot}} = \sum_r C_r$ e $\rho = C_{\max}/C_{\text{tot}}$, obtemos $\eta_{\text{step}} = C_{\text{tot}}/(G C_{\max}) = 1/(G\rho)$.'
+        - type: paragraph
+          text: '**(2)** Seja $k$ a última amostra alocada ao *rank* de carga $C_{\max}^{\text{LPT}}$. Antes de inserir $k$, cada *rank* tinha carga $\ge C_{\max}^{\text{LPT}} - c_k$. Somando nos $G$ *ranks* e adicionando $c_k$, temos $C_{\text{tot}} \ge G(C_{\max}^{\text{LPT}} - c_k) + c_k$, isto é, $C_{\max}^{\text{LPT}} \le C_{\text{tot}}/G + (1 - 1/G)c_k$.'
+        - type: paragraph
+          text: 'Se o retardatário só tem o item $k$, então $C_{\max}^{\text{LPT}} = c_k = C_{\max}^*$. Caso contrário, a ordenação decrescente implica $c_k \le C_{\max}^*/3$ (quando há ao menos três itens em algum *rank* no ótimo ou no LPT), logo $C_{\max}^{\text{LPT}} \le \bigl(\frac{4}{3} - \frac{1}{3G}\bigr) C_{\max}^*$ e $\eta_{\text{step}}^{\text{LPT}} \ge \frac{3G}{4G-1}\eta_{\text{step}}^* > 0{,}75\,\eta_{\text{step}}^*$.'
+
+  - type: paragraph
+    text: 'Se uma amostra gigante ultrapassar sozinha a média ($c_{\max} > C_{\text{tot}}/G$), nenhuma permutação de amostras inteiras alcança $\eta_{\text{step}} = 1$. Precisamos empacotar janelas amplas e desacoplar o ViT do LLM.'
+
+  - type: heading
+    id: cap11-balanceamento-desacoplamento
+    level: 2
+    text: 'Balanceamento de microlotes e desacoplamento ViT/LLM'
+
+  - type: paragraph
+    text: 'A primeira defesa opera no carregador de dados: um *buffer* global reúne $M \gg G$ exemplos (correspondendo a um passo de acumulação de gradientes), avalia $c_i$ pela [Equação (11.1)](#cap11-eq-custo-rank) e distribui o trabalho por LPT. Em cada GPU, sequências curtas concatenam-se sem *padding* com máscara bloco-diagonal e *FlashAttention* de comprimento variável [@dao2022flashattention], estendendo o *NaViT* ([Capítulo 02](cap02#cap02-navit-nativa)) [@dehghani2023navit] ao LLM.'
+
+  - type: paragraph
+    text: 'Porém, equilibrar apenas $C_r$ não evita que um *rank* tenha texto longo ($K_r = 0$) enquanto outro acumule dezenas de quadros. A segunda defesa, usada em *Qwen2-VL* [@wang2024qwen2vl] e *InternVL* [@chen2023internvl], é o **desacoplamento ViT/LLM**: todos os $K_{\text{tot}} = \sum_r K_r$ quadros do lote global são repartidos igualmente entre as $G$ GPUs ($\lfloor K_{\text{tot}}/G \rfloor$ ou $\lceil K_{\text{tot}}/G \rceil$ por placa) durante o ViT e o conector.'
+
+  - type: paragraph
+    text: 'Em seguida, uma única coletiva ***All-to-All*** entrega os *embeddings* visuais $(N_{v,i}'', d)$ ao *rank* dono da sequência textual correspondente (e devolve os gradientes no *backward*). A [Equação (11.3)](#cap11-eq-volume-desacoplamento) limita o volume enviado por GPU.'
+
+  - type: formula
+    id: cap11-eq-volume-desacoplamento
+    label: "(11.3)"
+    latex: |
+      V_{\text{ViT}\to\text{LLM}}
+      \le \left\lceil \frac{K_{\text{tot}}}{G} \right\rceil \cdot N_v' \cdot d \cdot b
+    intuition: 'Redistribuir após o conector trafega apenas vetores já comprimidos ($N_v'' \ll N_v$) em vez de imagens brutas.'
+    annotations:
+      - symbol: 'K_{\text{tot}}'
+        meaning: 'Total de imagens ou quadros no lote global.'
+      - symbol: 'b'
+        meaning: 'Bytes por escalar ($b = 2\text{ B}$ em BF16).'
+
+  - type: paragraph
+    text: 'No *Prisma-8B* ($d = 4096, N_v'' = 288, b = 2\text{ B}$), cada quadro comprimido mede $2{,}25\text{ MiB}$. Redistribuir $4$ quadros por GPU move no máximo $9{,}0\text{ MiB}$, transferidos em menos de $0{,}05\text{ ms}$ em NVLink, fração mínima do tempo economizado no ViT.'
+
+  - type: paragraph
+    text: 'Compare no diagrama abaixo a linha do tempo do paralelismo ingênuo (topo, com bolhas de espera antes do *All-Reduce*) contra o fluxo desacoplado (base), onde quadros divididos igualmente no ViT trocam *embeddings* via *All-to-All* antes do passo LPT no LLM.'
+
+  - type: diagram
+    id: cap11-diag-paralelismo-vlm
+    title: 'Lote heterogêneo ingênuo versus empacotamento balanceado e desacoplamento ViT/LLM'
+    engine: svg_asset
+    src: 'assets/diagrams/paralelismo-heterogeneo-vlm.svg'
+    caption: 'Linha do tempo em 4 GPUs: paralelismo ingênuo dominado por bolhas de espera (topo) versus desacoplamento ViT/LLM com troca All-to-All de embeddings comprimidos e packing LPT (base).'
+    alt: 'Diagrama em dois painéis comparando quatro GPUs no tempo. No topo, texto curto, uma imagem, quatro imagens e vídeo de doze quadros geram longas bolhas ociosas até o All-Reduce. Na base, os quadros são repartidos igualmente no ViT, trocados por uma faixa curta de All-to-All e processados em microlotes equilibrados por LPT no LLM.'
+
+  - type: paragraph
+    text: 'A faixa estreita do *All-to-All* reflete a compressão $4\times$ do conector antes da rede. Além da vazão, repartir quadros elimina um erro clássico de sincronização em treinamento distribuído.'
+
+  - type: callout
+    variant: pitfall
+    id: cap11-pitfall-ddp-vit-ocioso
+    title: 'Armadilha: travamento em DDP/FSDP com rank de texto puro'
+    blocks:
+      - type: paragraph
+        text: 'Em **DDP** (*Distributed Data Parallel*, paralelismo de dados distribuído) ou FSDP com ViT descongelado ([Capítulo 09](cap09)), um *rank* sem imagens ($K_r = 0$) que pula o `forward` do ViT não gera gradientes visuais. Quando os demais *ranks* reduzem os gradientes do ViT no *backward*, ocorre travamento (*deadlock*). O desacoplamento ViT/LLM elimina a falha garantindo quadros reais em todas as GPUs sempre que $K_{\text{tot}} \ge G$.'
+
+  - type: paragraph
+    text: 'Verifique a conta de eficiência do desacoplamento visual antes de passarmos ao paralelismo de contexto.'
+
+  - type: checkpoint
+    id: cap11-chk-desacoplamento
+    title: 'Eficiência visual antes e depois do desacoplamento'
+    prompt: 'Em $G = 16$ GPUs, apenas os *ranks* $0$ e $1$ possuem imagens ($K_0 = K_1 = 8$), enquanto os demais $14$ têm texto puro ($K_r = 0$). Desprezando a rede, qual é $\eta_{\text{ViT}}$ antes e depois do desacoplamento?'
+    answer:
+      - type: paragraph
+        text: 'Antes: $\bar{K} = 16/16 = 1$ e $K_{\max} = 8 \Rightarrow \eta_{\text{ViT}} = 1/8 = 12{,}5\%$. Depois: $1$ quadro em cada uma das $16$ GPUs $\Rightarrow \eta_{\text{ViT}} = 100\%$ (ganho de $8\times$, sem *ranks* ociosos no ViT). **Critério:** acertou se obteve $12{,}5\%$ antes e $100\%$ depois.'
+
+  - type: heading
+    id: cap11-paralelismo-longo-contexto
+    level: 2
+    text: 'Paralelismo assimétrico e contexto multimodal longo'
+
+  - type: paragraph
+    text: 'Em escala industrial, o ViT do *Prisma-8B* (ou *Prisma-72B*) tem apenas $\sim 0{,}4\text{ B}$ parâmetros contra $8\text{ B}$ ou $72\text{ B}$ no LLM. Aplicar **TP** (*Tensor Parallelism*, paralelismo de tensor) ao ViT fragmenta matrizes estreitas ($d_v = 1152$) e impõe dois *All-Reduce* em cada uma das $27$ camadas visuais.'
+
+  - type: paragraph
+    text: 'Sistemas heterogêneos separam as malhas por submodelo: o ViT roda em DP ou **FSDP** (*Fully Sharded Data Parallel*, paralelismo de dados totalmente particionado) / **ZeRO** (*Zero Redundancy Optimizer*, otimizador de redundância zero) sem TP, enquanto o LLM combina TP intranó (NVLink), FSDP/ZeRO entre nós e **PP** (*Pipeline Parallelism*, paralelismo de *pipeline*) em $\ge 72\text{ B}$. No *activation checkpointing* seletivo, recomputam-se blocos inteiros do ViT (baratos em FLOPs) e apenas atenção e SwiGLU no LLM.'
+
+  - type: paragraph
+    text: 'Para vídeos longos ($T = 16\,384$ a $131\,072$ *tokens*), uma única sequência estoura a HBM mesmo com FSDP e *FlashAttention* [@dao2022flashattention]. Técnicas de **SP** (*Sequence Parallelism*, paralelismo de sequência) ou **CP** (*Context Parallelism*, paralelismo de contexto) fatiam $T$ em $P_{\text{sp}}$ GPUs sob dois desenhos principais.'
+
+  - type: paragraph
+    text: 'No ***DeepSpeed-Ulysses***, cada GPU parte com fatia $T/P_{\text{sp}}$ e todas as $h$ cabeças. Um *All-to-All* troca o *layout* para a sequência inteira $T$ com $h/P_{\text{sp}}$ cabeças locais, roda *FlashAttention* e um segundo *All-to-All* restaura o *layout*. Sob GQA com $P_{\text{sp}} \le n_{\text{kv}}$ (sem replicar chaves e valores), cada GPU envia a fração $(P_{\text{sp}}-1)/P_{\text{sp}}$ de $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ na ida e $\mathbf{O}$ na volta.'
+
+  - type: formula
+    id: cap11-eq-comm-ulysses
+    label: "(11.4)"
+    latex: |
+      V_{\text{Ulysses}}
+      = \frac{P_{\text{sp}} - 1}{P_{\text{sp}}}
+        \cdot \frac{T}{P_{\text{sp}}}
+        \cdot 2\bigl(d + d_{\text{kv}}\bigr) \cdot b,
+      \qquad P_{\text{sp}} \le n_{\text{kv}}
+    intuition: 'O volume por GPU cai com $1/P_{\text{sp}}$, mas exige dois All-to-All bloqueantes por camada e limita-se a $P_{\text{sp}} \le n_{\text{kv}}$.'
+    annotations:
+      - symbol: 'P_{\text{sp}}'
+        meaning: 'Número de GPUs no grupo de paralelismo de sequência.'
+      - symbol: 'd_{\text{kv}} = n_{\text{kv}} d_k'
+        meaning: 'Largura de chaves ou valores em GQA ($d_{\text{kv}} = d$ em **MHA**, *Multi-Head Attention*, atenção multicabeça).'
+
+  - type: paragraph
+    text: 'Para $P_{\text{sp}} = 1$, a [Equação (11.4)](#cap11-eq-comm-ulysses) zera. Em MHA ($d_{\text{kv}} = d$), recuperamos $4Tdb(P_{\text{sp}}-1)/P_{\text{sp}}^2$. No *Prisma-8B* ($n_{\text{kv}} = 8$), exceder $P_{\text{sp}} = 8$ força replicação de $\mathbf{K}$ e $\mathbf{V}$, inflando rede e gradientes.'
+
+  - type: paragraph
+    text: 'Já na ***Ring Attention***, cada GPU mantém fixa sua fatia $\mathbf{Q}_r$ de comprimento $T/P_{\text{sp}}$ e circula blocos $(\mathbf{K}_r, \mathbf{V}_r)$ em anel durante $P_{\text{sp}} - 1$ rodadas assíncronas, acumulando a atenção exata por ***softmax online*** [@dao2022flashattention] em sobreposição com o cálculo.'
+
+  - type: formula
+    id: cap11-eq-comm-ring
+    label: "(11.5)"
+    latex: |
+      V_{\text{Ring}}
+      = (P_{\text{sp}} - 1) \cdot \frac{T}{P_{\text{sp}}} \cdot 2 d_{\text{kv}} \cdot b,
+      \qquad
+      \frac{V_{\text{Ring}}}{V_{\text{Ulysses}}}
+      = \frac{P_{\text{sp}}\, d_{\text{kv}}}{d + d_{\text{kv}}}
+    intuition: 'Circula apenas chaves e valores (aproveitando GQA), escala para qualquer $P_{\text{sp}}$ e esconde a latência da rede atrás do cálculo.'
+    annotations:
+      - symbol: '2 d_{\text{kv}} b'
+        meaning: 'Bytes por *token* do par $(\mathbf{K}, \mathbf{V})$ enviado em cada passo do anel.'
+      - symbol: 'P_{\text{sp}} d_{\text{kv}}/(d + d_{\text{kv}})'
+        meaning: 'Razão exata de volume entre Ring e Ulysses para $P_{\text{sp}} \le n_{\text{kv}}$.'
+
+  - type: paragraph
+    text: 'No *Prisma-8B* ($d = 4096, d_{\text{kv}} = 1024$), a razão na [Equação (11.5)](#cap11-eq-comm-ring) vale $P_{\text{sp}}/5$: com $P_{\text{sp}} = 4$, o *Ring* envia $20\%$ menos bytes; acima de $P_{\text{sp}} = 5$, o *Ulysses* trafega menos, mas bloqueia e bate em $n_{\text{kv}} = 8$. Sistemas híbridos combinam *Ulysses* dentro do nó (NVLink) e *Ring* entre nós.'
+
+  - type: table
+    id: cap11-tab-paralelismo-seq
+    caption: 'Comparação das estratégias de paralelismo distribuído para submodelos assimétricos e sequências longas.'
+    variant: comparison
+    row_headers: true
+    columns:
+      - 'Estratégia'
+      - 'Dimensão'
+      - 'Coletiva'
+      - 'GQA e sobreposição'
+      - 'Uso no Prisma-8B / 72B'
+    rows:
+      - - '**DP / FSDP (ZeRO)**'
+        - 'Lote e pesos'
+        - '*All-Gather* / *Reduce-Scatter*'
+        - 'Livre de $n_{\text{kv}}$; pré-busca sobreposta'
+        - 'ViT completo + malha externa do LLM'
+      - - '**Tensor Parallelism (TP)**'
+        - 'Largura ($d, d_{\text{ff}}$)'
+        - '*All-Reduce* (2/camada)'
+        - 'Exige $h, n_{\text{kv}}$ divisíveis; sensível a latência'
+        - 'LLM intranó (evitar no ViT)'
+      - - '**DeepSpeed-Ulysses**'
+        - 'Sequência $\leftrightarrow$ cabeças'
+        - '*All-to-All* (2/camada)'
+        - 'Exige $P_{\text{sp}} \le n_{\text{kv}}$ sem réplica KV; bloqueante'
+        - 'Contexto longo intranó ($\le 8$ GPUs)'
+      - - '**Ring Attention**'
+        - 'Sequência ($T/P_{\text{sp}}$)'
+        - '`Send`/`Recv` em anel'
+        - 'Qualquer $P_{\text{sp}}$; aproveita GQA e sobrepõe'
+        - 'Contexto ultralongo entre nós ou híbrido'
+
+  - type: paragraph
+    text: 'Teste agora o que acontece quando *DeepSpeed-Ulysses* ultrapassa o limite de cabeças de chave e valor em GQA.'
+
+  - type: checkpoint
+    id: cap11-chk-gqa-ulysses
+    title: 'Teto de cabeças GQA no DeepSpeed-Ulysses'
+    prompt: 'Se rodarmos *Ulysses* puro com $P_{\text{sp}} = 16$ no *Prisma-8B* ($h = 32, n_{\text{kv}} = 8, d_k = 128$, $T = 16\,384$, BF16), qual adaptação ocorre em $\mathbf{K}, \mathbf{V}$ e por qual fator cresce o tráfego em relação à fórmula sem replicação?'
+    answer:
+      - type: paragraph
+        text: 'Como $16 > n_{\text{kv}} = 8$, é preciso replicar $\mathbf{K}$ e $\mathbf{V}$ por fator $2\times$ ($d_{\text{kv}}$ efetivo vai de $1024$ para $2048$). O fator $(d + d_{\text{kv}}) = 5120$ sobe para $6144$, ampliando o tráfego em $6144/5120 = 1{,}20$ ($+20\%$, ou $22{,}5\text{ MiB/camada}$). **Critério:** acertou se identificou replicação $2\times$ e aumento de $20\%$.'
+
+  - type: heading
+    id: cap11-pratica-verificacao
+    level: 2
+    text: 'Estudo numérico e implementação em PyTorch'
+
+  - type: paragraph
+    text: 'Aplicamos agora as quatro submetas ao *Prisma-8B*, medindo a eficiência $\eta_{\text{step}}$ em $4$ GPUs heterogêneas e o tráfego exato em $T = 16\,384$.'
+
+  - type: worked_example
+    id: cap11-we-equilibrio-comm
+    kind: worked_example
+    title: 'Exemplo 11.1: Carga heterogênea em 4 GPUs e comunicação em $T = 16\,384$'
+    setup: 'No *Prisma-8B* ($\alpha = 3{,}40$, $\beta = 0{,}04188$, $\gamma = 7{,}864 \times 10^{-7}$ em TFLOPs; $d = 4096, d_{\text{kv}} = 1024, b = 2\text{ B}$), $4$ GPUs recebem $(0, 256)$, $(1, 512)$, $(4, 1536)$ e $(12, 4096)$. Avaliamos depois um *buffer* de $10$ amostras ($2$ vídeos, $4$ docs de $4$ imgs, $2$ imgs e $2$ textos) e comparamos *Ulysses* vs. *Ring* em $T = 16\,384$.'
+    verified_by: 'verification/cap11_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Colapso de $\eta_{\text{step}}$ no microlote ingênuo'
+        subgoal: '1. Estimar o custo multimodal (ViT + LLM)'
+        text: 'Pela [Equação (11.1)](#cap11-eq-custo-rank), os custos são $10{,}77$, $25{,}05$, $79{,}78$ e $225{,}53\text{ TFLOPs}$ (média $85{,}28\text{ TFLOPs}$).'
+        formula: |
+          \eta_{\text{step}}^{\text{ingênuo}} = \frac{85{,}28}{225{,}53} \approx 37{,}81\%
+          \qquad (\text{ociosidade de } 62{,}19\%)
+      - label: 'Passo 2 — Desacoplamento isolado versus LPT + desacoplamento'
+        subgoal: '2. Equilibrar microlotes e desacoplar o ViT'
+        text: 'Nas $4$ amostras ($K_{\text{tot}} = 17$), desacoplar só o ViT eleva $\eta_{\text{ViT}}$ de $35{,}42\%$ para $85{,}00\%$, mas a GPU $3$ mantém $184{,}73\text{ TFLOPs}$ no LLM ($\eta_{\text{step}} = 42{,}28\%$). No *buffer* de $10$ amostras ($K_{\text{tot}} = 42$), o ViT divide-se em $[11,11,10,10]$ ($\eta_{\text{ViT}} = 95{,}45\%$) e o LPT no LLM aloca $184{,}73\text{ TFLOPs}$ nas GPUs $0,1$ e $164{,}79\text{ TFLOPs}$ nas GPUs $2,3$ ($\eta_{\text{LLM}} = 94{,}60\%$).'
+        formula: |
+          \eta_{\text{step}}^{\text{LPT+ViT}} = \frac{142{,}80 + 699{,}04}{4(37{,}40 + 184{,}73)} \approx 94{,}75\%
+          \qquad (\text{ganho de } 2{,}51\times)
+      - label: 'Passo 3 — Comunicação em $T = 16\,384$ para $P_{\text{sp}} = 4$'
+        subgoal: '3. Dimensionar a comunicação de sequência'
+        text: 'Pelas [Equações (11.4)](#cap11-eq-comm-ulysses) e [(11.5)](#cap11-eq-comm-ring), com $T/4 = 4096$ e $1\text{ MiB} = 2^{20}\text{ B}$ ($1{,}875$ vs. $1{,}500\text{ GiB}$ em $32$ camadas):'
+        formula: |
+          V_{\text{Ulysses}}^{(4)} = \frac{3}{4} \cdot 4096 \cdot 20\,480 = 60{,}00\text{ MiB},
+          \qquad
+          V_{\text{Ring}}^{(4)} = 3 \cdot 4096 \cdot 4096 = 48{,}00\text{ MiB}
+      - label: 'Passo 4 — Inversão de regime em $P_{\text{sp}} = 8$'
+        subgoal: '4. Verificar equivalência numérica e limites'
+        faded: true
+        prompt: 'Mantendo $T = 16\,384$, calcule $V_{\text{Ulysses}}^{(8)}$ e $V_{\text{Ring}}^{(8)}$ por camada (em MiB) e indique qual trafega menos bytes.'
+        text: 'Com $T/8 = 2048$, temos $V_{\text{Ulysses}}^{(8)} = \frac{7}{8} \cdot 2048 \cdot 20\,480 = 35{,}00\text{ MiB}$ ($1{,}094\text{ GiB}$ em $32$ camadas) e $V_{\text{Ring}}^{(8)} = 7 \cdot 2048 \cdot 4096 = 56{,}00\text{ MiB}$ ($1{,}750\text{ GiB}$). Agora o *Ulysses* envia $37{,}5\%$ menos bytes, exatamente no teto $P_{\text{sp}} = n_{\text{kv}} = 8$.'
+    takeaway: 'Desacoplar o ViT sozinho esbarra em sequências longas no LLM; o ganho de $2{,}51\times$ nasce do par LPT + desacoplamento, enquanto o regime de comunicação inverte em $P_{\text{sp}} = 1 + h/n_{\text{kv}}$.'
+
+  - type: paragraph
+    text: 'O *codewalk* a seguir implementa `lpt_pack_multimodal` e `ring_attention_sim` com *softmax online*, conferindo equivalência contra `F.scaled_dot_product_attention` [@vaswani2017attention; @dao2022flashattention].'
+
+  - type: codewalk
+    id: cap11-code-lpt-ring
+    title: 'Escalonador guloso LPT multimodal e Ring Attention exata em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import math
+      import torch
+      import torch.nn.functional as F
+
+      def lpt_pack_multimodal(
+          samples: list[tuple[int, int]],
+          num_ranks: int,
+          alpha: float = 3.40,
+          beta: float = 0.04188,
+          gamma: float = 7.864e-7,
+      ) -> tuple[list[list[int]], list[float], float]:
+          costs = [alpha * k + beta * t + gamma * (t ** 2) for k, t in samples]
+          order = sorted(range(len(samples)), key=lambda i: costs[i], reverse=True)
+          bins: list[list[int]] = [[] for _ in range(num_ranks)]
+          loads = [0.0] * num_ranks
+          for idx in order:
+              r = min(range(num_ranks), key=lambda j: loads[j])
+              bins[r].append(idx)
+              loads[r] += costs[idx]
+          eta = (sum(loads) / num_ranks) / max(loads)
+          return bins, loads, eta
+
+      def ring_attention_sim(
+          q: torch.Tensor,
+          k: torch.Tensor,
+          v: torch.Tensor,
+          num_ranks: int,
+          causal: bool = True,
+      ) -> torch.Tensor:
+          b, h, t, dk = q.shape
+          blk = t // num_ranks
+          scale = 1.0 / math.sqrt(dk)
+          q_c = q.chunk(num_ranks, dim=2)
+          k_c = list(k.chunk(num_ranks, dim=2))
+          v_c = list(v.chunk(num_ranks, dim=2))
+          o_acc = [torch.zeros_like(q_c[r]) for r in range(num_ranks)]
+          l_acc = [torch.zeros(b, h, blk, 1, dtype=q.dtype) for _ in range(num_ranks)]
+          m_acc = [torch.full((b, h, blk, 1), float("-inf")) for _ in range(num_ranks)]
+          tri = torch.triu(torch.full((blk, blk), float("-inf")), diagonal=1)
+          for step in range(num_ranks):
+              for r in range(num_ranks):
+                  src = (r - step) % num_ranks
+                  if causal and src > r:
+                      continue
+                  s = torch.matmul(q_c[r], k_c[src].transpose(-2, -1)) * scale
+                  if causal and src == r:
+                      s = s + tri
+                  m_new = torch.maximum(m_acc[r], s.amax(dim=-1, keepdim=True))
+                  p_blk = torch.exp(s - m_new)
+                  corr = torch.exp(m_acc[r] - m_new)
+                  l_acc[r] = l_acc[r] * corr + p_blk.sum(dim=-1, keepdim=True)
+                  o_acc[r] = o_acc[r] * corr + torch.matmul(p_blk, v_c[src])
+                  m_acc[r] = m_new
+          return torch.cat([o_acc[r] / l_acc[r] for r in range(num_ranks)], dim=2)
+
+      batch = [(12, 4096)] * 2 + [(4, 1536)] * 4 + [(1, 512)] * 2 + [(0, 256)] * 2
+      _, loads_lpt, eta_lpt = lpt_pack_multimodal(batch, num_ranks=4)
+      assert eta_lpt > 0.93, f"Esperado eta > 0.93, obtido {eta_lpt:.4f}"
+
+      torch.manual_seed(11)
+      q, k, v = [torch.randn(2, 4, 32, 16) for _ in range(3)]
+      out_ring = ring_attention_sim(q, k, v, num_ranks=4, causal=True)
+      out_ref = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+      assert torch.allclose(out_ring, out_ref, atol=1e-5)
+    annotations:
+      - lines: "13-22"
+        note: '**1–2. Custo e LPT:** ordena custos decrescentes, aloca ao *rank* mais livre e devolve $\eta_{\text{step}}$.'
+        shape: 'M amostras -> num_ranks bins'
+        eq_ref: '#cap11-eq-custo-rank'
+      - lines: "34-40"
+        note: '**3. Fatiamento e estado online:** fixa $\mathbf{Q}_r$ e inicializa $(\mathbf{o}_r, \ell_r, m_r)$ por *rank*.'
+        shape: '(B, h, T, d_k) -> P_sp x (B, h, blk, d_k)'
+        eq_ref: '#cap11-eq-comm-ring'
+      - lines: "41-54"
+        note: '**3–4. Anel e reescalonamento:** pula blocos futuros ($src > r$), mascara a diagonal e corrige por $\exp(m_r - m_{\text{new}})$.'
+        shape: 'scores: (B, h, blk, blk)'
+      - lines: "57-65"
+        note: '**4. Verificação:** confirma $\eta_{\text{LPT}} > 93\%$ e equivalência da *Ring Attention* causal em $< 10^{-5}$.'
+        eq_ref: '#cap11-eq-eficiencia-passo'
+
+  - type: paragraph
+    text: 'As linhas `44–45` revelam uma fronteira clara: sob partição contígua e máscara causal, o *rank* $0$ pula $P_{\text{sp}}-1$ blocos enquanto o último processa todos eles (o que resolveremos com partição *zig-zag* nos exercícios). Além disso, no pós-treinamento conversacional e na inferência em produção, respostas de comprimento variável substituirão a sincronia de FLOPs pelo gargalo de *KV cache*.'
+
+  - type: heading
+    id: cap11-exercicios
+    level: 2
+    text: 'Exercícios de fixação e síntese'
+
+  - type: exercise
+    id: cap11-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap10
+      - cap11
+    title: 'Queda de eficiência em 8 GPUs com um clipe de vídeo'
+    prompt:
+      - type: paragraph
+        text: 'Em $G = 8$ GPUs treinando o *Prisma-8B* sem balanceamento, $7$ GPUs recebem texto puro ($K = 0, T = 512$) e $1$ GPU recebe um clipe de $8$ quadros ($K = 8, T = 2560$). Usando $\alpha = 3{,}40$, $\beta = 0{,}04188$ e $\gamma = 7{,}864 \times 10^{-7}$ (em TFLOPs), calcule $\eta_{\text{step}}$ (em %, duas casas decimais) e a fração ociosa.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $C_{\text{txt}}$ e $C_{\text{vid}}$ separadamente antes de formar a média das $8$ placas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as [Equações (11.1)](#cap11-eq-custo-rank) e [(11.2)](#cap11-eq-eficiencia-passo) com $7$ cópias de $C_{\text{txt}}$.'
+    numeric_check:
+      expected: 26.07
+      tol_abs: 0.05
+      unit: "%"
+      placeholder: 'Ex.: 42,50'
+      traps:
+        - value: 29.36
+          tol_abs: 0.05
+          feedback: 'Você omitiu o termo $\alpha K$ do ViT no clipe de $8$ quadros.'
+        - value: 15.51
+          tol_abs: 0.05
+          feedback: 'Você dividiu $C_{\min}/C_{\max}$ em vez da média das $8$ GPUs por $C_{\max}$.'
+        - value: 73.93
+          tol_abs: 0.05
+          feedback: 'Esse valor é a ociosidade ($1 - \eta_{\text{step}}$); informe a eficiência útil.'
+        - value: 12.50
+          tol_abs: 0.05
+          feedback: 'O piso $1/8 = 12{,}50\%$ só vale com custo nulo nas $7$ GPUs de texto.'
+    solution:
+      strategy: 'Avaliar texto e vídeo pela [Equação (11.1)](#cap11-eq-custo-rank) e substituir na [Equação (11.2)](#cap11-eq-eficiencia-passo).'
+      steps:
+        - type: paragraph
+          text: '**1. Custo por perfil:** em cada GPU de texto ($K=0, T=512$), $C_{\text{txt}} = 0{,}04188 \cdot 512 + 7{,}864\times 10^{-7} \cdot 512^2 = 21{,}4426 + 0{,}2062 = 21{,}65\text{ TFLOPs}$.'
+        - type: paragraph
+          text: 'Na GPU de vídeo ($K=8, T=2560$), somamos o ViT ($27{,}20$), a parte linear ($107{,}21$) e a quadrática ($5{,}15$), dando $C_{\text{vid}} = 139{,}57\text{ TFLOPs}$.'
+        - type: paragraph
+          text: '**2. Eficiência:** a soma global é $7 \cdot 21{,}6487 + 139{,}5666 = 291{,}11\text{ TFLOPs}$ (média $36{,}39\text{ TFLOPs}$). Logo, $\eta_{\text{step}} = 36{,}39 / 139{,}57 \approx 26{,}07\%$ e a ociosidade atinge $73{,}93\%$.'
+      audit_points:
+        - 'Incluiu $\alpha K$, $\beta T$ e $\gamma T^2$ em $C_{\text{vid}}$.'
+        - 'Usou a média $(7 C_{\text{txt}} + C_{\text{vid}})/8$ no numerador.'
+        - 'Separou eficiência ($26{,}07\%$) de ociosidade ($73{,}93\%$).'
+      common_pitfall: 'Omitir $\alpha K$ ou usar $C_{\min}/C_{\max}$.'
+      sanity_check: 'Como $C_{\text{txt}} > 0$, $\eta_{\text{step}} = 26{,}07\%$ supera o piso $1/8 = 12{,}50\%$.'
+      insight: 'Um único clipe de $8$ quadros em $8$ GPUs já derruba quase três quartos da vazão sem balanceamento.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap11-ex-02
+    number: 2
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap00
+      - cap11
+    title: 'Volume Ulysses versus Ring e limiar de cruzamento GQA'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs): $d = 4096, h = 32, n_{\text{kv}} = 8, d_k = 128$, BF16), treinamos $T = 32\,768$ *tokens* com $P_{\text{sp}} = 8$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule o volume enviado por GPU em uma camada (*forward*) para *Ulysses* e *Ring* (em `MiB`).'
+          - title: '(b)'
+            text: 'Derive $P_{\text{sp}}^*$ (em função de $h$ e $n_{\text{kv}}$) onde $V_{\text{Ring}} = V_{\text{Ulysses}}$.'
+      - type: paragraph
+        text: 'Informe no verificador o volume do *Ulysses* por camada para $P_{\text{sp}} = 8$ (em `MiB`).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Determine $d_{\text{kv}} = n_{\text{kv}} d_k$ e $T / P_{\text{sp}}$ antes de converter para `MiB`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as [Equações (11.4)](#cap11-eq-comm-ulysses) e [(11.5)](#cap11-eq-comm-ring).'
+    numeric_check:
+      expected: 70.0
+      tol_abs: 0.05
+      unit: "MiB"
+      placeholder: 'Ex.: 52,5'
+      traps:
+        - value: 80.0
+          tol_abs: 0.05
+          feedback: 'Omitiu o fator $(P_{\text{sp}}-1)/P_{\text{sp}} = 7/8$ da parcela local.'
+        - value: 42.0
+          tol_abs: 0.05
+          feedback: 'Contou apenas o 1.º All-to-All ($\mathbf{Q},\mathbf{K},\mathbf{V}$), sem o retorno de $\mathbf{O}$.'
+        - value: 112.0
+          tol_abs: 0.05
+          feedback: 'Esse valor é do Ring (ou Ulysses em MHA); confira $d_{\text{kv}} = 1024$.'
+        - value: 56.0
+          tol_abs: 0.05
+          feedback: 'Somou apenas $\mathbf{Q}$ e $\mathbf{O}$, omitindo $\mathbf{K}$ e $\mathbf{V}$.'
+    solution:
+      strategy: 'Substituir dimensões GQA nas fórmulas de comunicação e igualar a razão a $1$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $d = 4096$, $d_{\text{kv}} = 8 \cdot 128 = 1024$, fatia local $T/8 = 4096$ e $b = 2\text{ B}$, somamos os dois *All-to-All* de ida e volta no *Ulysses* e os $7$ envios de $(\mathbf{K},\mathbf{V})$ no *Ring*, dividindo por $2^{20}$:'
+        - type: formula
+          latex: |
+            V_{\text{Ulysses}} = \frac{7}{8} \cdot 4096 \cdot 2(5120) \cdot 2 = 70{,}00\text{ MiB},
+            \qquad
+            V_{\text{Ring}} = 7 \cdot 4096 \cdot 2(1024) \cdot 2 = 112{,}00\text{ MiB}
+        - type: paragraph
+          text: '**(b)** Igualando a razão $\frac{P_{\text{sp}} d_{\text{kv}}}{d + d_{\text{kv}}} = 1$, obtemos $P_{\text{sp}}^* = 1 + h/n_{\text{kv}} = 5$. No *Prisma-8B*, o *Ring* vence em volume para $P_{\text{sp}} \le 4$ e o *Ulysses* vence em $6 \le P_{\text{sp}} \le 8$.'
+      audit_points:
+        - 'Aplicou $(P_{\text{sp}}-1)/P_{\text{sp}}$ e incluiu ida e volta em $V_{\text{Ulysses}}$.'
+        - 'Obteve $70{,}00\text{ MiB}$ e $112{,}00\text{ MiB}$ com $1\text{ MiB} = 2^{20}\text{ B}$.'
+        - 'Derivou $P_{\text{sp}}^* = 1 + h/n_{\text{kv}} = 5$.'
+      common_pitfall: 'Usar $d_{\text{kv}} = d$ (MHA), o que deslocaria $P_{\text{sp}}^*$ para $2$.'
+      sanity_check: 'Em $P_{\text{sp}} = 5$, ambos os lados igualam $\frac{4}{5} T \cdot 2 d_{\text{kv}} b$.'
+      insight: 'Razões GQA mais agressivas ampliam a faixa em que o Ring vence em volume e sobreposição.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap11-ex-03
+    number: 3
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap07
+      - cap11
+    title: 'Equilíbrio causal e máscara híbrida no Ring contíguo'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a afirmação abaixo, provando-a ou refutando cada parte:'
+      - type: paragraph
+        text: '“Sob *Ring Attention* causal com partição contígua $[0, T/P_{\text{sp}}), [T/P_{\text{sp}}, 2T/P_{\text{sp}}), \dots$, todas as GPUs realizam a mesma carga de atenção. Além disso, adotar a máscara híbrida visual ([Capítulo 07](cap07)) preserva a distribuição de carga entre os *ranks*.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare quantos blocos de chaves os *ranks* $0$ e $P_{\text{sp}}-1$ processam.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $B(B+1)/2$ no bloco diagonal e $B^2$ em cada bloco passado.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quais *ranks* ganham pares $j > i$ ao abrir o prefixo visual $\mathcal{V}$?'
+    solution:
+      verdict: 'Falsa em ambas as partes: a partição contígua desequilibra em razão $(2P_{\text{sp}}-1):1$ e a máscara híbrida adiciona carga apenas aos ranks do bloco visual.'
+      strategy: 'Contar os pares ativos por rank sob máscara causal e híbrida.'
+      steps:
+        - type: paragraph
+          text: '**Parte 1:** com $B = T/P_{\text{sp}}$, o *rank* $r$ avalia $r$ blocos passados inteiros mais um triângulo diagonal: $A_r = r B^2 + B(B+1)/2$. Para $B$ grande, a razão $A_{P_{\text{sp}}-1}/A_0$ tende a $2P_{\text{sp}} - 1$, gerando $15\times$ mais trabalho no *rank* $7$ para $P_{\text{sp}} = 8$.'
+        - type: paragraph
+          text: '**Parte 2:** sob máscara híbrida ([Capítulo 07](cap07)), somente linhas $i \in \mathcal{V}$ ganham pares futuros $j \in \mathcal{V}, j > i$. Assim, apenas os *ranks* iniciais que intersectam o bloco visual recebem carga adicional, alterando o balanço entre GPUs.'
+      audit_points:
+        - 'Derivou $A_r = r B^2 + B(B+1)/2$ e a razão assintótica $(2P_{\text{sp}}-1):1$.'
+        - 'Mostrou que a máscara híbrida adiciona pares somente nos *ranks* com *tokens* de $\mathcal{V}$.'
+      common_pitfall: 'Supor que fatias iguais de consultas $\mathbf{Q}_r$ implicam FLOPs iguais sob máscara causal.'
+      sanity_check: 'Para $P_{\text{sp}} = 8, B = 1024$, $A_7/A_0 = 14{,}99 \approx 15$ e $\sum_r A_r = T(T+1)/2$.'
+      insight: 'Essa assimetria motiva o pareamento *zig-zag* do [Exercício 5](#cap11-ex-05).'
+      verified_by: 'verification/cap11_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap11-ex-04
+    number: 4
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap01
+      - cap02
+      - cap11
+    title: 'Auditoria de topologia defeituosa em 16 GPUs'
+    prompt:
+      - type: paragraph
+        text: 'Em $2$ nós de $8$ GPUs (NVLink intranó, InfiniBand entre nós), uma equipe treina o *Prisma-8B* sobre texto, *NaViT* ([Capítulo 02](cap02#cap02-navit-nativa)) e vídeos de $16\,384$ *tokens* com: (1) TP $= 8$ no ViT ($L_v = 27, d_v = 1152, h_v = 16$) e no LLM; (2) *Ulysses* com $P_{\text{sp}} = 16$ entre os $2$ nós; (3) amostragem aleatória sem desacoplamento ViT/LLM. Localize as três falhas e proponha a topologia corrigida.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cheque largura no ViT, limite $n_{\text{kv}} = 8$ e efeito de $K_r = 0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Tabela comparativa](#cap11-tab-paralelismo-seq), o [Capítulo 01](cap01#cap01-eq-vit-flops) e a [Equação (11.4)](#cap11-eq-comm-ulysses).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Fatore $P_{\text{sp}} = 8 \times 2$ confinando *All-to-All* ao NVLink.'
+    solution:
+      strategy: 'Alinhar coletivas ao enlace físico, à assimetria ViT/LLM e ao limite GQA.'
+      steps:
+        - type: paragraph
+          text: '**Falha 1 (TP $= 8$ no ViT):** reduz cada placa a $d_v/8 = 144$ e $2$ cabeças, exigindo $54$ *All-Reduce* síncronos em um submodelo de $0{,}4\text{ B}$ parâmetros.'
+        - type: paragraph
+          text: '**Falha 2 (Ulysses $P_{\text{sp}} = 16$):** viola $n_{\text{kv}} = 8$ (replicando $\mathbf{K}, \mathbf{V}$ em $2\times$) e empurra *All-to-All* bloqueantes pelo InfiniBand lento.'
+        - type: paragraph
+          text: '**Falha 3 (sem desacoplamento):** gera severo *load imbalance* e risco de travamento no ViT descongelado quando um *rank* sorteia só texto.'
+        - type: paragraph
+          text: '**Correção:** manter ViT em DP/FSDP com desacoplamento *All-to-All* e empacotamento LPT; no LLM, combinar **Ulysses intranó ($P_U = 8$ via NVLink)** com **Ring entre nós ($P_R = 2$ via InfiniBand)**, trafegando apenas $8192 \cdot 2 \cdot 128 \cdot 2 = 4{,}0\text{ MiB/camada}$ sobrepostos no enlace externo.'
+      audit_points:
+        - 'Quantificou $d_v/8 = 144$, $2$ cabeças/GPU e $54$ *All-Reduce* no ViT.'
+        - 'Diagnosticou $16 > n_{\text{kv}} = 8$ (réplica $2\times$) e *All-to-All* internó.'
+        - 'Propôs ViT em DP/FSDP + LPT + desacoplamento e LLM com Ulysses $8 \times$ Ring $2$.'
+      common_pitfall: 'Expandir TP para $16$ entre nós ou rodar Ring puro intranó desperdiçando o NVLink.'
+      sanity_check: 'Com $P_U = 8 \le n_{\text{kv}}$, não há réplica de KV e o tráfego internó cai para $4{,}0\text{ MiB/camada}$.'
+      insight: 'Casar cada coletiva ao enlace físico (NVLink para *All-to-All*, InfiniBand para *Ring* sobreposto) decide a escalabilidade real.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap11-ex-05
+    number: 5
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap02
+      - cap07
+      - cap11
+    title: 'Ring Attention em zigue-zague para equilíbrio causal exato'
+    prompt:
+      - type: paragraph
+        text: 'Para corrigir o desequilíbrio do [Exercício 3](#cap11-ex-03) sem custo extra de rede, dividimos $T$ em $2P_{\text{sp}}$ sub-blocos de tamanho $s = T/(2P_{\text{sp}})$ e atribuímos ao *rank* $r$ o par $(r,\; 2P_{\text{sp}} - 1 - r)$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Prove que todo *rank* avalia exatamente $s(T + 1)$ pares causais válidos ($\eta_{\text{attn}} = 100\%$).'
+          - title: '(b)'
+            text: 'Indique o ajuste na regra de descarte sob máscara híbrida visual ([Capítulo 07](cap07)) com posições 2D/M-RoPE preservadas ([Capítulo 02](cap02)).'
+          - title: '(c)'
+            text: 'Confira a contagem por *rank* e a soma total para $P_{\text{sp}} = 4, T = 16$ ($s = 2$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'A linha $i$ ($0$-based) de uma máscara causal tem exatamente $i + 1$ entradas válidas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Some $i_1(k) = r s + k$ com $i_2(k) = (2P_{\text{sp}} - 1 - r)s + k$ para $k = 0, \dots, s - 1$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na soma, $r$ cancela; em (b), preserve o índice posicional original de cada sub-bloco.'
+    solution:
+      strategy: 'Somar índices complementares para eliminar $r$ e preservar índices na máscara híbrida.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Somando as entradas válidas das linhas $r s + k$ e $(2P_{\text{sp}} - 1 - r)s + k$:'
+        - type: formula
+          latex: |
+            A_r = \sum_{k=0}^{s-1} \bigl[(2P_{\text{sp}} - 1)s + 2k + 2\bigr]
+            = (2P_{\text{sp}} - 1)s^2 + s(s + 1)
+            = 2P_{\text{sp}} s^2 + s = s(T + 1)
+        - type: paragraph
+          text: 'Como $s(T + 1)$ independe de $r$, todos os *ranks* têm exatamente a mesma carga causal ($\eta_{\text{attn}} = 100\%$).'
+        - type: paragraph
+          text: '**(b)** Cada sub-bloco circula com seu índice original (preservando RoPE-2D/M-RoPE do [Capítulo 02](cap02)). Mantém-se o par $(b_q, b_{\text{kv}})$ se $b_{\text{kv}} \le b_q$ ou se ambos intersectarem o prefixo visual $\mathcal{V}$.'
+        - type: paragraph
+          text: '**(c)** Para $P_{\text{sp}} = 4, T = 16, s = 2$, os pares $(0,7), (1,6), (2,5), (3,4)$ dão $34$ pares em cada *rank* e soma $4 \times 34 = 136 = 16 \cdot 17 / 2$.'
+      audit_points:
+        - 'Cancelou $r$ algebricamente obtendo $A_r = s(T + 1)$.'
+        - 'Preservou índices posicionais originais e a condição de interseção com $\mathcal{V}$.'
+        - 'Verificou $34$ pares por *rank* e soma $136$.'
+      common_pitfall: 'Aplicar RoPE sobre índices reordenados após o embaralhamento *zig-zag*.'
+      alternative_approach:
+        title: 'Pareamento geométrico de trapézios'
+        steps:
+          - type: paragraph
+            text: 'Os dois sub-blocos formam dois trapézios de altura $s$ cujas bases médias somam $T + 1$; unidos em sentido oposto, formam um retângulo exato de área $s(T + 1)$.'
+      sanity_check: 'Somando nos $P_{\text{sp}}$ *ranks*: $P_{\text{sp}} s(T + 1) = \frac{T}{2}(T + 1) = \frac{T(T+1)}{2}$.'
+      insight: 'O rearranjo determinístico dobra a eficiência causal da Ring Attention sem enviar um único byte extra.'
+      verified_by: 'verification/cap11_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Encerramos a infraestrutura de treinamento distribuído da Parte III. Na Parte IV ([Capítulo 12](cap12)), avançamos para o ajuste fino de instruções visuais multiturno e a adaptação eficiente de baixo posto.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Define a autoatenção escalada preservada exatamente pela Ring Attention.'
+      - cite: dosovitskiy2020vit
+        context: 'Estabelece o codificador ViT do ramo visual assimétrico.'
+      - cite: dehghani2023navit
+        context: 'Introduz o empacotamento de sequências visuais sem recorte com máscara bloco-diagonal.'
+      - cite: zhai2023siglip
+        context: 'Fornece a escala SigLIP-SO400M adotada nos coeficientes do ViT no Prisma-8B.'
+      - cite: chen2023internvl
+        context: 'Emprega balanceamento e compressão espacial em treinamento multimodal em escala.'
+      - cite: wang2024qwen2vl
+        context: 'Combina resolução dinâmica, PatchMerger e treinamento distribuído em imagem e vídeo.'
+      - cite: laurencon2023obelics
+        context: 'Documenta lotes intercalados com número variável de imagens por documento.'
+      - cite: li2024llavaonevision
+        context: 'Unifica treinamento sobre imagem única, múltiplas imagens e vídeo no mesmo pipeline.'
+      - cite: dao2022flashattention
+        context: 'Funda a softmax online em blocos que viabiliza a Ring Attention exata e sobreposta.'

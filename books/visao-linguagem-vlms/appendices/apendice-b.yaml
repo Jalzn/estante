@@ -1,0 +1,478 @@
+id: apendice-b
+kind: appendix
+number: "B"
+title: 'Arquitetura Completa do *Prisma-VLM* (Guia Modular)'
+summary: 'Mapa modular integrando todos os componentes executáveis do *Prisma-VLM* dos Capítulos 01 a 19, tabela oficial de escalonamento comparado (*Prisma-Nano*, *Prisma-8B* e *Prisma-72B*), contraste de fluxo de dados entre treino e inferência desacoplada EPD e checklist arquitetural de verificação.'
+status: revisado
+reading_time_min: 11
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Do [Capítulo 01](cap01) ao [Capítulo 19](cap19), cada componente do ***Prisma-VLM*** foi derivado, auditado em FLOPs e memória e testado de modo isolado em PyTorch: patchificação convolucional, resolução dinâmica, pré-treinamento autossupervisionado, perdas contrastivas CLIP e SigLIP, conectores multimodais, máscara híbrida, curadoria de dados, receitas em estágios, empacotamento `varlen`, paralelismo heterogêneo, LoRA visual, alinhamento mDPO e GRPO, *grounding* espacial, M-RoPE 3D, poda *FastV* e *ToMe*, *serving* desacoplado EPD, decodificação contrastiva e fronteira unificada. Este apêndice reúne os dezenove módulos em um único mapa de contratos de *shapes*, consolida o escalonamento comparado de *Prisma-Nano*, *Prisma-8B* e *Prisma-72B*, executa a auditoria ponta a ponta entre treino e inferência EPD e fecha com um checklist de sete invariantes arquiteturais.'
+
+  - type: heading
+    id: apendice-b-mapa-modular
+    level: 2
+    text: 'Mapa modular do Prisma-VLM'
+
+  - type: paragraph
+    text: 'A modularidade de um Modelo Visão-Linguagem moderno apoia-se em uma cadeia curta de contratos de formato: o codificador visual transforma imagens `(B, C, H, W)` em sequências de *patches* `(B, N_v, d_v)`, o conector comprime e projeta a grade para `(B, N_v'', d)` e o *backbone* autorregressivo integra texto e visão sobre o mesmo barramento residual `(B, T_tot, d)` até produzir *logits* `(B, T_tot, |V|)`. Mantidas essas interfaces, é possível trocar o codificador visual, alternar entre *PatchMerger* e *Perceiver*, acoplar adaptadores LoRA ou podar *tokens* visuais nas camadas intermediárias sem reescrever o restante do sistema.'
+
+  - type: paragraph
+    text: 'A tabela abaixo indexa os dezenove módulos implementados nos blocos de código executáveis do livro, vinculando cada capítulo às suas classes ou funções de referência, aos contratos de *shapes* e ao papel ocupado no ciclo completo do *Prisma-VLM*.'
+
+  - type: table
+    id: apendice-b-tab-mapa-modular
+    variant: data
+    row_headers: true
+    caption: 'Mapa modular do *Prisma-VLM* em 19 capítulos: módulos em PyTorch, âncoras de código, contratos de *shapes* e função arquitetural.'
+    columns:
+      - 'Módulo e símbolos'
+      - 'Capítulo e código'
+      - 'Contrato de *shapes* (entrada $\to$ saída)'
+      - 'Papel arquitetural no *Prisma-VLM*'
+    align: [left, left, left, left]
+    rows:
+      - - 'Patchificação e ViT (`PatchEmbed`, `ViTBlock`, `PrismaVisionEncoder`)'
+        - '[Cap. 01](cap01#cap01-code-prisma-vit)'
+        - '`(B, 3, H, W)` $\to$ `(B, N_v, d_v)`'
+        - 'Converte grade de pixels em *tokens* visuais via `Conv2d` de passo $P$ e blocos ViT bidirecionais [@dosovitskiy2020vit].'
+      - - 'Resolução dinâmica e RoPE-2D (`grid_token_budgets`, `precompute_rope2d`, `apply_rope2d`)'
+        - '[Cap. 02](cap02#cap02-code-rope2d-grid)'
+        - '`(B, h, N_v, d_k)` $\to$ `(B, h, N_v, d_k)`'
+        - 'Dimensiona orçamento *AnyRes*/*NaViT* [@dehghani2023navit] e aplica rotações 2D invariantes a translações $(\Delta y, \Delta x)$.'
+      - - 'MAE e *register tokens* (`mae_mask_and_loss`, `ViTBlockWithRegisters`)'
+        - '[Cap. 03](cap03#cap03-code-mae-registers)'
+        - '`(B, N_v, d_v)` $\to$ `(B, N_vis, d_v)` e `(B, N_v + R_reg, d_v)` $\to$ `(B, N_v, d_v)`'
+        - 'Reconstrói *patches* mascarados [@he2021mae] e absorve picos de atenção em registradores descartados na saída [@darcet2023registers].'
+      - - 'Alinhamento contrastivo CLIP (`clip_infonce_loss`, `apply_orthogonal_gap`)'
+        - '[Cap. 04](cap04#cap04-code-clip-infonce)'
+        - '`(B, d_e) x (B, d_e)` $\to$ `(B, B)` $\to$ escalar'
+        - 'Calcula perda simétrica InfoNCE na hiperesfera [@radford2021clip] e audita invariância sob *modality gap* [@liang2022modalitygap].'
+      - - 'Perda sigmoide pareada (`siglip_loss_global`, `siglip_loss_chunked`)'
+        - '[Cap. 05](cap05#cap05-code-siglip-chunked)'
+        - '`D x (b_loc, d_e)` $\to$ blocos `(b_loc, b_loc)` $\to$ escalar'
+        - 'Elimina o *softmax* global via logística pareada em anel, sustentando codificadores SigLIP-SO400M [@zhai2023siglip].'
+      - - 'Conectores multimodais (`PatchMerger2x2`, `PerceiverResampler`)'
+        - '[Cap. 06](cap06#cap06-code-conectores)'
+        - '`(B, N_v, d_v)` $\to$ `(B, N_v/4, d)` ou `(B, Q, d)`'
+        - 'Comprime a subgrade $2\times 2$ preservando geometria espacial [@chen2023internvl; @wang2024qwen2vl] ou reamostra para $Q$ consultas [@alayrac2022flamingo].'
+      - - 'VLM completo e máscara híbrida (`build_hybrid_mask`, `GQABlock`, `PrismaNanoVLM`)'
+        - '[Cap. 07](cap07#cap07-code-prisma-nano-vlm)'
+        - '`(B, 3, 64, 64) + (B, T_txt)` $\to$ `(B, T_tot, |V|)`'
+        - 'Integra ViT, *PatchMerger* $2\times 2$ e LLM GQA sob máscara híbrida visual+causal [@beyer2024paligemma], com $1\,218\,144$ pesos.'
+      - - 'Curadoria e documentos intercalados (`filter_pool`, `cosine_dedup`, `pack_interleaved_doc`)'
+        - '[Cap. 08](cap08#cap08-code-pipeline-curadoria)'
+        - 'Lote bruto $\to$ `ids, labels, is_vis: (T_tot,)`'
+        - 'Aplica filtros geométricos, deduplicação por cosseno [@gadre2023datacomp] e empacotamento intercalado texto-imagem [@laurencon2023obelics].'
+      - - 'Agendador em estágios (`PrismaNanoStaged`, `configure_stage`, `vit_grad_norm`)'
+        - '[Cap. 09](cap09#cap09-code-agendador-estagios)'
+        - '$1$ grupo (Est. 1) $\to$ $3$ grupos LR (Est. 2–3)'
+        - 'Orquestra descongelamento progressivo e taxas diferenciadas ViT/conector/LLM para evitar choque de gradiente [@laurencon2024idefics2].'
+      - - 'Empacotamento sem *padding* (`pack_varlen_multimodal`, `build_block_diag_mask`, `varlen_block_attention`)'
+        - '[Cap. 10](cap10#cap10-code-packing-varlen)'
+        - '`list[(T_b, h, d_k)]` $\to$ `(sum T_b, h, d_k)` + `cu_seqlens`'
+        - 'Remove desperdício quadrático de *padding* em sequências heterogêneas com atenção bloco-diagonal estilo *FlashAttention* [@dao2022flashattention].'
+      - - 'Paralelismo heterogêneo (`lpt_pack_multimodal`, `ring_attention_sim`)'
+        - '[Cap. 11](cap11#cap11-code-lpt-ring)'
+        - '$M$ amostras $\to$ $P_{\text{dp}}$ *ranks*; `(B, h, T, d_k)` $\to$ $P_{\text{sp}}$ blocos'
+        - 'Equilibra lotes mistos texto/imagem/vídeo por LPT e distribui atenção longa em anel com *online softmax*.'
+      - - 'Visual SFT e adaptadores (`LoRALinear`, `build_multiturn_loss_mask`)'
+        - '[Cap. 12](cap12#cap12-code-lora-mascara-sft)'
+        - '`(B, T, d_in)` $\to$ `(B, T, d_out)`; `seq_ids, labels: (T_tot,)`'
+        - 'Injeta baixo posto fundível [@hu2021lora] e aplica `ignore_index=-100` em *tokens* visuais e turnos do usuário [@liu2023llava15].'
+      - - 'Alinhamento visual (`dpo_loss`, `mdpo_loss`, `grpo_visual_step`)'
+        - '[Cap. 13](cap13#cap13-code-mdpo-grpo)'
+        - '`log_probs: (B,)` ou `(G, T)` + `rewards: (G,)` $\to$ escalares'
+        - 'Combate o domínio do *prior* linguístico via âncora de imagem degradada no mDPO [@wang2024mdpo] e vantagens em grupo no GRPO [@shao2024deepseekmath].'
+      - - '*Grounding*, IoU e OCR (`quantize_box`, `dequantize_box`, `compute_iou_giou`, `anls_score`)'
+        - '[Cap. 14](cap14#cap14-code-grounding-anls)'
+        - '`(N, 4)` $\to$ inteiros `(N, 4)` / `(N,)`; `(str, str)` $\to$ `float`'
+        - 'Discretiza caixas delimitadoras normalizadas, mede sobreposição espacial IoU/GIoU e avalia leitura OCR via ANLS [@mathew2020docvqa].'
+      - - 'Vídeo e M-RoPE 3D (`rotate_pairs`, `apply_rope_1d`, `apply_mrope_3d`)'
+        - '[Cap. 15](cap15#cap15-code-mrope-3d)'
+        - '`x: (B, h, T, d_k)`, `pos_3d: (3, T)` $\to$ `(B, h, T, d_k)`'
+        - 'Particiona frequências em subespaços $(t, y, x)$ com invariância 3D em vídeo e redução exata ao RoPE 1D no texto [@wang2024qwen2vl].'
+      - - 'Poda e fusão em inferência (`fastv_prune_visual_tokens`, `bipartite_token_merge`)'
+        - '[Cap. 16](cap16#cap16-code-fastv-tome)'
+        - '`(B, T_0, d)` $\to$ `(B, T_1, d)` e `(B, N, d_v)` $\to$ `(B, N - r, d_v)`'
+        - 'Descarta *tokens* visuais redundantes após a camada $K$ no *FastV* [@chen2024fastv] ou funde pares semelhantes no ViT via *ToMe* [@bolya2022tome].'
+      - - '*Serving* EPD e quantização (`VisualPrefixCache`, `quantize_dequantize_group`, `rel_mse`)'
+        - '[Cap. 17](cap17#cap17-code-cache-quant)'
+        - '`(3, H, W)` + `text_ids` $\to$ páginas; `(d_out, d_in)` $\to$ `(d_out, d_in)`'
+        - 'Reutiliza prefixos visuais paginados por *hash* SHA-256 [@kwon2023efficient] e audita sensibilidade a *outliers* em quantização por grupo.'
+      - - 'Mitigação de alucinação e POPE (`vcd_contrastive_probs`, `evaluate_pope_metrics`)'
+        - '[Cap. 18](cap18#cap18-code-vcd-pope)'
+        - '`logits(I), logits(I_dist): (..., |V|)` $\to$ `probs`; `(N,)` $\to$ `dict`'
+        - 'Aplica decodificação contrastiva visual (VCD) [@leng2023vcd] e calcula métricas de confusão e viés de afirmação no protocolo POPE [@li2023pope].'
+      - - 'Fronteira unificada (`VectorQuantizerST`, `build_transfusion_mask`, `MiniTransfusion`)'
+        - '[Cap. 19](cap19#cap19-code-vq-transfusion)'
+        - '`(B, N_q, d_z)` e `(B, T_tot, d)` $\to$ $\mathcal{L}_{\text{LM}} + \lambda\mathcal{L}_{\text{FM}}$'
+        - 'Contrasta quantização discreta VQ-STE [@vandenoord2017vqvae; @chameleon2024mixed] com acoplamento autorregressivo + *Flow Matching* [@zhou2024transfusion].'
+
+  - type: paragraph
+    text: 'Observe no [Mapa Modular](#apendice-b-tab-mapa-modular) a divisão em três anéis concêntricos. O núcleo dos [Capítulos 01](cap01) a [07](cap07) define os tensores e blocos que formam um VLM funcional; os [Capítulos 08](cap08) a [15](cap15) especializam o pipeline de dados, paralelismo, pós-treinamento, documentos e vídeo sobre a mesma espinha dorsal; por fim, os [Capítulos 16](cap16) a [19](cap19) otimizam a inferência em produção, blindam o modelo contra viés linguístico e abrem a transição para modelos nativos unificados.'
+
+  - type: heading
+    id: apendice-b-escalonamento
+    level: 2
+    text: 'Escalonamento da família Prisma-VLM'
+
+  - type: paragraph
+    text: 'Para manter correspondência exata com as contabilidades do [Capítulo 00](cap00#cap00-tab-prisma-specs), do [Capítulo 07](cap07#cap07-we-prisma-completo), do [Capítulo 10](cap10#cap10-tab-prisma8b-constantes) e do [Capítulo 17](cap17#cap17-tab-quantizacao-prisma8b), a tabela a seguir congela a família completa nas três escalas: ***Prisma-Nano*** (executável em CPU), ***Prisma-8B*** (referência de produção do volume) e ***Prisma-72B*** (escala de *cluster* com o mesmo codificador SigLIP-SO400M acoplado a um *backbone* de $80$ camadas). Todas as capacidades em `KiB`, `MiB` e `GiB` adotam base binária ($2^{10}, 2^{20}, 2^{30}$ bytes) e quantização afim por grupo $g = 128$ ($b_{\text{eff}} = (4 + 32/128)/8 = 0{,}53125\text{ B/peso}$).'
+
+  - type: table
+    id: apendice-b-tab-escalonamento
+    variant: comparison
+    row_headers: true
+    caption: 'Especificação e escalonamento comparado da família *Prisma-VLM* (*Prisma-Nano*, *Prisma-8B* e *Prisma-72B*): hiperparâmetros, parâmetros por compartimento, *KV cache* e memória de pesos.'
+    columns:
+      - 'Especificação'
+      - '*Prisma-Nano* (CPU)'
+      - '*Prisma-8B* (produção)'
+      - '*Prisma-72B* (*cluster*)'
+    align: [left, right, right, right]
+    rows:
+      - - 'Resolução base $H \times W$ e *patch* $P$'
+        - '$64 \times 64$, $P = 16$ ($N_v = 16$)'
+        - 'Dinâmica (*NaViT*/*AnyRes*), $P = 14$'
+        - 'Dinâmica (*NaViT*/*AnyRes*), $P = 14$'
+      - - 'ViT: camadas $L_v$ / largura $d_v$ / cabeças $h_v$'
+        - '$2$ / $96$ / $4$ ($d_{k,v} = 24$)'
+        - '$27$ / $1\,152$ / $16$ ($d_{k,v} = 72$)'
+        - '$27$ / $1\,152$ / $16$ ($d_{k,v} = 72$)'
+      - - 'ViT: largura MLP $d_{\text{ff},v}$'
+        - '$384$ ($4{,}00\,d_v$)'
+        - '$4\,304$ ($3{,}74\,d_v$, SigLIP-SO400M)'
+        - '$4\,304$ ($3{,}74\,d_v$, SigLIP-SO400M)'
+      - - 'Conector (*PatchMerger* $2\times 2$: $4d_v \to d \to d$)'
+        - '$384 \to 128 \to 128$ ($N_v'' = 4$)'
+        - '$4\,608 \to 4\,096 \to 4\,096$ ($N_v'' = N_v/4$)'
+        - '$4\,608 \to 8\,192 \to 8\,192$ ($N_v'' = N_v/4$)'
+      - - 'LLM: camadas $L$ / largura $d$'
+        - '$4$ / $128$'
+        - '$32$ / $4\,096$'
+        - '$80$ / $8\,192$'
+      - - 'LLM: cabeças $h$ / $n_{\text{kv}}$ / $d_k$ (razão GQA)'
+        - '$4$ / $2$ / $32$ ($2\times$)'
+        - '$32$ / $8$ / $128$ ($4\times$)'
+        - '$64$ / $8$ / $128$ ($8\times$)'
+      - - 'LLM: largura SwiGLU $d_{\text{ff}}$ ($d_{\text{ff}}/d$)'
+        - '$384$ ($3{,}00\,d$)'
+        - '$14\,336$ ($3{,}50\,d$)'
+        - '$29\,568$ ($3{,}61\,d$)'
+      - - 'Vocabulário $|V|$ / *Weight tying*'
+        - '$512$ / Sim (*tied*)'
+        - '$128\,256$ / Não (*untied*)'
+        - '$128\,256$ / Não (*untied*)'
+      - - 'Posição e máscara multimodal'
+        - 'Pos. 2D + máscara híbrida'
+        - 'M-RoPE 3D $(t, y, x)$ + híbrida'
+        - 'M-RoPE 3D $(t, y, x)$ + híbrida'
+      - - 'Parâmetros do ViT ($\Psi_{\text{ViT}}$)'
+        - '$299\,232$ ($24{,}56\%$)'
+        - '$411{,}75\text{ M}$ ($4{,}86\%$)'
+        - '$411{,}75\text{ M}$ ($0{,}57\%$)'
+      - - 'Parâmetros do conector ($\Psi_{\text{proj}}$)'
+        - '$65\,792$ ($5{,}40\%$)'
+        - '$35{,}65\text{ M}$ ($0{,}42\%$)'
+        - '$104{,}86\text{ M}$ ($0{,}14\%$)'
+      - - 'Parâmetros do LLM ($\Psi_{\text{LLM}}$)'
+        - '$853\,120$ ($70{,}03\%$)'
+        - '$8{,}030\text{ B}$ ($94{,}72\%$)'
+        - '$72{,}315\text{ B}$ ($99{,}29\%$)'
+      - - '**Total oficial de parâmetros ($\Psi_{\text{VLM}}$)**'
+        - '**$1\,218\,144$**'
+        - '**$8{,}478\text{ B}$** ($8\,477\,660\,672$)'
+        - '**$72{,}832\text{ B}$** ($72\,831\,919\,616$)'
+      - - '*KV cache* por *token* (`BF16`, $2 L n_{\text{kv}} d_k b$)'
+        - '$1{,}00\text{ KiB}$'
+        - '$128\text{ KiB}$'
+        - '$320\text{ KiB}$'
+      - - '*KV cache* visual de referência (`BF16`)'
+        - '$4{,}00\text{ KiB}$ ($N_v'' = 4$)'
+        - '$32{,}0\text{ MiB}$ ($N_v'' = 256$) / $126\text{ MiB}$ ($1\,008$)'
+        - '$80{,}0\text{ MiB}$ ($N_v'' = 256$) / $315\text{ MiB}$ ($1\,008$)'
+      - - 'Memória de pesos `BF16` ($2\text{ B/peso}$)'
+        - '$2{,}32\text{ MiB}$ (`FP32`: $4{,}65\text{ MiB}$)'
+        - '$15{,}79\text{ GiB}$ (LLM: $14{,}96\text{ GiB}$)'
+        - '$135{,}66\text{ GiB}$ (LLM: $134{,}70\text{ GiB}$)'
+      - - 'Pesos `W4A16` assimétrica (ViT+Proj `BF16`, LLM INT4 $g=128$)'
+        - '$1{,}13\text{ MiB}$ (*All-INT4*: $0{,}62\text{ MiB}$)'
+        - '$4{,}81\text{ GiB}$ ($-69{,}6\%$; *All-INT4*: $4{,}19\text{ GiB}$)'
+        - '$36{,}74\text{ GiB}$ ($-72{,}9\%$; *All-INT4*: $36{,}03\text{ GiB}$)'
+      - - 'Leitura por passo de *decode* (LLM `BF16` vs. `W4A16`)'
+        - '$1{,}63\text{ MiB}$ vs. $0{,}43\text{ MiB}$'
+        - '$14{,}96\text{ GiB}$ vs. $3{,}97\text{ GiB}$'
+        - '$134{,}70\text{ GiB}$ vs. $35{,}78\text{ GiB}$'
+      - - 'Topologia recomendada (treino / *serving*)'
+        - 'Monolítico em CPU'
+        - 'FSDP + LPT ($1\text{–}2$ nós) / $1$ GPU $16\text{–}80\text{ GiB}$'
+        - 'ViT em DP/FSDP + LLM TP/CP / $1\text{–}2$ GPUs $48\text{–}80\text{ GiB}$ em `W4A16`'
+    source: 'Contagem exata sobre as constantes congeladas dos [Capítulos 07](cap07#cap07-we-prisma-completo), [10](cap10#cap10-tab-prisma8b-constantes) e [17](cap17#cap17-tab-quantizacao-prisma8b); no *Prisma-Nano* incluem-se vieses e *pos_embed* conforme o código executável, e em 8B/72B contam-se matrizes do ViT e do conector mais pesos completos *untied* do LLM ($6{,}979\text{ B}$ matriciais + $1{,}051\text{ B}$ *embed*/`lm_head`/normas no 8B; $70{,}213\text{ B} + 2{,}103\text{ B}$ no 72B).'
+
+  - type: paragraph
+    text: 'Duas consequências estruturais saltam da [Tabela de Escalonamento](#apendice-b-tab-escalonamento). Primeiro, o codificador visual encolhe rapidamente em fração de pesos conforme o *backbone* cresce: de $24{,}56\%$ no *Prisma-Nano* para $4{,}86\%$ no *Prisma-8B* e apenas $0{,}57\%$ no *Prisma-72B*. Por isso, manter ViT e *PatchMerger* em `BF16` sob quantização assimétrica `W4A16` custa somente $+0{,}61\text{ GiB}$ no 8B e $+0{,}71\text{ GiB}$ no 72B sobre *All-INT4*, preservando OCR e *grounding* enquanto captura $100\%$ da redução de banda no *decode* e encaixa o *Prisma-72B* inteiro em $36{,}74\text{ GiB}$ de VRAM.'
+
+  - type: paragraph
+    text: 'Segundo, essa assimetria dita o paralelismo em *cluster* ([Capítulo 11](cap11)): o ViT de $411{,}75\text{ M}$ não deve herdar o *Tensor Parallelism* de $8$ vias do LLM de $72{,}315\text{ B}$, pois fragmentaria matrizes pequenas em comunicação ociosa. Em produção, desacoplamos o codificador visual em DP/FSDP e distribuímos apenas o *backbone* de linguagem com TP/CP e empacotamento LPT.'
+
+  - type: callout
+    variant: note
+    id: apendice-b-nota-contagem
+    title: 'Convenções de contagem de parâmetros no volume'
+    blocks:
+      - type: paragraph
+        text: 'Duas convenções complementares aparecem nos cálculos do *Prisma-8B* ao longo dos capítulos: (i) os [Capítulos 09](cap09) e [12](cap12) adotam o arredondamento didático nominal $0{,}4\text{ B} + 8{,}0\text{ B} + 35{,}65\text{ M} = 8{,}436\text{ B}$ ($125{,}70\text{ GiB}$ em estados AdamW), a apenas $0{,}5\%$ dos $126{,}33\text{ GiB}$ da contagem exata $8{,}478\text{ B}$ apresentada nesta tabela; e (ii) os $411{,}75\text{ M}$ do ViT contabilizam matrizes de peso (alinhadas aos FLOPs do [Capítulo 10](cap10)), ao passo que os $412{,}99\text{ M}$ do [Exemplo 1.1](cap01#cap01-we-prisma-escala) incluem também `pos_embed`, vieses e `LayerNorm`.'
+
+  - type: heading
+    id: apendice-b-fluxo-ponta-a-ponta
+    level: 2
+    text: 'Fluxo de dados: treino versus inferência EPD'
+
+  - type: paragraph
+    text: 'Implementar um VLM sem bugs exige enxergar com nitidez onde o caminho de **treino** e o caminho de **inferência desacoplada EPD** (*Encode–Prefill–Decode*, [Capítulo 17](cap17)) coincidem e onde se separam. No treino, toda a sequência `(B, T_tot, d)` atravessa o LLM em um único *forward* sob máscara híbrida (ou bloco-diagonal em lotes `varlen`), com retropropagação ativa até o conector e, nos Estágios 2 e 3, até o ViT. Na inferência EPD, os estágios rodam em filas independentes: *Encode* gera `z_vis` uma única vez por imagem, *Prefill* grava o *KV cache* paginado sob chave SHA-256 e *Decode* avança um *token* por passo sem jamais reler os pesos do ViT nem do conector.'
+
+  - type: table
+    id: apendice-b-tab-treino-vs-epd
+    variant: comparison
+    row_headers: true
+    caption: 'Contratos de tensores, máscaras, precisão e gargalos físicos comparados entre treino multimodal e inferência desacoplada EPD.'
+    columns:
+      - 'Estágio / Aspecto'
+      - 'Treino multimodal (Estágios 1–3 e SFT)'
+      - 'Inferência desacoplada EPD (*serving*)'
+    align: [left, left, left]
+    rows:
+      - - 'Entrada visual e *Encode*'
+        - '`(B, C, H, W)` ou *tiles* empacotados $\to$ ViT + *PatchMerger* $\to$ `z_vis: (B, N_v'', d)`'
+        - '*Worker* **E** calcula `z_vis` só em *cache miss*; *cache hit* salta *Encode* e *Prefill* visual [@kwon2023efficient].'
+      - - 'Fusão no fluxo residual'
+        - 'Substitui *placeholders* `<image>` por `z_vis` formando `h: (B, T_tot, d)` em passo único.'
+        - '*Worker* **P** (*Prefill*) injeta `z_vis` com *prefixo visual primeiro* (`image_first`) alinhado a páginas de $B_p = 16$.'
+      - - 'Máscara de atenção e posição'
+        - 'Máscara híbrida + bloco-diagonal `cu_seqlens` ([Cap. 10](cap10)); M-RoPE 3D sobre $(t, y, x)$.'
+        - 'Híbrida no **P** ($T_q > 1$); `mask=None` (causal implícita sobre histórico inteiro) no **D** ($T_q = 1$).'
+      - - 'Estado persistente e perda'
+        - 'Ativações salvas (ou recomputadas) para *backward*; perda mascarada com `ignore_index=-100`.'
+        - 'Sem gradientes; *KV cache* paginado `(L, 2, B, n_kv, T, d_k)` transferido de **P** para **D** (com poda *FastV* opcional).'
+      - - 'Precisão e gargalo dominante'
+        - '`BF16` com mestre `FP32`; limitado por cálculo (`FLOPs` de *prefill* visual e atenção quadrática).'
+        - 'Assimétrica: ViT+Proj `BF16` e LLM `W4A16`; **E**/**P** limitados por cálculo (TTFT) e **D** limitado por banda HBM (TPOT).'
+
+  - type: paragraph
+    text: 'O bloco executável abaixo consolida o `PrismaNanoVLM` do [Capítulo 07](cap07#cap07-code-prisma-nano-vlm) estendido com *KV cache* por camada, demonstrando em um único roteiro de CPU os dois caminhos da [Tabela de Fluxo](#apendice-b-tab-treino-vs-epd): primeiro um passo completo de treino com perda mascarada e auditoria de gradiente até `patch_embed`, depois a equivalência numérica exata (`max_diff < 1e-5`) entre inferência EPD (*Encode* $\to$ *Prefill* híbrido $\to$ *Decode* incremental) e o *forward* completo sem cache.'
+
+  - type: codewalk
+    id: apendice-b-code-prisma-nano-auditoria
+    title: 'Auditoria ponta a ponta do PrismaNanoVLM: treino mascarado e inferência EPD com KV cache'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch, torch.nn as nn, torch.nn.functional as F
+
+      class ViTBlock(nn.Module):
+          def __init__(self, d_v: int, h_v: int, d_ff: int) -> None:
+              super().__init__()
+              self.ln1, self.ln2 = nn.LayerNorm(d_v), nn.LayerNorm(d_v)
+              self.attn = nn.MultiheadAttention(d_v, h_v, batch_first=True)
+              self.mlp = nn.Sequential(nn.Linear(d_v, d_ff), nn.GELU(), nn.Linear(d_ff, d_v))
+          def forward(self, z: torch.Tensor) -> torch.Tensor:
+              h = self.ln1(z)
+              z = z + self.attn(h, h, h, need_weights=False)[0]
+              return z + self.mlp(self.ln2(z))
+
+      class PatchMerger2x2(nn.Module):
+          def __init__(self, d_v: int = 96, d: int = 128) -> None:
+              super().__init__()
+              self.mlp = nn.Sequential(nn.Linear(4 * d_v, d), nn.GELU(), nn.Linear(d, d))
+          def forward(self, z: torch.Tensor, g: int = 4) -> torch.Tensor:
+              b, _, dv = z.shape
+              x = z.view(b, g // 2, 2, g // 2, 2, dv).permute(0, 1, 3, 2, 4, 5)
+              return self.mlp(x.reshape(b, (g // 2) ** 2, 4 * dv))
+
+      def build_hybrid_mask(t_tot: int, v0: int, nv: int, hybrid: bool = True) -> torch.Tensor:
+          m = torch.triu(torch.full((t_tot, t_tot), float("-inf")), diagonal=1)
+          if hybrid: m[v0 : v0 + nv, v0 : v0 + nv] = 0.0
+          return m
+
+      class GQABlock(nn.Module):
+          def __init__(self, d: int = 128, h: int = 4, n_kv: int = 2, d_ff: int = 384) -> None:
+              super().__init__()
+              self.h, self.n_kv, self.dk, self.rep = h, n_kv, d // h, h // n_kv
+              self.n1, self.n2 = nn.RMSNorm(d), nn.RMSNorm(d)
+              self.wq, self.wo = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+              self.wk, self.wv = nn.Linear(d, n_kv * self.dk, bias=False), nn.Linear(d, n_kv * self.dk, bias=False)
+              self.wg, self.wu, self.wd = nn.Linear(d, d_ff, bias=False), nn.Linear(d, d_ff, bias=False), nn.Linear(d_ff, d, bias=False)
+          def forward(self, x: torch.Tensor, mask: torch.Tensor | None, kv=None):
+              b, t, d = x.shape; u = self.n1(x)
+              q = self.wq(u).view(b, t, self.h, self.dk).transpose(1, 2)
+              k = self.wk(u).view(b, t, self.n_kv, self.dk).transpose(1, 2)
+              v = self.wv(u).view(b, t, self.n_kv, self.dk).transpose(1, 2)
+              if kv is not None: k, v = torch.cat([kv[0], k], dim=2), torch.cat([kv[1], v], dim=2)
+              out = F.scaled_dot_product_attention(q, k.repeat_interleave(self.rep, 1), v.repeat_interleave(self.rep, 1), attn_mask=mask)
+              x = x + self.wo(out.transpose(1, 2).reshape(b, t, d)); r = self.n2(x)
+              return x + self.wd(F.silu(self.wg(r)) * self.wu(r)), (k, v)
+
+      class PrismaNanoVLM(nn.Module):
+          def __init__(self, vocab: int = 512, d_v: int = 96, d: int = 128) -> None:
+              super().__init__()
+              self.patch_embed = nn.Conv2d(3, d_v, kernel_size=16, stride=16)
+              self.pos_embed = nn.Parameter(torch.zeros(1, 16, d_v))
+              self.vit = nn.Sequential(*[ViTBlock(d_v, 4, 384) for _ in range(2)])
+              self.vit_ln, self.merger = nn.LayerNorm(d_v), PatchMerger2x2(d_v, d)
+              self.tok_embed = nn.Embedding(vocab, d); nn.init.normal_(self.tok_embed.weight, std=0.02)
+              self.llm = nn.ModuleList([GQABlock(d, 4, 2, 384) for _ in range(4)])
+              self.norm_f, self.lm_head = nn.RMSNorm(d), nn.Linear(d, vocab, bias=False)
+              self.lm_head.weight = self.tok_embed.weight
+          def encode(self, img: torch.Tensor) -> torch.Tensor:
+              z = self.patch_embed(img).flatten(2).transpose(1, 2) + self.pos_embed
+              return self.merger(self.vit_ln(self.vit(z)))
+          def forward_llm(self, h: torch.Tensor, mask: torch.Tensor | None, cache=None):
+              nxt = []
+              for i, blk in enumerate(self.llm):
+                  h, kv = blk(h, mask, None if cache is None else cache[i]); nxt.append(kv)
+              return self.lm_head(self.norm_f(h)), nxt
+
+      torch.manual_seed(7); m = PrismaNanoVLM()
+      assert sum(p.numel() for p in m.parameters()) == 1_218_144
+      img, txt = torch.randn(1, 3, 64, 64), torch.randint(0, 512, (1, 8))
+      h = torch.cat([m.tok_embed(txt[:, :2]), m.encode(img), m.tok_embed(txt[:, 2:])], dim=1)
+      logits, _ = m.forward_llm(h, build_hybrid_mask(12, v0=2, nv=4, hybrid=True))
+      lbl = torch.full((1, 12), -100, dtype=torch.long); lbl[:, -4:] = txt[:, -4:]
+      loss = F.cross_entropy(logits[:, :-1].reshape(-1, 512), lbl[:, 1:].reshape(-1))
+      loss.backward()
+      assert m.patch_embed.weight.grad is not None and m.patch_embed.weight.grad.abs().max() > 0
+      m.eval()
+      with torch.no_grad():
+          h_pre = torch.cat([m.tok_embed(txt[:, :2]), m.encode(img), m.tok_embed(txt[:, 2:6])], dim=1)
+          _, kv_cache = m.forward_llm(h_pre, build_hybrid_mask(10, v0=2, nv=4, hybrid=True))
+          l_dec, _ = m.forward_llm(m.tok_embed(txt[:, 6:7]), mask=None, cache=kv_cache)
+          l_full, _ = m.forward_llm(torch.cat([h_pre, m.tok_embed(txt[:, 6:7])], dim=1), build_hybrid_mask(11, 2, 4))
+          max_diff = (l_dec[:, -1] - l_full[:, -1]).abs().max().item()
+      assert max_diff < 1e-5
+      print(f"params=1218144 loss={loss.item():.4f} max_diff={max_diff:.2e}")
+    annotations:
+      - lines: "15-22"
+        note: '**Fusão espacial 2D:** `view` em `(gh//2, 2, gw//2, 2)` e `permute` garantem vizinhança vertical e horizontal antes do MLP.'
+        shape: '(B, 16, 96) -> (B, 4, 128)'
+        eq_ref: 'cap06#cap06-eq-patchmerger'
+      - lines: "24-27"
+        note: '**Máscara híbrida:** mantém causalidade global e libera atenção bidirecional exata no intervalo visual `[v0:v0+nv]`.'
+        shape: '(T_tot, T_tot)'
+        eq_ref: 'cap07#cap07-eq-mascara-hibrida'
+      - lines: "29-45"
+        note: '**GQA com *KV cache*:** concatena `(k, v)` no eixo de sequência `dim=2` e aceita `mask=None` no *decode* incremental ($T_q = 1$).'
+        shape: 'q:(B, 4, T_q, 32), kv:(B, 2, T_ctx, 32) -> (B, T_q, 128)'
+        eq_ref: 'cap16#cap16-eq-ttft-tpot'
+      - lines: "58-65"
+        note: '**Desacoplamento EPD:** `encode()` isola ViT + *PatchMerger* e `forward_llm()` separa *Prefill* de *Decode* via `cache`.'
+        shape: 'img:(1, 3, 64, 64) -> z_vis:(1, 4, 128) -> logits:(1, T, 512)'
+        eq_ref: 'cap17#cap17-eq-epd-latencia'
+      - lines: "67-84"
+        note: '**Auditoria completa:** valida $1\,218\,144$ pesos, perda inicial $\approx \ln 512$, gradiente em `patch_embed` e paridade EPD (`< 1e-5`).'
+        shape: 'perda 6,2892; erro máx. 3,87e-07'
+        eq_ref: 'cap07#cap07-eq-params-prisma'
+
+  - type: paragraph
+    text: 'Com semente `7` em CPU `float32`, a auditoria confirma `params=1218144`, perda inicial `loss=6.2892` (vizinha de $\ln 512 \approx 6{,}2383$) restrita aos quatro *tokens* de resposta, gradiente não nulo alcançando `patch_embed.weight` e discrepância máxima `max_diff=3.87e-07 < 1e-5` entre o caminho desacoplado EPD com *KV cache* e o *forward* completo.'
+
+  - type: heading
+    id: apendice-b-checklist-invariantes
+    level: 2
+    text: 'Checklist arquitetural de contratos invariantes'
+
+  - type: paragraph
+    text: 'Diferentemente de erros de sintaxe, defeitos em VLMs costumam produzir curvas de perda perfeitamente decrescentes enquanto destroem localização espacial, leitura OCR ou fidelidade visual. Antes de disparar qualquer treino multi-GPU ou colocar um servidor EPD em produção, verifique estes sete contratos invariantes sobre um lote sintético mínimo.'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Contabilidade de parâmetros e perda inicial próxima de $\ln |V|$'
+        text: 'Confira `sum(p.numel())` contra a fórmula analítica por compartimento (ViT, conector e LLM) e meça a entropia cruzada antes do passo $1$ sobre *tokens* ativos da resposta. Desvios grandes de $\ln |V|$ ($6{,}24\text{ nats}$ para $|V| = 512$; $11{,}76\text{ nats}$ para $|V| = 128\,256$) denunciam escala inicial inadequada, erro no *weight tying* ou redução incorreta da perda.'
+      - title: 'Geometria 2D preservada na patchificação e no *PatchMerger*'
+        text: 'Valide `PatchEmbed` contra `F.unfold` + projeção linear ([Capítulo 01](cap01#cap01-code-prisma-vit)) e verifique em uma grade sintética rotulada `(gh, gw)` se o *PatchMerger* $2\times 2$ agrupa os quatro vizinhos `(2i, 2j)`, `(2i, 2j+1)`, `(2i+1, 2j)` e `(2i+1, 2j+1)` — nunca quatro *patches* consecutivos da mesma linha.'
+      - title: 'Invariância translacional 2D/3D e redução exata ao texto no M-RoPE'
+        text: 'Confirme que `apply_mrope_3d` com coordenadas repetidas `(m, m, m)` coincide com `apply_rope_1d` abaixo de $10^{-6}$ em `float32` e que deslocar todos os *tokens* de um vídeo por $(\Delta t, \Delta y, \Delta x)$ preserva os produtos internos $\langle \mathbf{q}_i, \mathbf{k}_j \rangle$ ([Capítulo 15](cap15#cap15-code-mrope-3d)).'
+      - title: 'Isolamento causal no texto, bidirecionalidade visual e máscara de rótulos'
+        text: 'Derive um *logit* textual na posição $t$ em relação aos *embeddings* de entrada: o gradiente deve ser identicamente zero para toda posição futura $s > t$, não nulo nos *tokens* visuais anteriores, e dentro do bloco visual `[v0:v0+nv]` um *patch* inicial deve receber gradiente de um *patch* posterior sob máscara híbrida. Em SFT multiturno, audite se `labels` vale `-100` em todo *token* visual e em todas as mensagens de sistema e usuário ([Capítulo 12](cap12#cap12-code-lora-mascara-sft)).'
+      - title: 'Fluxo de gradiente por estágio e contenção de choque no ViT'
+        text: 'No Estágio 1, confirme que apenas os parâmetros do conector recebem `.grad`; nos Estágios 2 e 3, confirme `.grad` finito e não nulo em `patch_embed.weight` e verifique se a razão de taxas de aprendizado ($\eta_{\text{ViT}} \approx 0{,}1\,\eta_{\text{LLM}}$) mantém a norma de atualização do ViT estável ([Capítulo 09](cap09#cap09-code-agendador-estagios)).'
+      - title: 'Paridade numérica do *KV cache* multimodal no caminho EPD'
+        text: 'Compare os *logits* gerados em *Encode* $\to$ *Prefill* híbrido $\to$ múltiplos passos de *Decode* incremental contra um único *forward* completo sobre toda a sequência (`max_diff < 1e-5` em `float32`). Quando usar M-RoPE 3D, audite se o deslocamento posicional de texto no *decode* continua a partir do maior índice 3D do prefixo visual.'
+      - title: 'Alinhamento de páginas no *prefix caching* e proteção `BF16` sob `W4A16`'
+        text: 'Garanta que o *template* de inferência posicione o bloco visual no início do prefixo (`image_first`) alinhado ao tamanho de página $B_p = 16$ para maximizar acertos de *cache* em turnos quentes, e confirme no manifesto de quantização que ViT e *PatchMerger* permanecem em `BF16` enquanto apenas as camadas lineares do LLM descem para `INT4` ([Capítulo 17](cap17#cap17-code-cache-quant)).'
+
+  - type: callout
+    variant: pitfall
+    id: apendice-b-pitfall-reshape-decode
+    title: 'Duas armadilhas silenciosas de implementação: `.reshape` linear e `is_causal=True` no *decode*'
+    blocks:
+      - type: paragraph
+        text: 'A primeira armadilha ocorre no *PatchMerger* $2\times 2$: escrever `z.reshape(b, n_v // 4, 4 * d_v)` produz exatamente o *shape* `(B, N_v/4, 4*d_v)` sem disparar exceção, mas embaralha a topologia 2D fundindo faixas horizontais $1\times 4$ em vez de blocos $2\times 2$ ([Capítulo 06](cap06)). A segunda surge no *Decode* EPD: passar `is_causal=True` em `F.scaled_dot_product_attention` quando $T_q = 1$ e $T_k > 1$ mascara todas as chaves exceto a posição $0$, apagando os *tokens* visuais do contexto sem levantar erro de dimensão.'
+
+  - type: paragraph
+    text: 'Com os dezenove módulos indexados, as três escalas congeladas e os sete contratos invariantes verificáveis em segundos na CPU, o leitor dispõe de uma planta completa para estender, treinar, auditar ou servir qualquer variante do *Prisma-VLM*.'
+
+  - type: references
+    title: 'Referências arquiteturais citadas'
+    items:
+      - cite: dosovitskiy2020vit
+        context: 'Arquitetura *Vision Transformer* (ViT) e patchificação linear de imagens.'
+      - cite: dehghani2023navit
+        context: 'Empacotamento *NaViT* em resolução e razão de aspecto nativas.'
+      - cite: he2021mae
+        context: 'Pré-treinamento visual autossupervisionado por reconstrução mascarada (MAE).'
+      - cite: darcet2023registers
+        context: 'Uso de *register tokens* para eliminar artefatos de alta norma em ViTs.'
+      - cite: radford2021clip
+        context: 'Alinhamento contrastivo imagem-texto CLIP com perda simétrica InfoNCE.'
+      - cite: liang2022modalitygap
+        context: 'Análise geométrica do *modality gap* em espaços contrastivos.'
+      - cite: zhai2023siglip
+        context: 'Perda sigmoide pareada em anel e codificador SigLIP-SO400M adotado no *Prisma-8B* e *Prisma-72B*.'
+      - cite: alayrac2022flamingo
+        context: 'Conector *Perceiver Resampler* com consultas latentes fixas.'
+      - cite: chen2023internvl
+        context: 'Fusão espacial *pixel unshuffle* $2\times 2$ em codificadores visuais de alta resolução.'
+      - cite: wang2024qwen2vl
+        context: 'Conector *PatchMerger* $2\times 2$ e codificação posicional M-RoPE 3D.'
+      - cite: beyer2024paligemma
+        context: 'Máscara de atenção híbrida bidirecional no prefixo visual e causal no texto.'
+      - cite: gadre2023datacomp
+        context: 'Curadoria, filtragem por qualidade e deduplicação de pares imagem-texto.'
+      - cite: laurencon2023obelics
+        context: 'Documentos web filtrados com texto e múltiplas imagens intercaladas.'
+      - cite: laurencon2024idefics2
+        context: 'Ablações de descongelamento progressivo, taxas diferenciadas e conectores multimodais.'
+      - cite: dao2022flashattention
+        context: 'Atenção exata IO-aware com suporte a sequências empacotadas `varlen`.'
+      - cite: hu2021lora
+        context: 'Adaptação de baixo posto LoRA fundível às matrizes lineares.'
+      - cite: liu2023llava15
+        context: 'Ajuste fino de instruções visuais com máscara de perda restrita às respostas.'
+      - cite: wang2024mdpo
+        context: 'Otimização condicional de preferências visuais (mDPO) com âncora de imagem degradada.'
+      - cite: shao2024deepseekmath
+        context: 'Otimização relativa em grupo (GRPO) aplicada a verificadores multimodais.'
+      - cite: mathew2020docvqa
+        context: 'Avaliação de leitura de documentos densos e métrica ANLS.'
+      - cite: chen2024fastv
+        context: 'Poda dinâmica *FastV* de *tokens* visuais redundantes após camadas iniciais.'
+      - cite: bolya2022tome
+        context: 'Fusão bipartida de *tokens* visuais (*ToMe*) no codificador ViT.'
+      - cite: kwon2023efficient
+        context: 'Paginação de *KV cache* e reuso de prefixos visuais em *serving*.'
+      - cite: leng2023vcd
+        context: 'Decodificação Contrastiva Visual (VCD) para mitigação de alucinação de objetos.'
+      - cite: li2023pope
+        context: 'Protocolo POPE de auditoria de alucinação visual e viés afirmativo.'
+      - cite: vandenoord2017vqvae
+        context: 'Quantização vetorial discreta (VQ-VAE) com estimador *straight-through*.'
+      - cite: chameleon2024mixed
+        context: 'Arquitetura *early-fusion* discreta unificada de texto e imagem.'
+      - cite: zhou2024transfusion
+        context: 'Acoplamento autorregressivo de texto e *Flow Matching* visual no mesmo Transformer.'

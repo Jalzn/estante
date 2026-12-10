@@ -275,6 +275,60 @@ export const widgetManifest: Record<string, LazyWidgetEntry> = {
         (m) => m.structureArchitectLabWidget,
       ),
   },
+  'patch-resolution-lab': {
+    id: 'patch-resolution-lab',
+    bookSlug: 'visao-linguagem-vlms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./visao-linguagem-vlms/patch-resolution-lab').then(
+        (m) => m.patchResolutionLabWidget,
+      ),
+  },
+  'contrastive-clip-lab': {
+    id: 'contrastive-clip-lab',
+    bookSlug: 'visao-linguagem-vlms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./visao-linguagem-vlms/contrastive-clip-lab').then(
+        (m) => m.contrastiveClipLabWidget,
+      ),
+  },
+  'connector-budget-lab': {
+    id: 'connector-budget-lab',
+    bookSlug: 'visao-linguagem-vlms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./visao-linguagem-vlms/connector-budget-lab').then(
+        (m) => m.connectorBudgetLabWidget,
+      ),
+  },
+  'visual-preference-lab': {
+    id: 'visual-preference-lab',
+    bookSlug: 'visao-linguagem-vlms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./visao-linguagem-vlms/visual-preference-lab').then(
+        (m) => m.visualPreferenceLabWidget,
+      ),
+  },
+  'video-token-budget-lab': {
+    id: 'video-token-budget-lab',
+    bookSlug: 'visao-linguagem-vlms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./visao-linguagem-vlms/video-token-budget-lab').then(
+        (m) => m.videoTokenBudgetLabWidget,
+      ),
+  },
+  'vlm-inference-pruning-lab': {
+    id: 'vlm-inference-pruning-lab',
+    bookSlug: 'visao-linguagem-vlms',
+    kind: 'interactive_lab',
+    loader: () =>
+      import('./visao-linguagem-vlms/vlm-inference-pruning-lab').then(
+        (m) => m.vlmInferencePruningLabWidget,
+      ),
+  },
 };
 
 const widgetPromiseCache = new Map<string, Promise<WidgetDefinition<any>>>();

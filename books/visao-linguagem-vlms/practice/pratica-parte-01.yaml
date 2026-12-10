@@ -1,0 +1,983 @@
+id: pratica-parte-01
+kind: practice
+number: "P1"
+title: 'Caderno de Problemas — Parte I: Visão em Tokens, Resolução Dinâmica e Autossupervisão'
+summary: 'Quatorze problemas Paper-First intercalando patchificação convolucional, orçamento de tokens e KV cache, ladrilhamento AnyRes, resolução nativa NaViT, RoPE-2D, MAE, DINOv2 e register tokens.'
+status: revisado
+practice_time_min: 210
+covers_chapters:
+  - cap01
+  - cap02
+  - cap03
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este caderno reúne quatorze problemas para resolver integralmente no papel, com lápis e borracha, articulando os mecanismos do [Capítulo 01](cap01), do [Capítulo 02](cap02) e do [Capítulo 03](cap03). O orçamento total de três horas e meia ($210\text{ min}$) foi planejado para duas ou três sessões separadas, nunca para uma sentada única: abra cada camada de dica apenas quando travar de fato, confira o verificador silencioso nas questões de resposta escalar e audite sua folha ponto a ponto contra o gabarito.'
+
+  - type: heading
+    id: pratica-parte-01-fundamentos
+    level: 2
+    text: 'Patchificação, orçamento e resolução'
+
+  - type: exercise
+    id: pratica-parte-01-ex-01
+    number: 1
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Orçamento da `Foto padrão (672×448)` sob *AnyRes* e resolução nativa'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *preset* `Foto padrão (672×448)` no [Laboratório de resolução dinâmica](cap02#cap02-lab-patch-res) com `Tamanho do patch (P)` ajustado em `14×14 px` e `Fusão espacial 2×2 (PatchMerger)` em `Ativada (4× menos tokens)`. No *backbone* de linguagem do *Prisma-8B* ($L = 32$, $n_{\text{kv}} = 8$, $d_k = 128$, formato `BF16` de $2\text{ bytes}$), cada *token* visual ocupa $2 L n_{\text{kv}} d_k \cdot 2 = 131\,072\text{ B} = 128\text{ KiB}$ ($0{,}125\text{ MiB}$) no *KV cache*.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com `Estratégia de resolução` em `Ladrilhamento AnyRes (tiles + miniatura)` (recortes base $336 \times 336$), determine a grade de recortes $(c, r)$, o número total de *tiles* incluindo a miniatura global, os *patches* brutos $N_v$, os *tokens* pós-fusão $N_v''$ e a memória em $\text{MiB}$ no *KV cache*.'
+          - title: '(b)'
+            text: 'Alterne `Estratégia de resolução` para `Resolução nativa (NaViT / Qwen2-VL)` e calcule a grade $(G_W, G_H)$, $N_v$, $N_v''$ e a memória em $\text{MiB}$ no *KV cache*.'
+          - title: '(c)'
+            text: 'Compare os custos relativos de atenção $(N_v'' / 576)^2$ nas duas estratégias. Informe no verificador abaixo o total de *tokens* pós-fusão $N_v''$ obtido no item **(a)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), arredonde `Largura da imagem (px)` e `Altura da imagem (px)` divididas por $336$ para encontrar $(c, r)$ e lembre da visão global extra; em (b), cheque se $672$ e $448$ já são múltiplos de $2P = 28$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a contagem de *patches* da [Equação (1.1)](cap01#cap01-eq-patchificacao) junto às fórmulas de *AnyRes* e *NaViT* nas [Equações (2.2)](cap02#cap02-eq-anyres-tokens) e [(2.3)](cap02#cap02-eq-navit-tokens).'
+    numeric_check:
+      expected: 432
+      tol_abs: 0.5
+      unit: 'tokens'
+      placeholder: 'Ex.: 500'
+      traps:
+        - value: 288
+          tol_abs: 0.5
+          feedback: 'Faltou adicionar a $+1$ miniatura global aos $2$ recortes de alta resolução antes de contar os *tokens*.'
+        - value: 1728
+          tol_abs: 0.5
+          feedback: 'Esse é o total bruto de *patches* $N_v$; aplique o fator $1/4$ da `Fusão espacial 2×2 (PatchMerger)`.'
+        - value: 384
+          tol_abs: 0.5
+          feedback: 'Esse valor corresponde à `Resolução nativa (NaViT / Qwen2-VL)` do item (b), não ao *AnyRes* do item (a).'
+        - value: 864
+          tol_abs: 0.5
+          feedback: 'A fusão espacial $2 \times 2$ reduz a sequência por $2^2 = 4$, não por $2$.'
+        - value: 720
+          tol_abs: 0.5
+          feedback: 'Você arredondou $448/336 \approx 1{,}333$ para cima (grade $2 \times 2$); use o inteiro mais próximo ($r = 1$).'
+    solution:
+      strategy: 'Contar recortes mais miniatura na [Equação (2.2)](cap02#cap02-eq-anyres-tokens), aproveitar a divisibilidade exata por $28$ na [Equação (2.3)](cap02#cap02-eq-navit-tokens) e multiplicar $N_v''$ por $0{,}125\text{ MiB}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Ladrilhamento *AnyRes*:** dividindo $672 / 336 = 2$ e $448 / 336 = 1{,}333 \to 1$, a grade selecionada é $2 \times 1$ ($2$ recortes de alta resolução) mais $1$ miniatura global, totalizando $3$ *tiles*. Como cada *tile* de $336 \times 336$ com $P = 14$ possui $(336/14)^2 = 24^2 = 576$ *patches*, obtemos $N_v = 3 \times 576 = 1\,728$ *patches* brutos. Com a fusão $2 \times 2$ ativada, restam $N_v'' = 1\,728 / 4 = \mathbf{432\text{ tokens}}$, consumindo $432 \times 0{,}125 = \mathbf{54{,}0\text{ MiB}}$ no *KV cache*.'
+        - type: paragraph
+          text: '**(b) Resolução nativa:** como $672 = 24 \times 28$ e $448 = 16 \times 28$ já são múltiplos exatos de $2P = 28\text{ px}$, não há arredondamento. A grade espacial mede $G_W = 672/14 = 48$ por $G_H = 448/14 = 32$, somando $N_v = 48 \times 32 = 1\,536$ *patches* brutos. Após a fusão $2 \times 2$, obtemos $N_v'' = 1\,536 / 4 = \mathbf{384\text{ tokens}}$ e $384 \times 0{,}125 = \mathbf{48{,}0\text{ MiB}}$ no *KV cache*.'
+        - type: paragraph
+          text: '**(c) Custo relativo de atenção:** em relação à referência de $576$ *tokens*, o *AnyRes* registra $(432/576)^2 = (3/4)^2 = 0{,}5625\times$, enquanto o modo nativo registra $(384/576)^2 = (2/3)^2 \approx 0{,}4444\times$, economizando $21{,}0\%$ em pares de atenção além de evitar costuras.'
+      audit_points:
+        - 'Obteve grade $2 \times 1$ mais $1$ miniatura ($3$ *tiles*), $1\,728$ *patches*, $432$ *tokens* e $54{,}0\text{ MiB}$ em (a).'
+        - 'Confirmou grade $48 \times 32$, $1\,536$ *patches*, $384$ *tokens* e $48{,}0\text{ MiB}$ em (b).'
+        - 'Calculou as razões quadráticas exatas $0{,}5625\times$ e $0{,}4444\times$ frente a $576$ *tokens*.'
+      common_pitfall: 'Esquecer a miniatura global no *AnyRes* (obtendo $288$ *tokens*) ou arredondar $448/336 = 1{,}333$ para cima em vez do inteiro mais próximo ($1$).'
+      alternative_approach:
+        title: 'Contagem direta em blocos de $28 \times 28\text{ px}$'
+        steps:
+          - type: paragraph
+            text: 'Com fusão $2 \times 2$ ativada, cada bloco de $28 \times 28\text{ px}$ gera diretamente $1$ *token*. Cada *tile* $336 \times 336$ contém $(336/28)^2 = 12^2 = 144$ *tokens*, logo $3$ *tiles* somam $3 \times 144 = 432$ *tokens*. No modo nativo, $672/28 = 24$ e $448/28 = 16$ fornecem $24 \times 16 = 384$ *tokens* em uma única multiplicação.'
+      sanity_check: 'A razão de memória $48{,}0 / 54{,}0 = 8/9$ coincide exatamente com a razão de *tokens* $384 / 432 = 8/9$, pois o *KV cache* cresce linearmente com $N_v''$.'
+      insight: 'Em fotografias moderadas cuja razão de aspecto já casa bem com blocos de $28\text{ px}$, a resolução nativa economiza *tokens* e elimina a sobrecarga da miniatura global.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: pratica-parte-01-ex-02
+    number: 2
+    archetype: variation_chain
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Cadeia de variação no `Documento A4 (1024×1440)` sob teto de recortes'
+    prompt:
+      - type: paragraph
+        text: 'Ajuste o [Laboratório de resolução dinâmica](cap02#cap02-lab-patch-res) para o *preset* `Documento A4 (1024×1440)` com `Tamanho do patch (P)` em `14×14 px` e *KV cache* do *Prisma-8B* ($0{,}125\text{ MiB/token}$). No modo *AnyRes*, o pré-processador impõe um teto de no máximo $9$ recortes de alta resolução ($c \cdot r \le 9$, com $c \le c_{\text{bruto}}, r \le r_{\text{bruto}}$), escolhendo a subgrade que minimiza a distorção de aspecto $\max\bigl(\frac{W/H}{c/r}, \frac{c/r}{W/H}\bigr)$ (com desempate por maior área $c \cdot r$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com `Estratégia de resolução` em `Redimensionar fixo (336×336)` e `Fusão espacial 2×2 (PatchMerger)` em `Ativada (4× menos tokens)`, calcule $N_v''$, o *KV cache* ($\text{MiB}$), o fator de redução de pixels e a distorção de aspecto.'
+          - title: '(b)'
+            text: 'Mude `Estratégia de resolução` para `Ladrilhamento AnyRes (tiles + miniatura)` mantendo a fusão ativada. Mostre por que a grade bruta $3 \times 4$ viola o teto, selecione a subgrade ótima $(c, r)$ e calcule $N_v''$ e o *KV cache* em $\text{MiB}$.'
+          - title: '(c)'
+            text: 'Mantendo o *AnyRes* do item (b), troque `Fusão espacial 2×2 (PatchMerger)` para `Desativada (1:1)`: qual o novo $N_v''$, o *KV cache* e o fator de crescimento dos pares de atenção?'
+          - title: '(d)'
+            text: 'Alterne para `Resolução nativa (NaViT / Qwen2-VL)` com fusão ativada: ache $(W'', H'')$, $N_v''$ e o *KV cache* em $\text{MiB}$. Informe no verificador abaixo o *KV cache* em $\text{MiB}$ do item **(b)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare a razão de aspecto alvo $1\,024 / 1\,440 \approx 0{,}711$ com todas as subgrades viáveis $c \le 3, r \le 4$ que respeitem $c \cdot r \le 9$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use as [Equações (2.2)](cap02#cap02-eq-anyres-tokens) e [(2.3)](cap02#cap02-eq-navit-tokens) e converta o total de *tokens* pós-fusão em $\text{MiB}$ multiplicando por $0{,}125\text{ MiB/token}$.'
+    numeric_check:
+      expected: 126.0
+      tol_abs: 0.05
+      unit: 'MiB'
+      placeholder: 'Ex.: 150,0'
+      traps:
+        - value: 108.0
+          tol_abs: 0.05
+          feedback: 'Faltou incluir a $+1$ miniatura global aos $6$ recortes de alta resolução da grade $2 \times 3$.'
+        - value: 504.0
+          tol_abs: 0.05
+          feedback: 'Esse valor corresponde à fusão `Desativada (1:1)` do item (c); o item (b) mantém `Ativada (4× menos tokens)`.'
+        - value: 234.0
+          tol_abs: 0.05
+          feedback: 'Você manteve a grade $3 \times 4$ ($12 > 9$ recortes) ignorando o teto máximo de $9$ recortes.'
+        - value: 235.875
+          tol_abs: 0.05
+          feedback: 'Esse é o *KV cache* da `Resolução nativa (NaViT / Qwen2-VL)` do item (d), não do *AnyRes*.'
+        - value: 180.0
+          tol_abs: 0.05
+          feedback: 'Você escolheu a subgrade $3 \times 3$ (distorção $1{,}406\times$); verifique qual subgrade com $c \cdot r \le 9$ minimiza a distorção de aspecto.'
+    solution:
+      strategy: 'Percorrer as quatro configurações do laboratório verificando o teto $c \cdot r \le 9$ pela distorção de aspecto e convertendo *tokens* em $\text{MiB}$ via $0{,}125\text{ MiB/token}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Fixo `336×336`:** a grade $24 \times 24$ gera $576$ *patches* e $N_v'' = 144$ *tokens* ($18{,}0\text{ MiB}$). A área cai de $1\,024 \times 1\,440 = 1\,474\,560$ para $336^2 = 112\,896$ pixels (redução de $13{,}06\times$) com distorção de aspecto $1\,440 / 1\,024 = 1{,}406\times$, destruindo texto miúdo.'
+        - type: paragraph
+          text: '**(b) *AnyRes* com teto $\le 9$:** temos $c_{\text{bruto}} = \operatorname{round}(1\,024/336) = 3$ e $r_{\text{bruto}} = \operatorname{round}(1\,440/336) = 4$, mas $3 \times 4 = 12 > 9$. Entre as subgrades com $c \cdot r \le 9$ frente à razão alvo $W/H = 32/45 \approx 0{,}7111$, a grade $2 \times 3$ ($c/r = 2/3 \approx 0{,}6667$) atinge distorção mínima $(32/45)/(2/3) = 16/15 \approx 1{,}067\times$ (melhor que $3 \times 3$ com $1{,}406\times$ e $2 \times 4$ com $1{,}422\times$). Somando $1$ miniatura global, temos $7$ *tiles*, $4\,032$ *patches* brutos, $N_v'' = 1\,008$ *tokens* e $1\,008 \times 0{,}125 = \mathbf{126{,}0\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(c) Fusão desativada (1:1):** sem compressão $2 \times 2$, $N_v''$ quadruplica para $4\,032$ *tokens*, o *KV cache* sobe para $504{,}0\text{ MiB}$ e o número de pares de atenção multiplica-se por $4^2 = 16\times$.'
+        - type: paragraph
+          text: '**(d) Resolução nativa:** arredondando a múltiplos de $28\text{ px}$, temos $W'' = 37 \times 28 = 1\,036$ ($74$ *patches*) e $H'' = 51 \times 28 = 1\,428$ ($102$ *patches*), dando $7\,548$ *patches* brutos, $N_v'' = 37 \times 51 = 1\,887$ *tokens* e $1\,887 \times 0{,}125 = 235{,}875\text{ MiB}$.'
+      audit_points:
+        - 'Calculou $144$ *tokens*, redução de pixels $13{,}06\times$ e distorção $1{,}41\times$ em (a).'
+        - 'Justificou a escolha da subgrade $2 \times 3$ sob o teto $c \cdot r \le 9$ e obteve $1\,008$ *tokens* e $126{,}0\text{ MiB}$ em (b).'
+        - 'Mostrou o salto para $4\,032$ *tokens* ($504{,}0\text{ MiB}$ e $16\times$ atenção) em (c) e $1\,887$ *tokens* ($235{,}875\text{ MiB}$) em (d).'
+      common_pitfall: 'Aplicar $3 \times 4 + 1 = 13$ *tiles* sem checar o teto $c \cdot r \le 9$, ou escolher $3 \times 3$ (maior área) ignorando que a distorção de aspecto de $2 \times 3$ é estritamente menor.'
+      sanity_check: 'Com $7$ *tiles* no item (b) contra $1$ *tile* no item (a), o *KV cache* escala exatamente por $7$: $7 \times 18{,}0 = 126{,}0\text{ MiB}$.'
+      insight: 'O teto de recortes no *AnyRes* contém o orçamento em $126\text{ MiB}$, ao passo que a resolução nativa paga quase o dobro ($235{,}9\text{ MiB}$) para não reamostrar nenhuma linha de texto do A4.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: pratica-parte-01-ex-03
+    number: 3
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap01
+      - cap03
+    title: 'Contabilidade de FLOPs do pré-treino MAE no SigLIP-SO400M'
+    prompt:
+      - type: paragraph
+        text: 'Suponha que o codificador visual do *Prisma-8B* (SigLIP-SO400M, sem `[CLS]`, com $d_v = 1\,152$, $d_{\text{ff}} = 4\,304$, $L_v = 27$, $P = 14$, $C = 3$) passe por um pré-treino *Masked Autoencoder* (MAE) com taxa de mascaramento $m = 0{,}75$ sobre imagens $448 \times 448$ ($B = 1$), projetando apenas os $N_{\text{vis}}$ *patches* visíveis na camada `PatchEmbed`.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $N_v$, $N_{\text{vis}}$ e os FLOPs da projeção `PatchEmbed` sobre os *patches* visíveis versus sobre a imagem completa.'
+          - title: '(b)'
+            text: 'Usando a fórmula geral de FLOPs por bloco (atenção para $d_{\text{ff}} = 4\,304 \ne 4 d_v$), calcule os FLOPs de um bloco ViT em $N_{\text{vis}}$ e em $N_v$, determinando a aceleração exata por camada.'
+          - title: '(c)'
+            text: 'Calcule os FLOPs totais do codificador de $27$ camadas (incluindo `PatchEmbed` sobre os *patches* visíveis) em **GFLOPs** ($10^9\text{ FLOPs}$, $2$ casas decimais). Informe esse total em GFLOPs no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Encontre primeiro $N_v = (448/14)^2$ e retenha $25\%$ para o codificador; repare que $d_{\text{ff}}$ neste codificador não vale $4 d_v$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (1.3)](cap01#cap01-eq-patch-custo) para `PatchEmbed` restrita a $N_{\text{vis}}$ com a parcela geral $N(8 d_v^2 + 4 d_v d_{\text{ff}}) + 4 N^2 d_v$ da [Equação (1.5)](cap01#cap01-eq-vit-flops) no regime MAE do [Capítulo 03](cap03#cap03-mae-assimetria).'
+    numeric_check:
+      expected: 218.97
+      tol_abs: 0.1
+      unit: 'GFLOPs'
+      placeholder: 'Ex.: 150,00'
+      traps:
+        - value: 228.65
+          tol_abs: 0.1
+          feedback: 'Você aplicou a versão simplificada $24 N d_v^2$ ($d_{\text{ff}} = 4 d_v = 4\,608$); no SigLIP-SO400M vale $d_{\text{ff}} = 4\,304$.'
+        - value: 109.48
+          tol_abs: 0.1
+          feedback: 'Esse valor está em gigaoperações de multiplicação-acumulação (GMACs); cada multiplicação-acumulação conta $2$ FLOPs.'
+        - value: 8.44
+          tol_abs: 0.1
+          feedback: 'Você somou `PatchEmbed` com apenas $1$ bloco; multiplique o custo do bloco por $L_v = 27$.'
+        - value: 973.72
+          tol_abs: 0.5
+          feedback: 'Esse é o custo da imagem completa ($N_v = 1\,024$) sem mascaramento MAE.'
+        - value: 218.62
+          tol_abs: 0.05
+          feedback: 'Faltou somar os FLOPs da camada `PatchEmbed` sobre os *patches* visíveis às $27$ camadas.'
+        - value: 220.01
+          tol_abs: 0.1
+          feedback: 'Você somou `PatchEmbed` sobre a imagem completa ($N_v = 1\,024$) em vez de restringi-lo aos $N_{\text{vis}} = 256$ *patches* visíveis.'
+    solution:
+      strategy: 'Substituir $N_{\text{vis}} = 256$ e o limiar real $N_v^\star = 2 d_v + d_{\text{ff}} = 6\,608$ na [Equação (1.5)](cap01#cap01-eq-vit-flops), somando `PatchEmbed` às $27$ camadas.'
+      steps:
+        - type: paragraph
+          text: '**(a) Grade e `PatchEmbed`:** com $448 / 14 = 32$, temos $N_v = 32^2 = 1\,024$ e $N_{\text{vis}} = 0{,}25 \times 1\,024 = 256$. Como cada *patch* tem $P^2 C = 196 \times 3 = 588$ entradas, a projeção dos $256$ *patches* visíveis custa $2 \times 256 \times 588 \times 1\,152 = 346\,816\,512 \approx 0{,}3468\text{ GFLOPs}$ (um quarto dos $1{,}3873\text{ GFLOPs}$ da imagem inteira).'
+        - type: paragraph
+          text: '**(b) Um bloco ViT e aceleração:** fatorando $4 N d_v$ na [Equação (1.5)](cap01#cap01-eq-vit-flops) com $N_v^\star = 2(1\,152) + 4\,304 = 6\,608$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \operatorname{FLOPs}_{\text{bloco}}(256)
+            &= 4 \cdot 256 \cdot 1\,152 \cdot (6\,608 + 256)
+            = 7{,}7951 + 0{,}3020 = 8{,}0971\text{ GFLOPs}, \\
+            \operatorname{FLOPs}_{\text{bloco}}(1\,024)
+            &= 4 \cdot 1\,024 \cdot 1\,152 \cdot (6\,608 + 1\,024)
+            = 31{,}1805 + 4{,}8318 = 36{,}0123\text{ GFLOPs}.
+            \end{aligned}
+        - type: paragraph
+          text: 'A aceleração por bloco vale $4 \cdot \frac{7\,632}{6\,864} = 4 \cdot \frac{159}{143} \approx \mathbf{4{,}4476\times}$.'
+        - type: paragraph
+          text: '**(c) Pilha completa ($L_v = 27$):** somando `PatchEmbed` visível às $27$ camadas, obtemos $0{,}3468 + 27 \times 8{,}097103872 = \mathbf{218{,}97\text{ GFLOPs}}$ (contra $973{,}72\text{ GFLOPs}$ sem mascaramento).'
+      audit_points:
+        - 'Obteve $N_v = 1\,024$, $N_{\text{vis}} = 256$ e $0{,}3468\text{ GFLOPs}$ em `PatchEmbed`.'
+        - 'Usou $N_v^\star = 2 d_v + d_{\text{ff}} = 6\,608$ (não $6 d_v = 6\,912$) chegando a $8{,}0971\text{ GFLOPs}$/bloco e $4{,}4476\times$ de aceleração.'
+        - 'Somou $27$ blocos mais `PatchEmbed`, totalizando $218{,}97\text{ GFLOPs}$.'
+      common_pitfall: 'Aplicar cegamente $24 N d_v^2$ da [Equação (3.2)](cap03#cap03-eq-vit-flops) esquecendo que ela pressupõe $d_{\text{ff}} = 4 d_v$, enquanto o SigLIP-SO400M usa $d_{\text{ff}} = 4\,304$.'
+      alternative_approach:
+        title: 'Via razão direta com o custo linear base'
+        steps:
+          - type: paragraph
+            text: 'No bloco em $N_{\text{vis}} = 256$, a parcela linear vale $256 \times 4 \times 1\,152 \times 6\,608 = 7{,}7951\text{ GFLOPs}$. Multiplicando por $(1 + 256/6\,608) \approx 1{,}03874$ acrescenta-se a atenção ($8{,}0971\text{ GFLOPs}$), e $27 \times 8{,}0971 + 0{,}3468 = 218{,}97\text{ GFLOPs}$.'
+      sanity_check: 'A razão global $973{,}72 / 218{,}97 \approx 4{,}4468\times$ fica ligeiramente abaixo de $4{,}4476\times$ porque `PatchEmbed` acelera exatamente $4\times$ (sem termo quadrático).'
+      insight: 'Fatorar qualquer bloco ViT como $4 N d_v (N_v^\star + N)$ evita erros de fórmula quando o MLP foge da razão clássica $4\times$.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: pratica-parte-01-ex-04
+    number: 4
+    archetype: construct
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Projeto de `PatchEmbed` com *padding* mínimo e tabela posicional 2D'
+    prompt:
+      - type: paragraph
+        text: 'Projete a camada de entrada de um codificador visual para imagens retangulares de $H = 300\text{ px}$ por $W = 400\text{ px}$ ($C = 3$) com $P = 16$ e largura oculta $d_v = 384$, sem descartar pixels de borda:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Determine o *padding* mínimo $(p_H, p_W)$ para divisibilidade exata por $P$, as dimensões acolchoadas $(H_{\text{pad}}, W_{\text{pad}})$ e a grade resultante $(G_H, G_W, N_v)$.'
+          - title: '(b)'
+            text: 'Construa e compare a contagem exata de parâmetros posicionais sob três esquemas: tabela 1D completa $\mathbf{E}_{\text{pos}} \in \mathbb{R}^{N_v \times d_v}$, tabela 2D fatorada aditiva ($\mathbf{e}_y^{\text{lin}} + \mathbf{e}_x^{\text{col}}$) e tabela 2D fatorada concatenada ($[\mathbf{e}_y^{\text{lin}};\, \mathbf{e}_x^{\text{col}}]$).'
+          - title: '(c)'
+            text: 'Descreva o *pipeline* exato de *shapes* desde `(B, 3, 300, 400)` até `(B, N_v, 384)` tanto por `nn.Conv2d` quanto por `F.unfold` + `F.linear` compartilhando os mesmos pesos.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule os restos $300 \bmod 16$ e $400 \bmod 16$ para encontrar $(p_H, p_W)$, e separe as dimensões de linha e coluna antes de contar os parâmetros.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a equivalência da [Proposição 1.1](cap01#cap01-prop-conv-patch) e a fatoração posicional da seção [Geometria 2D e interpolação bicúbica](cap02#cap02-posicao-2d-interpolacao).'
+    solution:
+      strategy: 'Completar cada eixo ao próximo múltiplo de $16$, avaliar as três contagens posicionais sobre $(G_H, G_W)$ e rastrear cada transformação de *shape*.'
+      steps:
+        - type: paragraph
+          text: '**(a) *Padding* mínimo e grade:** temos $300 = 18 \times 16 + 12$, logo $p_H = 16 - 12 = 4\text{ px}$ e $H_{\text{pad}} = 304\text{ px}$ ($G_H = 19$). Como $400 = 25 \times 16$ já é exato, $p_W = 0\text{ px}$ e $W_{\text{pad}} = 400\text{ px}$ ($G_W = 25$). A grade produz $N_v = 19 \times 25 = \mathbf{475}$ *patches*.'
+        - type: paragraph
+          text: '**(b) Parâmetros posicionais:**'
+        - type: list
+          style: bullet
+          items:
+            - text: '**Tabela 1D completa:** $N_v d_v = 475 \times 384 = \mathbf{182\,400}$ parâmetros;'
+            - text: '**2D fatorada aditiva:** $(G_H + G_W) d_v = (19 + 25) \times 384 = \mathbf{16\,896}$ parâmetros ($10{,}80\times$ menor);'
+            - text: '**2D fatorada concatenada:** $(G_H + G_W)(d_v / 2) = 44 \times 192 = \mathbf{8\,448}$ parâmetros ($21{,}59\times$ menor).'
+        - type: paragraph
+          text: '**(c) *Pipeline* de *shapes*:** aplicamos `F.pad(x, (0, 0, 0, 4))` levando `(B, 3, 300, 400) -> (B, 3, 304, 400)`. Na via convolucional, `Conv2d(3, 384, kernel_size=16, stride=16)` entrega `(B, 384, 19, 25)`, e `.flatten(2).transpose(1, 2)` entrega `(B, 475, 384)`. Na via explícita, `F.unfold(..., kernel_size=16, stride=16).transpose(1, 2)` produz `(B, 475, 768)` ($P^2 C = 768$), e `F.linear(patches, conv.weight.flatten(1), conv.bias)` gera o tensor idêntico `(B, 475, 384)`.'
+      audit_points:
+        - 'Obteve $(p_H, p_W) = (4, 0)$, $(H_{\text{pad}}, W_{\text{pad}}) = (304, 400)$ e $N_v = 475$.'
+        - 'Calculou exatamente $182\,400$, $16\,896$ e $8\,448$ parâmetros nos três esquemas posicionais.'
+        - 'Rastreou a sequência de *shapes* de `(B, 3, 300, 400)` até `(B, 475, 384)` nas duas formulações equivalentes.'
+      common_pitfall: 'Passar `(4, 0)` na ordem invertida em `F.pad` (que usa `(esq, dir, topo, base)`) ou esquecer de dividir $d_v$ por $2$ na fatoração concatenada.'
+      sanity_check: 'A razão $182\,400 / 16\,896 = 475 / 44 \approx 10{,}795$ independe de $d_v$, e a tabela concatenada tem exatamente metade dos parâmetros da aditiva.'
+      insight: 'Fatorar linha e coluna encolhe a tabela posicional em mais de uma ordem de grandeza, embora ainda exija reamostragem ou RoPE-2D quando as dimensões mudam dinamicamente.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: pratica-parte-01-ex-05
+    number: 5
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Avaliação de tese: dobrar resolução vs. reduzir $P$ à metade'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a seguinte afirmação sobre um ViT-Base ($C = 3$, $d_v = 768$, $d_{\text{ff}} = 3\,072$, $L_v = 12$, sem `[CLS]`): “Dobrar a resolução de entrada de $224 \times 224$ para $448 \times 448$ mantendo $P = 16$ produz exatamente o mesmo número de *patches* $N_v$, a mesma contagem de parâmetros em `PatchEmbed` e os mesmos FLOPs totais do ViT que manter a imagem em $224 \times 224$ e reduzir o tamanho do *patch* para $P = 8$.”'
+      - type: paragraph
+        text: 'Classifique a afirmação, verifique quantitativamente cada uma das três grandezas e compare o efeito perceptivo sobre a informação visual de entrada.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $N_v$, $\Theta_{\text{patch}}$, $\operatorname{FLOPs}_{\text{patch}}$ e os FLOPs dos $12$ blocos separadamente para $(448, 16)$ e $(224, 8)$ antes de decidir.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte as [Equações (1.3)](cap01#cap01-eq-patch-custo) e [(1.5)](cap01#cap01-eq-vit-flops) e relacione a entrada de pixels à discussão de resolução no [Capítulo 02](cap02#cap02-resolucao-dinamica).'
+    solution:
+      verdict: 'Falsa: as duas configurações geram o mesmo $N_v = 784$ e os mesmos FLOPs nos $12$ blocos ViT, mas diferem em $4\times$ nos pesos e nos FLOPs de `PatchEmbed` (além de processarem $4\times$ mais pixels).'
+      strategy: 'Separar a camada `PatchEmbed` (dependente de $H W$ e $P^2$) dos blocos Transformer (dependentes apenas de $N_v$).'
+      steps:
+        - type: paragraph
+          text: '**1. Número de *patches* e blocos ViT:** em $448 \times 448$ com $P = 16$, temos $(448/16)^2 = 28^2 = 784$; em $224 \times 224$ com $P = 8$, temos $(224/8)^2 = 28^2 = 784$. Como $N_v$, $d_v$, $d_{\text{ff}}$ e $L_v$ coincidem, os FLOPs dos $12$ blocos ViT pela [Equação (1.5)](cap01#cap01-eq-vit-flops) são rigorosamente idênticos.'
+        - type: paragraph
+          text: '**2. Parâmetros de `PatchEmbed`:** pela [Equação (1.3)](cap01#cap01-eq-patch-custo), $\Theta_{\text{patch}} = d_v(P^2 C + 1)$. Com $P = 16$, obtemos $768(768 + 1) = \mathbf{590\,592}$ parâmetros; com $P = 8$, obtemos $768(192 + 1) = \mathbf{148\,224}$ parâmetros (pesos da matriz $4\times$ menores, viés igual).'
+        - type: paragraph
+          text: '**3. FLOPs de `PatchEmbed` e total:** pela [Equação (1.3)](cap01#cap01-eq-patch-custo), $\operatorname{FLOPs}_{\text{patch}} = 2 H W C d_v$ depende da área em pixels. Em $448 \times 448$, vale $2 \cdot 448^2 \cdot 3 \cdot 768 \approx \mathbf{924{,}84\text{ MFLOPs}}$; em $224 \times 224$, vale $2 \cdot 224^2 \cdot 3 \cdot 768 \approx \mathbf{231{,}21\text{ MFLOPs}}$ ($4\times$ menos). Portanto os FLOPs totais do ViT **não** são iguais.'
+        - type: paragraph
+          text: '**4. Diferença perceptiva:** além da conta, $448 \times 448$ preserva $4\times$ mais pixels originais (melhorando OCR e detalhes finos), enquanto fatiar uma imagem já reamostrada para $224 \times 224$ em *patches* $8 \times 8$ não recupera a nitidez perdida no redimensionamento.'
+      audit_points:
+        - 'Confirmou a igualdade de $N_v = 784$ e dos FLOPs nos $12$ blocos ViT.'
+        - 'Refutou a igualdade de parâmetros ($590\,592$ vs. $148\,224$) e de FLOPs em `PatchEmbed` ($924{,}84$ vs. $231{,}21\text{ MFLOPs}$).'
+        - 'Explicou que aumentar $H \times W$ traz $4\times$ mais pixels reais, ao contrário de reduzir $P$ sobre imagem borrada.'
+      common_pitfall: 'Descartar a afirmação inteira sem reconhecer que a parcela dominante (os $12$ blocos ViT) de fato coincide, ou esquecer a dependência de $\operatorname{FLOPs}_{\text{patch}}$ em $H W$.'
+      alternative_approach:
+        title: 'Análise dimensional por invariância de escala'
+        steps:
+          - type: paragraph
+            text: 'Sob $(H, W, P) \mapsto (kH, kW, kP)$ com $k = 2$, a razão $N_v = (kH/kP)(kW/kP)$ é invariante ($k^0$), logo toda grandeza que depende apenas de $N_v$ (blocos ViT e $\mathbf{E}_{\text{pos}}$) é invariante. Já os pesos $P^2 C d_v$ e $\operatorname{FLOPs}_{\text{patch}} = 2 H W C d_v$ são homogêneos de grau $2$ em $k$, crescendo exatamente $k^2 = 4\times$.'
+      sanity_check: 'A diferença nos pesos sem viés vale $589\,824 / 147\,456 = 4{,}0$ exatos, idêntica à razão $924{,}84 / 231{,}21 = 4{,}0$ em `PatchEmbed`.'
+      insight: 'Em leitura de documentos, elevar a resolução nativa (mantendo $P = 14$) entrega mais informação real pelo mesmo custo de atenção do que reduzir $P$ sobre uma imagem pequena.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_05'
+
+  - type: heading
+    id: pratica-parte-01-geometria-auditoria
+    level: 2
+    text: 'Geometria 2D, RoPE e auditoria'
+
+  - type: exercise
+    id: pratica-parte-01-ex-06
+    number: 6
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap02
+    title: 'Escore escalado exato com RoPE-2D em $d_k = 8$'
+    prompt:
+      - type: paragraph
+        text: 'Considere uma cabeça de autoatenção com RoPE-2D de dimensão $d_k = 8$ e base $\theta = 16$. O vetor consulta $\mathbf{q} = [1,\, 0,\, 1,\, 0,\, 1,\, 0,\, 1,\, 0]^\top$ está na posição $(y_1, x_1) = (3, 2)$ e o vetor chave $\mathbf{k} = [0,\, 1,\, 1,\, 0,\, 1,\, 0,\, 0,\, 1]^\top$ está na posição $(y_2, x_2) = (5, 6)$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule as frequências angulares $\omega_0, \omega_1$ dedicadas a cada eixo $(y, x)$ e identifique os quatro pares $2\text{D}$ correspondentes em $\mathbf{q}$ e $\mathbf{k}$.'
+          - title: '(b)'
+            text: 'Calcule o produto interno rotacionado $\bigl(R_{\Theta;\,(3,2)}^{(2\text{D})}\mathbf{q}\bigr)^\top\bigl(R_{\Theta;\,(5,6)}^{(2\text{D})}\mathbf{k}\bigr)$ e o escore escalado dividindo por $\sqrt{d_k}$ ($4$ casas decimais). Informe o escore escalado no verificador abaixo.'
+          - title: '(c)'
+            text: 'Mostre o que ocorre com o produto interno se transladarmos ambas as posições por $(-3, +10)$ e qual passa a ser seu valor quando alinhamos os *patches* na mesma coluna ($\Delta x = 0$, mantendo $\Delta y = 2$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compute primeiro os deslocamentos relativos $(\Delta y, \Delta x)$ e avalie cada bloco $2 \times 2$ de $\mathbf{q}$ e $\mathbf{k}$ diretamente sobre a matriz de rotação $R_2(\phi)$, verificando com atenção o sinal do elemento fora da diagonal.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as frequências $\omega_j = \theta^{-4j/d_k}$ da [Equação (2.4)](cap02#cap02-eq-rope2d-matriz) e a redução relativa da [Equação (2.5)](cap02#cap02-eq-rope2d-relativo).'
+    numeric_check:
+      expected: -0.5398
+      tol_abs: 0.005
+      placeholder: 'Ex.: -0,2500'
+      traps:
+        - value: -1.5268
+          tol_abs: 0.005
+          feedback: 'Esse é o produto interno bruto; falta dividir pelo fator de escala $\sqrt{d_k} = \sqrt{8}$.'
+        - value: 0.6982
+          tol_abs: 0.005
+          feedback: 'Sinal invertido nos deslocamentos $(\Delta y, \Delta x)$ ou no termo $-\sin\phi$ de $R_2(\phi)$: confira $\Delta y = y_2 - y_1 = +2$, $\Delta x = x_2 - x_1 = +4$ e a entrada $(1,2)$ de $R_2(\phi)$.'
+        - value: -0.6830
+          tol_abs: 0.005
+          feedback: 'Você usou o expoente 1D $\theta^{-2j/d_k}$ ($\omega_1 = 0{,}5$) em vez do expoente 2D $\theta^{-4j/d_k}$ ($\omega_1 = 0{,}25$).'
+        - value: 0.1420
+          tol_abs: 0.005
+          feedback: 'Os eixos foram trocados ($\Delta y = 4, \Delta x = 2$): os quatro primeiros canais pertencem a $y$ e os quatro últimos a $x$.'
+        - value: -0.1909
+          tol_abs: 0.005
+          feedback: 'Você dividiu por $d_k = 8$ em vez de $\sqrt{d_k} = \sqrt{8}$.'
+    solution:
+      strategy: 'Aplicar a [Equação (2.5)](cap02#cap02-eq-rope2d-relativo) diretamente nos quatro planos $2 \times 2$ com $(\Delta y, \Delta x) = (2, 4)$ e escalar por $1/\sqrt{8}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Frequências e planos:** com $d_k = 8$, há $d_k/4 = 2$ planos por eixo ($j \in \{0, 1\}$): $\omega_0 = 16^0 = 1\text{ rad/patch}$ e $\omega_1 = 16^{-4/8} = 16^{-1/2} = 0{,}25\text{ rad/patch}$. A metade $y$ reúne os pares $([1,0], [0,1])$ em $j=0$ e $([1,0], [1,0])$ em $j=1$; a metade $x$ reúne $([1,0], [1,0])$ em $j=0$ e $([1,0], [0,1])$ em $j=1$.'
+        - type: paragraph
+          text: '**(b) Produto interno e escore escalado:** usando $(\Delta y, \Delta x) = (5-3, 6-2) = (2, 4)$ na [Equação (2.5)](cap02#cap02-eq-rope2d-relativo):'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \langle R_{\Theta;\,(3,2)}^{(2\text{D})}\mathbf{q},\, R_{\Theta;\,(5,6)}^{(2\text{D})}\mathbf{k}\rangle
+            &= -\sin(2 \cdot 1) + \cos(2 \cdot 0{,}25) + \cos(4 \cdot 1) - \sin(4 \cdot 0{,}25) \\
+            &= -\sin(2) + \cos(0{,}5) + \cos(4) - \sin(1) \\
+            &\approx -0{,}9093 + 0{,}8776 - 0{,}6536 - 0{,}8415 = -1{,}5268.
+            \end{aligned}
+        - type: paragraph
+          text: 'Dividindo por $\sqrt{8} \approx 2{,}8284$, obtemos o escore escalado $-1{,}526829 / \sqrt{8} \approx \mathbf{-0{,}5398}$.'
+        - type: paragraph
+          text: '**(c) Translação e alinhamento vertical:** transladar para $(0, 12)$ e $(2, 16)$ mantém $(\Delta y, \Delta x) = (2, 4)$ e o escore permanece exatamente $-0{,}5398$ pelo [Teorema de invariância do RoPE-2D](cap02#cap02-thm-rope2d-invariancia). Zerando $\Delta x = 0$, a metade horizontal atua como $I_4$, contribuindo com $\cos(0) - \sin(0) = 1$, e o produto interno sobe para $-\sin(2) + \cos(0{,}5) + 1 \approx \mathbf{0{,}9683}$ (escore escalado $+0{,}3423$).'
+      audit_points:
+        - 'Obteve $\omega_0 = 1$ e $\omega_1 = 0{,}25$ usando o expoente $-4j/d_k$.'
+        - 'Avaliou os quatro termos trigonométricos chegando a $-1{,}5268$ e escalou por $1/\sqrt{8}$ para $-0{,}5398$.'
+        - 'Confirmou a invariância sob $(-3, +10)$ e calculou $+0{,}9683$ em $\Delta x = 0$.'
+      common_pitfall: 'Aplicar a fórmula 1D $\theta^{-2j/d_k}$ (dando $\omega_1 = 0{,}5$) ou esquecer o sinal negativo de $[1, 0]R_2(\phi)[0, 1]^\top = -\sin\phi$.'
+      sanity_check: 'Para $\Delta y = \Delta x = 0$, a expressão devolve $-\sin 0 + \cos 0 + \cos 0 - \sin 0 = 2$, igual ao produto interno sem rotação $\mathbf{q}^\top \mathbf{k} = 0 + 1 + 1 + 0 = 2$.'
+      insight: 'Cada metade da cabeça carrega um espectro completo de frequências de $1$ até $\theta^{-1+4/d_k}$, razão pela qual o expoente dobra de $-2j/d_k$ para $-4j/d_k$ ao passar de 1D para 2D.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: pratica-parte-01-ex-07
+    number: 7
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap01
+      - cap02
+      - cap03
+    title: 'Auditoria de três notas técnicas do codificador visual do *Prisma-VLM*'
+    prompt:
+      - type: paragraph
+        text: 'Durante a revisão da Parte I do *Prisma-VLM*, um engenheiro submeteu três notas de projeto aparentemente bem justificadas. Examine cada nota, localize exatamente a etapa em que a matemática ou a implementação falha, construa um contraexemplo ou cálculo corretivo e indique o reparo mínimo.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I) Reaproveitamento de atenção e interpolação de $\mathbf{E}_{\text{pos}}$'
+            text: 'Para acelerar o código, o engenheiro reutiliza a camada de autoatenção do *backbone* *decoder-only* mantendo `is_causal=True` nos blocos ViT (alegando que todos os *shapes* batem) e, ao subir a resolução de $224 \times 224$ ($G_0 = 16$) para $336 \times 336$ ($G_1 = 24$) em um ViT com `[CLS]`, remodela diretamente a tabela `(1 + G_0^2, d_v)` para interpolação bicúbica.'
+          - title: '(II) Pré-treino MAE em `Documento A4`'
+            text: 'Para simplificar o *forward* do MAE ($m = 0{,}75$) em um ViT-L/14 ($336 \times 336$), o engenheiro substitui os $75\%$ de *patches* mascarados pelo vetor `[MASK]` antes do codificador pesado (mantendo sequência fixa de $N_v = 576$ *tokens*) e calcula `F.mse_loss(reconstructed, patches)` sobre todos os $576$ *patches* para obter gradientes mais densos.'
+          - title: '(III) *Pipeline* DINOv2 com *register tokens*'
+            text: 'Ao implementar DINOv2 ($\tau_t = 0{,}04, \tau_s = 0{,}10$) com $R_{\text{reg}} = 4$, o engenheiro permite que `loss.backward()` atualize aluno e professor em conjunto, desativa o vetor de centralização $\mathbf{c}$ (para reduzir hiperparâmetros) e mantém os $4$ registradores concatenados na saída espacial entregue ao conector multimodal.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite cada nota separadamente checando os invariantes de cada capítulo: visibilidade e topologia da grade na nota (I), assimetria e alvo da perda na nota (II), e dinâmica de colapso mais contrato de saída na nota (III).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte a nota (I) com a [Equação (1.4)](cap01#cap01-eq-vit-bloco) e a [Equação (2.1)](cap02#cap02-eq-interp-bicubica), a nota (II) com as [Equações (3.1)](cap03#cap03-eq-mae-loss) e [(3.2)](cap03#cap03-eq-vit-flops), e a nota (III) com a [Equação (3.3)](cap03#cap03-eq-dinov2-ema-loss) e `ViTBlockWithRegisters` no [Capítulo 03](cap03#cap03-code-mae-registers).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Pergunte-se: quantos vizinhos o *patch* $0$ enxerga e se $1 + G_0^2$ forma grade quadrada em (I); como mudam os FLOPs do codificador e os gradientes nos *patches* visíveis em (II); e o que ocorre com a perda, com vieses sob $1/\tau_t$ e com a grade espacial entregue ao conector em (III)?'
+    solution:
+      strategy: 'Identificar cada violação de invariante arquitetural, quantificar o impacto com números verificados e especificar o reparo cirúrgico.'
+      steps:
+        - type: paragraph
+          text: '**(I) Dupla quebra espacial:** manter `is_causal=True` viola a [Equação (1.4)](cap01#cap01-eq-vit-bloco): o *patch* de índice $0$ (canto superior esquerdo) atende somente a $j \le 0$, observando **zero** outros *patches* em qualquer profundidade $L_v$. Além disso, a tabela com `[CLS]` tem comprimento $1 + 16^2 = 257$ (não é quadrado perfeito: $16^2 = 256 < 257 < 17^2 = 289$), impedindo remodelar em grade $G_0 \times G_0$ sem erro de *shape* ou contaminação espacial. **Reparo:** usar atenção bidirecional (`is_causal=False`) e fatiar `pos_embed[:, 1:]` antes de interpolar bicubicamente, reconcatenando `[CLS]` ao final.'
+        - type: paragraph
+          text: '**(II) Perda de eficiência e diluição de sinal no MAE:** injetar `[MASK]` antes do codificador pesado elimina toda a assimetria da [Equação (3.2)](cap03#cap03-eq-vit-flops), desperdiçando o ganho de **$4{,}27\times$** em FLOPs por camada no ViT-L/14 ($N_v = 576 \to N_{\text{vis}} = 144$). Já calcular o MSE sobre os $100\%$ de *patches* viola a [Equação (3.1)](cap03#cap03-eq-mae-loss), diluindo $25\%$ da perda em cópias triviais de *patches* já visíveis na entrada. **Reparo:** alimentar o codificador apenas com os $N_{\text{vis}}$ *patches* visíveis, inserir `[MASK]` somente no decodificador leve e restringir `F.mse_loss` ao conjunto $\mathcal{M}$.'
+        - type: paragraph
+          text: '**(III) Colapso duplo e poluição espacial:** retropropagar no professor sem `torch.no_grad()` nem EMA permite que $\theta_t$ e $\theta_s$ colapsem para uma função constante com $\mathcal{L}_{\text{DINO}} \approx 0$. Sem centralização $\mathbf{c}$ e com $\tau_t = 0{,}04$, um pequeno viés de $0{,}2$ em um protótipo (entre $K = 4$) é amplificado $25\times$ para $5{,}0$, concentrando $e^5 / (e^5 + 3) \approx 98{,}02\%$ da massa em uma única coordenada para todo o conjunto de dados. Por fim, enviar os $4$ registradores ao conector viola a topologia espacial da grade (e impede fusão espacial $2 \times 2$ regular). **Reparo:** congelar o professor sob `torch.no_grad()` com atualização EMA, restaurar $\mathbf{c}$ (ou Sinkhorn-Knopp) e descartar os registradores com fatiamento `seq[:, :N_v, :]` na saída.'
+      audit_points:
+        - 'Em (I), apontou tanto a cegueira causal do *patch* $0$ quanto a impossibilidade de remodelar $1 + 16^2 = 257$ com `[CLS]` incluso.'
+        - 'Em (II), quantificou a perda do fator $4{,}27\times$ no codificador e a diluição de gradientes nos $25\%$ de *patches* visíveis.'
+        - 'Em (III), demonstrou o colapso sem `no_grad`/EMA, a amplificação $1/\tau_t = 25\times$ sem $\mathbf{c}$ e a necessidade de descartar os $4$ registradores na saída.'
+      common_pitfall: 'Corrigir apenas um dos defeitos em cada nota, aceitando por exemplo o MSE global em (II) sob a justificativa de “gradientes mais densos”.'
+      sanity_check: 'Com $N_v = 16$ no *Prisma-Nano*, `1 + 16 = 17` também não é quadrado perfeito, e fatiar `seq[:, :16, :]` em `ViTBlockWithRegisters` devolve exatamente `(B, 16, 96)`.'
+      insight: 'Bugs em codificadores visuais raramente derrubam o código com exceção de *shape*: quase sempre degradam silenciosamente o campo receptivo, o custo computacional ou o espaço latente.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: pratica-parte-01-ex-08
+    number: 8
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap01
+      - cap02
+    title: 'Escala na `Tela panorâmica (1920×1080)`: *AnyRes*, *NaViT* e troca de $P$'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *preset* `Tela panorâmica (1920×1080)` no [Laboratório de resolução dinâmica](cap02#cap02-lab-patch-res) com `Fusão espacial 2×2 (PatchMerger)` em `Ativada (4× menos tokens)` e *KV cache* do *Prisma-8B* ($0{,}125\text{ MiB/token}$). No modo *AnyRes*, vigora o teto de no máximo $9$ recortes de alta resolução ($c \le 4, r \le 4, c \cdot r \le 9$, minimizando a distorção de aspecto, com desempate por maior área $c \cdot r$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Com `Tamanho do patch (P)` em `14×14 px` e `Estratégia de resolução` em `Ladrilhamento AnyRes (tiles + miniatura)`, determine a subgrade ótima $(c, r)$, o total de *tiles* com miniatura, $N_v''$, a distorção de aspecto e o *KV cache* em $\text{MiB}$.'
+          - title: '(b)'
+            text: 'Troque `Estratégia de resolução` para `Resolução nativa (NaViT / Qwen2-VL)` mantendo `14×14 px`: calcule $(W'', H'')$, $N_v$, $N_v''$ e o *KV cache* exato em $\text{MiB}$.'
+          - title: '(c)'
+            text: 'Ainda no modo nativo com fusão ativada, alterne `Tamanho do patch (P)` de `14×14 px` para `16×16 px`: recalcule $(W'', H'')$, $N_v''$, o *KV cache* e a fração restante de pares de atenção $(N_{v,16}'' / N_{v,14}'')^2$.'
+          - title: '(d)'
+            text: 'Compare os custos quadráticos relativos $(N_v'' / 576)^2$ entre (a) e (b). Informe no verificador abaixo o *KV cache* em $\text{MiB}$ obtido no item **(b)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), verifique $c_{\text{bruto}} = \operatorname{clamp}(\operatorname{round}(1\,920/336), 1, 4)$ e teste subgrades com $c \cdot r \le 9$ contra a razão $16/9 \approx 1{,}778$, aplicando o desempate por maior área $c \cdot r$ quando houver empate na distorção.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (2.2)](cap02#cap02-eq-anyres-tokens) em (a) e a [Equação (2.3)](cap02#cap02-eq-navit-tokens) com unidade $2P = 28\text{ px}$ em (b) e $2P = 32\text{ px}$ em (c).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Com `Fusão espacial 2×2 (PatchMerger)` ativada, cada bloco de $2P \times 2P\text{ px}$ gera exatamente $1$ *token* visual; multiplique o total desses blocos na imagem por $0{,}125\text{ MiB/token}$.'
+    numeric_check:
+      expected: 336.375
+      tol_abs: 0.05
+      unit: 'MiB'
+      placeholder: 'Ex.: 220,500'
+      traps:
+        - value: 162.0
+          tol_abs: 0.05
+          feedback: 'Esse é o *KV cache* do `Ladrilhamento AnyRes (tiles + miniatura)` do item (a), não da resolução nativa.'
+        - value: 1345.5
+          tol_abs: 0.05
+          feedback: 'Você calculou o *KV cache* sobre os $10\,764$ *patches* brutos sem aplicar a fusão espacial $2 \times 2$.'
+        - value: 255.0
+          tol_abs: 0.05
+          feedback: 'Esse valor corresponde a `Tamanho do patch (P)` em `16×16 px` do item (c), não a `14×14 px`.'
+        - value: 672.75
+          tol_abs: 0.05
+          feedback: 'Valor dobrado: verifique se usou $2\text{ bytes}$ (`BF16`) e divisão por $4$ (não por $2$) na fusão $2 \times 2$.'
+    solution:
+      strategy: 'Selecionar a subgrade ótima sob $c \cdot r \le 9$ em (a), arredondar para múltiplos de $2P$ em (b) e (c), e propagar $N_v''$ para *KV cache* e atenção quadrática.'
+      steps:
+        - type: paragraph
+          text: '**(a) *AnyRes* ($P = 14$):** temos $c_{\text{bruto}} = 4$ (limitado em $4$) e $r_{\text{bruto}} = \operatorname{round}(1\,080/336) = 3$, com $4 \times 3 = 12 > 9$. Frente à razão $16/9 \approx 1{,}778$, as subgrades $4 \times 2$ e $2 \times 1$ ($c/r = 2{,}0$) empatam na distorção mínima $2 / (16/9) = 1{,}125\times$ (melhor que $3 \times 2$ com $1{,}185\times$ e $3 \times 3$ com $1{,}778\times$), e $4 \times 2$ vence pelo desempate de maior área ($8 > 2$). Com $8$ recortes mais $1$ miniatura ($9$ *tiles*), obtemos $5\,184$ *patches* brutos, $N_v'' = 1\,296$ *tokens* e $1\,296 \times 0{,}125 = \mathbf{162{,}0\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(b) Resolução nativa ($P = 14$):** arredondando para múltiplos de $2P = 28\text{ px}$, temos $W'' = 69 \times 28 = 1\,932$ ($138$ *patches*) e $H'' = 39 \times 28 = 1\,092$ ($78$ *patches*), gerando $N_v = 138 \times 78 = 10\,764$ *patches* brutos, $N_v'' = 69 \times 39 = \mathbf{2\,691}$ *tokens* e $2\,691 \times 0{,}125 = \mathbf{336{,}375\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(c) Resolução nativa ($P = 16$):** agora $2P = 32\text{ px}$: $W'' = 60 \times 32 = 1\,920$ ($120$ *patches*) e $H'' = 34 \times 32 = 1\,088$ ($68$ *patches*), dando $N_v = 8\,160$, $N_v'' = 60 \times 34 = 2\,040$ *tokens* e $255{,}0\text{ MiB}$. Os pares de atenção caem para $(2\,040 / 2\,691)^2 \approx 0{,}5747$ (redução de $42{,}53\%$).'
+        - type: paragraph
+          text: '**(d) Razão quadrática:** o custo relativo $(N_v''/576)^2$ vale $5{,}0625\times$ em (a) contra $21{,}83\times$ em (b): o modo nativo custa $4{,}31\times$ mais atenção no LLM para preservar a tela *Full HD* sem reamostragem.'
+      audit_points:
+        - 'Escolheu a grade $4 \times 2 + 1$ ($9$ *tiles*, $1\,296$ *tokens*, $162{,}0\text{ MiB}$) em (a) sob o teto de $9$ recortes.'
+        - 'Obteve $1\,932 \times 1\,092$, $2\,691$ *tokens* e $336{,}375\text{ MiB}$ em (b).'
+        - 'Calculou $2\,040$ *tokens* ($255{,}0\text{ MiB}$, $57{,}47\%$ da atenção) em (c) e a razão $4{,}31\times$ em (d).'
+      common_pitfall: 'Esquecer de truncar $c_{\text{bruto}}$ em $4$ (usando $6 \times 3$) ou confundir $1\,080 / 32 = 33{,}75 \to 34$ com $33$ em (c).'
+      sanity_check: 'A razão de *tokens* $2\,040 / 2\,691 \approx 0{,}7581$ aproxima-se da previsão teórica $(14/16)^2 = 0{,}7656$, diferindo apenas pelo arredondamento a múltiplos de $2P$.'
+      insight: 'Em telas *Full HD*, subir $P$ de $14$ para $16$ já corta mais de $42\%$ dos pares de atenção quadrática no modo nativo, ilustrando o compromisso fino entre granulação de *patch* e latência.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_08'
+
+  - type: exercise
+    id: pratica-parte-01-ex-09
+    number: 9
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap02
+      - cap03
+    title: 'Construção de máscara *NaViT* combinada com *register tokens*'
+    prompt:
+      - type: paragraph
+        text: 'Um codificador visual empacota duas imagens de resoluções distintas em uma única sequência *NaViT*: a Imagem 1 possui $N_v^{(1)} = 6$ *patches* (grade $2 \times 3$) e a Imagem 2 possui $N_v^{(2)} = 4$ *patches* (grade $2 \times 2$). Cada imagem recebe $R_{\text{reg}} = 2$ *register tokens* próprios, formando uma sequência empacotada de comprimento total $T_{\text{pack}} = (6 + 2) + (4 + 2) = 14$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Especifique o ordenamento dos $14$ *tokens*, a matriz de máscara aditiva $\mathbf{M} \in \{0, -\infty\}^{14 \times 14}$ e como aplicar RoPE-2D sem vincular os registradores a uma coordenada espacial arbitrária da grade.'
+          - title: '(b)'
+            text: 'Calcule o total exato de pares de atenção ativos sob: (i) *packing* bloco-diagonal; (ii) lote tradicional com *padding* até $L_{\max} = 8$; e (iii) máscara global incorreta sem blocos. Quantifique a economia frente ao *padding* e o vazamento cruzado no caso incorreto.'
+          - title: '(c)'
+            text: 'Descreva como extrair e desempacotar a saída após a última camada ViT para devolver tensores espaciais limpos de formas `(6, d_v)` e `(4, d_v)`.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Agrupe cada imagem junto aos seus próprios registradores em um bloco contíguo antes de montar a matriz $\mathbf{M}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine o *packing* bloco-diagonal do [Capítulo 02](cap02#cap02-navit-nativa) com a concatenação e o descarte de registradores em `ViTBlockWithRegisters` ([Capítulo 03](cap03#cap03-code-mae-registers)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual matriz de rotação atua quando deixamos os registradores fora da rotação espacial (ou com ângulo zero), e quais índices precisaremos fatiar no fim?'
+    solution:
+      strategy: 'Empacotar cada imagem com seus registradores em blocos disjuntos de tamanho $8$ e $6$, isolar os dois blocos em $\mathbf{M}$ e fatiar apenas os índices espaciais na saída.'
+      steps:
+        - type: paragraph
+          text: '**(a) Layout, máscara e RoPE-2D:** dispomos os $14$ *tokens* como $[p^{(1)}_0,\dots,p^{(1)}_5,\, r^{(1)}_0, r^{(1)}_1,\, p^{(2)}_0,\dots,p^{(2)}_3,\, r^{(2)}_0, r^{(2)}_1]$. A máscara aditiva $\mathbf{M} \in \{0, -\infty\}^{14 \times 14}$ é bloco-diagonal com $M_{ij} = 0$ para $(i, j) \in [0, 7]^2 \cup [8, 13]^2$ e $M_{ij} = -\infty$ fora desses dois blocos, garantindo que os registradores da Imagem 1 atendam apenas à Imagem 1 e nunca à Imagem 2. Para o RoPE-2D, aplicamos $R_{\Theta;\,(y,x)}^{(2\text{D})}$ apenas aos índices espaciais (`0..5` com grade $2 \times 3$ e `8..11` com grade $2 \times 2$), mantendo a identidade $I_{d_k}$ nos quatro registradores (índices `6, 7, 12, 13`) para que funcionem como memória global sem viés de posição.'
+        - type: paragraph
+          text: '**(b) Contabilidade de pares de atenção:**'
+        - type: list
+          style: bullet
+          items:
+            - text: '***Packing* bloco-diagonal:** $8^2 + 6^2 = 64 + 36 = \mathbf{100}$ pares ativos;'
+            - text: '***Padding* até $L_{\max} = 8$:** $2 \times 8^2 = \mathbf{128}$ pares (o *packing* poupa $28/128 = \mathbf{21{,}88\%}$);'
+            - text: '**Máscara global incorreta:** $14^2 = \mathbf{196}$ pares, dos quais $196 - 100 = 2 \times 8 \times 6 = \mathbf{96}$ pares ($48{,}98\%$) representam vazamento cruzado entre as duas imagens.'
+        - type: paragraph
+          text: '**(c) Extração limpa na saída:** após percorrer todas as $L_v$ camadas ViT, fatiamentos pelos comprimentos espaciais originais devolvem `out[0:6]` de forma `(6, d_v)` para a Imagem 1 e `out[8:12]` de forma `(4, d_v)` para a Imagem 2, descartando `6:8` e `12:14` depois de já terem absorvido a memória global durante a atenção.'
+      audit_points:
+        - 'Montou a sequência com registradores agrupados por imagem e a máscara bloco-diagonal $[0,7]^2 \cup [8,13]^2$.'
+        - 'Restringiu RoPE-2D aos *patches* espaciais, preservando identidade nos registradores.'
+        - 'Calculou exatamente $100$, $128$ (economia $21{,}88\%$) e $196$ ($96$ pares de vazamento) e especificou o fatiamento `0:6` e `8:12`.'
+      common_pitfall: 'Concatenar todos os $4$ registradores ao final da sequência empacotada (misturando informação das duas imagens nos registradores) ou atribuir coordenadas espaciais arbitrárias a eles no RoPE-2D.'
+      sanity_check: 'Na matriz *softmax* com $\mathbf{M}$, cada bloco $8 \times 8$ e $6 \times 6$ tem linhas somando $1$ internamente e exatamente $0$ nos blocos fora da diagonal ($e^{-\infty} = 0$).'
+      insight: 'Combinar *packing* de resolução nativa com registradores exige tratar os registradores como parte inseparável do bloco de cada imagem, nunca como recurso compartilhado do lote.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_09'
+
+  - type: exercise
+    id: pratica-parte-01-ex-10
+    number: 10
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap02
+      - cap03
+    title: 'Avaliação de teses: interpolação bicúbica em $G_1 = G_0$ e centralização DINOv2'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação a seguir, decida se se sustenta ou falha e justifique com demonstração ou contraexemplo numérico explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Ao aplicar a interpolação bicúbica com núcleo de Keys sobre uma tabela posicional $\mathbf{E}_{\text{pos}}^{(0)}$ com resolução de destino igual à original ($G_1 = G_0$), a média sobre os $16$ vizinhos suaviza levemente os vetores da tabela porque todos os pesos do núcleo são estritamente positivos.”'
+          - title: '(b)'
+            text: '“No DINOv2 com temperaturas $\tau_t = 0{,}04$ e $\tau_s = 0{,}10$, desligar a centralização $\mathbf{c}$ mantendo a atualização do professor por EMA ($\lambda = 0{,}996$, sob `torch.no_grad()`) continua impedindo qualquer colapso de representação, já que o professor não recebe gradientes diretos.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), avalie a coordenada contínua $\tilde{y}$ e a parte fracionária $\delta_y$ quando $G_1 = G_0$; em (b), examine como a temperatura $\tau_t = 0{,}04$ atua sobre eventuais vieses aditivos nos *logits* do professor com e sem subtração de $\mathbf{c}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte as propriedades do núcleo $w_{\text{bic}}(t)$ na [Equação (2.1)](cap02#cap02-eq-interp-bicubica) e os termos de estabilização da [Equação (3.3)](cap03#cap03-eq-dinov2-ema-loss).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), confira os valores de $w_{\text{bic}}(t)$ nos inteiros $t \in \{0, \pm 1, \pm 2\}$ e o seu sinal em $1 < |t| < 2$; em (b), investigue o que acontece com a distribuição *softmax* do professor quando um protótipo carrega um pequeno viés aditivo constante no lote sob amplificação $1/\tau_t$, com e sem $\mathbf{c}$.'
+    solution:
+      verdict: 'Ambas são falsas: em (a), o núcleo de Keys é interpolador exato (e toma valores negativos fora de $[-1, 1]$), preservando $\mathbf{E}_{\text{pos}}^{(0)}$ sem suavização quando $G_1 = G_0$; em (b), sem centralização $\mathbf{c}$, o aguçamento $1/\tau_t = 25\times$ amplifica qualquer viés em um protótipo até o colapso *one-hot*.'
+      strategy: 'Avaliar $w_{\text{bic}}$ nos inteiros para (a) e exibir um contraexemplo explícito em $K = 4$ protótipos para (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Quando $G_1 = G_0$ na [Equação (2.1)](cap02#cap02-eq-interp-bicubica), temos $\tilde{y} = \frac{u + 0{,}5}{G_0}G_0 - 0{,}5 = u$ e $\tilde{x} = v$, logo $\delta_y = \delta_x = 0$. Como o núcleo cúbico de Keys satisfaz $w_{\text{bic}}(0) = 1$ e $w_{\text{bic}}(k) = 0$ para todo inteiro $k \in \{\pm 1, \pm 2\}$, apenas o termo $(a, b) = (0, 0)$ sobrevive com peso $1 \cdot 1 = 1$, devolvendo $\mathbf{E}_{\text{pos}}^{(1)}[u, v] = \mathbf{E}_{\text{pos}}^{(0)}[u, v]$ exatamente, sem qualquer suavização. Ademais, $w_{\text{bic}}(t)$ é negativo em $1 < |t| < 2$ (não estritamente positivo).'
+        - type: paragraph
+          text: '**(b) Falsa.** A EMA bloqueia o colapso imediato por gradiente direto, mas **não** impede o colapso de modo dominante quando $\tau_t \ll \tau_s$ atua sem centralização. Tome $K = 4$ protótipos com *logits* do professor $\mathbf{z}_t = [0{,}2,\, 0,\, 0,\, 0]$ (pequeno viés inicial). Sem $\mathbf{c}$, dividir por $\tau_t = 0{,}04$ multiplica o desbalanço por $25\times$, gerando $[5{,}0,\, 0,\, 0,\, 0]$ e probabilidade:'
+        - type: formula
+          latex: |
+            P_t^{(1)} = \frac{e^5}{e^5 + 3} \approx \frac{148{,}41}{151{,}41} \approx 98{,}02\%.
+        - type: paragraph
+          text: 'O aluno passa a ser treinado para prever o protótipo $1$ em quase todas as imagens, realimentando o viés do professor via EMA até o vetor *one-hot* constante. Ao subtrair $\mathbf{c} = \mathbb{E}[\mathbf{z}_t]$, o viés comum cancela ($\mathbf{z}_t - \mathbf{c} = \mathbf{0}$) e $P_t$ retorna a $[0{,}25,\, 0{,}25,\, 0{,}25,\, 0{,}25]$.'
+      audit_points:
+        - 'Em (a), mostrou $\tilde{y} = u, \delta_y = 0$ e usou $w_{\text{bic}}(0) = 1, w_{\text{bic}}(\pm 1) = w_{\text{bic}}(\pm 2) = 0$ para provar preservação exata.'
+        - 'Em (b), explicou que EMA sozinha não neutraliza a amplificação $1/\tau_t = 25\times$ de vieses aditivos.'
+        - 'Apresentou cálculo concreto (como $98{,}02\%$ em $K = 4$) contrastando com o cancelamento via $\mathbf{c}$.'
+      common_pitfall: 'Confundir interpolação bicúbica com suavização gaussiana em (a), ou acreditar que `torch.no_grad()` + EMA basta para estabilidade no DINOv2 em (b).'
+      sanity_check: 'Em PyTorch, `F.interpolate(grid, size=(G0, G0), mode="bicubic", align_corners=False)` iguala `grid` dentro de $10^{-12}$ em `float64`.'
+      insight: 'No DINOv2, centralização e aguçamento formam um par de forças opostas: remover qualquer uma delas inclina o sistema para um dos dois colapsos triviais (uniforme ou *one-hot*).'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_10'
+
+  - type: heading
+    id: pratica-parte-01-ssl-fronteira
+    level: 2
+    text: 'Autossupervisão, registradores e fronteira'
+
+  - type: exercise
+    id: pratica-parte-01-ex-11
+    number: 11
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap01
+      - cap02
+      - cap03
+    title: 'Sobrecusto de *register tokens* sob MAE e limiar de regime'
+    prompt:
+      - type: paragraph
+        text: 'Considere um codificador ViT-L/14 ($d_v = 1\,024$, $d_{\text{ff}} = 4 d_v = 4\,096$) com `[CLS]` ($N_0 = N_v + 1$) e $R_{\text{reg}} = 4$ *register tokens*:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'A partir da [Proposição 3.1](cap03#cap03-prop-custo-registers), prove a dupla desigualdade $\frac{R_{\text{reg}}}{N_0} < \Delta_{\text{reg}}(N_0, R_{\text{reg}}, d_v) < \frac{2 R_{\text{reg}}}{N_0} + \frac{R_{\text{reg}}^2}{N_0(6 d_v + N_0)}$ para quaisquer $N_0, R_{\text{reg}}, d_v > 0$.'
+          - title: '(b)'
+            text: 'Avalie $\Delta_{\text{reg}}$ em percentual ($4$ casas decimais) sobre a `Foto padrão (672×448)` em `Resolução nativa (NaViT / Qwen2-VL)` ($P = 14$, sem fusão dentro do ViT) em dois regimes: (i) pré-treino MAE com $m = 0{,}75$ ($N_{\text{vis}}$ mais `[CLS]`); e (ii) inferência completa ($N_v$ mais `[CLS]`).'
+          - title: '(c)'
+            text: 'Calcule a razão $\Delta_{\text{reg}}^{\text{MAE}} / \Delta_{\text{reg}}^{\text{full}}$ e explique por que registradores têm peso relativo maior sob mascaramento MAE.'
+          - title: '(d)'
+            text: 'Determine o menor inteiro $N_0$ (e a menor grade quadrada $G \times G$) a partir do qual o fator corretivo $\frac{6 d_v + 2 N_0 + R_{\text{reg}}}{6 d_v + N_0}$ excede $1{,}50$. Informe no verificador abaixo $\Delta_{\text{reg}}$ (%) do regime MAE no item **(b)**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), reescreva o fator corretivo como $1 + \frac{N_0 + R_{\text{reg}}}{6 d_v + N_0}$; em (b), conte primeiro $N_v = (672/14)(448/14)$ antes de aplicar $1 - m$ e somar `[CLS]`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (2.3)](cap02#cap02-eq-navit-tokens) com a [Equação (3.4)](cap03#cap03-eq-custo-registers) (lembrando $6 d_v = 6\,144$).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), resolva a inequação linear $6 d_v + 2 N_0 + R_{\text{reg}} > 1{,}5(6 d_v + N_0)$ para isolar $N_0$.'
+    numeric_check:
+      expected: 1.1009
+      tol_abs: 0.001
+      unit: '%'
+      placeholder: 'Ex.: 0,7500'
+      traps:
+        - value: 1.0390
+          tol_abs: 0.005
+          feedback: 'Essa é apenas a cota inferior linear $R_{\text{reg}}/N_0$; multiplique pelo fator corretivo da atenção.'
+        - value: 2.0887
+          tol_abs: 0.005
+          feedback: 'Você calculou a razão puramente quadrática $((389/385)^2 - 1)\times 100$ ignorando projeções e MLP.'
+        - value: 0.3125
+          tol_abs: 0.005
+          feedback: 'Esse percentual corresponde à inferência completa ($N_0 = 1\,537$) sem mascaramento MAE.'
+        - value: 0.0110
+          tol_abs: 0.002
+          feedback: 'Esse valor é a fração decimal; multiplique por $100$ para informar o percentual (%).'
+        - value: 1.1036
+          tol_abs: 0.001
+          feedback: 'Você usou $N_0 = 384$ omitindo o *token* `[CLS]` ($N_0 = N_{\text{vis}} + 1 = 385$).'
+    solution:
+      strategy: 'Decompor o fator corretivo em $1 + (N_0 + R_{\text{reg}})/(6 d_v + N_0)$, avaliar a [Equação (3.4)](cap03#cap03-eq-custo-registers) em $N_0 = 385$ e $1\,537$, e resolver a inequação linear para $N_0$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Dupla desigualdade:** na [Equação (3.4)](cap03#cap03-eq-custo-registers), escrevemos $\frac{6 d_v + 2 N_0 + R_{\text{reg}}}{6 d_v + N_0} = 1 + \frac{N_0}{6 d_v + N_0} + \frac{R_{\text{reg}}}{6 d_v + N_0}$. Como $0 < \frac{N_0}{6 d_v + N_0} < 1$ e $\frac{R_{\text{reg}}}{6 d_v + N_0} > 0$, o fator corretivo fica estritamente entre $1$ e $2 + \frac{R_{\text{reg}}}{6 d_v + N_0}$; multiplicar por $R_{\text{reg}}/N_0$ conclui a prova.'
+        - type: paragraph
+          text: '**(b) Regimes na `Foto padrão (672×448)`:** em resolução nativa com $P = 14$, temos $N_v = 48 \times 32 = 1\,536$ *patches*. Sob MAE ($m = 0{,}75$), sobram $N_{\text{vis}} = 384$ *patches*, logo $N_0^{\text{MAE}} = 385$; na inferência completa, $N_0^{\text{full}} = 1\,537$. Com $6 d_v = 6\,144$ e $R_{\text{reg}} = 4$:'
+        - type: formula
+          latex: |
+            \begin{aligned}
+            \Delta_{\text{reg}}^{\text{MAE}}
+            &= \frac{4}{385}\cdot\frac{6\,144 + 770 + 4}{6\,144 + 385} \times 100\%
+            = \frac{4}{385}\cdot\frac{6\,918}{6\,529} \times 100\%
+            \approx \mathbf{1{,}1009\%}, \\
+            \Delta_{\text{reg}}^{\text{full}}
+            &= \frac{4}{1\,537}\cdot\frac{6\,144 + 3\,074 + 4}{6\,144 + 1\,537} \times 100\%
+            = \frac{4}{1\,537}\cdot\frac{9\,222}{7\,681} \times 100\%
+            \approx 0{,}3125\%.
+            \end{aligned}
+        - type: paragraph
+          text: '**(c) Razão entre regimes:** $\Delta_{\text{reg}}^{\text{MAE}} / \Delta_{\text{reg}}^{\text{full}} \approx 3{,}5232\times$. Como $R_{\text{reg}} = 4$ é fixo, encolher a sequência ativa em $4\times$ no MAE dilui menos o custo dos registradores (o fator cai de $4\times$ para $3{,}52\times$ porque o fator corretivo cresce ligeiramente em $N_0 = 1\,537$: $1{,}2006$ vs. $1{,}0596$).'
+        - type: paragraph
+          text: '**(d) Limiar de $1{,}50$:** impondo $6 d_v + 2 N_0 + R_{\text{reg}} > 1{,}5(6 d_v + N_0)$ resulta $0{,}5 N_0 > 3 d_v - R_{\text{reg}}$, ou seja, $N_0 > 6 d_v - 2 R_{\text{reg}} = 6\,144 - 8 = 6\,136$. O menor inteiro é $N_0 = \mathbf{6\,137}$ ($N_v = 6\,136$). Como $\sqrt{6\,136} \approx 78{,}33$, a menor grade quadrada é $G = 79$ ($N_v = 79^2 = 6\,241$ *patches*).'
+      audit_points:
+        - 'Provou ambas as cotas em (a) decompondo o fator corretivo em $1 + N_0/(6 d_v + N_0) + R_{\text{reg}}/(6 d_v + N_0)$.'
+        - 'Incluiu `[CLS]` ($N_0 = 385$ e $1\,537$) e obteve $1{,}1009\%$ e $0{,}3125\%$ em (b).'
+        - 'Calculou a razão $3{,}5232\times$ em (c) e resolveu $N_0 \ge 6\,137$ ($G = 79$) em (d).'
+      common_pitfall: 'Omitir `[CLS]` (usando $384$ em vez de $385$) ou presumir que a razão MAE/completo seria exatamente $4{,}0\times$, ignorando a variação do fator corretivo.'
+      alternative_approach:
+        title: 'Conferência direta pela razão da [Equação (3.2)](cap03#cap03-eq-vit-flops)'
+        steps:
+          - type: paragraph
+            text: 'Avaliando diretamente $\operatorname{FLOPs}_{\text{camada}}(N, 1\,024) = 4\,096 N(6\,144 + N)$ em $N = 389$ e $N = 385$, temos $\frac{389 \times 6\,533}{385 \times 6\,529} - 1 = \frac{2\,541\,337}{2\,513\,665} - 1 \approx 0{,}011009 = 1{,}1009\%$.'
+      sanity_check: 'Em $N_0 = 6\,136$, $(6\,144 + 12\,272 + 4)/(6\,144 + 6\,136) = 18\,420/12\,280 = 1{,}5000$ exatos; em $N_0 = 6\,137$, sobe para $1{,}50004 > 1{,}50$.'
+      insight: 'Mesmo no regime encolhido do MAE, quatro registradores custam apenas $1{,}1\%$ de FLOPs, reforçando por que ViTs densos os adotam por padrão.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_11'
+
+  - type: exercise
+    id: pratica-parte-01-ex-12
+    number: 12
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap02
+    title: 'Diagnóstico matemático de três variantes simplificadas de RoPE-2D'
+    prompt:
+      - type: paragraph
+        text: 'Para uma cabeça de atenção de dimensão $d_k = 64$ e base $\theta = 10\,000$, um relatório interno propõe três alternativas “mais simples” ao RoPE-2D da [Equação (2.4)](cap02#cap02-eq-rope2d-matriz). Examine cada proposta, demonstre qual propriedade geométrica ou espectral é violada (com prova ou contraexemplo concreto) e apresente a correção exata:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I) Índice linearizado 1D (*raster order*)'
+            text: 'Aplica RoPE 1D padrão sobre todos os $d_k = 64$ canais usando o índice achatado $p = y \cdot G_w + x$, argumentando que cada *patch* recebe um índice inteiro único.'
+          - title: '(II) Rotação assimétrica entre consulta e chave'
+            text: 'Divide a cabeça em duas metades de $32$ canais, mas aplica $R_{\Theta, y}^{(32)}$ somente na primeira metade de $\mathbf{q}$ e $R_{\Theta, x}^{(32)}$ somente na segunda metade de $\mathbf{k}$, para economizar metade das multiplicações.'
+          - title: '(III) Expoente de frequência 1D preservado'
+            text: 'Mantém a partição correta em duas metades $(y, x)$ com $j \in \{0, \dots, 15\}$, mas reaproveita a fórmula 1D de frequências $\omega_j^{\text{1D}} = \theta^{-2j/d_k}$ sem alterar o fator no expoente.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Na proposta (I), compare o salto $\Delta p$ entre dois *patches* verticalmente adjacentes quando a largura $G_w$ muda e examine a passagem de fim de linha; na (II), expanda o produto interno sob uma translação uniforme; na (III), compare a faixa de frequências gerada ao longo de $j \in \{0, \dots, 15\}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte cada caso com a estrutura bloco-diagonal da [Equação (2.4)](cap02#cap02-eq-rope2d-matriz) e o [Teorema de invariância do RoPE-2D](cap02#cap02-thm-rope2d-invariancia).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na proposta (II), verifique se o produto $R_2(\alpha)^\top R_2(\beta)$ ainda aparece em cada metade para cancelar coordenadas absolutas; na (III), compare a razão entre a menor frequência obtida em $j = d_k/4 - 1$ nos dois expoentes e o impacto sobre o comprimento de onda máximo.'
+    solution:
+      strategy: 'Confrontar cada variante com os três pilares do RoPE-2D: topologia 2D independente de $G_w$, cancelamento das coordenadas absolutas por ortogonalidade pareada e cobertura espectral completa por eixo.'
+      steps:
+        - type: paragraph
+          text: '**(I) Quebra de geometria 2D e dependência de $G_w$:** embora $p = y G_w + x$ seja único, um passo puramente vertical $(y, x) \to (y + 1, x)$ gera deslocamento $\Delta p = G_w$, que muda com a largura da imagem ($\Delta p = 8$ em $G_w = 8$ contra $\Delta p = 16$ em $G_w = 16$), destruindo a generalização em resolução dinâmica. Além disso, o último *patch* da linha $y$ em $(y, G_w - 1)$ e o primeiro da linha seguinte em $(y + 1, 0)$ ficam a distância espacial $(+1, -(G_w - 1))$, mas recebem $\Delta p = 1$, sendo confundidos com vizinhos horizontais imediatos. **Reparo:** codificar $y$ e $x$ em subespaços ortogonais separados.'
+        - type: paragraph
+          text: '**(II) Perda total de invariância translacional:** aplicando $R_{\Theta, y_1}^{(32)}$ só em $\mathbf{q}^{(y)}$ e $R_{\Theta, x_2}^{(32)}$ só em $\mathbf{k}^{(x)}$, o produto interno vira:'
+        - type: formula
+          latex: |
+            (\mathbf{q}^{(y)})^\top \bigl(R_{\Theta, y_1}^{(32)}\bigr)^\top \mathbf{k}^{(y)}
+            + (\mathbf{q}^{(x)})^\top R_{\Theta, x_2}^{(32)} \mathbf{k}^{(x)},
+        - type: paragraph
+          text: 'que depende das coordenadas **absolutas** $y_1$ e $x_2$ (nem sequer envolve $y_2$ ou $x_1$). Transladar $(y_1, x_1)$ e $(y_2, x_2)$ por $(+3, +3)$ altera os ângulos de rotação e muda o escore de atenção. **Reparo:** rotacionar **ambos** $\mathbf{q}$ e $\mathbf{k}$ pelos dois eixos $(y, x)$ para que $R_2(u_1\omega)^\top R_2(u_2\omega) = R_2((u_2 - u_1)\omega)$.'
+        - type: paragraph
+          text: '**(III) Truncamento severo do espectro de baixas frequências:** com $d_k = 64$, cada eixo tem $j \in \{0, \dots, 15\}$. Na fórmula correta $\omega_j = \theta^{-4j/d_k}$, a menor frequência atinge $\omega_{15} = 10\,000^{-60/64} = 10^{-3{,}75} \approx 1{,}778 \times 10^{-4}\text{ rad/patch}$. Na fórmula 1D não reescalada $\theta^{-2j/d_k}$, a menor frequência estaciona em $10\,000^{-30/64} = 10^{-1{,}875} \approx 1{,}334 \times 10^{-2}\text{ rad/patch}$ — **$74{,}99\times$ mais alta**, encolhendo o comprimento de onda máximo em quase duas ordens de grandeza e induzindo *aliasing* em grades longas. **Reparo:** usar $\omega_j = \theta^{-4j/d_k}$ (equivalente a `pair_idx / (head_dim // 2)` em `precompute_rope2d`).'
+      audit_points:
+        - 'Em (I), provou a dependência vertical em $G_w$ e o falso vizinho $\Delta p = 1$ na quebra de linha.'
+        - 'Em (II), derivou a expressão dependente de $(y_1, x_2)$ absolutos e mostrou a quebra sob translação.'
+        - 'Em (III), calculou $10^{-3{,}75}$ vs. $10^{-1{,}875}$ e a perda de $74{,}99\times$ no comprimento de onda máximo.'
+      common_pitfall: 'Achar em (III) que $\theta^{-2j/d_k}$ apenas “muda ligeiramente a escala”, sem perceber que o corte de metade dos índices remove justamente todas as frequências lentas.'
+      sanity_check: 'Na razão $(10\,000^{-30/64}) / (10\,000^{-60/64}) = 10\,000^{30/64} = 10^{1{,}875} \approx 74{,}99$, o fator aproxima-se de $\sqrt{\theta} = 100$ quando $d_k \to \infty$.'
+      insight: 'Cada termo da [Equação (2.4)](cap02#cap02-eq-rope2d-matriz) — partição ortogonal, rotação pareada em $Q$ e $K$ e expoente $-4j/d_k$ — protege um invariante distinto do RoPE-2D.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_12'
+
+  - type: exercise
+    id: pratica-parte-01-ex-13
+    number: 13
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap03
+    title: 'Gradiente da autodestilação DINOv2, prova de colapso e arquitetura iBOT'
+    prompt:
+      - type: paragraph
+        text: 'Considere a perda de autodestilação da [Equação (3.3)](cap03#cap03-eq-dinov2-ema-loss), $\mathcal{L}_{\text{DINO}} = -\sum_{k=1}^{K} P_t^{(k)} \log P_s^{(k)}$, onde $P_s = \operatorname{softmax}(\mathbf{z}_s / \tau_s)$ depende dos *logits* do aluno $\mathbf{z}_s \in \mathbb{R}^K$ ($\tau_s > 0$) e $P_t$ é produzido pelo professor congelado por `torch.no_grad()`.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Derive o gradiente exato $\nabla_{\mathbf{z}_s}\mathcal{L}_{\text{DINO}} = \frac{1}{\tau_s}(P_s - P_t)$ e prove que, para $P_t$ fixo, o mínimo global de $\mathcal{L}_{\text{DINO}}$ vale a entropia $H(P_t)$ e ocorre exclusivamente quando $P_s = P_t$.'
+          - title: '(b)'
+            text: 'Suponha agora que o professor seja acoplado ao aluno ($\theta_t = \theta_s$, sem `no_grad`), com $\mathbf{c} = \mathbf{0}$ e $\tau_t = \tau_s = \tau$. Mostre que qualquer rede constante $\mathbf{z}(x) \equiv [M,\, 0,\, \dots,\, 0]^\top$ leva $\mathcal{L}_{\text{DINO}} \to 0$ quando $M \to +\infty$, explicando por que a otimização conjunta colapsa.'
+          - title: '(c)'
+            text: 'Especifique os *shapes* e a máscara do objetivo combinado DINOv2 + iBOT em uma imagem `224×224` ($P = 14$, $d_v = 1\,024$, lote $B$) com `[CLS]`, $R_{\text{reg}} = 4$ *register tokens* e $50\%$ dos *patches* mascarados no ramo aluno, indicando quais fatias alimentam $\mathcal{L}_{\text{DINO}}$, quais alimentam $\mathcal{L}_{\text{iBOT}}$ e quais são descartadas.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), expanda $\log P_s^{(k)} = z_{s,k}/\tau_s - \log \sum_j e^{z_{s,j}/\tau_s}$ antes de derivar em relação a $z_{s,i}$, e use $\sum_k P_t^{(k)} = 1$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Relacione $\mathcal{L}_{\text{DINO}} - H(P_t)$ à divergência de Kullback-Leibler $D_{\text{KL}}(P_t \,\|\, P_s)$ e combine a [Equação (3.3)](cap03#cap03-eq-dinov2-ema-loss) com a seção [Artefatos de atenção e *register tokens*](cap03#cap03-register-tokens).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), note que $\mathcal{L}_{\text{DINO}}$ reduz-se à entropia $H(P)$ da própria saída da rede; em (c), conte $1 + N_v + R_{\text{reg}}$ e separe os índices de `[CLS]`, *patches* e registradores.'
+    solution:
+      strategy: 'Diferenciar a função *log-softmax* termo a termo, reescrever a perda como $H(P_t) + D_{\text{KL}}(P_t \,\|\, P_s)$ para provar unicidade e colapso, e mapear cada fatia do tensor `(B, 261, 1024)`.'
+      steps:
+        - type: paragraph
+          text: '**(a) Gradiente e mínimo global:** substituindo $\log P_s^{(k)} = \frac{z_{s,k}}{\tau_s} - \log \sum_{j=1}^K e^{z_{s,j}/\tau_s}$ na [Equação (3.3)](cap03#cap03-eq-dinov2-ema-loss) e derivando em relação a $z_{s,i}$ (com $\sum_k P_t^{(k)} = 1$):'
+        - type: formula
+          latex: |
+            \frac{\partial \mathcal{L}_{\text{DINO}}}{\partial z_{s,i}}
+            = -\frac{P_t^{(i)}}{\tau_s} + \left(\sum_{k=1}^K P_t^{(k)}\right)\frac{e^{z_{s,i}/\tau_s}}{\tau_s \sum_j e^{z_{s,j}/\tau_s}}
+            = \frac{1}{\tau_s}\bigl(P_s^{(i)} - P_t^{(i)}\bigr).
+        - type: paragraph
+          text: 'Como $\mathcal{L}_{\text{DINO}} = H(P_t) + D_{\text{KL}}(P_t \,\|\, P_s)$ e $D_{\text{KL}}(P_t \,\|\, P_s) \ge 0$ (igualdade se, e somente se, $P_s = P_t$), o mínimo global vale $H(P_t)$ e ocorre exatamente no ponto estacionário $\nabla_{\mathbf{z}_s}\mathcal{L}_{\text{DINO}} = \mathbf{0} \iff P_s = P_t$.'
+        - type: paragraph
+          text: '**(b) Prova do colapso sem EMA:** com $\theta_t = \theta_s$, $\mathbf{c} = \mathbf{0}$ e $\tau_t = \tau_s = \tau$, temos $P_t = P_s = P$, logo $\mathcal{L}_{\text{DINO}} = H(P)$. Para a rede constante $\mathbf{z}(x) \equiv [M, 0, \dots, 0]^\top$, a primeira probabilidade vale $p_1 = \frac{e^{M/\tau}}{e^{M/\tau} + K - 1} \to 1$ e as demais $p_k \to 0$ quando $M \to +\infty$, fazendo $H(P) = -p_1\log p_1 - (K-1)p_2\log p_2 \to 0$ (já em $M = 5, \tau = 0{,}1, K = 8$, $H(P) < 10^{-18}$). A rede zera a perda ignorando completamente a imagem.'
+        - type: paragraph
+          text: '**(c) Contrato de *shapes* DINOv2 + iBOT:** em `224×224` com $P = 14$, temos $N_v = 16^2 = 256$ *patches* espaciais. Anexando `[CLS]` (índice `0`) e $R_{\text{reg}} = 4$ registradores (índices `257:261`), ambos os ramos processam `(B, 261, 1024)` (com $128$ dos $256$ *patches* substituídos por `[MASK]` no aluno, enquanto o professor enxerga os $256$ *patches* intactos). Na saída: a fatia `[:, 0, :]` (`(B, 1024)`) vai para a cabeça global de $K$ protótipos calculando $\mathcal{L}_{\text{DINO}}$; os $128$ índices mascarados dentro de `[:, 1:257, :]` (`(B, 128, 1024)`) alimentam a cabeça por *patch* calculando $\mathcal{L}_{\text{iBOT}}$ contra os mesmos $128$ índices do professor; os índices `[:, 257:261, :]` (registradores) são descartados e não entram em nenhuma perda nem na grade espacial final `(B, 256, 1024)`.'
+      audit_points:
+        - 'Derivou $\nabla_{\mathbf{z}_s}\mathcal{L}_{\text{DINO}} = \frac{1}{\tau_s}(P_s - P_t)$ e provou mínimo $H(P_t)$ via $D_{\text{KL}} \ge 0$.'
+        - 'Reduziu o caso acoplado a $\mathcal{L} = H(P)$ e demonstrou $H(P) \to 0$ para saída constante com $M \to +\infty$.'
+        - 'Especificou `(B, 261, 1024)`, os $128$ *patches* mascarados do iBOT, a fatia `[CLS]` (`0`), os *patches* (`1:257`) e o descarte dos $4$ registradores (`257:261`).'
+      common_pitfall: 'Esquecer o fator $1/\tau_s$ no gradiente ou aplicar $\mathcal{L}_{\text{iBOT}}$ sobre todos os $256$ *patches* (incluindo os $128$ não mascarados).'
+      alternative_approach:
+        title: 'Verificação do gradiente pelo Jacobiano da *softmax*'
+        steps:
+          - type: paragraph
+            text: 'Usando $\frac{\partial P_s^{(k)}}{\partial z_{s,i}} = \frac{1}{\tau_s}P_s^{(k)}(\delta_{ki} - P_s^{(i)})$, aplicamos a regra da cadeia em $-\sum_k P_t^{(k)} \log P_s^{(k)}$: $-\sum_k \frac{P_t^{(k)}}{P_s^{(k)}}\cdot \frac{1}{\tau_s}P_s^{(k)}(\delta_{ki} - P_s^{(i)}) = \frac{1}{\tau_s}\bigl(\sum_k P_t^{(k)}P_s^{(i)} - P_t^{(i)}\bigr) = \frac{1}{\tau_s}(P_s^{(i)} - P_t^{(i)})$.'
+      sanity_check: 'Somando as $K$ componentes do gradiente, $\sum_{i=1}^K \frac{1}{\tau_s}(P_s^{(i)} - P_t^{(i)}) = \frac{1}{\tau_s}(1 - 1) = 0$, consistente com a invariância da *softmax* a deslocamentos constantes $\mathbf{z}_s + c\mathbf{1}$.'
+      insight: 'O gradiente limpo $\frac{1}{\tau_s}(P_s - P_t)$ explica por que o DINOv2 depende inteiramente da qualidade do alvo $P_t$: assim que o professor colapsa, o aluno obedece fielmente ao colapso.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: pratica-parte-01-ex-14
+    number: 14
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 28
+    source_chapters:
+      - cap01
+      - cap02
+      - cap03
+    title: 'Fronteira da Parte I: projeto ponta a ponta de um *frontend* visual dual'
+    prompt:
+      - type: paragraph
+        text: 'Considere um *frontend* visual dual inspirado no Cambrian-1 [@tong2024cambrian] para o *Prisma-8B* combinando dois codificadores paralelos de mesmo passo $P = 14$ ($C = 3$): o ramo semântico SigLIP-SO400M ($d_1 = 1\,152$, $d_{\text{ff},1} = 4\,304$, $L_1 = 27$, sem `[CLS]` nem registradores) e o ramo denso DINOv2-L/14 ($d_2 = 1\,024$, $d_{\text{ff},2} = 4\,096$, $L_2 = 24$, com `[CLS]` e $R_{\text{reg}} = 4$ *register tokens*). O sistema processa um lote heterogêneo contendo duas imagens: `Documento A4 (1024×1440)` e `Foto padrão (672×448)`.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Sob `Ladrilhamento AnyRes (tiles + miniatura)` (teto de $9$ recortes de alta resolução por imagem, $S = 336$) e `Fusão espacial 2×2 (PatchMerger)` em `Ativada (4× menos tokens)` após concatenação de canais, determine para cada imagem: a grade $(c, r)$, o total de *tiles*, o *shape* por *tile* após descarte de `[CLS]` e dos $4$ registradores, o total de *tokens* fundidos $N_v''$ e o *KV cache* conjunto do lote no *Prisma-8B* ($0{,}125\text{ MiB/token}$).'
+          - title: '(b)'
+            text: 'Compare os FLOPs totais (em **TFLOPs**, somando `PatchEmbed` e todos os blocos de ambos os codificadores) do *frontend* dual em *AnyRes* ($10$ *tiles* independentes no lote) contra `Resolução nativa (NaViT / Qwen2-VL)` com *packing* bloco-diagonal (atenção global dentro de cada imagem nos ViTs e fusão $2 \times 2$ apenas na saída). Calcule a fração de atenção em cada codificador para o `Documento A4 (1024×1440)` nativo e explique o paradoxo de custo.'
+          - title: '(c)'
+            text: 'Formule a fronteira conceitual entre a Parte I e a Parte II: por que concatenar vetores de largura $d_{\text{dual}} = 2\,176$ sem alinhamento visão-linguagem nem compressão espacial dedicada pressiona o *backbone* de linguagem, e quais invariantes construídos nos [Capítulos 01](cap01), [02](cap02) e [03](cap03) precisam sobreviver à integração multimodal?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), reaproveite as grades *AnyRes* obtidas sob o teto $c \cdot r \le 9$ em cada imagem e lembre de descartar `[CLS]` e os $4$ registradores do DINOv2 antes de concatenar os canais; em (b), contabilize os *tiles* independentemente no *AnyRes* versus as sequências nativas completas de cada imagem no *NaViT*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Integre a [Equação (1.5)](cap01#cap01-eq-vit-flops) (para SigLIP com $d_{\text{ff}} = 4\,304$ e DINOv2 com $d_{\text{ff}} = 4\,096$ e $+5$ *tokens* extras), as [Equações (2.2)](cap02#cap02-eq-anyres-tokens) e [(2.3)](cap02#cap02-eq-navit-tokens) e a [Tabela 3.1](cap03#cap03-tab-comparacao-paradigmas).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare o comprimento nativo $N_v$ do `Documento A4 (1024×1440)` com o limiar de cruzamento $N_v^\star = 2 d_v + d_{\text{ff}}$ de cada codificador para enxergar onde a atenção ultrapassa $50\%$ dos FLOPs.'
+    solution:
+      strategy: 'Unificar a contabilidade de *AnyRes*, *NaViT* com *packing*, `PatchEmbed`, blocos ViT e *register tokens* nos dois codificadores paralelos para contrastar custo no *frontend* e pressão no *KV cache*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Arquitetura e orçamento *AnyRes*:** sob o teto $c \cdot r \le 9$, `Documento A4 (1024×1440)` seleciona $2 \times 3 + 1 = 7$ *tiles* ($1\,008$ *tokens* pós-fusão, $126{,}0\text{ MiB}$) e `Foto padrão (672×448)` seleciona $2 \times 1 + 1 = 3$ *tiles* ($432$ *tokens*, $54{,}0\text{ MiB}$), somando $10$ *tiles*, $\mathbf{1\,440}$ *tokens* fundidos e $\mathbf{180{,}0\text{ MiB}}$ de *KV cache* no lote. Como ambos os ramos usam $P = 14$, cada *tile* $336 \times 336$ gera $576$ *patches* espaciais: o SigLIP devolve `(576, 1152)` e o DINOv2 processa $576 + 1 + 4 = 581$ *tokens* internamente, descartando `[CLS]` e os $4$ registradores para devolver `(576, 1024)`. A concatenação de canais entrega `(576, 2176)` por *tile*, que a fusão $2 \times 2$ comprime para `(144, 2176)` (antes da projeção para $d = 4\,096$ do LLM).'
+        - type: paragraph
+          text: '**(b) FLOPs totais do *frontend* dual (*AnyRes* vs. *NaViT*):**'
+        - type: list
+          style: bullet
+          items:
+            - title: '*AnyRes* ($10$ *tiles* de $576$ *patches*)'
+              text: 'No SigLIP ($N = 576, L_1 = 27$), cada *tile* custa $0{,}5156\text{ TFLOPs}$ ($5{,}156\text{ TFLOPs}$ nos $10$ *tiles*). No DINOv2 ($N = 581, L_2 = 24$), cada *tile* custa $0{,}3848\text{ TFLOPs}$ ($3{,}848\text{ TFLOPs}$ nos $10$ *tiles*). Total do *frontend* dual: **$\mathbf{9{,}004\text{ TFLOPs}}$**.'
+            - title: '*NaViT* com *packing* ($7\,548$ e $1\,536$ *patches*)'
+              text: 'As duas imagens empacotadas somam $1\,887 + 384 = 2\,271$ *tokens* fundidos ($283{,}875\text{ MiB}$ de *KV cache*). No SigLIP, os FLOPs somam $14{,}862\text{ TFLOPs}$; no DINOv2 (com $+5$ *tokens* por imagem: $7\,553$ e $1\,541$), somam $11{,}345\text{ TFLOPs}$. Total do *frontend* dual: **$\mathbf{26{,}207\text{ TFLOPs}}$** — **$2{,}91\times$ mais caro** que o *AnyRes*.'
+        - type: paragraph
+          text: '**Diagnóstico do paradoxo:** no *AnyRes*, os $10$ *tiles* totalizam $5\,760$ *patches* brutos e mantêm a atenção confinada a blocos $576 \times 576$ (muito abaixo de $N_v^\star = 6\,608$ no SigLIP e $6\,144$ no DINOv2). Já no `Documento A4` nativo, $N_v = 7\,548$ ultrapassa ambos os limiares $N_v^\star$: a atenção global sozinha consome **$53{,}32\%$** dos FLOPs por camada no SigLIP e **$55{,}14\%$** no DINOv2, disparando o custo mesmo com atenção bloco-diagonal entre as duas imagens.'
+        - type: paragraph
+          text: '**(c) Fronteira conceitual Parte I $\to$ Parte II:** concatenar $2\,176$ canais reúne semântica aberta e OCR (SigLIP) à geometria densa (DINOv2), mas entrega ao *backbone* de linguagem vetores oriundos de espaços estatísticos distintos e sem tradução para o fluxo residual do LLM, além de sobrecarregar o *prefill* e o *KV cache* ($180$ a $284\text{ MiB}$ em apenas duas imagens). Para atravessar essa fronteira na Parte II sem perder os ganhos da Parte I, o alinhamento contrastivo e o conector multimodal precisam projetar e comprimir esses vetores preservando três invariantes: (1) a topologia 2D dos *patches* (evitando colapso em `[CLS]`), (2) a geometria relativa de posição (RoPE-2D / M-RoPE) e (3) mapas espaciais limpos após o descarte dos *register tokens*.'
+      audit_points:
+        - 'Obteve $7 + 3 = 10$ *tiles*, `(576, 2176)` por *tile* após descarte de `[CLS]` e $4$ registradores, $1\,440$ *tokens* e $180{,}0\text{ MiB}$ em (a).'
+        - 'Calculou $9{,}004\text{ TFLOPs}$ (*AnyRes*) versus $26{,}207\text{ TFLOPs}$ (*NaViT*, $2{,}91\times$ maior) e mostrou que a atenção no A4 nativo ultrapassa $50\%$ ($53{,}32\%$ e $55{,}14\%$) em (b).'
+        - 'Explicou em (c) tanto a heterogeneidade estatística dos $2\,176$ canais quanto os três invariantes da Parte I que precisam sobreviver no conector da Parte II.'
+      common_pitfall: 'Somar os $5\,760$ *patches* do *AnyRes* em uma única matriz $5\,760^2$ (esquecendo que cada *tile* passa pelo ViT isoladamente) ou esquecer os $+5$ *tokens* internos (`[CLS]` + $4$ registradores) ao computar os FLOPs do DINOv2.'
+      sanity_check: 'Para o A4 nativo, $7\,548 / (7\,548 + 6\,608) = 53{,}32\%$ no SigLIP e $7\,553 / (7\,553 + 6\,144) = 55{,}14\%$ no DINOv2 conferem diretamente com $\rho(u) = u/(1+u)$ do [Capítulo 01](cap01#cap01-eq-vit-flops).'
+      insight: 'Equilibrar riqueza perceptiva (dois codificadores + alta resolução) com orçamento computacional no ViT e no LLM é a tensão central que governa o desenho de conectores multimodais na Parte II.'
+      verified_by: 'verification/pratica_parte_01_verify.py::verify_ex_14'
+
+  - type: references
+    title: 'Referências consultadas na Parte I'
+    items:
+      - cite: tong2024cambrian
+        context: 'Inspiração do frontend visual dual (SigLIP + DINOv2) analisado no problema de fronteira da Parte I.'

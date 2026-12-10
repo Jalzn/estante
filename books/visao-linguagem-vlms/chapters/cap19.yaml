@@ -1,0 +1,747 @@
+id: cap19
+kind: chapter
+number: "19"
+title: 'Fronteira Unificada: Modelos Nativos Multimodais, Tokenizadores Visuais e Difusão'
+summary: 'Tokenização visual discreta (VQ-VAE e FSQ) com estimador straight-through, autorregressão unificada no Chameleon, Flow Matching sobre patches latentes DiT, modelos híbridos Transfusion e Show-o, e fechamento do Prisma-VLM.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Durante dezoito capítulos, o *Prisma-VLM* leu fotografias, documentos densos e vídeos longos, mas respondeu sempre em texto. E se exigirmos de um único modelo *any-to-any* que compreenda um gráfico, raciocine sobre uma anomalia e devolva uma nova imagem editada na mesma sequência? Ali colide o dilema central da pesquisa multimodal: representações contínuas ótimas para compreensão semântica falham na reconstrução pixel a pixel, enquanto códigos discretos ideais para síntese sacrificam semântica fina.'
+
+  - type: chapter_contract
+    context: 'Encerra o arco do *Prisma-VLM*, estendendo o contraste *early fusion* do [Capítulo 07](cap07#cap07-tab-modular-vs-early) para arquiteturas que compreendem e geram texto e imagem no mesmo Transformer.'
+    prerequisites:
+      - 'Patchificação ([Capítulo 01](cap01#cap01-eq-patchificacao)), InfoNCE ([Capítulo 04](cap04#cap04-eq-infonce-clip)) e *early fusion* ([Capítulo 07](cap07#cap07-tab-modular-vs-early)).'
+      - 'M-RoPE 3D ([Capítulo 15](cap15#cap15-thm-mrope-3d)), *KV cache* ([Capítulo 16](cap16)), *serving* ([Capítulo 17](cap17)) e alucinação visual ([Capítulo 18](cap18)).'
+      - 'Regra da cadeia, equações diferenciais ordinárias elementares e diferenciação automática em PyTorch.'
+    objectives:
+      - 'Formular VQ-VAE com estimador *straight-through*, calcular taxa em bits por pixel e diagnosticar colapso de *codebook* frente ao FSQ.'
+      - 'Derivar *Flow Matching* sobre *patches* latentes estilo DiT e a perda híbrida conjunta do Transfusion.'
+      - 'Contrastar VLM modular, autorregressão discreta (Chameleon) e híbridos com difusão (Transfusion e Show-o), fechando as questões do *Prisma-VLM*.'
+    key_terms:
+      - term: 'VQ-VAE e *codebook*'
+        role: 'Quantiza vetores latentes nos $K_{\text{cb}}$ códigos mais próximos.'
+      - term: 'Estimador *straight-through* (STE)'
+        role: 'Copia $\partial \mathcal{L} / \partial z_q$ direto para $\partial \mathcal{L} / \partial z_e$ através do `argmin`.'
+      - term: '*Flow Matching* (*Rectified Flow*)'
+        role: 'Regressão de velocidade $v_\theta(x_t, t, c)$ ao longo de $x_t = (1 - t)x_0 + t x_1$.'
+      - term: 'Transfusion e Show-o'
+        role: 'Transformers únicos que unem perda causal textual a difusão contínua ou mascarada na imagem.'
+
+  - type: heading
+    id: cap19-tokenizacao-discreta-chameleon
+    level: 2
+    text: 'Tokenização visual discreta e autorregressão'
+
+  - type: paragraph
+    text: 'O dilema entre compreender e gerar nasce do objetivo visual. Codificadores contrastivos como CLIP [@radford2021clip] e SigLIP [@zhai2023siglip] ([Equação (4.2)](cap04#cap04-eq-infonce-clip)) ou autossupervisionados como DINOv2 [@oquab2023dinov2] descartam variações locais de textura e fase irrelevantes para a legenda, impedindo reconstrução fiel de pixels e texto miúdo.'
+
+  - type: paragraph
+    text: 'Um **VAE** (*Variational Autoencoder*, autocodificador variacional) reconstrutivo preserva bordas e cores locais, mas entrega características menos abstratas. A **Família A** dos modelos nativos ([Tabela 0.1](cap00#cap00-tab-tres-familias)) habilita síntese discretizando a imagem em índices de vocabulário tratados como *tokens* comuns pelo Transformer.'
+
+  - type: paragraph
+    text: 'Usaremos três submetas fixas: **(1) quantizar latentes e estimar taxa de bits**, **(2) calcular interpolação, velocidade alvo e perda de *Flow Matching*** e **(3) acoplar máscaras e perdas na sequência unificada**. Começamos pela quantização vetorial **VQ-VAE** [@vandenoord2017vqvae].'
+
+  - type: paragraph
+    text: 'Um codificador com redução espacial $f$ mapeia $I \in \mathbb{R}^{H \times W \times C}$ em $N_q = (H/f)(W/f)$ vetores $z_e \in \mathbb{R}^{d_z}$. Cada vetor escolhe o vizinho mais próximo no *codebook* $\mathcal{E} \in \mathbb{R}^{K_{\text{cb}} \times d_z}$, reconstruindo $\hat{x}$ a uma taxa exata em **bpp** (*bits per pixel*, bits por pixel).'
+
+  - type: formula
+    id: cap19-eq-vqvae
+    label: "(19.1)"
+    latex: |
+      \begin{aligned}
+      k^* &= \arg\min_{k \in \{1,\dots,K_{\text{cb}}\}} \|z_e - \mathbf{e}_k\|_2^2,
+      \qquad z_q = \mathbf{e}_{k^*}, \\
+      \mathcal{L}_{\text{VQ}} &= \|x - \hat{x}\|_2^2 + \|\operatorname{sg}[z_e] - \mathbf{e}_{k^*}\|_2^2 + \beta_{\text{vq}}\|z_e - \operatorname{sg}[\mathbf{e}_{k^*}]\|_2^2, \\
+      R_{\text{img}} &= N_q \log_2 K_{\text{cb}},
+      \qquad \text{bpp} = \frac{R_{\text{img}}}{H W} = \frac{\log_2 K_{\text{cb}}}{f^2}
+      \end{aligned}
+    intuition: 'Equilibra reconstrução de pixels, atualização do código vencedor e compromisso do codificador, comprimindo cada bloco $f \times f$ em $\log_2 K_{\text{cb}}$ bits.'
+    annotations:
+      - symbol: '\operatorname{sg}[\cdot]'
+        meaning: '*Stop-gradient* (`detach` em PyTorch): identidade no passo direto, derivada nula no reverso.'
+      - symbol: '\beta_{\text{vq}} > 0'
+        meaning: 'Peso do termo de compromisso (tipicamente $0{,}25$), contendo o crescimento de $\|z_e\|_2$.'
+      - symbol: 'K_{\text{cb}},\, N_q'
+        meaning: 'Tamanho do *codebook* e total de *tokens* visuais discretos $(H/f)(W/f)$.'
+
+  - type: paragraph
+    text: 'Extremos na [Equação (19.1)](#cap19-eq-vqvae): em $K_{\text{cb}} = 1$, $\log_2 1 = 0$ bit colapsa toda imagem em uma constante; em $f = 1$, $N_q = H W$ inviabiliza a atenção quadrática; em $\beta_{\text{vq}} = 0$, $z_e$ pode afastar-se sem limite do dicionário.'
+
+  - type: paragraph
+    text: 'Como $\arg\min$ é constante por partes, sua derivada é nula quase em toda parte e bloqueia o gradiente de $\|x - \hat{x}\|_2^2$ até o codificador. O **estimador *straight-through*** (*Straight-Through Estimator*, STE) contorna esse bloqueio.'
+
+  - type: callout
+    variant: proposition
+    id: cap19-prop-ste-vq
+    title: 'Identidade de passo direto e fluxo de gradiente do STE'
+    blocks:
+      - type: paragraph
+        text: 'Escrevendo o latente quantizado diferenciável $\tilde{z}_q$ como soma de $z_e$ com o resíduo congelado:'
+      - type: formula
+        id: cap19-eq-ste
+        label: "(19.2)"
+        latex: |
+          \tilde{z}_q = z_e + \operatorname{sg}[z_q - z_e]
+          \quad \Longrightarrow \quad
+          \tilde{z}_q = z_q \quad \text{e} \quad
+          \frac{\partial \mathcal{L}_{\text{rec}}}{\partial z_e} = \frac{\partial \mathcal{L}_{\text{rec}}}{\partial \tilde{z}_q}.
+        intuition: 'No passo direto entrega o código discreto $z_q$; no passo reverso copia o gradiente como se a quantização fosse a identidade.'
+        annotations:
+          - symbol: '\tilde{z}_q'
+            meaning: 'Entrada do decodificador visual no grafo de diferenciação automática.'
+    proof:
+      idea: 'Em valor, $\operatorname{sg}[z_q - z_e]$ cancela $z_e$ deixando $z_q$; na derivação, a parcela congelada zera e o jacobiano $\partial \tilde{z}_q / \partial z_e$ reduz-se a $\mathbf{I}_{d_z}$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1) Passo direto:** $\tilde{z}_q = z_e + (z_q - z_e) = z_q$, entregando exatamente $\mathbf{e}_{k^*}$ ao decodificador.'
+        - type: paragraph
+          text: '**(2) Passo reverso:** como $\partial \operatorname{sg}[z_q - z_e] / \partial z_e = \mathbf{0}$, segue $\partial \tilde{z}_q / \partial z_e = \mathbf{I}_{d_z}$, logo $\partial \mathcal{L}_{\text{rec}} / \partial z_e = \partial \mathcal{L}_{\text{rec}} / \partial \tilde{z}_q$. O termo $\beta_{\text{vq}}\|z_e - \operatorname{sg}[z_q]\|_2^2$ mantém $z_e \approx z_q$ para preservar a validade local da aproximação. $\square$'
+
+  - type: paragraph
+    text: 'Dicionários grandes sofrem **colapso de *codebook***, concentrando escolhas em poucos códigos enquanto o restante fica inativo sem gradiente. Mitigações comuns atualizam códigos por **EMA** (*Exponential Moving Average*, média móvel exponencial) e reinicializam entradas mortas.'
+
+  - type: paragraph
+    text: 'A **FSQ** (*Finite Scalar Quantization*, quantização escalar finita) evita a tabela explícita: projeta $z_e$ para poucas dimensões (como $d_{\text{fsq}} = 5$), limita cada canal via $\tanh$ e arredonda para $L_j$ níveis inteiros com STE. Níveis $[8, 6, 5, 5, 5]$ geram $K_{\text{cb}} = \prod_j L_j = 6\,000$ códigos implícitos com utilização próxima de $100\%$ e sem perda de dicionário.'
+
+  - type: paragraph
+    text: 'O **Chameleon** [@chameleon2024mixed] unifica $57\,344$ subpalavras textuais e $K_{\text{cb}} = 8\,192$ códigos visuais ($1\,024$ *tokens* para imagens $512 \times 512$ com $f = 16$) em um vocabulário único de $65\,536$ *tokens*. Treina sequências intercaladas com entropia cruzada causal estabilizada por *QK-Norm* ([Tabela 7.1](cap07#cap07-tab-modular-vs-early)), mas a quantização limita OCR fino e a síntese exige $1\,024$ passos causais em varredura (*raster*).'
+
+  - type: heading
+    id: cap19-hibridos-flow-matching
+    level: 2
+    text: 'Modelos híbridos com Flow Matching e difusão'
+
+  - type: paragraph
+    text: 'A **Família B** mantém a imagem no espaço latente contínuo de um VAE e acopla previsão textual autorregressiva a síntese por transporte contínuo ou difusão. Para processar grades latentes 2D sem U-Net, o **DiT** (*Diffusion Transformer*, Transformer de difusão) [@peebles2022dit] patchifica o tensor latente como na [Equação (1.1)](cap01#cap01-eq-patchificacao).'
+
+  - type: paragraph
+    text: 'No ***Flow Matching*** (*Rectified Flow*) [@lipman2022flow], interpolamos linearmente o ruído gaussiano $x_0 \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ até o latente limpo $x_1$ em $t \in [0, 1]$ e treinamos o Transformer para regredir a velocidade constante $u_t = x_1 - x_0$ sob o contexto $c$.'
+
+  - type: formula
+    id: cap19-eq-flow-matching
+    label: "(19.3)"
+    latex: |
+      x_t = (1 - t)\,x_0 + t\,x_1,
+      \qquad
+      u_t = \frac{\mathrm{d}x_t}{\mathrm{d}t} = x_1 - x_0,
+      \qquad
+      \mathcal{L}_{\text{FM}}(\theta) = \mathbb{E}_{t,\, x_0,\, x_1}\!\left[\,\bigl\|v_\theta(x_t, t, c) - (x_1 - x_0)\bigr\|_2^2\,\right]
+    intuition: 'Em cada instante $t$, a rede prevê o vetor retilíneo que aponta do ruído $x_0$ para o latente limpo $x_1$, convertendo síntese em regressão quadrática.'
+    annotations:
+      - symbol: 'x_t \in \mathbb{R}^{N_q \times d_z}'
+        meaning: 'Latente interpolado em $t \in [0, 1]$ entre ruído $x_0$ e dado $x_1$.'
+      - symbol: 'v_\theta(x_t, t, c)'
+        meaning: 'Velocidade prevista pelo Transformer condicionada a $t$ e ao contexto $c$.'
+
+  - type: paragraph
+    text: 'Extremos na [Equação (19.3)](#cap19-eq-flow-matching): em $t = 0$ temos ruído puro $x_0$; em $t = 1$, o latente limpo $x_1$. Na inferência, integramos a **ODE** (*Ordinary Differential Equation*, equação diferencial ordinária) $\mathrm{d}x_t / \mathrm{d}t = v_\theta(x_t, t, c)$ por Euler $x_{t + \Delta t} = x_t + \Delta t\, v_\theta(x_t, t, c)$. Se $v_\theta = u_t$ exatamente, um passo $\Delta t = 1$ atinge $x_1$; na prática, $10$–$50$ passos bastam.'
+
+  - type: paragraph
+    text: 'O **Transfusion** [@zhou2024transfusion] executa ambos os regimes no mesmo Transformer: *tokens* de texto usam atenção causal e entropia cruzada $\mathcal{L}_{\text{LM}}$, enquanto blocos contínuos de imagem (entre `<BOI>` e `<EOI>`) usam **atenção bidirecional interna** (generalizando a máscara híbrida do [Capítulo 07](cap07)) e perda contínua de difusão ou *Flow Matching*.'
+
+  - type: formula
+    id: cap19-eq-transfusion
+    label: "(19.4)"
+    latex: |
+      \mathcal{L}_{\text{unif}}(\theta) = \mathcal{L}_{\text{LM}}(\theta) + \lambda\,\mathcal{L}_{\text{FM}}(\theta)
+    intuition: 'Um único conjunto de pesos otimiza previsão discreta do próximo *token* textual e regressão contínua de velocidade nos blocos visuais.'
+    annotations:
+      - symbol: '\mathcal{L}_{\text{LM}}(\theta)'
+        meaning: 'Entropia cruzada causal sobre *tokens* discretos de texto.'
+      - symbol: '\lambda > 0'
+        meaning: 'Fator de escala (como $\lambda = 5$ no Transfusion [@zhou2024transfusion]) balanceando gradientes.'
+
+  - type: paragraph
+    text: 'Em $\lambda = 0$, a [Equação (19.4)](#cap19-eq-transfusion) reduz-se a compreensão pura; com $\lambda$ excessivo, a fluência textual degrada. Já o **Show-o** [@xie2024showo] mantém *tokens* visuais discretos, mas troca a varredura causal por **difusão discreta mascarada** com atenção bidirecional sobre posições `[MASK]`, revelando dezenas de códigos visuais em paralelo por passo.'
+
+  - type: paragraph
+    text: 'Inspecione o diagrama abaixo da esquerda para a direita: compare interface visual, máscara de atenção e função de perda entre o *Prisma-VLM* modular, o autorregressivo discreto e o híbrido com difusão.'
+
+  - type: diagram
+    id: cap19-diag-unificados
+    title: 'Contraste arquitetural: VLM modular, autorregressivo discreto e híbrido com difusão'
+    engine: svg_asset
+    src: 'assets/diagrams/arquiteturas-unificadas.svg'
+    caption: 'Contraste estrutural entre VLM modular só-compreensão (*Prisma-VLM*), autorregressivo discreto (Chameleon) e híbrido autorregressivo + *Flow Matching*/difusão (Transfusion e Show-o).'
+    alt: 'Diagrama em três colunas comparando VLM modular com ViT externo e saída apenas textual, modelo nativo autorregressivo discreto com VQ-VAE e máscara causal única, e modelo híbrido Transfusion e Show-o combinando atenção causal e entropia cruzada no texto com atenção bidirecional e Flow Matching ou difusão mascarada nos blocos de imagem.'
+
+  - type: paragraph
+    text: 'A terceira coluna evidencia a ruptura chave: desacoplar causalidade 1D do texto da simetria 2D da imagem permite gerar quadros coerentes em dezenas de passos sem varredura *raster*. A tabela seguinte resume as quatro abordagens.'
+
+  - type: table
+    id: cap19-tab-arquiteturas-unificadas
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação técnica entre o paradigma modular e as três linhagens de arquiteturas unificadas.'
+    columns:
+      - 'Arquitetura'
+      - 'Representação visual'
+      - 'Máscara na imagem'
+      - 'Objetivo visual'
+      - 'Passos por imagem'
+      - 'Compromisso'
+    align: [left, left, center, left, center, left]
+    rows:
+      - - '**VLM Modular** (Qwen2-VL [@wang2024qwen2vl])'
+        - 'ViT contínuo + conector'
+        - 'Bidirecional'
+        - 'Nenhum'
+        - 'Não gera'
+        - 'Alta eficiência e OCR; sem síntese.'
+      - - '**Autorregressivo VQ** (Chameleon [@chameleon2024mixed])'
+        - 'Códigos VQ-VAE ($8\,192$)'
+        - 'Causal (*raster*)'
+        - 'Entropia cruzada'
+        - '$N_q \approx 1\,024$'
+        - 'Vocabulário único; perde detalhe e exige *QK-Norm*.'
+      - - '**Híbrido Contínuo** (Transfusion [@zhou2024transfusion])'
+        - '*Patches* latentes VAE'
+        - 'Bidirecional'
+        - '*Flow Matching* ($\lambda \mathcal{L}_{\text{FM}}$)'
+        - '$10$–$50$ ODE'
+        - 'Alta fidelidade contínua; duas cabeças.'
+      - - '**Híbrido Discreto** (Show-o [@xie2024showo])'
+        - 'Códigos mascaráveis'
+        - 'Bidirecional'
+        - 'Difusão mascarada'
+        - '$16$–$50$ paralelos'
+        - 'Geração paralela sem varredura causal.'
+    source: 'Baseado em Qwen2-VL [@wang2024qwen2vl], Chameleon [@chameleon2024mixed], Transfusion [@zhou2024transfusion] e Show-o [@xie2024showo].'
+
+  - type: paragraph
+    text: 'Teste o acoplamento entre máscara e função de perda antes de passar aos cálculos exatos.'
+
+  - type: checkpoint
+    id: cap19-chk-dilema-mascara
+    title: 'Atenção bidirecional no Chameleon versus Transfusion'
+    prompt: 'Se trocarmos a máscara causal do Chameleon por atenção bidirecional no bloco visual mantendo a perda de próximo *token* $\mathcal{L}_{\text{LM}}$, por que o treino degenera, enquanto no Transfusion e no Show-o a atenção bidirecional funciona?'
+    answer:
+      - type: paragraph
+        text: 'Na autorregressão de próximo *token*, atenção bidirecional deixa a posição $i$ ler diretamente o alvo $i + 1$, zerando $\mathcal{L}_{\text{LM}}$ por vazamento. No Transfusion (ruído $x_t$) e no Show-o (`[MASK]`), a corrupção oculta o alvo limpo em vez da máscara causal, permitindo contexto 2D completo sem vazamento. Critério: acertou se distinguiu vazamento do alvo $i + 1$ do bloqueio via corrupção.'
+
+  - type: heading
+    id: cap19-calculo-codigo-unificado
+    level: 2
+    text: 'Contabilidade VQ-VAE, Flow Matching e código'
+
+  - type: paragraph
+    text: 'Executamos agora as três submetas em números exatos (tokenizador estilo Chameleon e passo de Euler no *Flow Matching*) e em código PyTorch verificável.'
+
+  - type: worked_example
+    id: cap19-we-vq-flow
+    kind: worked_example
+    title: 'Exemplo 19.1: Compressão VQ-VAE estilo Chameleon e passo de Flow Matching'
+    setup: '(a) Dimensione um VQ-VAE estilo Chameleon [@chameleon2024mixed] para imagem RGB $512 \times 512$ ($24\text{ bpp}$ brutos), $f = 16$ e $K_{\text{cb}} = 8\,192$. (b) Para $x_1 = 2{,}0$, $x_0 = -1{,}0$, $t = 0{,}25$, $v_\theta = 2{,}4$ e $\Delta t = 0{,}25$, calcule $x_t$, $u_t$, $\mathcal{L}_{\text{FM}}$ e $\hat{x}_{0{,}50}$.'
+    verified_by: 'verification/cap19_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Tokens discretos, taxa em bits e compressão'
+        subgoal: '1. Quantizar latentes e estimar taxa de bits'
+        text: 'Pela [Equação (19.1)](#cap19-eq-vqvae), com $\log_2(8\,192) = 13$ bits por código:'
+        formula: |
+          N_q = \left(\frac{512}{16}\right)^2 = 1\,024,
+          \qquad R_{\text{img}} = 1\,024 \cdot 13 = 13\,312\text{ bits},
+          \qquad \text{bpp} = \frac{13}{256} = 0{,}05078125.
+        blocks:
+          - type: paragraph
+            text: 'Frente aos $6\,291\,456$ bits brutos ($768\text{ KiB}$), a compressão atinge $24 / (13/256) \approx 472{,}62\times$.'
+      - label: 'Passo 2 — Estado interpolado $x_t$ e velocidade alvo $u_t$'
+        subgoal: '2. Calcular interpolação, velocidade alvo e perda de Flow Matching'
+        text: 'Pela [Equação (19.3)](#cap19-eq-flow-matching) em $t = 0{,}25$:'
+        formula: |
+          x_{0{,}25} = 0{,}75(-1{,}0) + 0{,}25(2{,}0) = -0{,}25,
+          \qquad
+          u_t = 2{,}0 - (-1{,}0) = 3{,}0.
+      - label: 'Passo 3 — Perda de Flow Matching e passo de Euler'
+        subgoal: '2. Calcular interpolação, velocidade alvo e perda de Flow Matching'
+        text: 'Com $v_\theta = 2{,}4$ e $\Delta t = 0{,}25$:'
+        formula: |
+          \mathcal{L}_{\text{FM}} = (2{,}4 - 3{,}0)^2 = 0{,}36,
+          \qquad
+          \hat{x}_{0{,}50} = -0{,}25 + 0{,}25 \cdot 2{,}4 = 0{,}35.
+        blocks:
+          - type: paragraph
+            text: 'O estado exato em $t = 0{,}50$ é $0{,}50$; o erro $-0{,}15$ iguala $\Delta t(v_\theta - u_t)$.'
+      - label: 'Passo 4 — Perda Transfusion e salto exato'
+        subgoal: '3. Acoplar máscaras e perdas na sequência unificada'
+        faded: true
+        prompt: 'Com $\mathcal{L}_{\text{LM}} = 1{,}80$ e $\lambda = 5$, calcule $\mathcal{L}_{\text{unif}}$ pela [Equação (19.4)](#cap19-eq-transfusion) e verifique $\hat{x}_{1{,}0}$ em um passo $\Delta t = 0{,}75$ se $v_\theta = u_t$.'
+        text: 'Obtemos $\mathcal{L}_{\text{unif}} = 1{,}80 + 5 \cdot 0{,}36 = 3{,}60$, e com $v_\theta = 3{,}0$ resulta $\hat{x}_{1{,}0} = -0{,}25 + 0{,}75 \cdot 3{,}0 = 2{,}0 = x_1$.'
+    takeaway: 'O tokenizador Chameleon comprime $512 \times 512$ em $472{,}6\times$ ($0{,}0508\text{ bpp}$), enquanto *Flow Matching* reduz a geração contínua a regressão de $x_1 - x_0$ e integração por Euler.'
+
+  - type: paragraph
+    text: 'Na implementação em PyTorch, dois erros silenciosos quebram o treinamento sem lançar exceções.'
+
+  - type: callout
+    variant: pitfall
+    id: cap19-pitfall-colapso-gradiente
+    title: 'Dois bugs silenciosos em VQ-VAE e Transfusion'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Uso incorreto de `detach` no STE'
+            text: 'Passar `z_q` sem `z_e + (z_q - z_e).detach()` zera `z_e.grad` da reconstrução; omitir `.detach()` em `z_e` na perda de dicionário faz o codificador colapsar sobre poucos códigos.'
+          - title: 'Máscara causal nos *patches* contínuos'
+            text: 'Aplicar `is_causal=True` sobre toda a sequência no Transfusion bloqueia a simetria bidirecional 2D durante o *denoising*.'
+
+  - type: paragraph
+    text: 'O módulo abaixo implementa `VectorQuantizerST` (conferindo `z_e.grad == z_q_st.grad` da [Proposição 19.1](#cap19-prop-ste-vq)) e `MiniTransfusion` (máscara híbrida, entropia cruzada causal no texto e `F.mse_loss` no *Flow Matching*, cuja média por coordenada escala $\|\cdot\|_2^2$ por $1/d_z$, absorvido em $\lambda$).'
+
+  - type: codewalk
+    id: cap19-code-vq-transfusion
+    title: 'Quantizador STE e passo conjunto estilo Transfusion executáveis'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+
+      class VectorQuantizerST(nn.Module):
+          def __init__(self, num_codes: int = 64, dim: int = 32, beta: float = 0.25) -> None:
+              super().__init__()
+              self.beta = beta
+              self.codebook = nn.Embedding(num_codes, dim)
+              nn.init.uniform_(self.codebook.weight, -1.0 / num_codes, 1.0 / num_codes)
+
+          def forward(
+              self, z_e: torch.Tensor
+          ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+              flat = z_e.reshape(-1, z_e.shape[-1])
+              dist = torch.cdist(flat, self.codebook.weight).pow(2)
+              indices = dist.argmin(dim=-1).view(z_e.shape[:-1])
+              z_q = self.codebook(indices)
+              loss_cb = F.mse_loss(z_q, z_e.detach())
+              loss_commit = F.mse_loss(z_e, z_q.detach())
+              z_q_st = z_e + (z_q - z_e).detach()
+              return z_q_st, loss_cb + self.beta * loss_commit, indices
+
+
+      def build_transfusion_mask(t_tot: int, v0: int, n_img: int) -> torch.Tensor:
+          mask = torch.triu(torch.full((t_tot, t_tot), float("-inf")), diagonal=1)
+          mask[v0 : v0 + n_img, v0 : v0 + n_img] = 0.0
+          return mask
+
+
+      class MiniTransfusion(nn.Module):
+          def __init__(self, vocab: int = 128, d_z: int = 16, d: int = 64) -> None:
+              super().__init__()
+              self.tok_emb = nn.Embedding(vocab, d)
+              self.img_in = nn.Linear(d_z, d)
+              self.time_mlp = nn.Sequential(nn.Linear(1, d), nn.SiLU(), nn.Linear(d, d))
+              self.qkv = nn.Linear(d, 3 * d, bias=False)
+              self.proj = nn.Linear(d, d, bias=False)
+              self.lm_head = nn.Linear(d, vocab, bias=False)
+              self.vel_head = nn.Linear(d, d_z)
+
+          def forward_step(
+              self, txt: torch.Tensor, x1: torch.Tensor, lam: float = 5.0
+          ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+              b, n_txt, n_img = txt.size(0), txt.size(1), x1.size(1)
+              x0 = torch.randn_like(x1)
+              t = torch.rand(b, 1, 1, device=x1.device)
+              x_t, u_t = (1.0 - t) * x0 + t * x1, x1 - x0
+              h_img = self.img_in(x_t) + self.time_mlp(t)
+              h = torch.cat([self.tok_emb(txt), h_img], dim=1)
+              q, k, v = self.qkv(h).chunk(3, dim=-1)
+              mask = build_transfusion_mask(n_txt + n_img, n_txt, n_img).to(h.device)
+              out = h + self.proj(F.scaled_dot_product_attention(q, k, v, attn_mask=mask))
+              logits = self.lm_head(out[:, : n_txt - 1])
+              loss_lm = F.cross_entropy(
+                  logits.reshape(-1, logits.size(-1)), txt[:, 1:].reshape(-1)
+              )
+              loss_fm = F.mse_loss(self.vel_head(out[:, n_txt:]), u_t)
+              return loss_lm + lam * loss_fm, loss_lm, loss_fm
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(19)
+          vq = VectorQuantizerST(num_codes=64, dim=32, beta=0.25)
+          z_e = torch.randn(2, 16, 32, requires_grad=True)
+          z_q_st, loss_vq, idx = vq(z_e)
+          z_q_st.retain_grad()
+          (z_q_st.pow(2).mean()).backward()
+          assert torch.allclose(z_e.grad, z_q_st.grad, atol=1e-7)
+          model = MiniTransfusion(vocab=128, d_z=16, d=64)
+          loss_u, loss_lm, loss_fm = model.forward_step(
+              torch.randint(0, 128, (2, 6)), torch.randn(2, 4, 16), lam=5.0
+          )
+          loss_u.backward()
+          assert model.tok_emb.weight.grad is not None and model.vel_head.weight.grad is not None
+          print(f"VQ_STE_ok | L_unif={loss_u.item():.4f} (LM={loss_lm.item():.4f}, FM={loss_fm.item():.4f})")
+    annotations:
+      - lines: "17-24"
+        note: '**1. Quantização + STE:** vizinho mais próximo, perdas com `detach` e cópia de gradiente `z_e + (z_q - z_e).detach()`.'
+        shape: '(B, N_q, d_z)'
+        eq_ref: '#cap19-eq-vqvae'
+      - lines: "27-30"
+        note: '**3. Máscara híbrida:** triângulo causal global mais bloco bidirecional `0.0` na imagem.'
+        shape: '(T_tot, T_tot)'
+        eq_ref: '#cap19-eq-transfusion'
+      - lines: "48-51"
+        note: '**2. *Flow Matching*:** interpola $x_t$, define $u_t = x_1 - x_0$ e injeta o tempo $t$.'
+        shape: '(B, N_img, d)'
+        eq_ref: '#cap19-eq-flow-matching'
+      - lines: "56-61"
+        note: '**3. Perda unificada:** combina entropia cruzada causal e regressão de velocidade ponderada por $\lambda$.'
+        shape: 'escalar L_unif'
+        eq_ref: '#cap19-eq-transfusion'
+      - lines: "66-78"
+        note: 'Auditoria: confirma `z_e.grad == z_q_st.grad` e gradientes ativos nas duas cabeças.'
+
+  - type: paragraph
+    text: 'A execução imprime `VQ_STE_ok | L_unif=13.9357 (LM=5.1775, FM=1.7516)`, validando o fluxo de gradiente no STE e o acoplamento conjunto com $\mathcal{L}_{\text{LM}} \approx \ln 128 \approx 4{,}85$ e $\mathcal{L}_{\text{FM}} \approx 2$ na inicialização.'
+
+  - type: heading
+    id: cap19-fechamento-prisma
+    level: 2
+    text: 'Síntese do Prisma-VLM e horizontes futuros'
+
+  - type: paragraph
+    text: 'Com as três famílias da [Tabela 0.1](cap00#cap00-tab-tres-familias) derivadas e testadas, fechamos agora as duas questões norteadoras abertas no [Capítulo 00](cap00#cap00-questoes-norteadoras).'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Questão 1 — Custo da alta resolução'
+        text: 'Dobrar $H$ e $W$ com $P = 14$ ([Equação (1.1)](cap01#cap01-eq-patchificacao)) quadruplica $N_v$ ($4\times$), eleva em $16\times$ os pares de atenção e quadruplica o *KV cache* ($128\text{ KiB/token}$ no *Prisma-8B*, [Tabela 0.3](cap00#cap00-tab-prisma-specs)), penalizando o TTFT ([Capítulo 16](cap16)). Comprimir tudo em $64$ *tokens* preserva perguntas globais, mas destrói OCR miúdo; a engenharia combina resolução dinâmica, *PatchMerger* $2 \times 2$, M-RoPE 3D ([Teorema 15.1](cap15#cap15-thm-mrope-3d)), poda *FastV* [@chen2024fastv] ([Capítulo 16](cap16)) e cache de prefixos [@kwon2023efficient] ([Capítulo 17](cap17)).'
+      - title: 'Questão 2 — Dominância do *prior* linguístico'
+        text: 'Um LLM pré-treinado em trilhões de *tokens* completa padrões canônicos ignorando anomalias sutis nos pixels. Ancorar a resposta exige defesa em profundidade: codificadores densos além do *bag-of-words* contrastivo ([Capítulo 04](cap04#cap04-eq-infonce-clip)), conectores espaciais, dados contrafactuais, alinhamento condicional mDPO [@wang2024mdpo] e decodificação contrastiva visual [@leng2023vcd] ([Capítulo 18](cap18)).'
+
+  - type: paragraph
+    text: 'Mesmo com arquiteturas unificadas, a escolha técnica depende de dados, computação e nitidez de OCR. Avalie esse compromisso no *checkpoint* seguinte.'
+
+  - type: checkpoint
+    id: cap19-chk-fechamento-escolha
+    title: 'Escolha arquitetural sob orçamento restrito'
+    prompt: 'Uma equipe com poucas GPUs precisa ler notas fiscais 4K com texto miúdo e gerar diagramas a partir de instruções. Por que treinar um Chameleon discreto do zero é inadequado, e qual desenho atende aos dois requisitos?'
+    answer:
+      - type: paragraph
+        text: 'Um modelo discreto estilo Chameleon exige trilhões de *tokens* sem ViT pré-treinado e perde nitidez em texto miúdo pela quantização VQ-VAE. Um desenho híbrido ou desacoplado, unindo ramo de compreensão em alta resolução (SigLIP + *PatchMerger*) a geração contínua por *Flow Matching* estilo Transfusion, atende aos dois requisitos com menor custo. Critério: acertou se ligou custo de dados *early fusion* e perda de OCR à vantagem do desenho híbrido.'
+
+  - type: paragraph
+    text: 'O mesmo paradigma projeta duas expansões além do escopo central deste volume. Em **fala nativa (*speech-to-speech*)**, *tokens* acústicos discretos ou contínuos substituem a cascata transcrição–LLM–síntese, preservando prosódia e baixa latência.'
+
+  - type: paragraph
+    text: 'Em robótica incorporada, modelos **VLA** (*Vision-Language-Action*, Visão-Linguagem-Ação) acoplam o *backbone* multimodal a uma cabeça de controle motor discretizada em *bins* ou regredida por *Flow Matching* contínuo. Conciliar abstração semântica e precisão física de baixo nível continua sendo o desafio central dessa fronteira.'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap19-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap19-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 7
+    title: 'Orçamento de *tokens* e taxa de bits em VQ-VAE'
+    prompt:
+      - type: paragraph
+        text: 'Uma imagem RGB $1024 \times 1024$ ($24\text{ bpp}$ brutos) passa por um VQ-VAE com $f = 16$ e $K_{\text{cb}} = 16\,384$. Calcule: (a) $N_q$; (b) $R_{\text{img}}$ em bits e a taxa em `bpp` ($4$ casas decimais); (c) a razão de compressão. Informe a taxa em `bpp` no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule a grade $(H/f) \times (W/f)$ e os bits de $16\,384 = 2^{14}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (19.1)](#cap19-eq-vqvae): $\text{bpp} = (\log_2 K_{\text{cb}}) / f^2$.'
+    numeric_check:
+      expected: 0.0546875
+      tol_abs: 0.0005
+      unit: 'bpp'
+      placeholder: 'Ex.: 0,0825'
+      traps:
+        - value: 0.875
+          tol_abs: 0.005
+          feedback: 'Dividiu por $f = 16$ em vez de $f^2 = 256$.'
+        - value: 0.05078125
+          tol_abs: 0.0005
+          feedback: 'Usou $K_{\text{cb}} = 8\,192$ ($13$ bits); confira $\log_2(16\,384)$.'
+        - value: 0.018229
+          tol_abs: 0.0005
+          feedback: 'Dividiu por $3 H W$ (por canal) em vez de $H W$.'
+        - value: 0.006836
+          tol_abs: 0.0005
+          feedback: 'Converteu para bytes/pixel; o pedido é `bpp`.'
+    solution:
+      strategy: 'Reduzir a grade por $f = 16$, multiplicar por $\log_2 K_{\text{cb}}$ e dividir por $H W$.'
+      steps:
+        - type: paragraph
+          text: '**1. Taxa de bits:** $N_q = (1024/16)^2 = 4\,096$ *tokens* com $14$ bits cada, dando $R_{\text{img}} = 57\,344$ bits.'
+        - type: paragraph
+          text: 'Logo $\text{bpp} = 14 / 256 = 0{,}0546875$ ($\approx 0{,}0547\text{ bpp}$) e compressão $24 / (14/256) \approx 438{,}86\times$.'
+      audit_points:
+        - 'Obteve $N_q = 4\,096$ e $14$ bits/*token*.'
+        - 'Chegou a $0{,}0547\text{ bpp}$ via $f^2 = 256$.'
+        - 'Calculou compressão $438{,}86\times$.'
+      common_pitfall: 'Dividir por $f$ em vez de $f^2$.'
+      sanity_check: 'Dobrar $K_{\text{cb}}$ soma $1/256$ ao [Exemplo 19.1](#cap19-we-vq-flow).'
+      insight: 'A taxa `bpp` depende só de $K_{\text{cb}}$ e $f$; o custo no Transformer cresce com $N_q^2$.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap19-ex-02
+    number: 2
+    level: fading
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    title: 'Perda conjunta Transfusion e passo de Euler em $\mathbb{R}^2$'
+    prompt:
+      - type: paragraph
+        text: 'Sejam $\mathbf{x}_1 = [3{,}0,\; -1{,}0]^\top$, $\mathbf{x}_0 = [-1{,}0,\; 3{,}0]^\top$, $t = 0{,}4$, $\mathbf{v}_\theta = [3{,}5,\; -3{,}0]^\top$, $\mathcal{L}_{\text{LM}} = 2{,}15$ e $\lambda = 5$. Calcule: (a) $\mathbf{x}_{0{,}4}$ e $\mathbf{u}_t$; (b) $\mathcal{L}_{\text{FM}} = \|\mathbf{v}_\theta - \mathbf{u}_t\|_2^2$ e $\mathcal{L}_{\text{unif}}$ (informe $\mathcal{L}_{\text{unif}}$ no verificador); (c) $\hat{\mathbf{x}}_{1{,}0}$ após um passo de Euler $\Delta t = 0{,}6$ e o erro $\hat{\mathbf{x}}_{1{,}0} - \mathbf{x}_1$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Aplique a interpolação linear em $t = 0{,}4$ e calcule $\mathbf{u}_t = \mathbf{x}_1 - \mathbf{x}_0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use as [Equações (19.3)](#cap19-eq-flow-matching) e [(19.4)](#cap19-eq-transfusion).'
+    numeric_check:
+      expected: 8.4
+      tol_abs: 0.02
+      placeholder: 'Ex.: 6,20'
+      traps:
+        - value: 3.4
+          tol_abs: 0.02
+          feedback: 'Faltou o fator $\lambda = 5$ em $\mathcal{L}_{\text{FM}}$.'
+        - value: 5.275
+          tol_abs: 0.02
+          feedback: 'Usou média por coordenada em vez de $\|\cdot\|_2^2$.'
+        - value: 7.74
+          tol_abs: 0.02
+          feedback: 'Usou $\|\mathbf{v}_\theta - \mathbf{u}_t\|_2$ sem elevar ao quadrado.'
+        - value: 528.4
+          tol_abs: 0.05
+          feedback: 'Sinal invertido: $\mathbf{u}_t = \mathbf{x}_1 - \mathbf{x}_0$.'
+    solution:
+      strategy: 'Calcular $\mathbf{x}_{0{,}4}$ e $\mathbf{u}_t$, somar $\mathcal{L}_{\text{LM}} + \lambda\mathcal{L}_{\text{FM}}$ e aplicar Euler.'
+      steps:
+        - type: paragraph
+          text: '**2. Interpolação e velocidade:** em $t = 0{,}4$, obtemos $\mathbf{x}_{0{,}4} = 0{,}6[-1{,}0,\; 3{,}0]^\top + 0{,}4[3{,}0,\; -1{,}0]^\top = [0{,}6,\; 1{,}4]^\top$ e a velocidade retilínea $\mathbf{u}_t = \mathbf{x}_1 - \mathbf{x}_0 = [4{,}0,\; -4{,}0]^\top$.'
+        - type: paragraph
+          text: '**3. Perda e Euler:** com resíduo $\mathbf{v}_\theta - \mathbf{u}_t = [-0{,}5,\; 1{,}0]^\top$, temos $\mathcal{L}_{\text{FM}} = (-0{,}5)^2 + 1{,}0^2 = 1{,}25$ e $\mathcal{L}_{\text{unif}} = 2{,}15 + 5 \cdot 1{,}25 = \mathbf{8{,}40}$. O passo de Euler $\Delta t = 0{,}6$ gera $\hat{\mathbf{x}}_{1{,}0} = [0{,}6,\; 1{,}4]^\top + 0{,}6[3{,}5,\; -3{,}0]^\top = [2{,}7,\; -0{,}4]^\top$, com erro $[-0{,}3,\; 0{,}6]^\top$.'
+      audit_points:
+        - 'Obteve $\mathbf{x}_{0{,}4} = [0{,}6,\; 1{,}4]^\top$ e $\mathbf{u}_t = [4{,}0,\; -4{,}0]^\top$.'
+        - 'Calculou $\mathcal{L}_{\text{FM}} = 1{,}25$ e $\mathcal{L}_{\text{unif}} = 8{,}40$.'
+        - 'Chegou a $\hat{\mathbf{x}}_{1{,}0} = [2{,}7,\; -0{,}4]^\top$ e erro $[-0{,}3,\; 0{,}6]^\top$.'
+      common_pitfall: 'Inverter $\mathbf{u}_t$ ou omitir $\lambda$.'
+      sanity_check: 'O erro $[-0{,}3,\; 0{,}6]^\top$ iguala $\Delta t(\mathbf{v}_\theta - \mathbf{u}_t)$.'
+      insight: 'No *Flow Matching*, o erro de Euler escala linearmente com o resíduo de velocidade.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap19-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters: [cap19, cap04]
+    title: 'Avaliação de teses: SigLIP reconstrutivo e VQ-VAE sem compromisso'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação abaixo provando-a ou exibindo contraexemplo mínimo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Um decodificador linear raso sobre saídas CLIP ou SigLIP basta para reconstruir texto miúdo e texturas finas em geração unificada.”'
+          - title: '(b)'
+            text: '“Remover o termo $\beta_{\text{vq}}\|z_e - \operatorname{sg}[\mathbf{e}_{k^*}]\|_2^2$ no VQ-VAE com STE preserva o gradiente de reconstrução em $z_e$, logo mantém a mesma estabilidade de treino.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), verifique quais variações de pixel são invariantes na perda contrastiva; em (b), examine $\|z_e\|_2$ dentro de uma célula de Voronoi.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (4.2)](cap04#cap04-eq-infonce-clip), a [Equação (19.1)](#cap19-eq-vqvae) e a [Proposição 19.1](#cap19-prop-ste-vq).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Se $z_e$ e $100\,z_e$ compartilham o mesmo código vencedor, a aproximação $\tilde{z}_q \approx z_e$ permanece válida?'
+    solution:
+      verdict: 'Ambas as afirmações são falsas.'
+      strategy: 'Mostrar a perda muitos-para-um na hiperesfera contrastiva em (a) e exibir divergência de norma em célula de Voronoi ilimitada em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa:** InfoNCE ([Equação (4.2)](cap04#cap04-eq-infonce-clip)) e SigLIP otimizam alinhamento semântico global, descartando alta frequência, textura e traços de fonte; um mapa linear não inverte essa compressão muitos-para-um.'
+        - type: paragraph
+          text: '**(b) Falsa:** tome $\mathcal{E} = \{[1, 0]^\top, [-1, 0]^\top\}$. Tanto $[1{,}1,\; 0]^\top$ quanto $[100,\; 0]^\top$ escolhem $\mathbf{e}_1 = [1, 0]^\top$. Embora o gradiente imediato do STE não zere, sem $\beta_{\text{vq}}$ a norma $\|z_e\|_2$ pode divergir indefinidamente, destruindo a aproximação local $z_q \approx z_e$.'
+      audit_points:
+        - 'Ligou (a) à invariância contrastiva que descarta alta frequência.'
+        - 'Em (b), separou gradiente STE ativo de divergência em $\|z_e\|_2$.'
+        - 'Exibiu contraexemplo com célula de Voronoi ilimitada.'
+      common_pitfall: 'Achar que o gradiente de reconstrução zera sem $\beta_{\text{vq}}$; ele permanece ativo, mas $\|z_e\|_2$ diverge.'
+      sanity_check: 'Com $\beta_{\text{vq}} > 0$ em $[c, 0]^\top$ ($c > 0$), $2\beta_{\text{vq}}(c - 1)$ ancora $c$ em $1$.'
+      insight: 'O compromisso age como região de confiança para manter válido o STE.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap19-ex-04
+    number: 4
+    level: interleaved
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters: [cap19, cap01, cap07]
+    title: 'Cadeia de variação: máscara Transfusion, multi-imagem e *patch* latente'
+    prompt:
+      - type: paragraph
+        text: 'Considere no Transfusion uma sequência com $32$ *tokens* de instrução, $N_q = 256$ *patches* latentes (mapa $32 \times 32$, lado DiT $p = 2$, cf. [Equação (1.1)](cap01#cap01-eq-patchificacao)) e $64$ *tokens* de resposta ($T_{\text{tot}} = 352$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule os pares ativos na máscara causal estrita e na híbrida, e o acréscimo percentual $\Delta_{\text{rel}}$.'
+          - title: '(b)'
+            text: 'Com duas imagens de $256$ *patches* separadas por $16$ *tokens* ($T_{\text{tot}} = 624$), a segunda imagem atende bidirecionalmente à primeira? Quantos pares extras abrem-se ao todo?'
+          - title: '(c)'
+            text: 'Compare quais perdas retropropagam pela interface visual no *Prisma-VLM* modular ([Tabela 7.1](cap07#cap07-tab-modular-vs-early)), no Chameleon e no Transfusion.'
+          - title: '(d)'
+            text: 'Reduzindo $p = 2 \to 1$ sobre o mapa $32 \times 32$, por quais fatores crescem $N_q$ e os pares internos $N_q^2$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Some ao triângulo causal $T_{\text{tot}}(T_{\text{tot}} + 1)/2$ apenas os pares estritamente acima da diagonal dentro de cada imagem.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (1.1)](cap01#cap01-eq-patchificacao), a [Tabela 7.1](cap07#cap07-tab-modular-vs-early) e a [Tabela 19.1](#cap19-tab-arquiteturas-unificadas).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Entre duas imagens consecutivas, manter causalidade temporal impede qual imagem de ver qual?'
+    solution:
+      strategy: 'Somar pares causais e sub-blocos bidirecionais disjuntos, comparar fluxo de gradientes e aplicar escala quadrática em $p$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $A_{\text{causal}} = 352 \cdot 353 / 2 = 62\,128$; extras $\binom{256}{2} = 32\,640$; $A_{\text{hib}} = 94\,768$ ($\Delta_{\text{rel}} \approx 52{,}54\%$).'
+        - type: paragraph
+          text: '**(b)** Não: a imagem 2 lê a imagem 1 causalmente, mas a imagem 1 não vê a imagem 2. Abrem-se $2 \cdot 32\,640 = 65\,280$ pares extras sobre $A_{\text{causal}} = 195\,000$ ($A_{\text{hib}} = 260\,280$, $\Delta_{\text{rel}} \approx 33{,}48\%$).'
+        - type: paragraph
+          text: '**(c)** Modular: só $\mathcal{L}_{\text{LM}}$ via conector; Chameleon: $\mathcal{L}_{\text{LM}}$ sobre códigos discretos sem gradiente contínuo para o VQ-VAE congelado; Transfusion: $\mathcal{L}_{\text{LM}} + \lambda\mathcal{L}_{\text{FM}}$ diretamente no Transformer compartilhado e nas projeções latentes.'
+        - type: paragraph
+          text: '**(d)** $p = 2 \to 1$ eleva $N_q$ de $256$ para $1\,024$ ($4\times$) e $N_q^2$ de $65\,536$ para $1\,048\,576$ ($16\times$; extras de $32\,640$ para $523\,776$).'
+      audit_points:
+        - 'Obteve $A_{\text{causal}} = 62\,128$, extras $32\,640$ e $\Delta_{\text{rel}} = 52{,}54\%$ em (a).'
+        - 'Manteve causalidade entre imagens em (b) com $65\,280$ pares extras.'
+        - 'Contrastou corretamente o gradiente visual nas três famílias em (c).'
+        - 'Derivou fatores $4\times$ e $16\times$ para $p = 2 \to 1$ em (d).'
+      common_pitfall: 'Fundir duas imagens distintas em um único bloco bidirecional, vazando contexto futuro para a primeira imagem.'
+      sanity_check: 'Para $N_q = 256$, $32\,640 + 256 + 32\,640 = 65\,536 = 256^2$.'
+      insight: 'Patchificação e atenção híbrida governam igualmente o custo quadrático da geração contínua.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap19-ex-05
+    number: 5
+    level: engineering
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 20
+    source_chapters: [cap19, cap07, cap15]
+    title: 'Projeto arquitetural: Prisma-8B para compreensão e geração unificadas'
+    prompt:
+      - type: paragraph
+        text: 'Projete a evolução do *Prisma-8B* ([Tabela 0.3](cap00#cap00-tab-prisma-specs)) para ler documentos 4K, vídeo com M-RoPE 3D ([Teorema 15.1](cap15#cap15-thm-mrope-3d)) e sintetizar imagens $512 \times 512$ no meio da resposta:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Escolha entre VQ-VAE único estilo Chameleon ou híbrido contínuo estilo Transfusion mantendo compreensão de alta resolução, justificando por OCR e dados.'
+          - title: '(b)'
+            text: 'Atribua coordenadas $(t, y, x)$ do M-RoPE 3D a $100$ *tokens* textuais ($0 \dots 99$), grade gerada $16 \times 16$ ($256$ *patches*) e primeiro *token* após `<EOI>`.'
+          - title: '(c)'
+            text: 'Defina o *KV cache* durante $S = 20$ passos de Euler (o que congela vs. recalcula) e calcule a memória final dos $256$ *patches* em MiB.'
+          - title: '(d)'
+            text: 'Indique um risco de treino conjunto e um de inferência/alucinação com suas mitigações do volume.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe requisitos de compreensão/OCR dos de síntese contínua e rastreie o índice máximo do M-RoPE 3D.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte o [Teorema 15.1](cap15#cap15-thm-mrope-3d) e os $128\text{ KiB/token}$ da [Tabela 0.3](cap00#cap00-tab-prisma-specs).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Nos $20$ passos de Euler, o prefixo textual anterior a `<BOI>` varia com $t_k$?'
+    solution:
+      strategy: 'Acoplar *Flow Matching* contínuo ao *backbone* do *Prisma-8B*, estender M-RoPE 3D sem colisão e congelar o *KV cache* do prefixo durante Euler.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Adotar arquitetura híbrida estilo Transfusion [@zhou2024transfusion] preservando SigLIP + *PatchMerger* para leitura 4K/vídeo; um VQ-VAE único prejudicaria OCR miúdo e exigiria trilhões de *tokens* para reter semântica.'
+        - type: paragraph
+          text: '**(b)** Prefixo textual usa $(m, m, m)$ em $0 \dots 99$ (redução exata ao RoPE 1D). Os $256$ *patches* usam $t = 100$ e $y, x \in \{100, \dots, 115\}$. Após `<EOI>`, o texto retoma $(116, 116, 116)$.'
+        - type: paragraph
+          text: '**(c)** O *KV cache* do prefixo ($0 \dots 99$) congela em HBM nos $20$ passos; apenas os $256$ *patches* $x_{t_k}$ recalculam a cada $t_k$ sob atenção bidirecional interna. Ao final, os $256$ *patches* limpos ocupam $256 \cdot 128\text{ KiB} = \mathbf{32\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(d)** Treino: divergência de normas e gradientes mitigada por *QK-Norm* [@chameleon2024mixed] e ajuste de $\lambda$. Inferência: latência e alucinação mitigadas por cache de prefixos ([Capítulo 17](cap17)), poda *FastV* ([Capítulo 16](cap16)) e mDPO/VCD ([Capítulo 18](cap18)).'
+      audit_points:
+        - 'Justificou desenho híbrido pelo dilema semântica vs. reconstrução e OCR.'
+        - 'Atribuiu M-RoPE 3D sem colisão, retomando texto em $(116, 116, 116)$.'
+        - 'Congelou prefixo nos $20$ passos e obteve $32\text{ MiB}$.'
+        - 'Ligou dois riscos reais a mitigações do volume.'
+      common_pitfall: 'Recalcular o prefixo nos $20$ passos de Euler ou avançar o índice para $356$ em vez de $116$.'
+      sanity_check: '$256 \cdot 128 / 1024 = 32\text{ MiB}$ ($1/4$ de $1\,024$ *tokens*, [Tabela 0.3](cap00#cap00-tab-prisma-specs)).'
+      insight: 'Patchificação, máscara híbrida, M-RoPE 3D e *KV cache* seletivo sustentam modelos *any-to-any*.'
+      verified_by: 'verification/cap19_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Concluímos a trilha técnica principal do *Prisma-VLM*, da patchificação inicial ([Capítulo 01](cap01#cap01-eq-patchificacao)) à fronteira unificada de compreensão e síntese. Os apêndices a seguir reúnem o formulário de *shapes*, o guia modular do *Prisma-Nano* e o glossário bibliográfico para consulta rápida.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vandenoord2017vqvae
+        context: 'Quantização vetorial VQ-VAE, perda de compromisso e estimador straight-through.'
+      - cite: chameleon2024mixed
+        context: 'Modelo early-fusion discreto unificado com 65 536 tokens e QK-Norm.'
+      - cite: peebles2022dit
+        context: 'Diffusion Transformers (DiT) sobre patches latentes contínuos.'
+      - cite: lipman2022flow
+        context: 'Treinamento generativo contínuo por Flow Matching e campos de velocidade.'
+      - cite: zhou2024transfusion
+        context: 'Arquitetura híbrida acoplando atenção causal textual e difusão/Flow Matching visual.'
+      - cite: xie2024showo
+        context: 'Unificação de compreensão autorregressiva e geração por difusão discreta mascarada.'
+      - cite: radford2021clip
+        context: 'Representações contrastivas semânticas comparadas a autoencoders reconstrutivos.'
+      - cite: zhai2023siglip
+        context: 'Codificador sigmoide do ramo de compreensão contrastado na fronteira unificada.'
+      - cite: oquab2023dinov2
+        context: 'Características densas autossupervisionadas no dilema semântica vs. reconstrução.'
+      - cite: wang2024qwen2vl
+        context: 'Referência modular de alta resolução comparada às arquiteturas unificadas.'
+      - cite: wang2024mdpo
+        context: 'Alinhamento condicional retomado no fechamento contra o prior linguístico.'
+      - cite: leng2023vcd
+        context: 'Decodificação contrastiva visual retomada na mitigação de alucinações.'
+      - cite: chen2024fastv
+        context: 'Poda de tokens visuais retomada no fechamento sobre latência em alta resolução.'
+      - cite: kwon2023efficient
+        context: 'Cache paginado de prefixos visuais retomado no fechamento do Prisma-8B.'

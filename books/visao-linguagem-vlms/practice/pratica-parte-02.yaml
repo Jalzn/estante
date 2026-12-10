@@ -1,0 +1,1042 @@
+id: pratica-parte-02
+kind: practice
+number: "P2"
+title: 'Caderno de Problemas — Parte II: Alinhamento Contrastivo, Conectores e Fusão Multimodal'
+summary: 'Quatorze problemas Paper-First intercalando InfoNCE e SigLIP, modality gap, algoritmo chunked, projetores MLP, PatchMerger 2×2, Perceiver Resampler, Q-Former, máscara híbrida Prefix-LM e fusão no Prisma-VLM.'
+status: revisado
+practice_time_min: 220
+covers_chapters:
+  - cap04
+  - cap05
+  - cap06
+  - cap07
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este caderno reúne quatorze problemas para resolver integralmente no papel, com lápis e borracha, articulando os mecanismos do [Capítulo 04](cap04), do [Capítulo 05](cap05), do [Capítulo 06](cap06) e do [Capítulo 07](cap07). O orçamento total de $220\text{ min}$ (três horas e quarenta minutos) foi planejado para duas ou três sessões separadas, nunca para uma sentada única: abra cada camada de dica apenas quando travar de fato, confira o verificador silencioso nas seis questões de resposta escalar e audite sua folha ponto a ponto contra o gabarito.'
+
+  - type: heading
+    id: pratica-parte-02-alinhamento
+    level: 2
+    text: 'Alinhamento contrastivo e escala'
+
+  - type: exercise
+    id: pratica-parte-02-ex-01
+    number: 1
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 9
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Gradiente de negativos difíceis em `CLIP padrão (τ = 0,07)` vs. `SigLIP (b = −10, negativos difíceis)`'
+    prompt:
+      - type: paragraph
+        text: 'Considere a matriz simétrica $4 \times 4$ do [Laboratório contrastivo](cap04#cap04-lab-clip), com diagonal positiva fixa em $s_{ii} = 0{,}85$, dois negativos fáceis por linha em $s_{\text{fácil}} = 0{,}10$ e um negativo difícil adjacente controlado por `Similaridade dos negativos difíceis`. Use $t = 1 / \tau$ na perda sigmoide pareada.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'No *preset* `CLIP padrão (τ = 0,07)` (`Função de perda contrastiva` em `InfoNCE simétrica (CLIP)`, `Temperatura (τ)` em $0{,}07$ e `Similaridade dos negativos difíceis` em $0{,}60$), calcule a probabilidade *softmax* na diagonal $P_{00}$, a probabilidade do negativo difícil $P_{01}$, a perda $\mathcal{L}_{\text{CLIP}}$ e a magnitude do gradiente por célula $|\partial \mathcal{L}_{\text{linha}} / \partial s_{01}| = P_{01} / \tau$.'
+          - title: '(b)'
+            text: 'Alterne para o *preset* `SigLIP (b = −10, negativos difíceis)` (`Função de perda contrastiva` em `Sigmoide pareada (SigLIP)`, `Temperatura (τ)` em $0{,}07$, `Viés sigmoide (b)` em $-10{,}0$ e `Similaridade dos negativos difíceis` em $0{,}78$). Calcule o limiar de decisão $s^* = -b\tau$, os *logits* $u_{\text{pos}}, u_{\text{difícil}}, u_{\text{fácil}}$, a probabilidade $\sigma(u_{\text{difícil}})$ e a perda $\mathcal{L}_{\text{SigLIP}}$.'
+          - title: '(c)'
+            text: 'No *preset* do item **(b)**, calcule a magnitude do gradiente por célula negativa difícil $|\partial \mathcal{L} / \partial s_{\text{difícil}}| = \sigma(u_{\text{difícil}}) \cdot t$ ($2$ casas decimais) e compare-a com o valor da InfoNCE na mesma matriz ($s_{\text{difícil}} = 0{,}78$). Informe no verificador abaixo o gradiente no negativo difícil do **SigLIP**.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), subtraia o *logit* da diagonal $0{,}85 / 0{,}07$ antes de exponenciar a linha; em (b) e (c), avalie $u_{ij} = (1/\tau)s_{ij} + b$ em cada célula isoladamente.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (4.2)](cap04#cap04-eq-infonce-clip) e a [Proposição 4.1](cap04#cap04-prop-gradiente-infonce) com a perda e o gradiente pareado das [Equações (5.2)](cap05#cap05-eq-siglip-loss) e [(5.3)](cap05#cap05-eq-siglip-grad).'
+    numeric_check:
+      expected: 10.83
+      tol_abs: 0.05
+      placeholder: 'Ex.: 4,20'
+      traps:
+        - value: 0.76
+          tol_abs: 0.05
+          feedback: 'Esse valor é apenas a probabilidade sigmoide $\sigma(u_{\text{difícil}})$; multiplique pela escala $t = 1/\tau$ pela regra da cadeia.'
+        - value: 3.84
+          tol_abs: 0.05
+          feedback: 'Esse é o gradiente da `InfoNCE simétrica (CLIP)` para $s_{\text{difícil}} = 0{,}78$, não da `Sigmoide pareada (SigLIP)`.'
+        - value: 1.50
+          tol_abs: 0.05
+          feedback: 'Esse é o gradiente na diagonal positiva $(1 - \sigma(u_{\text{pos}}))\cdot t$; o item pede a célula negativa difícil.'
+        - value: 2.71
+          tol_abs: 0.05
+          feedback: 'Você dividiu por $B = 4$ além da magnitude por célula $\sigma(u_{\text{difícil}}) \cdot t$ exibida no laboratório.'
+    solution:
+      strategy: 'Calcular a distribuição *softmax* por linha em (a) e os *logits* lineares $u_{ij} = s_{ij}/\tau + b$ da sigmoide pareada em (b)–(c), verificando o cruzamento do limiar $s^* = 0{,}70$.'
+      steps:
+        - type: paragraph
+          text: '**(a) `CLIP padrão (τ = 0,07)`:** com $1/\tau = 100/7 \approx 14{,}2857$, os desvios em relação à diagonal ($0{,}85$) valem $0$, $-0{,}25/0{,}07 \approx -3{,}5714$ e $-0{,}75/0{,}07 \approx -10{,}7143$ (duas células). A soma dos pesos é $1 + e^{-25/7} + 2 e^{-75/7} \approx 1{,}02816$, gerando $P_{00} \approx \mathbf{0{,}9726}$ ($97{,}26\%$), $P_{01} \approx \mathbf{0{,}0273}$ e $P_{02} \approx 0{,}000022$. Pela simetria da matriz $4 \times 4$, $\mathcal{L}_{\text{CLIP}} = -\ln(P_{00}) \approx \mathbf{0{,}0278}$ nats e o gradiente por célula difícil mede $P_{01}/\tau \approx \mathbf{0{,}3907}$.'
+        - type: paragraph
+          text: '**(b) `SigLIP (b = −10, negativos difíceis)`:** o limiar onde $u = 0$ situa-se em $s^* = -b\tau = 10 \times 0{,}07 = \mathbf{0{,}70}$. Como $s_{\text{difícil}} = 0{,}78 > 0{,}70$, o *logit* negativo cruza para a região positiva:'
+        - type: formula
+          latex: |
+            u_{\text{pos}} = \frac{0{,}85}{0{,}07} - 10 = \frac{15}{7} \approx 2{,}1429,
+            \qquad
+            u_{\text{difícil}} = \frac{0{,}78}{0{,}07} - 10 = \frac{8}{7} \approx 1{,}1429,
+            \qquad
+            u_{\text{fácil}} = \frac{0{,}10}{0{,}07} - 10 = -\frac{60}{7} \approx -8{,}5714.
+        - type: paragraph
+          text: 'Logo $\sigma(u_{\text{pos}}) \approx 0{,}8950$, $\sigma(u_{\text{difícil}}) \approx \mathbf{0{,}7582}$ e $\sigma(u_{\text{fácil}}) \approx 1{,}89 \times 10^{-4}$. Como as quatro linhas são idênticas, o fator $1/B$ cancela com a soma sobre as $4$ linhas, dando $\mathcal{L}_{\text{SigLIP}} = \ln(1 + e^{-15/7}) + \ln(1 + e^{8/7}) + 2\ln(1 + e^{-60/7}) \approx 0{,}1109 + 1{,}4197 + 0{,}0004 = \mathbf{1{,}5310}$.'
+        - type: paragraph
+          text: '**(c) Gradiente no negativo difícil:** multiplicando a probabilidade sigmoide pela escala $t = 100/7$, obtemos $|\partial \mathcal{L} / \partial s_{\text{difícil}}| = 0{,}75820 \times 14{,}28571 \approx \mathbf{10{,}83}$. Na mesma matriz ($s_{\text{difícil}} = 0{,}78, \tau = 0{,}07$), a `InfoNCE simétrica (CLIP)` limita $P_{01} = 1 / (1 + e^1 + 2 e^{-68/7}) \approx 0{,}2689$ (pois $P_{00} + P_{01} \le 1$), resultando em gradiente $0{,}2689 / 0{,}07 \approx 3{,}84$ ($2{,}82\times$ menor que no SigLIP).'
+      audit_points:
+        - 'Obteve $P_{00} \approx 0{,}9726$, $P_{01} \approx 0{,}0273$, $\mathcal{L}_{\text{CLIP}} \approx 0{,}0278$ e gradiente $0{,}3907$ em (a).'
+        - 'Identificou $s^* = 0{,}70$, os *logits* $(15/7,\; 8/7,\; -60/7)$, $\sigma(u_{\text{difícil}}) \approx 0{,}7582$ e $\mathcal{L}_{\text{SigLIP}} \approx 1{,}5310$ em (b).'
+        - 'Calculou $\sigma(u_{\text{difícil}}) \cdot (1/\tau) \approx 10{,}83$ e contrastou com $3{,}84$ da InfoNCE em (c).'
+      common_pitfall: 'Esquecer o fator $t = 1/\tau$ da regra da cadeia (informando $0{,}76$) ou supor que o gradiente do negativo no SigLIP é acoplado ao positivo $s_{ii} = 0{,}85$.'
+      sanity_check: 'Como $u_{\text{difícil}} = 8/7 > 0$, sabe-se de antemão que $\sigma(u_{\text{difícil}}) > 0{,}5$, logo o gradiente precisa superar $0{,}5 \times 14{,}29 = 7{,}14$.'
+      insight: 'No SigLIP, qualquer negativo que ultrapasse o limiar $s^* = -b\tau$ sofre repulsão forte e independente, sem competir pela massa de probabilidade com a diagonal positiva.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: pratica-parte-02-ex-02
+    number: 2
+    archetype: variation_chain
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap06
+      - cap07
+    title: 'Cadeia de variação nos *presets* do laboratório de conectores e máscara híbrida'
+    prompt:
+      - type: paragraph
+        text: 'Explore a sequência de *presets* do [Laboratório de conectores](cap06#cap06-lab-connector) na referência *Prisma-8B* ($d_v = 1\,152$, $d = 4\,096$, $L = 32$, $n_{\text{kv}} = 8$, $d_{\text{ff}} = 14\,336$, *KV cache* $= 128\text{ KiB/token} = 0{,}125\text{ MiB/token}$, linha de base textual $T_{\text{txt}} = 128$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'No *preset* `LLaVA alta resolução (MLP)` (`Arquitetura do conector multimodal` em `Projetor MLP direto (LLaVA)`, `Patches brutos do ViT (Nᵥ)` em $2\,304$), calcule $N_v''$, o fator de compressão e a memória de *KV cache* visual em $\text{MiB}$.'
+          - title: '(b)'
+            text: 'Alterne para o *preset* `Qwen2-VL (PatchMerger 2×2)` (`PatchMerger 2×2 (Qwen2-VL / InternVL)` nos mesmos $2\,304$ *patches*): determine $N_v''$, o fator de compressão, a redução de pares de atenção visual e o *KV cache* visual em $\text{MiB}$ (valor conferido no verificador).'
+          - title: '(c)'
+            text: 'Alterne para `BLIP-2 / Flamingo (64 consultas)` (`Q-Former (BLIP-2)`, `Patches brutos do ViT (Nᵥ)` em $1\,024$ e `Consultas aprendidas (Q)` em $64$) e, em seguida, teste `Perceiver Resampler (Flamingo)` nos $2\,304$ *patches* com $Q = 64$: como variam $N_v''$, o fator de compressão e o *KV cache*?'
+          - title: '(d)'
+            text: 'Suponha agora uma conversa longa de $T_{\text{txt}} = 256$ *tokens* sob a máscara híbrida visual do [Capítulo 07](cap07#cap07-eq-mascara-hibrida): compare $A_{\text{causal}}$, os pares extras liberados e o acréscimo percentual $\Delta_{\text{rel}}$ entre `Qwen2-VL (PatchMerger 2×2)` ($N_v'' = 576$) e `BLIP-2 / Flamingo (64 consultas)` ($N_v'' = 64$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Converta $N_v''$ diretamente para *KV cache* usando $0{,}125\text{ MiB/token}$ ($1/8\text{ MiB}$) e, em (d), some $T_{\text{tot}} = N_v'' + 256$ antes de contar os triângulos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as [Equações (6.2)](cap06#cap06-eq-patchmerger) e [(6.3)](cap06#cap06-eq-perceiver) para $N_v''$ e a [Equação (7.4)](cap07#cap07-eq-pares-ativos) da [Proposição 7.1](cap07#cap07-prop-pares-ativos) para $\Delta_{\text{rel}}$.'
+    numeric_check:
+      expected: 72.0
+      tol_abs: 0.1
+      unit: 'MiB'
+      placeholder: 'Ex.: 96,0'
+      traps:
+        - value: 288.0
+          tol_abs: 0.1
+          feedback: 'Esse é o *KV cache* do `Projetor MLP direto (LLaVA)` do item (a), sem a fusão $2 \times 2$.'
+        - value: 144.0
+          tol_abs: 0.1
+          feedback: 'A fusão espacial $2 \times 2$ divide $N_v$ por $2^2 = 4$, não por $2$.'
+        - value: 8.0
+          tol_abs: 0.1
+          feedback: 'Esse valor corresponde ao teto fixo de $64$ consultas do item (c), não ao `PatchMerger 2×2 (Qwen2-VL / InternVL)`.'
+        - value: 36.0
+          tol_abs: 0.1
+          feedback: 'Faltou o fator $2$ de chaves e valores no cálculo de $128\text{ KiB/token}$ ($0{,}125\text{ MiB/token}$).'
+    solution:
+      strategy: 'Propagar $N_v \to N_v''$ nos quatro conectores, multiplicar por $0{,}125\text{ MiB/token}$ e aplicar a [Equação (7.4)](cap07#cap07-eq-pares-ativos) com $T_{\text{txt}} = 256$.'
+      steps:
+        - type: paragraph
+          text: '**(a) `LLaVA alta resolução (MLP)`:** sem compressão espacial, $N_v'' = 2\,304$ *tokens* (compressão $1{,}0\times$) ocupam $2\,304 \times 0{,}125 = \mathbf{288{,}0\text{ MiB}}$ de *KV cache* visual (com *prefill* relativo de $20{,}64\times$ e $37{,}05\text{ TFLOPs}$ sobre $T_{\text{txt}} = 128$).'
+        - type: paragraph
+          text: '**(b) `Qwen2-VL (PatchMerger 2×2)`:** agrupar blocos $2 \times 2$ reduz a sequência por $4{,}0\times$ para $N_v'' = 2\,304 / 4 = \mathbf{576\text{ tokens}}$, cortando os pares de atenção visual em $4^2 = 16\times$ e baixando o *KV cache* para $576 \times 0{,}125 = \mathbf{72{,}0\text{ MiB}}$ (*prefill* relativo de $5{,}62\times$ e $10{,}09\text{ TFLOPs}$, preservando índice OCR $90/100$).'
+        - type: paragraph
+          text: '**(c) Consultas fixas ($Q = 64$):** em `BLIP-2 / Flamingo (64 consultas)` ($N_v = 1\,024$), a saída trava em $N_v'' = 64$ (compressão $16{,}0\times$, *KV cache* $= \mathbf{8{,}0\text{ MiB}}$, OCR $48/100$). Mesmo elevando $N_v$ para $2\,304$ no `Perceiver Resampler (Flamingo)` com $Q = 64$, a saída continua em $64$ *tokens* ($8{,}0\text{ MiB}$, *prefill* relativo $1{,}50\times$), mas a compressão sobe para $36{,}0\times$, derrubando o índice OCR do *Perceiver* de $59/100$ (em $N_v = 1\,024$) para $52/100$ (muito abaixo dos $90/100$ do *PatchMerger*).'
+        - type: paragraph
+          text: '**(d) Máscara híbrida com $T_{\text{txt}} = 256$:** no `Qwen2-VL (PatchMerger 2×2)`, $T_{\text{tot}} = 576 + 256 = 832$, dando $A_{\text{causal}} = 832 \times 833 / 2 = 346\,528$, $576 \times 575 / 2 = 165\,600$ pares extras ($A_{\text{hib}} = 512\,128$) e $\Delta_{\text{rel}} = 165\,600 / 346\,528 = \mathbf{47{,}79\%}$. Em `BLIP-2 / Flamingo (64 consultas)`, $T_{\text{tot}} = 64 + 256 = 320$, com $A_{\text{causal}} = 51\,360$, apenas $64 \times 63 / 2 = 2\,016$ pares extras ($A_{\text{hib}} = 53\,376$) e $\Delta_{\text{rel}} = \mathbf{3{,}93\%}$.'
+      audit_points:
+        - 'Obteve $2\,304$ *tokens* ($288{,}0\text{ MiB}$) no MLP e $576$ *tokens* ($72{,}0\text{ MiB}$, $-16\times$ pares) no *PatchMerger* $2 \times 2$.'
+        - 'Mostrou que $Q = 64$ fixa o *KV cache* em $8{,}0\text{ MiB}$ tanto em $N_v = 1\,024$ ($16\times$) quanto em $N_v = 2\,304$ ($36\times$).'
+        - 'Calculou $\Delta_{\text{rel}} = 47{,}79\%$ ($165\,600$ pares extras) versus $3{,}93\%$ ($2\,016$ pares extras) em $T_{\text{txt}} = 256$.'
+      common_pitfall: 'Achar que subir $N_v$ de $1\,024$ para $2\,304$ aumenta o *KV cache* no *Perceiver* ou esquecer de somar $T_{\text{txt}} = 256$ no denominador $A_{\text{causal}}$ do item (d).'
+      alternative_approach:
+        title: 'Via razão direta dos fatores de compressão'
+        steps:
+          - type: paragraph
+            text: 'Como o *KV cache* visual escala linearmente com $N_v''$ e os pares de atenção visual escalam com $(N_v'')^2$, basta partir do `Projetor MLP direto (LLaVA)` ($N_v = 2\,304 \Rightarrow 288{,}0\text{ MiB}$) e dividir pelo fator de compressão $k$: no *PatchMerger* ($k = 4$), obtêm-se $288{,}0 / 4 = 72{,}0\text{ MiB}$ e pares divididos por $4^2 = 16$; no *Perceiver* ($Q = 64$, $k = 2\,304 / 64 = 36$), obtêm-se $288{,}0 / 36 = 8{,}0\text{ MiB}$ e pares divididos por $36^2 = 1\,296$.'
+      sanity_check: 'Os *KV caches* $288{,}0$, $72{,}0$ e $8{,}0\text{ MiB}$ mantêm as razões exatas $36 : 9 : 1$, iguais às razões de $N_v''$ ($2\,304 : 576 : 64$).'
+      insight: 'Reduzir $N_v''$ encolhe simultaneamente o *KV cache* (linearmente), os pares causais (quadraticamente) e a fração extra aberta pela máscara híbrida.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: pratica-parte-02-ex-03
+    number: 3
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Invariância sob *modality gap* ortogonal no CLIP versus compensação de viés no SigLIP'
+    prompt:
+      - type: paragraph
+        text: 'Um espaço contrastivo alinhado em $\mathbb{S}^{d_e - 1}$ opera inicialmente com temperatura $\tau = 0{,}10$ ($t = 1/\tau = 10{,}0$) e viés sigmoide $b = -10{,}0$. Aplicamos agora o deslocamento ortogonal de *modality gap* da [Equação (4.4)](cap04#cap04-eq-gap-invariancia) com semideslocamento $\delta = 0{,}60$, estendendo os vetores para $\tilde{\mathbf{v}}_i, \tilde{\mathbf{t}}_j \in \mathbb{S}^{d_e}$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule os novos cossenos $\tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_j$ para um par positivo original com cosseno $0{,}85$ e para um negativo original com cosseno $0{,}25$.'
+          - title: '(b)'
+            text: 'Determine a temperatura compensada $\tau''$ (e a escala inversa $t'' = 1/\tau''$) que preserva exatamente a perda simétrica InfoNCE do CLIP sob o deslocamento $\delta = 0{,}60$.'
+          - title: '(c)'
+            text: 'No SigLIP ([Equação (5.2)](cap05#cap05-eq-siglip-loss)), adotar apenas $t'' = 1/\tau''$ mantendo $b = -10{,}0$ não preserva a perda. Deduza a fórmula fechada do novo viés $b''$ que mantém **todos** os *logits* $u_{ij} = t\,\mathbf{v}_i^\top \mathbf{t}_j + b$ (e portanto $\mathcal{L}_{\text{SigLIP}}$ e seus gradientes em relação aos cossenos) rigorosamente idênticos, e calcule o valor numérico exato de $b''$. Informe $b''$ no verificador abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro $1 - \delta^2$ e $\delta^2$ para $\delta = 0{,}60$, substituindo $\tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_j = (1 - \delta^2) c_{ij} - \delta^2$ dentro de $\tilde{u}_{ij} = t'' \tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_j + b''$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (4.4)](cap04#cap04-eq-gap-invariancia) com $u_{ij} = t\,\mathbf{v}_i^\top \mathbf{t}_j + b$ da [Equação (5.2)](cap05#cap05-eq-siglip-loss) igualando o coeficiente de $c_{ij}$ e o termo constante.'
+    numeric_check:
+      expected: -4.375
+      tol_abs: 0.01
+      placeholder: 'Ex.: -7,250'
+      traps:
+        - value: -15.625
+          tol_abs: 0.01
+          feedback: 'Sinal invertido no termo de compensação (ou divisão direta de $b$ por $1 - \delta^2$): como o *gap* subtrai $t'' \delta^2$ de todos os *logits*, $b''$ precisa **somar** $+t''\delta^2$ a $b$.'
+        - value: -6.4
+          tol_abs: 0.01
+          feedback: 'Você multiplicou $\delta^2$ pela escala antiga $t = 10$ em vez da escala compensada $t'' = t / (1 - \delta^2)$ (ou apenas multiplicou $b$ por $1 - \delta^2$).'
+        - value: 5.625
+          tol_abs: 0.01
+          feedback: 'Esse é apenas o acréscimo $+t''\delta^2$; some-o ao viés inicial $b = -10{,}0$.'
+        - value: -0.625
+          tol_abs: 0.01
+          feedback: 'Você usou $\delta = 0{,}60$ em vez de $\delta^2 = 0{,}36$ no termo aditivo da [Equação (4.4)](cap04#cap04-eq-gap-invariancia).'
+    solution:
+      strategy: 'Impor $\tilde{u}_{ij} = t''[(1 - \delta^2)c_{ij} - \delta^2] + b'' \equiv t c_{ij} + b$ para todo $c_{ij}$, igualando coeficiente linear e termo independente.'
+      steps:
+        - type: paragraph
+          text: '**(a) Novos cossenos:** com $\delta = 0{,}60$, temos $\delta^2 = 0{,}36$ e $1 - \delta^2 = 0{,}64$. Pela [Equação (4.4)](cap04#cap04-eq-gap-invariancia), o positivo cai de $0{,}85$ para $0{,}64 \cdot 0{,}85 - 0{,}36 = 0{,}544 - 0{,}36 = \mathbf{0{,}184}$, enquanto o negativo cai de $0{,}25$ para $0{,}64 \cdot 0{,}25 - 0{,}36 = 0{,}160 - 0{,}36 = \mathbf{-0{,}200}$.'
+        - type: paragraph
+          text: '**(b) Temperatura compensada:** para preservar as diferenças de *logits* na *softmax*, escalamos $\tau'' = (1 - \delta^2)\tau = 0{,}64 \times 0{,}10 = \mathbf{0{,}064}$, elevando a escala inversa para $t'' = 1 / 0{,}064 = \mathbf{15{,}625}$. Na InfoNCE, a constante aditiva $-t''\delta^2 = -5{,}625$ cancela em toda linha e coluna.'
+        - type: paragraph
+          text: '**(c) Viés compensado no SigLIP:** expandindo $\tilde{u}_{ij}$ com $t'' = t / (1 - \delta^2)$:'
+        - type: formula
+          latex: |
+            \tilde{u}_{ij}
+            = t''\bigl[(1 - \delta^2)c_{ij} - \delta^2\bigr] + b''
+            = t\,c_{ij} + \bigl(b'' - t''\delta^2\bigr)
+            \;\overset{!}{=}\; t\,c_{ij} + b
+            \;\Longrightarrow\;
+            b'' = b + \frac{t\,\delta^2}{1 - \delta^2}.
+        - type: paragraph
+          text: 'Substituindo $b = -10{,}0$, $t'' = 15{,}625$ e $\delta^2 = 0{,}36$, obtemos $t''\delta^2 = 5{,}625$ e portanto $b'' = -10{,}0 + 5{,}625 = \mathbf{-4{,}375}$. Sem esse reajuste, todos os *logits* do SigLIP cairiam em $5{,}625$, sufocando a diagonal positiva.'
+      audit_points:
+        - 'Obteve cossenos deslocados $0{,}184$ e $-0{,}200$ com $1 - \delta^2 = 0{,}64$.'
+        - 'Calculou $\tau'' = 0{,}064$ e $t'' = 15{,}625$ para preservar a InfoNCE.'
+        - 'Derivou $b'' = b + t\delta^2 / (1 - \delta^2)$ e encontrou o valor exato $-4{,}375$.'
+      common_pitfall: 'Aplicar o fator antigo $t$ em $t\delta^2$ (obtendo $-6{,}40$) ou subtrair $t''\delta^2$ em vez de somar (obtendo $-15{,}625$).'
+      alternative_approach:
+        title: 'Via invariância do limiar de decisão sigmoide $s^*$'
+        steps:
+          - type: paragraph
+            text: 'No espaço original, o limiar $u = 0$ ocorre em $s^* = -b/t = 1{,}0$. Após o deslocamento ortogonal, esse mesmo ponto vai para $\tilde{s}^* = (1 - \delta^2)s^* - \delta^2 = 0{,}64(1{,}0) - 0{,}36 = 0{,}28$. Exigindo $t'' \tilde{s}^* + b'' = 0$, obtemos diretamente $b'' = -15{,}625 \times 0{,}28 = \mathbf{-4{,}375}$.'
+      sanity_check: 'Para o par positivo original ($0{,}85$), $u_{\text{orig}} = 10(0{,}85) - 10 = -1{,}50$; após o deslocamento, $\tilde{u} = 15{,}625(0{,}184) - 4{,}375 = 2{,}875 - 4{,}375 = -1{,}50$ exato.'
+      insight: 'A ausência de invariância à translação na sigmoide não impede o *modality gap* no SigLIP: o par treinável $(t, b)$ absorve conjuntamente tanto o encolhimento $(1 - \delta^2)$ quanto o deslocamento $-\delta^2$.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: pratica-parte-02-ex-04
+    number: 4
+    archetype: construct
+    difficulty: 2
+    paper_time_min: 13
+    source_chapters:
+      - cap05
+      - cap06
+    title: 'Construção do encaixe SigLIP-SO400M + `PatchMerger2x2` em grade retangular $20 \times 30$'
+    prompt:
+      - type: paragraph
+        text: 'Considere o codificador SigLIP-SO400M ($P = 14$, $d_v = 1\,152$, sem `[CLS]`) recebendo uma imagem retangular de $H = 280\text{ px}$ por $W = 420\text{ px}$ (lote $B$), seguido pelo `PatchMerger2x2` do *Prisma-8B* (`LayerNorm(d_v)` + MLP $4 d_v \to d \to d$ com vieses, $d = 4\,096$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Especifique a cadeia completa de *shapes* na saída do ViT (após remover a cabeça *Multihead Attention Pooling*, MAP), após o `view` 6D, após `permute`, após `reshape` e na saída final entregue ao LLM, além do número exato de parâmetros do conector.'
+          - title: '(b)'
+            text: 'Os $N_v$ *patches* saem do ViT em ordem *row-major* (`0..N_v-1`). Determine os quatro índices 1D exatos que formam o bloco $(r = 1, c = 2)$ da grade comprimida $(G_h/2, G_w/2)$ e mostre qual posição 1D ele ocupa na saída do conector. Compare com os quatro índices errados que um `reshape` 1D direto colocaria nessa mesma posição.'
+          - title: '(c)'
+            text: 'Explique por que o pré-treino contrastivo do SigLIP-SO400M emprega a cabeça MAP, mas o VLM precisa descartá-la antes do `PatchMerger2x2`.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro $G_h = 280/14$ e $G_w = 420/14$; lembre que o bloco $(r, c)$ cobre as linhas $2r, 2r+1$ e as colunas $2c, 2c+1$ da grade $G_h \times G_w$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (6.2)](cap06#cap06-eq-patchmerger), o bloco `PatchMerger2x2` do [Capítulo 06](cap06#cap06-code-conectores) e a discussão sobre a cabeça MAP no [Capítulo 05](cap05#cap05-gradientes-codificadores-modernos).'
+    solution:
+      strategy: 'Rastrear as transformações dimensionais $(20, 30) \to (10, 15)$, mapear $(y, x) \mapsto y G_w + x$ no bloco $(r = 1, c = 2)$ e contrastar o vetor global MAP com a grade espacial.'
+      steps:
+        - type: paragraph
+          text: '**(a) Cadeia de *shapes* e parâmetros:** com $G_h = 280/14 = 20$ e $G_w = 420/14 = 30$, o ViT emite $N_v = 600$ *patches* em `(B, 600, 1152)`. A fusão espacial executa: `view` $\to$ `(B, 10, 2, 15, 2, 1152)`; `permute(0, 1, 3, 2, 4, 5)` $\to$ `(B, 10, 15, 2, 2, 1152)`; `reshape` $\to$ `(B, 150, 4608)`; e MLP $\to$ **`(B, 150, 4096)`**. Os parâmetros do conector somam $\Theta_{\text{PM}} = 2(1\,152) + 4\,096(4\,608 + 1) + 4\,096(4\,096 + 1) = \mathbf{35\,662\,080}$ (independente de $H$ e $W$).'
+        - type: paragraph
+          text: '**(b) Indexação 2D do bloco $(r = 1, c = 2)$:** na grade $10 \times 15$, esse bloco ocupa o índice achatado $p = r \cdot (G_w/2) + c = 1 \cdot 15 + 2 = \mathbf{17}$. Na grade original $20 \times 30$, ele agrega as linhas $y \in \{2, 3\}$ e colunas $x \in \{4, 5\}$, cujos índices *row-major* $y \cdot 30 + x$ são:'
+        - type: formula
+          latex: |
+            (2, 4) \mapsto 64, \qquad (2, 5) \mapsto 65, \qquad (3, 4) \mapsto 94, \qquad (3, 5) \mapsto 95.
+        - type: paragraph
+          text: 'Um `reshape(B, 150, 4608)` direto sem `view`/`permute` colocaria na posição `17` os índices horizontais consecutivos `[68, 69, 70, 71]` ($17 \times 4$ a $17 \times 4 + 3$), todos na linha $y = 2$, destruindo a vizinhança vertical.'
+        - type: paragraph
+          text: '**(c) Descarte da cabeça MAP:** durante o pré-treino SigLIP [@zhai2023siglip], a perda pareada exige um único vetor unitário $\mathbf{v}_i \in \mathbb{R}^{1\,152}$ para formar $\mathbf{v}_i^\top \mathbf{t}_j$, papel cumprido pela cabeça MAP. No VLM, preservar os $600$ *patches* antes da MAP (reduzidos a $150$ blocos $2 \times 2$ com topologia 2D intacta) é essencial para leitura de texto, localização espacial e contagem.'
+      audit_points:
+        - 'Rastreou todos os cinco *shapes* até `(B, 150, 4096)` e obteve $35\,662\,080$ parâmetros.'
+        - 'Identificou a posição `17`, os quatro índices corretos `[64, 65, 94, 95]` e contrastou com `[68, 69, 70, 71]`.'
+        - 'Explicou o papel da cabeça MAP no produto escalar contrastivo e por que ela colapsaria a grade 2D no VLM.'
+      common_pitfall: 'Calcular $y \cdot 20 + x$ (trocando $G_w = 30$ por $G_h = 20$) ou supor que o número de parâmetros do `PatchMerger2x2` muda com a resolução $280 \times 420$.'
+      sanity_check: 'Os quatro índices `[64, 65, 94, 95]` têm diferença horizontal $+1$ e diferença vertical $+30 = G_w$, conferindo um quadrado $2 \times 2$ exato.'
+      insight: 'Como o `PatchMerger2x2` opera localmente sobre cada quadrado $2 \times 2$, o mesmo bloco de $35{,}66\text{ M}$ parâmetros adapta-se a qualquer grade retangular de lados pares.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_04'
+
+  - type: heading
+    id: pratica-parte-02-conectores
+    level: 2
+    text: 'Conectores e orçamento multimodal'
+
+  - type: exercise
+    id: pratica-parte-02-ex-05
+    number: 5
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Avaliação de teses: *zero-shot* com viés $b$, escalonamento *chunked* e normalização $\ell_2$'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação abaixo, apresentando demonstração rigorosa se for verdadeira ou contraexemplo quantitativo mínimo se for falsa:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Na classificação *zero-shot* de uma imagem entre $K$ classes usando *embeddings* unitários treinados com SigLIP ($t > 0$), alterar o viés escalar $b \in \mathbb{R}$ preserva rigorosamente a classe predita Top-1, embora altere as probabilidades sigmoides individuais.”'
+          - title: '(b)'
+            text: '“No algoritmo *chunked* do SigLIP sobre $D$ aceleradores, a memória de pico dos *logits* locais em `FP32` cai por um fator $D$ em relação à matriz global $B \times B$, empatando com o fatiamento por linhas da InfoNCE.”'
+          - title: '(c)'
+            text: '“Em um *dual-encoder* treinado com perda SigLIP em lote $B = 32\,768$, o viés negativo $b = -10$ dispensa a normalização $\ell_2$ dos vetores $\mathbf{v}_i$ e $\mathbf{t}_j$, pois impede que o otimizador reduza a perda inflando normas.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste a monotonicidade de $s \mapsto \sigma(ts + b)$ em (a), compare o formato da matriz local em cada estratégia distribuída em (b) e examine como o *logit* $u_{ij} = t\,\mathbf{v}_i^\top \mathbf{t}_j + b$ reage quando escalamos $\|\mathbf{v}_i\|_2$ e $\|\mathbf{t}_j\|_2$ por um fator comum $R > 0$ mantendo o ângulo fixo em (c).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Apoie-se na [Equação (4.1)](cap04#cap04-eq-logits-clip), na [Equação (5.2)](cap05#cap05-eq-siglip-loss), na [Equação (5.4)](cap05#cap05-eq-siglip-chunked) e na [Tabela 5.1](cap05#cap05-tab-clip-vs-siglip).'
+    solution:
+      verdict: '(a) é **verdadeira**; (b) é **falsa** (o SigLIP *chunked* reduz o pico por $D^2$, não por $D$); (c) é **falsa** (inflar normas ainda satura a perda positiva com cossenos pequenos).'
+      strategy: 'Usar monotonicidade estrita da sigmoide em (a), comparar $4(B/D)^2$ com $4(B/D)B$ em (b) e construir um contraexemplo de inflação de norma $R$ em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a) Verdadeira.** Para $t > 0$ e qualquer $b \in \mathbb{R}$, a aplicação $s \mapsto \sigma(t s + b)$ é estritamente crescente porque $\frac{d}{ds}\sigma(ts + b) = t\,\sigma(ts + b)(1 - \sigma(ts + b)) > 0$. Portanto $\arg\max_k \sigma(t\,\mathbf{v}^\top \mathbf{t}_k + b) = \arg\max_k (\mathbf{v}^\top \mathbf{t}_k)$ para todo $b$, embora o valor absoluto $\sigma(ts_k + b)$ varie fortemente com $b$.'
+        - type: paragraph
+          text: '**(b) Falsa.** O fatiamento por linhas da InfoNCE mantém matriz local $(B/D) \times B$, reduzindo a memória por $D$. Já o SigLIP *chunked* ([Equação (5.4)](cap05#cap05-eq-siglip-chunked)) materializa apenas blocos $(B/D) \times (B/D)$ por vez, reduzindo a memória de pico por **$D^2$**. Em $B = 32\,768$ e $D = 16$, o fatiamento por linhas exige $256{,}0\text{ MiB}$, contra apenas $16{,}0\text{ MiB}$ no *chunked* ($16\times$ menos).'
+        - type: paragraph
+          text: '**(c) Falsa.** Sem normalização $\ell_2$, suponha $\|\mathbf{v}_i\|_2 = \|\mathbf{t}_i\|_2 = R$ com cosseno positivo minúsculo $c_{ii} = 0{,}05$ e $t = 10, b = -10$. Com $R = 1$, a perda do par positivo vale $\ln(1 + e^{9{,}5}) \approx 9{,}50$; mas inflando apenas a norma para $R = 20$ (sem melhorar o ângulo), o *logit* salta para $u_{ii} = 10(400)(0{,}05) - 10 = +190$ e a perda cai para $< 10^{-40}$, provando que a normalização $\ell_2$ continua indispensável.'
+      audit_points:
+        - 'Provou monotonicidade estrita de $s \mapsto \sigma(ts + b)$ para $t > 0$ preservando o $\arg\max$ em (a).'
+        - 'Contrastou $O(B^2/D)$ com $O(B^2/D^2)$ em (b) com exemplo numérico explícito.'
+        - 'Exibiu contraexemplo com $R \gg 1$ mostrando que $b = -10$ não impede inflação de norma em (c).'
+      common_pitfall: 'Achar que $b$ muda a predição Top-1 no SigLIP por deslocar as probabilidades abaixo de $0{,}5$, ou confundir redução $D$ dos *embeddings* com redução $D^2$ dos *logits*.'
+      sanity_check: 'No contraexemplo de (c), qualquer par negativo com $c_{ij} < 0$ também vai para $-\infty$ ao crescer $R$, zerando igualmente a perda dos negativos sem refinar os ângulos.'
+      insight: 'A normalização $\ell_2$ ancora a geometria na hiperesfera $\mathbb{S}^{d_e - 1}$ tanto no CLIP quanto no SigLIP, enquanto o ganho distribuído $D^2$ nasce exclusivamente da eliminação do denominador *softmax*.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_05'
+
+  - type: exercise
+    id: pratica-parte-02-ex-06
+    number: 6
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 13
+    source_chapters:
+      - cap01
+      - cap06
+      - cap07
+    title: 'Orçamento ponta a ponta em $560 \times 560$: patchificação, *PatchMerger* e máscara híbrida'
+    prompt:
+      - type: paragraph
+        text: 'Uma imagem técnica quadrada de $560 \times 560\text{ px}$ entra no *Prisma-8B* (codificador SigLIP-SO400M com $P = 14$, *PatchMerger* $2 \times 2$ e *KV cache* de $128\text{ KiB/token} = 0{,}125\text{ MiB/token}$). A conversa contém $T_{\text{sys}} = 24$ *tokens* de sistema, $T_{\text{prompt}} = 112$ *tokens* de pergunta e $T_{\text{resp}} = 64$ *tokens* de resposta ($T_{\text{txt}} = 200$), sob a máscara híbrida visual da [Equação (7.3)](cap07#cap07-eq-mascara-hibrida).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Determine a grade $(G_h, G_w)$, o número bruto de *patches* $N_v$, o número de *tokens* pós-*PatchMerger* $N_v''$ e o *KV cache* visual em $\text{MiB}$.'
+          - title: '(b)'
+            text: 'Calcule o comprimento total $T_{\text{tot}}$, os pares ativos na máscara causal estrita $A_{\text{causal}}$, os pares extras abertos no sub-bloco visual, o total $A_{\text{hib}}$ e o acréscimo percentual $\Delta_{\text{rel}}$ em `%` ($2$ casas decimais). Informe $\Delta_{\text{rel}}$ no verificador abaixo.'
+          - title: '(c)'
+            text: 'Recalcule o *KV cache* visual e $\Delta_{\text{rel}}$ caso substituíssemos o desenho modular por um *early fusion* contínuo sem compressão ($N_v'' = N_v = 1\,600$, mesmo $T_{\text{txt}} = 200$).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Encontre $G_h = G_w = 560/14$, aplique a divisão por $4$ do *PatchMerger* $2 \times 2$ e só então forme $T_{\text{tot}} = N_v'' + 200$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Integre a [Equação (1.1)](cap01#cap01-eq-patchificacao), a [Equação (6.2)](cap06#cap06-eq-patchmerger) e a [Equação (7.4)](cap07#cap07-eq-pares-ativos) da [Proposição 7.1](cap07#cap07-prop-pares-ativos).'
+    numeric_check:
+      expected: 44.26
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 35,00'
+      traps:
+        - value: 22.17
+          tol_abs: 0.05
+          feedback: 'Você dividiu os pares extras por $T_{\text{tot}}^2 = 360\,000$ em vez de $A_{\text{causal}} = 180\,300$.'
+        - value: 88.52
+          tol_abs: 0.05
+          feedback: 'Faltou o fator $1/2$ na contagem do triângulo superior estrito $N_v''(N_v'' - 1)/2$.'
+        - value: 44.44
+          tol_abs: 0.05
+          feedback: 'Esse valor vem da aproximação assintótica $(N_v''/T_{\text{tot}})^2 = (400/600)^2$; use a fórmula exata $\frac{N_v''(N_v'' - 1)}{T_{\text{tot}}(T_{\text{tot}} + 1)}$.'
+        - value: 30.68
+          tol_abs: 0.05
+          feedback: 'Você dividiu os pares extras por $A_{\text{hib}} = 260\,100$ em vez da base causal $A_{\text{causal}}$.'
+        - value: 78.92
+          tol_abs: 0.05
+          feedback: 'Esse valor corresponde ao *early fusion* sem compressão do item (c); aplique a fusão $2 \times 2$ ($N_v'' = 400$) no item (b).'
+    solution:
+      strategy: 'Calcular a grade $40 \times 40$ e a saída $N_v'' = 400$, aplicar $0{,}125\text{ MiB/token}$ e avaliar a [Equação (7.4)](cap07#cap07-eq-pares-ativos) nos dois regimes.'
+      steps:
+        - type: paragraph
+          text: '**(a) Grade, *PatchMerger* e *KV cache*:** pela [Equação (1.1)](cap01#cap01-eq-patchificacao), $G_h = G_w = 560 / 14 = 40$, gerando $N_v = 40^2 = 1\,600$ *patches* brutos. O *PatchMerger* $2 \times 2$ reduz a grade para $20 \times 20$, emitindo $N_v'' = 1\,600 / 4 = \mathbf{400\text{ tokens}}$, com *KV cache* visual de $400 \times 0{,}125 = \mathbf{50{,}0\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(b) Pares ativos na máscara híbrida:** com $T_{\text{tot}} = 400 + 200 = 600$, a [Equação (7.4)](cap07#cap07-eq-pares-ativos) fornece:'
+        - type: formula
+          latex: |
+            A_{\text{causal}} = \frac{600 \cdot 601}{2} = 180\,300,
+            \qquad
+            \binom{400}{2} = \frac{400 \cdot 399}{2} = 79\,800,
+            \qquad
+            A_{\text{hib}} = 260\,100,
+            \qquad
+            \Delta_{\text{rel}} = \frac{79\,800}{180\,300} \times 100\% \approx \mathbf{44{,}26\%}.
+        - type: paragraph
+          text: '**(c) *Early fusion* sem compressão:** com $N_v'' = 1\,600$ e $T_{\text{tot}} = 1\,800$, o *KV cache* quadruplica para $\mathbf{200{,}0\text{ MiB}}$. Os pares causais saltam para $A_{\text{causal}} = 1\,800 \times 1\,801 / 2 = 1\,620\,900$, os pares extras para $1\,600 \times 1\,599 / 2 = 1\,279\,200$ ($A_{\text{hib}} = 2\,900\,100$, $11{,}15\times$ mais pares totais) e $\Delta_{\text{rel}} = \mathbf{78{,}92\%}$.'
+      audit_points:
+        - 'Obteve grade $40 \times 40$, $N_v = 1\,600$, $N_v'' = 400$ e *KV cache* de $50{,}0\text{ MiB}$ em (a).'
+        - 'Calculou $A_{\text{causal}} = 180\,300$, $79\,800$ pares extras, $A_{\text{hib}} = 260\,100$ e $\Delta_{\text{rel}} = 44{,}26\%$ em (b).'
+        - 'Encontrou $200{,}0\text{ MiB}$ e $\Delta_{\text{rel}} = 78{,}92\%$ no cenário sem compressão em (c).'
+      common_pitfall: 'Usar a aproximação $(400/600)^2 = 44{,}44\%$ em vez dos termos finitos $N_v'' - 1$ e $T_{\text{tot}} + 1$, ou esquecer que $T_{\text{sys}} = 24$ não muda o valor de $\Delta_{\text{rel}}$.'
+      alternative_approach:
+        title: 'Contagem direta por blocos da matriz de atenção'
+        steps:
+          - type: paragraph
+            text: 'Particionando a matriz $600 \times 600$ nos $400$ *tokens* visuais e nos $200$ textuais, $A_{\text{hib}}$ soma três blocos disjuntos: o quadrado visual bidirecional cheio ($400^2 = 160\,000$), o triângulo causal texto–texto ($200 \cdot 201 / 2 = 20\,100$) e os pares cruzados texto–visão ativos em exatamente um sentido ($400 \cdot 200 = 80\,000$, somando $400 \cdot 24$ da imagem ao sistema e $176 \cdot 400$ da pergunta/resposta à imagem). O total $160\,000 + 20\,100 + 80\,000 = 260\,100$ supera $A_{\text{causal}} = 180\,300$ em $79\,800$ pares ($44{,}26\%$), mostrando geometricamente por que a posição $T_{\text{sys}}$ cancela.'
+      sanity_check: 'Como $N_v'' / T_{\text{tot}} = 2/3$, o valor exato $44{,}26\%$ situa-se ligeiramente abaixo do limite $(2/3)^2 = 44{,}44\%$, confirmando a subtração de $1$ no numerador e adição de $1$ no denominador.'
+      insight: 'Sem a compressão $2 \times 2$, a imagem passa a ocupar $88{,}9\%$ da sequência, elevando $A_{\text{hib}}$ em mais de $11\times$ para a mesma fotografia.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: pratica-parte-02-ex-07
+    number: 7
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap04
+      - cap06
+      - cap07
+    title: 'Auditoria de um módulo multimodal integrado com três defeitos silenciosos'
+    prompt:
+      - type: paragraph
+        text: 'Um engenheiro escreveu o protótipo abaixo integrando uma perda contrastiva auxiliar estilo CLIP, um conector `PatchMerger` $2 \times 2$ sobre grade $G_h \times G_w$ e uma máscara híbrida para injeção após `v0` *tokens* de sistema. O código executa sem levantar exceção de *shape*, mas contém **três defeitos silenciosos** (um em cada função). Identifique cada defeito, explique exatamente o efeito matemático ou operacional observado no treino e escreva a correção mínima.'
+      - type: codewalk
+        id: pratica-parte-02-code-auditoria
+        title: 'Protótipo multimodal sob auditoria'
+        language: python
+        executable: false
+        code: |
+          import math
+          import torch
+          import torch.nn.functional as F
+
+          def contrastive_step(img_emb, txt_emb, logit_scale):
+              scale = logit_scale.exp()
+              logits = scale * (img_emb @ txt_emb.T)
+              labels = torch.arange(logits.size(0), device=logits.device)
+              return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
+
+          def merge_patches_2x2(h_v, gh, gw, proj_mlp):
+              b, n_v, d_v = h_v.shape
+              assert n_v == gh * gw and gh % 2 == 0 and gw % 2 == 0
+              grouped = h_v.reshape(b, (gh // 2) * (gw // 2), 4 * d_v)
+              return proj_mlp(grouped)
+
+          def build_vlm_mask(t_tot, v0, nv):
+              mask = torch.triu(torch.full((t_tot, t_tot), float("-inf")), diagonal=1)
+              mask[:, v0 : v0 + nv] = 0.0
+              return mask
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite cada função isoladamente checando: (1) o domínio geométrico dos vetores e da temperatura, (2) quais índices da grade 2D são concatenados e (3) quais linhas da matriz de atenção passam a enxergar o bloco visual.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare cada função respectivamente com a [Equação (4.1)](cap04#cap04-eq-logits-clip), a [Equação (6.2)](cap06#cap06-eq-patchmerger) e a [Equação (7.3)](cap07#cap07-eq-mascara-hibrida).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Verifique: o que acontece com `img_emb @ txt_emb.T` se as normas crescerem $10\times$? Quais *patches* de uma grade $4 \times 4$ entram em `grouped[:, 0, :]`? E os *tokens* de sistema em `0:v0` podem atender à imagem?'
+    solution:
+      strategy: 'Confrontar cada função com seu invariante algébrico: normalização na hiperesfera + teto de escala em `contrastive_step`, permutação 6D em `merge_patches_2x2` e restrição às linhas visuais em `build_vlm_mask`.'
+      steps:
+        - type: paragraph
+          text: '**Defeito 1 (`contrastive_step` — ausência de normalização $\ell_2$ e de truncamento de `logit_scale`):** `img_emb` e `txt_emb` não são normalizados para $\mathbb{S}^{d_e - 1}$ (`F.normalize(..., p=2, dim=-1)`) e `logit_scale` não sofre `clamp(max=math.log(100.0))`. Sem normalizar, o otimizador reduz a perda inflando normas em vez de alinhar ângulos; sem truncar $\alpha \le \ln(100)$ ($\tau \ge 0{,}01$), negativos ruidosos causam explosão de gradientes e instabilidade numérica. **Correção:** aplicar `v = F.normalize(img_emb, p=2, dim=-1)`, `t = F.normalize(txt_emb, p=2, dim=-1)` e `scale = logit_scale.clamp(max=math.log(100.0)).exp()`.'
+        - type: paragraph
+          text: '**Defeito 2 (`merge_patches_2x2` — agrupamento 1D horizontal):** `h_v.reshape(b, (gh // 2) * (gw // 2), 4 * d_v)` concatena quatro *patches* consecutivos da **mesma linha horizontal** (em uma grade $4 \times 4$, junta `[0, 1, 2, 3]` em vez do quadrado `[0, 1, 4, 5]`), destruindo a localidade vertical e a compatibilidade com a grade 2D. **Correção:** aplicar `h_v.view(b, gh // 2, 2, gw // 2, 2, d_v).permute(0, 1, 3, 2, 4, 5).reshape(b, (gh // 2) * (gw // 2), 4 * d_v)`.'
+        - type: paragraph
+          text: '**Defeito 3 (`build_vlm_mask` — vazamento da imagem para o prefixo de sistema):** `mask[:, v0 : v0 + nv] = 0.0` abre a coluna visual em **todas** as linhas, incluindo o prefixo de sistema `0:v0` (liberando $v_0 \cdot N_v''$ entradas futuras ilegais; por exemplo, $3 \times 4 = 12$ entradas em `v0 = 3, nv = 4`). Isso viola a causalidade do prefixo textual anterior e destrói o *prefix caching* do *prompt* de sistema entre imagens distintas. **Correção:** restringir a escrita ao sub-bloco quadrado visual `mask[v0 : v0 + nv, v0 : v0 + nv] = 0.0`.'
+      audit_points:
+        - 'Apontou a falta de `F.normalize` e de `clamp(max=math.log(100.0))` em `contrastive_step` com a correção exata.'
+        - 'Diagnosticou a mistura horizontal `[0, 1, 2, 3]` versus `[0, 1, 4, 5]` em `merge_patches_2x2` e escreveu o `view` + `permute` 6D.'
+        - 'Identificou o vazamento de `v0:v0+nv` para as linhas `0:v0` em `build_vlm_mask` e restringiu a atribuição a `mask[v0 : v0 + nv, v0 : v0 + nv] = 0.0`.'
+      common_pitfall: 'Aprovar `mask[:, v0 : v0 + nv] = 0.0` supondo que “todos os *tokens* devem ver a imagem”, esquecendo que os *tokens* posteriores já enxergam a imagem pelo triângulo inferior e que apenas o sistema anterior (`0:v0`) acaba contaminado.'
+      sanity_check: 'Em `t_tot = 12, v0 = 3, nv = 4`, a máscara corrigida tem `0` entradas nulas em `mask[:3, 3:7]` e exatamente $78 + 6 = 84$ entradas ativas totais.'
+      insight: 'Os três bugs mais caros em sistemas multimodais não geram erro de compilação nem de *shape*: eles degradam silenciosamente geometria, topologia espacial e causalidade.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: pratica-parte-02-ex-08
+    number: 8
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap04
+      - cap05
+    title: 'Cadeia de variação sob negativos difíceis severos ($s_{\text{difícil}} = 0{,}75$): InfoNCE vs. SigLIP'
+    prompt:
+      - type: paragraph
+        text: 'No [Laboratório contrastivo](cap04#cap04-lab-clip) (matriz $4 \times 4$ com diagonal $0{,}85$ e dois negativos fáceis por linha em $0{,}10$), fixe `Similaridade dos negativos difíceis` em $0{,}75$ (cenário típico de pares composicionais confusos).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Em `InfoNCE simétrica (CLIP)`, compare `Temperatura (τ)` em $0{,}05$ ($t = 20$) versus $0{,}25$ ($t = 4$): calcule a probabilidade na diagonal $P_{00}$, a perda $\mathcal{L}_{\text{CLIP}}$ e a razão de gradientes difícil/fácil $P_{01}/P_{02}$.'
+          - title: '(b)'
+            text: 'Alterne `Função de perda contrastiva` para `Sigmoide pareada (SigLIP)` mantendo `Temperatura (τ)` em $0{,}05$ ($t = 20$). Compare `Viés sigmoide (b)` em $-12{,}0$ versus $-15{,}0$: determine o limiar $s^* = -b\tau$, os *logits* $(u_{\text{pos}}, u_{\text{difícil}}, u_{\text{fácil}})$, a probabilidade na diagonal e o gradiente no negativo difícil $|\partial\mathcal{L}/\partial s_{\text{difícil}}|$.'
+          - title: '(c)'
+            text: 'Calcule a perda $\mathcal{L}_{\text{SigLIP}}$ ($3$ casas decimais) para o caso `Temperatura (τ)` $= 0{,}05$, `Viés sigmoide (b)` $= -12{,}0$ e `Similaridade dos negativos difíceis` $= 0{,}75$, e compare-a com o valor em $b = -15{,}0$. Informe $\mathcal{L}_{\text{SigLIP}}$ para $b = -12{,}0$ no verificador abaixo.'
+          - title: '(d)'
+            text: 'Explique por que, em $\tau = 0{,}05$, o gradiente no negativo difícil sob `Sigmoide pareada (SigLIP)` ($b = -12{,}0$) supera por ampla margem o da `InfoNCE simétrica (CLIP)` mesmo quando a diagonal positiva do SigLIP já está próxima da saturação.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em $\tau = 0{,}05$, multiplicar por $t = 20$ transforma $0{,}85, 0{,}75, 0{,}10$ nos inteiros exatos $17, 15, 2$, simplificando todos os expoentes.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $P_{01}/P_{02} = \exp(\Delta s / \tau)$ da [Proposição 4.1](cap04#cap04-prop-gradiente-infonce) e a perda pareada da [Equação (5.2)](cap05#cap05-eq-siglip-loss) somada sobre uma linha completa (pois $1/B$ cancela com as $4$ linhas idênticas).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na InfoNCE, quanto sobra de massa $P_{01}$ quando $s_{00} - s_{01} = 0{,}10$ e $\tau = 0{,}05$? No SigLIP, $\sigma(u_{01})$ enxerga $s_{00} = 0{,}85$?'
+    numeric_check:
+      expected: 3.055
+      tol_abs: 0.0055
+      placeholder: 'Ex.: 1,450'
+      traps:
+        - value: 0.764
+          tol_abs: 0.01
+          feedback: 'Você dividiu a soma total por $B^2 = 16$; na [Equação (5.2)](cap05#cap05-eq-siglip-loss), a normalização é por $B = 4$ (número de positivos).'
+        - value: 12.222
+          tol_abs: 0.05
+          feedback: 'Você somou todas as $16$ células sem dividir por $B = 4$.'
+        - value: 0.820
+          tol_abs: 0.01
+          feedback: 'Esse valor é a perda SigLIP em `Viés sigmoide (b)` $= -15{,}0$; o verificador pede $b = -12{,}0$.'
+        - value: 0.127
+          tol_abs: 0.01
+          feedback: 'Esse valor é a perda `InfoNCE simétrica (CLIP)` do item (a), não a `Sigmoide pareada (SigLIP)`.'
+    solution:
+      strategy: 'Aproveitar os *logits* inteiros em $t = 20$ para avaliar exatamente InfoNCE e SigLIP em $b = -12{,}0$ e $b = -15{,}0$, comparando o desacoplamento dos gradientes.'
+      steps:
+        - type: paragraph
+          text: '**(a) `InfoNCE simétrica (CLIP)` ($s_{\text{difícil}} = 0{,}75$):** em $\tau = 0{,}05$ ($t = 20$), os *logits* da linha são $[17,\; 15,\; 2,\; 2]$ (desvios $[0,\; -2,\; -15,\; -15]$). Como $2 e^{-15} \approx 6{,}1 \times 10^{-7}$ é desprezível, temos $P_{00} = 1 / (1 + e^{-2}) \approx \mathbf{0{,}8808}$, $P_{01} \approx 0{,}1192$, $\mathcal{L}_{\text{CLIP}} = -\ln(0{,}8808) \approx \mathbf{0{,}1269}$, gradiente difícil $P_{01} \cdot 20 \approx 2{,}3841$ e razão difícil/fácil $e^{13} \approx \mathbf{442\,413\times}$. Em $\tau = 0{,}25$ ($t = 4$), os *logits* caem para $[3{,}4,\; 3{,}0,\; 0{,}4,\; 0{,}4]$, dando $P_{00} \approx \mathbf{0{,}5650}$, $\mathcal{L}_{\text{CLIP}} \approx \mathbf{0{,}5709}$ e razão $e^{2{,}6} \approx \mathbf{13{,}46\times}$.'
+        - type: paragraph
+          text: '**(b) `Sigmoide pareada (SigLIP)` em $\tau = 0{,}05$ ($t = 20$):**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Com $b = -12{,}0$ ($s^* = 0{,}60$)'
+              text: 'Os *logits* valem $u_{\text{pos}} = 5$, $u_{\text{difícil}} = 3$ e $u_{\text{fácil}} = -10$. Assim $\sigma(5) \approx 0{,}9933$ ($99{,}33\%$), $\sigma(3) \approx 0{,}9526$ e o gradiente difícil dispara para $0{,}9526 \times 20 \approx \mathbf{19{,}05}$.'
+            - title: 'Com $b = -15{,}0$ ($s^* = 0{,}75$)'
+              text: 'Os *logits* deslocam-se para $u_{\text{pos}} = 2$, $u_{\text{difícil}} = 0$ e $u_{\text{fácil}} = -13$. A diagonal cai para $\sigma(2) \approx 0{,}8808$, o negativo difícil cai exatamente sobre a fronteira $\sigma(0) = 0{,}50$ e o gradiente recua para $0{,}50 \times 20 = \mathbf{10{,}00}$.'
+        - type: paragraph
+          text: '**(c) Perda $\mathcal{L}_{\text{SigLIP}}$:** como as $4$ linhas são simétricas, dividimos a soma das $16$ células por $B = 4$, restando a soma de uma linha:'
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{SigLIP}}(b = -12)
+            = \ln(1 + e^{-5}) + \ln(1 + e^{3}) + 2\ln(1 + e^{-10})
+            \approx 0{,}0067 + 3{,}0486 + 0{,}0001
+            = \mathbf{3{,}055}.
+        - type: paragraph
+          text: 'Em $b = -15{,}0$, a perda cai quase $4\times$ para $\ln(1 + e^{-2}) + \ln 2 + 2\ln(1 + e^{-13}) \approx 0{,}1269 + 0{,}6931 + 0{,}0000 = \mathbf{0{,}820}$.'
+        - type: paragraph
+          text: '**(d) Desacoplamento de gradiente:** na InfoNCE, como $s_{00} - s_{01} = 0{,}10$, o positivo $0{,}85$ já domina $88{,}08\%$ da *softmax*, limitando $P_{01} = 0{,}1192$ e contendo o gradiente em $2{,}38$. No SigLIP com $b = -12{,}0$, a célula negativa difícil não consulta a diagonal: como $s_{01} = 0{,}75$ excede o limiar $s^* = 0{,}60$ em $+0{,}15$ ($u_{01} = +3$), ela recebe $\sigma(3) = 0{,}9526$ e gradiente $19{,}05$ ($7{,}99\times$ o da InfoNCE), forçando o negativo abaixo de $s^*$ mesmo quando a diagonal já está quase saturada.'
+      audit_points:
+        - 'Obteve $(0{,}8808,\; 0{,}1269,\; e^{13})$ em $\tau = 0{,}05$ e $(0{,}5650,\; 0{,}5709,\; 13{,}46\times)$ em $\tau = 0{,}25$ na InfoNCE.'
+        - 'Calculou os *logits* inteiros $(5, 3, -10)$ vs. $(2, 0, -13)$ e gradientes $19{,}05$ vs. $10{,}00$ no SigLIP.'
+        - 'Somou $\mathcal{L}_{\text{SigLIP}} = 3{,}055$ ($b = -12$) e $0{,}820$ ($b = -15$) normalizando por $B = 4$.'
+        - 'Explicou a razão $7{,}99\times$ pela independência entre a célula negativa e a diagonal positiva no SigLIP.'
+      common_pitfall: 'Dividir a soma das $16$ células por $B^2 = 16$ em vez de $B = 4$, ou esquecer que há dois negativos fáceis por linha.'
+      sanity_check: 'Em $b = -12$, $\ln(1 + e^3) = 3 + \ln(1 + e^{-3}) \approx 3 + 0{,}0486 = 3{,}0486$, explicando por que o termo do negativo difícil responde por $99{,}8\%$ da perda total $3{,}055$.'
+      insight: 'No SigLIP, o limiar $s^* = -b\tau$ atua como uma margem absoluta contra negativos difíceis, ao passo que a InfoNCE enxerga apenas a margem relativa $s_{ii} - s_{ij}$.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_08'
+
+  - type: heading
+    id: pratica-parte-02-auditoria-construcao
+    level: 2
+    text: 'Auditoria, máscaras e construção'
+
+  - type: exercise
+    id: pratica-parte-02-ex-09
+    number: 9
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 18
+    source_chapters:
+      - cap06
+      - cap07
+    title: 'Projeto de máscara híbrida multi-imagem com *prefix caching* e conectores heterogêneos'
+    prompt:
+      - type: paragraph
+        text: 'Um assistente de documentos recebe em uma mesma conversa duas imagens de papéis distintos: a **Imagem 1** (página de contrato exigindo OCR fino) comprimida por *PatchMerger* $2 \times 2$ em $N_1 = 256$ *tokens*, seguida de um comentário textual, da **Imagem 2** (foto contextual de capa) comprimida por *Perceiver Resampler* em $N_2 = 64$ *tokens*, de uma pergunta e da resposta, somando $T_{\text{tot}} = 500$ *tokens*.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Escreva a especificação matemática (e a função Python `build_multi_image_prefix_mask(t_tot, spans)` para $K$ intervalos disjuntos `spans = [(s_1, n_1), ..., (s_K, n_K)]`) de uma máscara aditiva que garanta simultaneamente: (i) atenção bidirecional dentro de cada imagem, (ii) causalidade estrita entre imagens e turnos de texto e (iii) invariância do *KV cache* do prefixo até o fim da Imagem 1 quando a Imagem 2 ou a pergunta forem alteradas.'
+          - title: '(b)'
+            text: 'Deduza a fórmula fechada de $A_{\text{hib}}$ e $\Delta_{\text{rel}}$ para $K$ imagens de tamanhos $N_1, \dots, N_K$ em uma sequência $T_{\text{tot}}$, e calcule os valores numéricos exatos para $N_1 = 256$, $N_2 = 64$ e $T_{\text{tot}} = 500$.'
+          - title: '(c)'
+            text: 'Explique por que é arquiteturalmente válido misturar *PatchMerger* $2 \times 2$ (Imagem 1) e *Perceiver Resampler* (Imagem 2) na mesma sequência $\mathbf{H}^{(0)}$ e qual contrato de dimensão e normalização ambos precisam respeitar.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Parta da matriz triangular causal e verifique quais blocos quadrados disjuntos podem ser abertos para $0$ sem permitir que nenhum *token* da Imagem 1 leia qualquer índice posterior a ela.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Generalize a [Equação (7.3)](cap07#cap07-eq-mascara-hibrida) e a [Equação (7.4)](cap07#cap07-eq-pares-ativos) para múltiplos blocos visuais $\mathcal{V}_1, \dots, \mathcal{V}_K$, junto ao contrato de projeção $\mathbb{R}^{d}$ do [Capítulo 06](cap06#cap06-tab-conectores).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Se $\mathcal{V}_1$ e $\mathcal{V}_2$ são disjuntos e cada um abre apenas $\mathcal{V}_k \times \mathcal{V}_k$, qual é a maior coluna que qualquer linha de $\mathcal{V}_1$ consegue consultar?'
+    solution:
+      strategy: 'Sobrepor $K$ blocos diagonais disjuntos $\mathcal{V}_k \times \mathcal{V}_k$ ao triângulo causal, somar $\sum_k \binom{N_k}{2}$ e verificar a compatibilidade no espaço residual $\mathbb{R}^{d}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Especificação e função:** definindo $\mathcal{V}_k = \{s_k, \dots, s_k + n_k - 1\}$ (com $s_k + n_k \le s_{k+1}$), a máscara vale $M_{i,j} = 0$ sse $j \le i$ ou existir $k \in \{1, \dots, K\}$ tal que $i, j \in \mathcal{V}_k$, e $-\infty$ nos demais pares:'
+        - type: codewalk
+          id: pratica-parte-02-code-sol-09
+          title: 'Máscara híbrida multi-imagem preservando *prefix caching*'
+          language: python
+          executable: false
+          code: |
+            def build_multi_image_prefix_mask(t_tot: int, spans: list[tuple[int, int]]) -> torch.Tensor:
+                mask = torch.triu(torch.full((t_tot, t_tot), float("-inf")), diagonal=1)
+                for s, n in spans:
+                    mask[s : s + n, s : s + n] = 0.0
+                return mask
+        - type: paragraph
+          text: 'Como cada linha $i \le s_1 + n_1 - 1$ enxerga no máximo a coluna $s_1 + n_1 - 1$, os estados $(\mathbf{K}, \mathbf{V})$ do sistema e da Imagem 1 em todas as $L$ camadas são $100\%$ independentes de qualquer *token* posterior, preservando o *prefix caching*, enquanto a Imagem 2 enxerga o sistema, a Imagem 1 (causalmente), o texto intermediário e a si mesma (bidirecionalmente).'
+        - type: paragraph
+          text: '**(b) Fórmula fechada e cálculo:** somando os triângulos superiores estritos dos $K$ sub-blocos disjuntos:'
+        - type: formula
+          latex: |
+            A_{\text{hib}}
+            = \frac{T_{\text{tot}}(T_{\text{tot}} + 1)}{2} + \sum_{k=1}^{K} \frac{N_k(N_k - 1)}{2},
+            \qquad
+            \Delta_{\text{rel}}
+            = \frac{\sum_{k=1}^{K} N_k(N_k - 1)}{T_{\text{tot}}(T_{\text{tot}} + 1)}.
+        - type: paragraph
+          text: 'Para $T_{\text{tot}} = 500$, $N_1 = 256$ e $N_2 = 64$: $A_{\text{causal}} = 500 \times 501 / 2 = \mathbf{125\,250}$; a Imagem 1 abre $256 \times 255 / 2 = 32\,640$ pares e a Imagem 2 abre $64 \times 63 / 2 = 2\,016$ pares, somando $\mathbf{34\,656}$ pares extras, $A_{\text{hib}} = \mathbf{159\,906}$ e $\Delta_{\text{rel}} = 34\,656 / 125\,250 = \mathbf{27{,}67\%}$.'
+        - type: paragraph
+          text: '**(c) Conectores heterogêneos no mesmo fluxo residual:** uma vez projetados para a mesma largura $d$ do *backbone* (com escala compatível de norma, garantida por normalização e projeção final treinada), os blocos do LLM não distinguem a origem estrutural de cada *token* visual em $\mathbf{H}^{(0)}$: *PatchMerger* preserva a grade $16 \times 16$ para OCR na Imagem 1, enquanto o *Perceiver* mantém a Imagem 2 em apenas $64$ *tokens* ($8\text{ MiB}$).'
+      audit_points:
+        - 'Definiu blocos quadrados disjuntos `mask[s:s+n, s:s+n] = 0.0` sobre o triângulo causal e justificou a invariância do *KV cache* da Imagem 1.'
+        - 'Derivou $A_{\text{hib}}$ para tamanhos heterogêneos e obteve $125\,250$, $34\,656$, $159\,906$ e $27{,}67\%$.'
+        - 'Explicou o contrato comum de dimensão $\mathbb{R}^{d}$ e escala de norma para concatenar saídas de conectores distintos.'
+      common_pitfall: 'Somar os tamanhos antes do quadrado usando $(N_1 + N_2)(N_1 + N_2 - 1)/2$ (o que contaria $N_1 N_2 = 16\,384$ pares futuros ilegais da Imagem 1 para a Imagem 2).'
+      sanity_check: 'Para $N_1 = 256$ e $N_2 = 64$, a diferença entre unir as duas imagens num único bloco ($51\,040$ pares extras) e mantê-las disjuntas ($34\,656$) é exatamente $256 \times 64 = 16\,384$ pares interimagens.'
+      insight: 'Manter ilhas bidirecionais disjuntas por imagem combina percepção espacial intraimagem, causalidade temporal entre turnos e reaproveitamento de *KV cache*.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_09'
+
+  - type: exercise
+    id: pratica-parte-02-ex-10
+    number: 10
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap06
+      - cap07
+    title: 'Auditoria de teses sobre parâmetros do conector, cache híbrido e supervisão visual'
+    prompt:
+      - type: paragraph
+        text: 'Julgue cada afirmação abaixo como verdadeira, falsa ou condicional, justificando com demonstração concisa ou contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Trocar um projetor MLP de duas camadas ($d_v \to d \to d$) por um *PatchMerger* $2 \times 2$ (`LayerNorm(d_v)` + $4 d_v \to d \to d$) reduz sempre o número total de parâmetros do VLM porque diminui $N_v''$ em $4\times$.”'
+          - title: '(b)'
+            text: '“Em um VLM modular com máscara híbrida restrita ao sub-bloco visual $\mathcal{V}$, alterar a pergunta textual $\mathcal{P}$ que aparece após a imagem não altera nenhum estado visual $(\mathbf{K}_{\mathcal{V}}^{(\ell)}, \mathbf{V}_{\mathcal{V}}^{(\ell)})$ em nenhuma camada $\ell = 1, \dots, L$ do LLM.”'
+          - title: '(c)'
+            text: '“Um modelo *early fusion* discreto com *codebook* VQ-VAE unificado ao vocabulário textual dispensa o uso de `ignore_index = -100` sobre *tokens* visuais em qualquer etapa de treinamento.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe contagem de pesos (parâmetros) de comprimento de sequência ($N_v''$) em (a); trace o fluxo de dependências por camada em (b); distinga pré-treino generativo unificado de ajuste fino de instruções em (c).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare a [Equação (6.1)](cap06#cap06-eq-projetor-mlp), a [Equação (6.2)](cap06#cap06-eq-patchmerger), a [Equação (7.3)](cap07#cap07-eq-mascara-hibrida) e a [Tabela 7.1](cap07#cap07-tab-modular-vs-early).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), como o fator $4$ da concatenação $2 \times 2$ altera as dimensões da primeira projeção linear do conector? Em (c), avalie se o objetivo da perda sobre *tokens* visuais de entrada é o mesmo no pré-treino generativo unificado e no ajuste fino de resposta condicional.'
+    solution:
+      verdict: '(a) é **falsa** (o *PatchMerger* aumenta os parâmetros do conector); (b) é **verdadeira** (a máscara restrita a $\mathcal{V}$ blinda a imagem da pergunta em todas as camadas); (c) é **condicional / falsa em generalidade** (vale no pré-treino generativo unificado, mas falha no ajuste fino de instruções onde a imagem é apenas entrada).'
+      strategy: 'Comparar $\Theta_{\text{PM}} - \Theta_{\text{MLP}}$ em (a), usar indução nas camadas $\ell = 1, \dots, L$ em (b) e distinguir objetivos de pré-treino versus instrução em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Os parâmetros do conector dependem das dimensões $(d_v, d)$, nunca de $N_v''$. Ao concatenar quatro *patches*, a primeira matriz cresce de $d \times d_v$ para $d \times 4 d_v$: a diferença vale $\Theta_{\text{PM}} - \Theta_{\text{MLP}} = 2 d_v + 3 d_v d > 0$. No *Prisma-8B* ($d_v = 1\,152, d = 4\,096$), o conector sobe de $21{,}50\text{ M}$ para $35{,}66\text{ M}$ ($+14{,}16\text{ M}$ parâmetros), enquanto o ganho ocorre em ativações, *prefill* e *KV cache*.'
+        - type: paragraph
+          text: '**(b) Verdadeira.** Por indução na camada $\ell$: na entrada $\mathbf{H}^{(0)}$, os vetores em $\mathcal{V}$ independem de $\mathcal{P}$. Na passagem $\ell - 1 \to \ell$, como $M^{\text{hib}}_{i,j} = -\infty$ para todo $i \in \mathcal{V}$ e $j \in \mathcal{P}$ (pois $j > i$ e $j \notin \mathcal{V}$), o bloco visual atende apenas ao sistema e a si mesmo. Logo $\mathbf{H}_{\mathcal{V}}^{(\ell)}$, $\mathbf{K}_{\mathcal{V}}^{(\ell)}$ e $\mathbf{V}_{\mathcal{V}}^{(\ell)}$ permanecem rigorosamente invariantes à troca de $\mathcal{P}$ em todas as $L$ camadas.'
+        - type: paragraph
+          text: '**(c) Condicional (falsa como afirmação irrestrita).** No pré-treino generativo unificado (*Chameleon* [@chameleon2024mixed]), os *tokens* discretos de imagem compartilham o vocabulário $V$, permitindo calcular entropia cruzada em texto e imagem para gerar imagens nativamente. Contudo, em etapas de ajuste fino de instruções em que a imagem é apenas contexto fornecido pelo usuário (e só se deseja supervisionar a resposta), continua sendo necessário mascarar com `-100` os *tokens* de entrada (visuais e da pergunta) para não desperdiçar capacidade modelando o *prompt*.'
+      audit_points:
+        - 'Mostrou algebricamente $\Theta_{\text{PM}} - \Theta_{\text{MLP}} = 2 d_v + 3 d_v d > 0$ ($+14{,}16\text{ M}$ no *Prisma-8B*) em (a).'
+        - 'Demonstrou por indução nas $L$ camadas a independência de $(\mathbf{K}_{\mathcal{V}}^{(\ell)}, \mathbf{V}_{\mathcal{V}}^{(\ell)})$ frente à pergunta $\mathcal{P}$ em (b).'
+        - 'Qualificou (c) separando pré-treino generativo unificado (sem máscara visual) de ajuste fino condicional de resposta (com `-100` na entrada).'
+      common_pitfall: 'Confundir redução de ativações/$N_v''$ com redução de pesos em (a), ou responder (c) de forma binária absoluta sem distinguir pré-treino unificado de ajuste de instrução.'
+      sanity_check: 'Em (a), mesmo sendo $14{,}16\text{ M}$ parâmetros maior, o *PatchMerger* economiza $96\text{ MiB}$ de *KV cache* por imagem de $1\,024$ *patches* ($128 \to 32\text{ MiB}$).'
+      insight: 'Trocar $14\text{ M}$ parâmetros estáticos no conector por $4\times$ menos *tokens* dinâmicos no LLM é uma das alavancas mais lucrativas da engenharia de VLMs.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_10'
+
+  - type: exercise
+    id: pratica-parte-02-ex-11
+    number: 11
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap05
+      - cap06
+      - cap07
+    title: 'Contabilidade exata de *prefill* no *Prisma-8B*: conectores em $N_v = 3\,072$ vs. *early fusion*'
+    prompt:
+      - type: paragraph
+        text: 'Considere o *backbone* *Prisma-8B* ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_{\text{ff}} = 14\,336$) recebendo uma imagem de alta resolução composta por $3$ *tiles* de $1\,024$ *patches* cada ($N_v = 3\,072$ *patches* brutos em $P = 14$) junto a $T_{\text{txt}} = 128$ *tokens* textuais. No [Laboratório de conectores](cap06#cap06-lab-connector), ajuste `Patches brutos do ViT (Nᵥ)` para $3\,072$ e `Consultas aprendidas (Q)` para $128$. Os FLOPs de *prefill* do LLM para comprimento $T$ somam, em cada uma das $L$ camadas, projeções lineares $2 T \bigl(2 d^2 + 2 d \frac{n_{\text{kv}}}{h} d + 3 d d_{\text{ff}}\bigr)$ mais atenção quadrática $4 T^2 d$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule os FLOPs lineares por *token* em todas as $32$ camadas (em $\text{GFLOPs/token}$) e os FLOPs totais de *prefill* (em $\text{TFLOPs}$, $4$ casas decimais) da linha de base só-texto ($T = T_{\text{txt}} = 128$).'
+          - title: '(b)'
+            text: 'Compare `Projetor MLP direto (LLaVA)`, `PatchMerger 2×2 (Qwen2-VL / InternVL)` e `Perceiver Resampler (Flamingo)` ($Q = 128$) quanto a $N_v''$, *KV cache* visual ($\text{MiB}$), $T_{\text{tot}}$, $\text{TFLOPs}$ de *prefill* no LLM e `Prefill LLM Relativo` (razão frente à linha de base de $T = 128$). Informe no verificador o **Prefill LLM Relativo** do `PatchMerger 2×2 (Qwen2-VL / InternVL)` ($2$ casas decimais).'
+          - title: '(c)'
+            text: 'Some agora os FLOPs do codificador visual SigLIP-SO400M ($L_v = 27$, $d_v = 1\,152$, $d_{\text{ff},v} = 4\,304$, $P = 14$, $C = 3$) processando os $3$ *tiles* de $1\,024$ *patches* (incluindo `PatchEmbed` e $27$ blocos) ao custo do LLM sob *PatchMerger* $2 \times 2$, e compare o total com um *early fusion* contínuo sem compressão ($3\,072$ *tokens* injetados diretamente no LLM, sem ViT).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), calcule primeiro a constante linear por *token* acumulada nas $32$ camadas (somando projeções GQA e SwiGLU) e não omita o termo $4 L T^2 d$ ao passar de $T = 128$ para os comprimentos totais $T_{\text{tot}}$ de (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a decomposição do bloco GQA + SwiGLU da [Equação (7.5)](cap07#cap07-eq-params-prisma), os conectores do [Capítulo 06](cap06#cap06-lab-connector) e o custo por bloco do ViT da [Equação (1.5)](cap01#cap01-eq-vit-flops) no SigLIP-SO400M ([Capítulo 05](cap05#cap05-gradientes-codificadores-modernos)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Para $T = 896$, a razão puramente linear $896 / 128$ vale $7{,}00\times$; o quanto a parcela quadrática $4 L T^2 d$ eleva essa razão acima de $7{,}00\times$?'
+    numeric_check:
+      expected: 7.20
+      tol_abs: 0.05
+      unit: 'x'
+      placeholder: 'Ex.: 5,40'
+      traps:
+        - value: 7.00
+          tol_abs: 0.05
+          feedback: 'Esse é apenas o quociente linear $896 / 128$; faltou incluir o termo quadrático de atenção $4 L T^2 d$.'
+        - value: 6.00
+          tol_abs: 0.05
+          feedback: 'Você calculou $768 / 128$ esquecendo de somar os $T_{\text{txt}} = 128$ *tokens* textuais ao comprimento $T_{\text{tot}} = 896$ e o termo quadrático.'
+        - value: 27.87
+          tol_abs: 0.1
+          feedback: 'Esse é o fator relativo do `Projetor MLP direto (LLaVA)` ($N_v'' = 3\,072$); aplique a fusão $2 \times 2$ ($N_v'' = 768$).'
+        - value: 2.01
+          tol_abs: 0.05
+          feedback: 'Esse é o fator relativo do `Perceiver Resampler (Flamingo)` com $Q = 128$, não do `PatchMerger 2×2 (Qwen2-VL / InternVL)`.'
+        - value: 12.93
+          tol_abs: 0.1
+          feedback: 'Esse valor está em $\text{TFLOPs}$ absolutos de *prefill*; divida pela linha de base só-texto ($1{,}7953\text{ TFLOPs}$) para obter o fator relativo.'
+    solution:
+      strategy: 'Calcular a constante linear $13{,}9586\text{ GFLOPs/token}$ e o termo quadrático $32 \cdot 4 T^2 \cdot 4\,096$ nos três conectores, depois somar o custo dos $3$ *tiles* do SigLIP-SO400M.'
+      steps:
+        - type: paragraph
+          text: '**(a) Linha de base só-texto ($T = 128$):** por camada e por *token*, as projeções GQA + SwiGLU custam $2(2\cdot 4\,096^2 + 2\cdot 4\,096\cdot 1\,024 + 3\cdot 4\,096\cdot 14\,336) = 436\,207\,616\text{ FLOPs}$, somando $\mathbf{13{,}9586\text{ GFLOPs/token}}$ nas $32$ camadas. Em $T = 128$, a parte linear vale $128 \times 13{,}9586 = 1{,}7867\text{ TFLOPs}$ e a atenção quadrática vale $32 \times 4 \times 128^2 \times 4\,096 = 0{,}0086\text{ TFLOPs}$, totalizando $\mathbf{1{,}7953\text{ TFLOPs}}$.'
+        - type: paragraph
+          text: '**(b) Comparação dos três conectores ($N_v = 3\,072, Q = 128, T_{\text{txt}} = 128$):**'
+        - type: table
+          id: pratica-parte-02-tab-ex11
+          variant: data
+          row_headers: true
+          caption: 'Orçamento de *prefill* no *Prisma-8B* para $N_v = 3\,072$, $Q = 128$ e $T_{\text{txt}} = 128$.'
+          columns:
+            - 'Conector'
+            - '$N_v''$'
+            - '*KV cache*'
+            - '$T_{\text{tot}}$'
+            - '*Prefill* LLM'
+            - 'Relativo'
+          align: [left, right, right, right, right, right]
+          rows:
+            - ['`Projetor MLP direto (LLaVA)`', '$3\,072$', '$384{,}0\text{ MiB}$', '$3\,200$', '$50{,}04\text{ TFLOPs}$', '$27{,}87\times$']
+            - ['`PatchMerger 2×2 (Qwen2-VL / InternVL)`', '$768$', '$96{,}0\text{ MiB}$', '$896$', '$12{,}93\text{ TFLOPs}$', '**$7{,}20\times$**']
+            - ['`Perceiver Resampler (Flamingo)`', '$128$', '$16{,}0\text{ MiB}$', '$256$', '$3{,}61\text{ TFLOPs}$', '$2{,}01\times$']
+        - type: paragraph
+          text: 'No `PatchMerger 2×2 (Qwen2-VL / InternVL)` ($T_{\text{tot}} = 896$), a parcela linear soma $12{,}5069\text{ TFLOPs}$ e a atenção soma $0{,}4209\text{ TFLOPs}$ (total $12{,}9279\text{ TFLOPs}$), dando razão exata $12{,}9279 / 1{,}7953 = \mathbf{7{,}20\times}$.'
+        - type: paragraph
+          text: '**(c) Modular versus *early fusion*:** cada *tile* de $1\,024$ *patches* no SigLIP-SO400M custa $1{,}387\text{ GFLOPs}$ em `PatchEmbed` mais $27 \times 36{,}0123\text{ GFLOPs} = 972{,}33\text{ GFLOPs}$ nos blocos, somando $0{,}9737\text{ TFLOPs/tile}$, ou $\mathbf{2{,}92\text{ TFLOPs}}$ nos $3$ *tiles*. Assim, o VLM modular com *PatchMerger* totaliza $2{,}92 + 12{,}93 = \mathbf{15{,}85\text{ TFLOPs}}$ (desprezando os $< 0{,}06\text{ TFLOPs}$ do conector), contra $\mathbf{50{,}04\text{ TFLOPs}}$ do *early fusion* sem compressão ($3\,072$ *tokens* direto no LLM) — uma economia de **$3{,}16\times$** além de $4\times$ menos *KV cache*.'
+      audit_points:
+        - 'Calculou $13{,}9586\text{ GFLOPs/token}$ e $1{,}7953\text{ TFLOPs}$ na linha de base só-texto $T = 128$.'
+        - 'Obteve $(50{,}04\text{ TFLOPs},\; 27{,}87\times)$, $(12{,}93\text{ TFLOPs},\; 7{,}20\times)$ e $(3{,}61\text{ TFLOPs},\; 2{,}01\times)$ nos três conectores.'
+        - 'Somou $2{,}92\text{ TFLOPs}$ dos $3$ *tiles* do SigLIP-SO400M, chegando a $15{,}85\text{ TFLOPs}$ versus $50{,}04\text{ TFLOPs}$ ($3{,}16\times$ de economia).'
+      common_pitfall: 'Ignorar o termo quadrático $4 L T^2 d$ (obtendo $7{,}00\times$ em vez de $7{,}20\times$ no *PatchMerger* e $25{,}00\times$ em vez de $27{,}87\times$ no MLP).'
+      sanity_check: 'Em $T = 3\,200$, a atenção quadrática já responde por $5{,}37 / 50{,}04 = 10{,}7\%$ do *prefill* no LLM, elevando a razão de $25{,}00\times$ (só linear) para $27{,}87\times$.'
+      insight: 'Pagar $2{,}92\text{ TFLOPs}$ em um ViT especializado e compacto para comprimir a sequência $4\times$ antes do LLM poupa $34{,}19\text{ TFLOPs}$ líquidos em um único *prefill*.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_11'
+
+  - type: exercise
+    id: pratica-parte-02-ex-12
+    number: 12
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap04
+      - cap05
+      - cap07
+    title: 'Diagnóstico crítico de três propostas de otimização em pré-treino e fusão'
+    prompt:
+      - type: paragraph
+        text: 'Uma nota técnica interna propõe três simplificações de engenharia para acelerar o desenvolvimento do *Prisma-VLM*. Audite rigorosamente cada proposta, identificando a falha conceitual ou matemática e indicando o mecanismo correto que a substitui:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(I) InfoNCE local sem comunicação em $B = 32\,768, D = 8$'
+            text: '“Em vez de implementar o anel *chunked* do SigLIP, basta calcular a InfoNCE separadamente nos $b_{\text{loc}} = 4\,096$ pares de cada GPU e tirar a média das $8$ perdas escalares. Isso mantém $B = 32\,768$ com pico $O(b_{\text{loc}}^2)$ e gradientes equivalentes.”'
+          - title: '(II) Escalonamento na camada $0$ no lugar de *QK-Norm*'
+            text: '“Em um modelo *early fusion* discreto, remover *QK-Norm* das camadas internas e apenas multiplicar os *embeddings* visuais iniciais por $0{,}25$ na camada $0$ resolve o desequilíbrio de normas entre modalidades sem custo extra por camada.”'
+          - title: '(III) Pseudorrótulos em `tok_embed` sobre posições visuais'
+            text: '“No *Prisma-Nano*, como `lm_head.weight` está amarrado a `tok_embed.weight` e $\mathbf{Z}_{\text{vis}} \in \mathbb{R}^{N_v'' \times d}$, podemos remover `ignore_index = -100` nas posições visuais usando o *token* textual de maior produto interno com cada $\mathbf{z}_i$ como alvo de entropia cruzada.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Quantifique em (I) quantos negativos são perdidos por par; avalie em (II) o que acontece quando as normas divergem nas camadas profundas $\ell \ge 2$; analise em (III) o que a entropia cruzada impõe ao gradiente do conector.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte as três propostas com o algoritmo *chunked* ([Equação (5.4)](cap05#cap05-eq-siglip-chunked)), o papel de *QK-Norm* ([Capítulo 07](cap07#cap07-early-fusion-vs-modular)) e a perda mascarada ([Equação (7.2)](cap07#cap07-eq-perda-mascarada)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Na Proposta (I), a *softmax* de uma GPU enxerga algum negativo das outras $7$ GPUs? Na Proposta (II), se uma camada profunda amplificar a norma visual por $\gamma = 4$, por qual fator escalam os produtos $\mathbf{q}^\top \mathbf{k}$?'
+    solution:
+      strategy: 'Refutar (I) pela perda de $87{,}5\%$ dos negativos cruzados, (II) pela deriva quadrática $\gamma^2$ em camadas profundas sem invariância por camada e (III) pelo colapso de representações contínuas sob alvos discretos espúrios.'
+      steps:
+        - type: paragraph
+          text: '**(I) Falha na InfoNCE local:** fazer a média de $8$ perdas InfoNCE locais reduz o lote efetivo de contraste de $B = 32\,768$ para $b_{\text{loc}} = 4\,096$: cada imagem perde $32\,767 - 4\,095 = \mathbf{28\,672}$ negativos ($87{,}5\%$ dos pares negativos do lote), derrubando o piso aleatório de $\ln(32\,768) \approx 10{,}40$ para $\ln(4\,096) \approx 8{,}32$ nats e alterando completamente a função objetivo e os gradientes. **Correção:** usar o anel *chunked* do SigLIP ([Equação (5.4)](cap05#cap05-eq-siglip-chunked)), que mantém o pico $O(b_{\text{loc}}^2)$ percorrendo **todos** os $32\,767$ negativos exatos.'
+        - type: paragraph
+          text: '**(II) Falha ao substituir *QK-Norm* por escala na camada $0$:** reescalar apenas $\mathbf{H}^{(0)}$ não impõe cota às camadas subsequentes $\ell = 1, \dots, L$. Com pesos compartilhados no fluxo residual e duas modalidades de estatísticas distintas, qualquer deriva de norma por fator $\gamma$ em uma camada profunda amplifica os escores imagem-imagem por $\gamma^2$ ($16\times$ para $\gamma = 4$), saturando a *softmax* [@chameleon2024mixed]. **Correção:** manter *QK-Norm* em cada camada, pois a homogeneidade da `RMSNorm` cancela $\gamma$ exatamente e impõe a cota uniforme $\sqrt{d_k}\|\mathbf{g}_q\|_\infty \|\mathbf{g}_k\|_\infty$.'
+        - type: paragraph
+          text: '**(III) Falha dos pseudorrótulos visuais:** no *Prisma-Nano* modular, $\mathbf{Z}_{\text{vis}}$ carrega informação contínua de geometria, cor e textura sem correspondência unívoca no vocabulário discreto $V$ ($|V| = 512$). Forçar `lm_head` a prever o *token* textual mais próximo nessas posições injeta gradientes espúrios que colapsam vetores visuais contínuos em palavras aproximadas e poluem o conector. **Correção:** manter `ignore_index = -100` fora de $\mathcal{R}$ ([Equação (7.2)](cap07#cap07-eq-perda-mascarada)) — ou, se o objetivo for geração visual nativa, adotar *codebook* discreto VQ-VAE treinado para reconstrução visual [@chameleon2024mixed].'
+      audit_points:
+        - 'Quantificou a perda de $28\,672$ negativos ($87{,}5\%$) na Proposta (I) e distinguiu InfoNCE local de SigLIP *chunked*.'
+        - 'Mostrou por que a escala na camada $0$ não impede amplificação $\gamma^2$ em camadas profundas na Proposta (II), ao contrário de *QK-Norm*.'
+        - 'Explicou o colapso de representações contínuas por pseudorrótulos espúrios na Proposta (III) e indicou `-100` ou *codebook* VQ-VAE.'
+      common_pitfall: 'Achar que a Proposta (I) “só reduz um pouco a variância” sem notar que ela muda a função objetivo ao cortar $87{,}5\%$ dos negativos, ou aceitar (II) como aproximação válida.'
+      sanity_check: 'No teste numérico de (II), escalar $\mathbf{q}, \mathbf{k}$ por $\gamma = 4$ multiplica $\mathbf{q}^\top \mathbf{k}$ por exatos $16{,}0\times$, mas sob `RMSNorm` a diferença no escore normalizado é $0$ até precisão de máquina.'
+      insight: 'Atalhos aparentemente inofensivos em lotes distribuídos, estabilidade de atenção ou mascaramento de perda rompem invariantes matemáticos centrais do treinamento multimodal.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_12'
+
+  - type: heading
+    id: pratica-parte-02-fronteira
+    level: 2
+    text: 'Desafios integradores e fronteira'
+
+  - type: exercise
+    id: pratica-parte-02-ex-13
+    number: 13
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+    title: 'Teoremas estruturais: falsos negativos em InfoNCE vs. SigLIP e injetividade de conectores'
+    prompt:
+      - type: paragraph
+        text: 'Analise rigorosamente as duas proposições abaixo, provando cada parte verdadeira e refutando com cálculo fechado cada parte falsa:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Considere um minilote de $B = 4$ pares unitários com $t = 1/\tau = 10$ e $b = -5$. Na linha $1$, compare o cenário limpo ($\mathbf{v}_1^\top \mathbf{t} = [1,\, 0,\, 0,\, 0]$) com a presença de um falso negativo perfeito em $j = 2$ ($\mathbf{v}_1^\top \mathbf{t} = [1,\, 1,\, 0,\, 0]$). Tanto na InfoNCE quanto no SigLIP, o peso de atração sobre o positivo $\mathbf{t}_1$ e o peso de repulsão sobre o terceiro negativo $\mathbf{t}_3$ permanecem inalterados entre os dois cenários.”'
+          - title: '(b)'
+            text: '“Para qualquer entrada visual $\mathbf{H}_v \in \mathbb{R}^{N_v \times d_v}$ com $N_v = 4 Q$ e dimensão do LLM satisfazendo $d \ge 4 d_v$, existe uma escolha de pesos lineares do *PatchMerger* $2 \times 2$ (sem normalização nem ativação não linear) que é injetora sobre todo o espaço $\mathbb{R}^{N_v \times d_v}$; em contrapartida, nenhum *Perceiver Resampler* linear de $Q$ consultas e largura interna $d_c = d_v \le d/4$ pode ser injetor sobre o mesmo domínio.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), escreva explicitamente $1 - P_{11}$ e $P_{13}$ na InfoNCE contra $1 - p_{11}$ e $p_{13}$ no SigLIP; em (b), compare a dimensão total do domínio $\mathbb{R}^{N_v \times d_v}$ com a dimensão do gargalo de cada conector.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Apoie-se na [Equação (4.3)](cap04#cap04-eq-grad-infonce), na [Equação (5.3)](cap05#cap05-eq-siglip-grad) e nas [Equações (6.2)](cap06#cap06-eq-patchmerger) e [(6.3)](cap06#cap06-eq-perceiver).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b), aplique o teorema do núcleo e da imagem à composição linear $\mathbb{R}^{4 Q d_v} \to \mathbb{R}^{Q d_c} \to \mathbb{R}^{Q d}$ do *Perceiver*.'
+    solution:
+      verdict: '(a) é **falsa para a InfoNCE** (o falso negativo altera tanto o peso positivo quanto o terceiro negativo) e **verdadeira para o SigLIP** (ambos os pesos são exatamente invariantes); (b) é **verdadeira** por contagem de dimensão e teorema do núcleo e da imagem.'
+      strategy: 'Calcular explicitamente os denominadores *softmax* versus sigmoides isoladas em (a), e exibir injeção explícita para o *PatchMerger* contra cota de nulidade para o *Perceiver* em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falso negativo perfeito ($B = 4, t = 10, b = -5$):**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Na InfoNCE (falsa)'
+              text: 'No cenário limpo, $Z_{\text{limpo}} = e^{10} + 3$, logo o peso de atração positivo vale $1 - P_{11} = \frac{3}{e^{10} + 3} \approx 1{,}36 \times 10^{-4}$ e o peso em $\mathbf{t}_3$ vale $P_{13} = \frac{1}{e^{10} + 3}$. Ao introduzir o falso negativo $\mathbf{v}_1^\top \mathbf{t}_2 = 1$, o denominador quase dobra para $Z_{\text{FN}} = 2 e^{10} + 2$: o peso de atração sobre $\mathbf{t}_1$ **salta $3\,672\times$** para $1 - P_{11}^{\text{FN}} = \frac{e^{10} + 2}{2 e^{10} + 2} \approx \mathbf{0{,}5000}$, enquanto o peso em $\mathbf{t}_3$ **cai pela metade**, $P_{13}^{\text{FN}} / P_{13} = \frac{e^{10} + 3}{2 e^{10} + 2} \approx \mathbf{0{,}5000}$.'
+            - title: 'No SigLIP (verdadeira)'
+              text: 'Pela [Equação (5.3)](cap05#cap05-eq-siglip-grad), $p_{1j} = \sigma(10 c_{1j} - 5)$ depende exclusivamente de $c_{1j}$. Logo $1 - p_{11} = 1 - \sigma(5) \approx 0{,}00669$ e $p_{13} = \sigma(-5) \approx 0{,}00669$ permanecem **rigorosamente idênticos** entre os dois cenários; apenas o próprio par $(1, 2)$ recebe gradiente alterado.'
+        - type: paragraph
+          text: '**(b) Injetividade de conectores (verdadeira):** o domínio $\mathbb{R}^{N_v \times d_v}$ tem dimensão real $N_v d_v = 4 Q d_v$.'
+        - type: list
+          style: bullet
+          items:
+            - title: '*PatchMerger* $2 \times 2$'
+              text: 'A reorganização $2 \times 2$ é um isomorfismo $\mathbb{R}^{4 Q \times d_v} \xrightarrow{\sim} \mathbb{R}^{Q \times 4 d_v}$. Como $d \ge 4 d_v$, basta escolher $\mathbf{W}_1 = [\mathbf{I}_{4 d_v};\, \mathbf{0}_{(d - 4 d_v) \times 4 d_v}]$ e $\mathbf{W}_2 = \mathbf{I}_d$ (vieses nulos) para obter um mapa linear injetor com inversa à esquerda explícita sobre todo $\mathbb{R}^{4 Q \times d_v}$.'
+            - title: '*Perceiver Resampler* linear ($d_c = d_v$)'
+              text: 'Qualquer camada linear que comprime $\mathbf{H}_v \in \mathbb{R}^{4 Q \times d_v}$ em $Q$ vetores latentes $\mathbf{L} \in \mathbb{R}^{Q \times d_v}$ (antes de projetar para $\mathbb{R}^{Q \times d}$) fatora-se por um espaço intermediário de dimensão $Q d_v$. Pelo teorema do núcleo e da imagem, o núcleo tem dimensão $\dim \ker \ge 4 Q d_v - Q d_v = \mathbf{3 Q d_v > 0}$: existem infinitos pares de imagens distintas colapsadas no mesmo tensor de saída.'
+      audit_points:
+        - 'Demonstrou na InfoNCE o salto de $1 - P_{11}$ para $\approx 0{,}5000$ e a queda de $P_{13}$ para metade sob falso negativo.'
+        - 'Mostrou a invariância exata de $1 - p_{11}$ e $p_{13}$ no SigLIP pela independência de $p_{1j} = \sigma(t c_{1j} + b)$.'
+        - 'Construiu explicitamente os pesos injetores do *PatchMerger* para $d \ge 4 d_v$ e aplicou posto-nulidade ($\dim \ker \ge 3 Q d_v$) ao *Perceiver*.'
+      common_pitfall: 'Achar que o falso negativo na InfoNCE afeta apenas $\mathbf{t}_2$ e $\mathbf{t}_3$ sem notar o salto brutal de $1 - P_{11}$ na diagonal, ou em (b) olhar só a dimensão final $Q d$ do *Perceiver* esquecendo o gargalo interno $Q d_c$.'
+      sanity_check: 'Para $Q = 8, d_v = 12, d = 48$, o domínio tem $384$ escalares: o *PatchMerger* preserva os $384$ em `(8, 48)`, enquanto o gargalo do *Perceiver* tem apenas $96$ escalares, descartando pelo menos $288$ graus de liberdade.'
+      insight: 'Em tarefas densas como OCR, o *PatchMerger* $2 \times 2$ evita um gargalo linear irreversível porque $d \approx 4 d_v$ no *Prisma-8B* ($4\,096$ frente a $4 \times 1\,152 = 4\,608$), preservando quase toda a capacidade vetorial da grade.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: pratica-parte-02-ex-14
+    number: 14
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 28
+    source_chapters:
+      - cap04
+      - cap05
+      - cap06
+      - cap07
+    title: 'Fronteira da Parte II: arquitetura ponta a ponta do *Prisma-8B* do pré-treino ao *prefill* híbrido'
+    prompt:
+      - type: paragraph
+        text: 'Considere o projeto arquitetural completo do **Prisma-8B** integrando os quatro capítulos da Parte II: torre visual SigLIP-SO400M ($L_v = 27$, $d_v = 1\,152$, $d_{\text{ff},v} = 4\,304$, $P = 14$, $C = 3$), conector multimodal e *backbone* LLM 8B GQA ($L = 32$, $d = 4\,096$, $h = 32$, $n_{\text{kv}} = 8$, $d_{\text{ff}} = 14\,336$, *KV cache* $= 128\text{ KiB/token} = 0{,}125\text{ MiB/token}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a) Pré-treino do codificador visual (Capítulos 04 e 05)'
+            text: 'No pré-treino contrastivo em $B = 32\,768$ pares distribuídos sobre $D = 64$ aceleradores (*logits* em `FP32` de $4\text{ B}$, *embeddings* de $d_e = 1\,152$ circulando em `BF16` de $2\text{ B}$), calcule: (i) a memória de pico dos *logits* no CLIP materializado versus SigLIP *chunked*; (ii) o volume total em $\text{MiB}$ de *embeddings* recebidos por acelerador nos $D - 1$ passos em anel; (iii) o viés inicial ótimo $b^* = -\ln(B - 1)$ e o motivo pelo qual a cabeça MAP é usada aqui e descartada na etapa seguinte.'
+          - title: '(b) Orçamento de conector, máscara híbrida e *prefill* (Capítulos 06 e 07)'
+            text: 'Uma página técnica com tabelas entra em $4$ *tiles* de $336 \times 336\text{ px}$ ($576$ *patches/tile*, total $N_v = 2\,304$) junto a um contexto textual de $T_{\text{txt}} = 256$ *tokens* ($T_{\text{sys}} = 32$, $T_{\text{prompt}} = 160$, $T_{\text{resp}} = 64$). Compare três arquiteturas sob máscara híbrida visual restrita a $\mathcal{V}$: **(1) Modular + *PatchMerger* $2 \times 2$** (`LayerNorm` + $4 d_v \to d \to d$ com vieses), **(2) Modular + *Perceiver Resampler*** ($Q = 64$) e **(3) *Early fusion* contínuo sem compressão** ($2\,304$ *tokens* direto no LLM, sem ViT). Para cada uma, calcule: $N_v''$, *KV cache* visual ($\text{MiB}$), $A_{\text{causal}}$, $A_{\text{hib}}$ e $\Delta_{\text{rel}}$, além dos $\text{TFLOPs}$ totais de *prefill* (ViT nos $4$ *tiles* de $576$ *patches* + LLM completo linear e quadrático), e informe os parâmetros exatos do *PatchMerger*.'
+          - title: '(c) Decisão arquitetural e fronteira para o treinamento em escala'
+            text: 'Justifique por que a arquitetura **(1)** (SigLIP-SO400M sem MAP + *PatchMerger* $2 \times 2$ + máscara híbrida restrita a $\mathcal{V}$) supera tanto o uso direto do vetor contrastivo (falhas composicionais *bag-of-words* do [Capítulo 04](cap04)) quanto as opções **(2)** e **(3)** para páginas técnicas com OCR. Indique quais três desafios práticos de dados, estágios de descongelamento e balanceamento de lotes ficam em aberto ao final desta Parte II.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), trabalhe em potências de $2$ a partir de $b_{\text{loc}} = B / D$; em (b), contabilize os $4$ *tiles* independentes de $576$ *patches* no SigLIP-SO400M (`PatchEmbed` + $27$ blocos) antes de somar o *prefill* linear e quadrático do LLM em $T_{\text{tot}} = N_v'' + 256$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cruze a [Proposição 5.1](cap05#cap05-prop-vies-inicial), a [Equação (5.4)](cap05#cap05-eq-siglip-chunked), as [Equações (6.2)](cap06#cap06-eq-patchmerger) e [(6.3)](cap06#cap06-eq-perceiver), a [Equação (7.4)](cap07#cap07-eq-pares-ativos) e a [Tabela 7.1](cap07#cap07-tab-modular-vs-early).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare, nas três opções, quanto do custo total fica no ViT versus no LLM: comprimir em $Q = 64$ consultas reduz drasticamente o *prefill*, mas rompe a grade 2D sob razão $36\times$; já eliminar o ViT evita o custo visual inicial, mas transfere $4\times$ mais *tokens* para o *backbone* de $8\text{ B}$.'
+    solution:
+      strategy: 'Consolidar a contabilidade distribuída do SigLIP em (a), montar a tabela comparativa exata de *KV cache*, máscara híbrida e TFLOPs (ViT + LLM) em (b) e fundamentar a arquitetura de referência do *Prisma-8B* em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a) Pré-treino distribuído ($B = 32\,768$, $D = 64$, $b_{\text{loc}} = 512$):**'
+        - type: list
+          style: bullet
+          items:
+            - title: 'Memória de pico dos *logits* (`FP32`)'
+              text: 'O CLIP materializado exige $4 \times 32\,768^2\text{ B} = \mathbf{4\,096{,}0\text{ MiB}}$ ($4{,}0\text{ GiB}$), enquanto o SigLIP *chunked* materializa blocos $512 \times 512$ de $\mathbf{1{,}0\text{ MiB}}$ ($4\,096\times$ menor).'
+            - title: 'Tráfego em anel (`BF16`)'
+              text: 'Cada bloco $\mathbf{T}_c$ de $512 \times 1\,152$ em `BF16` ocupa $1{,}125\text{ MiB}$; nos $D - 1 = 63$ passos em anel, cada acelerador recebe $63 \times 1{,}125 = \mathbf{70{,}875\text{ MiB}}$.'
+            - title: 'Viés ótimo e descarte da MAP'
+              text: 'Pela [Proposição 5.1](cap05#cap05-prop-vies-inicial), $b^* = -\ln(32\,767) \approx \mathbf{-10{,}3972}$ (justificando $b_0 = -10$). A cabeça MAP gera o vetor unitário único exigido por $\mathbf{v}_i^\top \mathbf{t}_j$ no pré-treino, mas é descartada no VLM para entregar a grade de $N_v$ *patches* ao conector.'
+        - type: paragraph
+          text: '**(b) Orçamento na página técnica ($4$ *tiles* $\times 576 = 2\,304$ *patches*, $T_{\text{txt}} = 256$):** os parâmetros exatos do *PatchMerger* $2 \times 2$ (`LayerNorm` + $4 d_v \to d \to d$ com vieses) somam $\mathbf{35\,662\,080}$ ($35{,}66\text{ M}$). No ViT SigLIP-SO400M, cada *tile* de $576$ *patches* custa $0{,}5156\text{ TFLOPs}$, logo os $4$ *tiles* somam $\mathbf{2{,}062\text{ TFLOPs}}$. No LLM 8B ($13{,}9586\text{ GFLOPs/token}$ lineares $+ 32 \cdot 4 T_{\text{tot}}^2 \cdot 4\,096$ de atenção, desprezando o custo $< 0{,}2\text{ TFLOPs}$ do conector), a tabela fecha o contraste:'
+        - type: table
+          id: pratica-parte-02-tab-ex14
+          variant: comparison
+          row_headers: true
+          caption: 'Síntese arquitetural no *Prisma-8B* para $N_v = 2\,304$ ($4$ *tiles*) e $T_{\text{txt}} = 256$.'
+          columns:
+            - 'Arquitetura'
+            - '$N_v''$ (*KV*)'
+            - '$A_{\text{causal}} \to A_{\text{hib}}$ ($\Delta_{\text{rel}}$)'
+            - 'ViT + LLM'
+            - 'Total'
+          align: [left, right, right, right, right]
+          rows:
+            - ['**(1) Modular + *PatchMerger* $2\times 2$**', '$576$ ($72{,}0\text{ MiB}$)', '$346\,528 \to 512\,128$ ($47{,}79\%$)', '$2{,}062 + 11{,}977$', '**$14{,}04\text{ TFLOPs}$**']
+            - ['**(2) Modular + *Perceiver* ($Q=64$)**', '$64$ ($8{,}0\text{ MiB}$)', '$51\,360 \to 53\,376$ ($3{,}93\%$)', '$2{,}062 + 4{,}520$', '$6{,}58\text{ TFLOPs}$']
+            - ['**(3) *Early fusion* sem compressão**', '$2\,304$ ($288{,}0\text{ MiB}$)', '$3\,278\,080 \to 5\,931\,136$ ($80{,}93\%$)', '$0 + 39{,}170$', '$39{,}17\text{ TFLOPs}$']
+        - type: paragraph
+          text: 'Mesmo pagando $2{,}062\text{ TFLOPs}$ no ViT, o desenho **(1)** custa **$2{,}79\times$ menos FLOPs totais** e **$4\times$ menos *KV cache*** que o *early fusion* sem compressão **(3)** ($14{,}04$ vs. $39{,}17\text{ TFLOPs}$).'
+        - type: paragraph
+          text: '**(c) Decisão arquitetural e desafios em aberto:** ao entregar os $576$ *tokens* com grade 2D intacta ao LLM sob máscara híbrida restrita a $\mathcal{V}$, a opção **(1)** (i) supera a cegueira composicional *bag-of-words* do vetor único contrastivo [@yuksekgonul2022aro], permitindo que o decodificador combine atributos, relações e dígitos localmente; (ii) evita o gargalo de $36\times$ da opção **(2)** que destrói OCR fino em tabelas [@laurencon2024idefics2; @tong2024cambrian]; (iii) economiza $2{,}79\times$ em computação e $4\times$ em memória frente à opção **(3)**; e (iv) mantém o prefixo visual isolado da pergunta para *prefix caching* e `ignore_index = -100` fora dos $64$ *tokens* de resposta. Restam abertos para a etapa de escala: (1) a curadoria da mistura de dados (pares, documentos intercalados e OCR) para alinhar o conector sem degradar texto puro, (2) a receita multiestágio com taxas de aprendizado diferenciadas para descongelar ViT, conector e LLM sem esquecimento catastrófico, e (3) o balanceamento de carga distribuído entre amostras heterogêneas de texto puro e imagens de alta resolução.'
+      audit_points:
+        - 'Calculou em (a) $4\,096{,}0\text{ MiB}$ vs. $1{,}0\text{ MiB}$, tráfego em anel $70{,}875\text{ MiB}$, $b^* \approx -10{,}3972$ e o papel/descarte da MAP.'
+        - 'Obteve em (b) $35{,}662\,080$ parâmetros, *KV cache* ($72, 8, 288\text{ MiB}$), $\Delta_{\text{rel}}$ ($47{,}79\%, 3{,}93\%, 80{,}93\%$) e TFLOPs totais ($14{,}04,\; 6{,}58,\; 39{,}17$, razão $2{,}79\times$).'
+        - 'Justificou em (c) a superioridade da arquitetura (1) em composição, OCR, custo e *prefix caching*, listando os três gargalos de escala (dados, estágios de descongelamento e balanceamento heterogêneo).'
+      common_pitfall: 'Somar os $2\,304$ *patches* em uma única passagem global do ViT (em vez de $4$ *tiles* independentes de $576$ *patches*) ou esquecer o termo quadrático do LLM ao computar os $39{,}17\text{ TFLOPs}$ do *early fusion*.'
+      sanity_check: 'Na opção (1), o ViT responde por apenas $2{,}062 / 14{,}04 = 14{,}7\%$ dos FLOPs totais de *prefill*, confirmando que o custo dominante permanece no *backbone* LLM e justificando comprimir $N_v$ antes da fusão.'
+      insight: 'Toda a Parte II converge para um princípio unificador: pré-treino contrastivo escalável (SigLIP) fornece a semântica visual, o conector $2 \times 2$ arbitra a fronteira de Pareto entre OCR e *KV cache*, e a máscara híbrida restrita a $\mathcal{V}$ integra visão e linguagem preservando causalidade e reaproveitamento em produção.'
+      verified_by: 'verification/pratica_parte_02_verify.py::verify_ex_14'

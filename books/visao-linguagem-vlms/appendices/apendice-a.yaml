@@ -1,0 +1,792 @@
+id: apendice-a
+kind: appendix
+number: "A"
+title: 'Notação Multimodal, *Shapes* e Formulário de Contabilidade'
+summary: >-
+  Referência rápida congelada do volume: símbolos multimodais globais,
+  convenções de *shapes* de tensores da imagem ao *backbone* de linguagem e
+  formulário fechado das Partes I a V para patchificação, resolução dinâmica,
+  CLIP/SigLIP, conectores, dados, FLOPs do *Prisma-8B*, paralelismo
+  heterogêneo, pós-treinamento, *grounding*, vídeo, inferência, alucinação e
+  arquiteturas unificadas.
+status: revisado
+reading_time_min: 11
+blocks:
+  - type: paragraph
+    lead: true
+    text: >-
+      Este apêndice concentra, em um único ponto de consulta, o dicionário de
+      símbolos, o rastreamento completo de *shapes* e as equações fechadas de
+      contabilidade derivadas ao longo dos vinte capítulos do volume. Use-o
+      como manual de bancada para conferir dimensões de tensores em PyTorch,
+      auditar orçamentos de memória e computação no *Prisma-Nano* e no
+      *Prisma-8B* ou localizar rapidamente a derivação original em cada parte.
+
+  - type: heading
+    id: apendice-a-notacao-shapes
+    level: 2
+    text: 'Convenções de símbolos e *shapes*'
+
+  - type: paragraph
+    text: >-
+      Em todo o livro, imagens entram no codificador visual no formato
+      *channels-first* `(B, C, H, W)` do PyTorch, passam a sequências de
+      *patches* `(B, N_v, d_v)` dentro do *Vision Transformer* (ViT) e são
+      projetadas pelo conector multimodal para `(B, N_v', d)` antes da fusão no
+      fluxo residual do *Large Language Model* (LLM), onde a sequência completa
+      ocupa `(B, T_tot, d)`. Na atenção multicabeça com *Grouped-Query
+      Attention* (GQA), consultas têm formato `(B, h, T_tot, d_k)`, enquanto
+      chaves e valores residentes no *KV cache* ocupam `(B, n_kv, T_tot, d_k)`.
+
+  - type: paragraph
+    text: >-
+      Duas convenções de unidade evitam erros sistemáticos de $7{,}4\%$ ou
+      $\ln 2$ na engenharia de sistemas multimodais. Volumes de memória em GPU
+      (pesos, estados do otimizador, ativações e *KV cache*) usam **base
+      binária** ($1\text{ KiB} = 2^{10}\text{ B}$,
+      $1\text{ MiB} = 2^{20}\text{ B}$, $1\text{ GiB} = 2^{30}\text{ B}$),
+      enquanto vazões de *hardware* seguem **base decimal**
+      ($1\text{ TFLOP/s} = 10^{12}\text{ FLOP/s}$,
+      $1\text{ TB/s} = 10^{12}\text{ B/s}$). Perdas logarítmicas e divergências
+      KL são expressas em *nats* ($\ln$), passando a *bits* ($\log_2$) apenas
+      em entropia de mistura e taxa de bits visual (`bpp`).
+
+  - type: table
+    id: apendice-a-tab-simbolos
+    caption: 'Símbolos multimodais congelados no volume e capítulos de referência.'
+    variant: comparison
+    row_headers: true
+    columns:
+      - 'Símbolo'
+      - 'Significado congelado'
+      - 'Escopo'
+    align:
+      - left
+      - left
+      - center
+    rows:
+      - - '$I \in \mathbb{R}^{H \times W \times C}$'
+        - 'Imagem de entrada com altura $H$, largura $W$ e $C = 3$ canais (em PyTorch: `(B, C, H, W)`).'
+        - '[Cap. 01](cap01)'
+      - - '$P,\; N_v,\; N_v''$'
+        - 'Lado do *patch* ($P \times P$), número bruto de *patches* $N_v = (H/P)(W/P)$ e *tokens* visuais pós-conector $N_v''$.'
+        - '[Cap. 01](cap01), [Cap. 06](cap06)'
+      - - '$L_v,\; d_v,\; h_v$'
+        - 'Camadas, dimensão oculta e cabeças de atenção do codificador visual (ViT).'
+        - '[Cap. 01](cap01)'
+      - - '$L,\; d,\; h,\; n_{\text{kv}},\; d_k$'
+        - 'Camadas, dimensão oculta, cabeças de consulta, cabeças $K/V$ em GQA e dimensão por cabeça ($d_k = d/h$) do *backbone* LLM.'
+        - '[Cap. 00](cap00), [Cap. 07](cap07)'
+      - - '$T_{\text{txt}},\; T_{\text{tot}}$'
+        - 'Número de *tokens* de texto e comprimento total da sequência fundida ($T_{\text{tot}} = N_v'' + T_{\text{txt}}$).'
+        - '[Cap. 07](cap07), [Cap. 10](cap10)'
+      - - '$\mathbf{v}_i,\; \mathbf{t}_j,\; \tau,\; b$'
+        - 'Vetores unitários ($\|\mathbf{v}_i\|_2 = \|\mathbf{t}_j\|_2 = 1$) de imagem e texto, temperatura contrastiva $\tau$ e viés sigmoide $b$ no SigLIP (em contabilidade de memória, $b$ indica bytes por elemento: $2\text{ B}$ em `BF16`).'
+        - '[Cap. 04](cap04), [Cap. 05](cap05)'
+      - - '$T_f,\; \text{FPS},\; (t, y, x)$'
+        - 'Número de quadros amostrados de vídeo, taxa em quadros por segundo e coordenadas 3D do M-RoPE.'
+        - '[Cap. 15](cap15)'
+      - - '$K,\; R$'
+        - 'Camada de poda visual e fração de retenção ($0 < R \le 1$) no *FastV* (em contextos locais, $K$ também indexa filtros, imagens ou *codebook* $K_{\text{cb}}$).'
+        - '[Cap. 16](cap16), [Cap. 17](cap17)'
+
+  - type: paragraph
+    text: >-
+      Para acompanhar como os eixos espaciais da imagem se transformam em eixo
+      sequencial compartilhado com o texto, siga o percurso de *shapes* de um
+      passe *forward* completo no *Prisma-VLM* no diagrama abaixo.
+
+  - type: diagram
+    id: apendice-a-diag-fluxo-shapes
+    title: 'Fluxo de shapes no passe forward de um VLM modular (Prisma-VLM)'
+    engine: mermaid
+    source: |
+      flowchart TD
+        IMG["Imagem: (B, C, H, W)"] --> PATCH["Conv2d(C, d_v, k=P, s=P) → (B, N_v, d_v)"]
+        PATCH --> VIT["ViT (L_v blocos + RoPE-2D) → H_v: (B, N_v, d_v)"]
+        VIT --> MERGE["PatchMerger 2×2 + MLP → Z_vis: (B, N_v', d)"]
+        TXT["Texto x_ids: (B, T_txt)"] --> EMB["W_E lookup → E_txt: (B, T_txt, d)"]
+        MERGE --> FUSE["Fusão no fluxo residual → H^(0): (B, T_tot, d)"]
+        EMB --> FUSE
+        FUSE --> QPROJ["W_Q + M-RoPE 3D → Q: (B, h, T_tot, d_k)"]
+        FUSE --> KVPROJ["W_K, W_V (RoPE em K) → K, V: (B, n_kv, T_tot, d_k)"]
+        QPROJ --> ATT["Atenção híbrida/causal + W_O → (B, T_tot, d)"]
+        KVPROJ --> ATT
+        ATT --> FFN["L blocos SwiGLU + RMSNorm → (B, T_tot, d)"]
+        FFN --> WU["W_U → Logits: (B, T_tot, |V|)"]
+    caption: 'Evolução exata das dimensões de tensores da entrada visual `(B, C, H, W)` e textual `(B, T_txt)` até os *logits* sobre o vocabulário em `(B, T_tot, |V|)`; na geração passo a passo, o eixo temporal de $Q$ cai para $1$ enquanto $K$ e $V$ leem o *KV cache*.'
+    alt: 'Fluxograma de shapes de tensores em um VLM modular: imagem (B, C, H, W) entra em Conv2d produzindo (B, N_v, d_v), passa por L_v blocos ViT com RoPE-2D, é comprimida pelo PatchMerger 2x2 para (B, N_v prime, d), funde-se com embeddings textuais (B, T_txt, d) em (B, T_tot, d), projeta em Q (B, h, T_tot, d_k) e K, V (B, n_kv, T_tot, d_k) com M-RoPE 3D, atravessa atenção híbrida ou causal e L blocos SwiGLU até logits (B, T_tot, |V|).'
+
+  - type: paragraph
+    text: >-
+      Repare nos três pontos de mudança de geometria: a convolução sem
+      sobreposição troca `(H, W)` por `N_v`, o *PatchMerger* $2 \times 2$
+      quadruplica canais antes de reduzir $N_v$ por $4\times$ e a fusão no
+      fluxo residual elimina a fronteira de formato entre visão e texto dentro
+      do *backbone*. A tabela seguinte detalha cada estágio, o formato dos
+      pesos e o capítulo da derivação.
+
+  - type: table
+    id: apendice-a-tab-shapes-vlm
+    caption: 'Tabela operacional de *shapes* por estágio no *Prisma-VLM*.'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Estágio'
+      - 'Operação principal'
+      - 'Peso(s)'
+      - 'Saída'
+      - 'Ref.'
+    align:
+      - left
+      - left
+      - center
+      - center
+      - center
+    rows:
+      - - 'Imagem bruta'
+        - 'Tensor normalizado `float32`/`bf16`'
+        - '—'
+        - '`(B, C, H, W)`'
+        - '[Cap. 01](cap01)'
+      - - 'Patchificação'
+        - '`Conv2d(C, d_v, kernel=P, stride=P)` + *flatten*'
+        - '`(d_v, C, P, P)`'
+        - '`(B, N_v, d_v)`'
+        - '[Cap. 01](cap01#cap01-eq-conv-equiv)'
+      - - 'Codificador ViT'
+        - '$L_v$ blocos bidirecionais + RoPE-2D'
+        - '$\Theta_{\text{ViT}}$'
+        - '`(B, N_v, d_v)`'
+        - '[Cap. 01](cap01#cap01-eq-vit-bloco), [Cap. 02](cap02#cap02-eq-rope2d-matriz)'
+      - - 'Conector $2 \times 2$'
+        - 'Agrupamento 2D $(G_h/2, G_w/2, 4d_v)$ + MLP'
+        - '`(4 d_v, d)` e `(d, d)`'
+        - '`(B, N_v'', d)`'
+        - '[Cap. 06](cap06#cap06-eq-patchmerger)'
+      - - 'Fusão residual'
+        - 'Substituição de `<image>` por $\mathbf{Z}_{\text{vis}}$'
+        - '$W_E$: `(|V|, d)`'
+        - '`(B, T_tot, d)`'
+        - '[Cap. 07](cap07#cap07-eq-sequencia-fundida)'
+      - - 'Projeções GQA + M-RoPE'
+        - 'Projeção $Q$ e $K, V$ com rotação 3D $(t, y, x)$'
+        - '$W_Q$: `(d, d)`; $W_{K,V}$: `(d, n_kv·d_k)`'
+        - '`(B, h, T_tot, d_k)` / `(B, n_kv, T_tot, d_k)`'
+        - '[Cap. 15](cap15#cap15-eq-mrope-3d)'
+      - - 'Atenção e saída'
+        - 'Máscara híbrida ou causal + SwiGLU + $W_U$'
+        - '$L$ blocos + $W_U$: `(d, |V|)`'
+        - '`(B, T_tot, |V|)`'
+        - '[Cap. 07](cap07#cap07-eq-mascara-hibrida)'
+
+  - type: callout
+    variant: pitfall
+    id: apendice-a-pitfall-shapes
+    title: 'Três erros silenciosos de *shape* em VLMs'
+    blocks:
+      - type: list
+        style: bullet
+        items:
+          - title: 'Agrupar $2 \times 2$ sobre a lista 1D achatada'
+            text: >-
+              Executar `view(B, N_v // 4, 4 * d_v)` diretamente na sequência
+              achatada mistura quatro *patches* consecutivos da mesma linha em
+              vez de uma subgrade $2 \times 2$. Restaure sempre
+              `(B, G_h, G_w, d_v)` antes do rearranjo ([Cap. 06](cap06#cap06-pitfall-reshape-2d)).
+          - title: 'Desalinhamento de rótulos após expandir `<image>`'
+            text: >-
+              Trocar $1$ marcador `<image>` por $N_v'$ vetores desloca em
+              $N_v' - 1$ posições todos os índices textuais seguintes; a
+              máscara de perda deve ser construída na sequência já expandida
+              ([Cap. 07](cap07#cap07-pitfall-shift-perda)).
+          - title: 'Gravar $h$ cabeças em vez de $n_{\text{kv}}$ no *KV cache*'
+            text: >-
+              No *Prisma-8B* ($h = 32, n_{\text{kv}} = 8$), expandir $K$ e $V$
+              antes de gravar na HBM multiplica o custo do cache visual por
+              $4\times$, de $128\text{ KiB}$ para $512\text{ KiB}$ por *token*
+              ([Cap. 16](cap16#cap16-eq-ttft-tpot)).
+
+  - type: heading
+    id: apendice-a-parte-1
+    level: 2
+    text: 'Parte I: *patches*, posição e visão'
+
+  - type: paragraph
+    text: >-
+      A Parte I estabelece como pixels viram sequências processáveis por
+      Transformers ([Cap. 01](cap01#cap01-eq-patchificacao)), prova a
+      equivalência exata da patchificação com `Conv2d` de passo $P$
+      ([Cap. 01](cap01#cap01-eq-conv-equiv)), compara o ladrilhamento *AnyRes*
+      com a resolução nativa *NaViT* ([Cap. 02](cap02#cap02-eq-anyres-tokens) e
+      [Cap. 02](cap02#cap02-eq-navit-tokens)) e deriva a invariância relativa
+      do RoPE-2D ([Cap. 02](cap02#cap02-eq-rope2d-relativo)):
+
+  - type: formula
+    id: apendice-a-eq-parte1-patch-res
+    label: "(A.1)"
+    latex: |
+      \begin{aligned}
+      N_v &= \frac{H}{P}\cdot\frac{W}{P}, \qquad
+      \Theta_{\text{patch}} = d_v\,(P^2 C + 1), \\
+      \operatorname{FLOPs}_{\text{patch}} &= 2\,H W C\,d_v, \qquad
+      N_v' = \frac{N_v}{m^2}, \\
+      N_v^{\text{AnyRes}}(r, c) &= (r \cdot c + 1)\!\left(\frac{S}{P}\right)^2, \qquad
+      N_v^{\text{nativo}} = \frac{H'}{P}\cdot\frac{W'}{P}, \\
+      R_{\Theta;\,(y, x)}^{(2\text{D})} &= \operatorname{diag}\!\Bigl(R_{\Theta, y}^{(d_k/2)},\; R_{\Theta, x}^{(d_k/2)}\Bigr), \qquad
+      \omega_j = \theta^{-4j/d_k}, \\
+      \bigl(R_{\Theta;\,(y_1, x_1)}^{(2\text{D})}\mathbf{q}\bigr)^\top
+      \bigl(R_{\Theta;\,(y_2, x_2)}^{(2\text{D})}\mathbf{k}\bigr)
+      &= (\mathbf{q}^{(y)})^\top R_{\Theta, y_2 - y_1}^{(d_k/2)} \mathbf{k}^{(y)} \\
+      &\quad + (\mathbf{q}^{(x)})^\top R_{\Theta, x_2 - x_1}^{(d_k/2)} \mathbf{k}^{(x)}
+      \end{aligned}
+    intuition: >-
+      A projeção inicial depende apenas dos pixels totais $HWC$, enquanto a
+      escolha entre *AnyRes* e *NaViT* governa quantos *tokens* $N_v$ alimentam
+      o termo quadrático da atenção sob geometria relativa 2D.
+    annotations:
+      - symbol: '(r, c),\; S,\; m'
+        meaning: 'Grade de $r \times c$ ladrilhos de lado $S$ mais $1$ visão global no *AnyRes* ([Cap. 02](cap02#cap02-eq-anyres-tokens)); fator de fusão espacial $m$ ($m = 2$ no *PatchMerger* $2 \times 2$).'
+      - symbol: 'H'',\; W'''
+        meaning: 'Dimensões arredondadas ao múltiplo mais próximo de $mP$ no regime nativo *NaViT* / Qwen2-VL ([Cap. 02](cap02#cap02-eq-navit-tokens)).'
+
+  - type: paragraph
+    text: >-
+      Para codificadores pré-treinados sem rótulos, o *Masked Autoencoder*
+      (MAE) [@he2021mae] explora o custo quadrático de camada do ViT processando
+      apenas os *patches* visíveis ([Cap. 03](cap03#cap03-eq-mae-loss) e
+      [Cap. 03](cap03#cap03-eq-vit-flops)), o DINOv2 [@oquab2023dinov2] combina
+      média móvel exponencial (EMA) com centralização para impedir colapso
+      ([Cap. 03](cap03#cap03-eq-dinov2-ema-loss)) e os *register tokens*
+      [@darcet2023registers] eliminam artefatos de norma alta por um sobrecusto
+      exato fechado ([Cap. 03](cap03#cap03-eq-custo-registers)):
+
+  - type: formula
+    id: apendice-a-eq-parte1-ssl-reg
+    label: "(A.2)"
+    latex: |
+      \begin{aligned}
+      \mathcal{L}_{\text{MAE}} &= \frac{1}{|\mathcal{M}|}\sum_{i \in \mathcal{M}}
+        \bigl\|\hat{\mathbf{p}}_i - \tilde{\mathbf{p}}_i\bigr\|_2^2, \\
+      \operatorname{FLOPs}_{\text{camada}}(N, d_v) &= 4 N d_v (6 d_v + N), \\
+      \operatorname{FLOPs}_{\text{ViT}} &= 2 H W C d_v + L_v \Bigl[N_v(8 d_v^2 + 4 d_v d_{\text{ff}}) + 4 N_v^2 d_v\Bigr], \\
+      \Delta_{\text{reg}}(N_0, R_{\text{reg}}, d_v)
+      &= \frac{\operatorname{FLOPs}_{\text{camada}}(N_0 + R_{\text{reg}}, d_v)}{\operatorname{FLOPs}_{\text{camada}}(N_0, d_v)} - 1 \\
+      &= \frac{R_{\text{reg}}}{N_0} \cdot \frac{6 d_v + 2 N_0 + R_{\text{reg}}}{6 d_v + N_0}
+      \end{aligned}
+    intuition: >-
+      Remover $75\%$ dos *patches* no MAE reduz o custo do codificador em mais
+      de $4\times$, enquanto adicionar $R_{\text{reg}} \ll N_0$ registradores
+      custa menos de $2\%$ em FLOPs e limpa os mapas de atenção.
+    annotations:
+      - symbol: '\mathcal{M},\; \tilde{\mathbf{p}}_i'
+        meaning: 'Conjunto de *patches* mascarados e seus pixels normalizados por *patch* no MAE ([Cap. 03](cap03#cap03-eq-mae-loss)).'
+      - symbol: 'N_0,\; R_{\text{reg}}'
+        meaning: 'Número base de *tokens* do ViT ($N_v$ ou $N_v + 1$) e quantidade de *register tokens* descartados na saída ([Cap. 03](cap03#cap03-eq-custo-registers)).'
+
+  - type: heading
+    id: apendice-a-parte-2
+    level: 2
+    text: 'Parte II: contraste, conectores e fusão'
+
+  - type: paragraph
+    text: >-
+      Na Parte II, o alinhamento contrastivo na hiperesfera unitária compara a
+      perda simétrica InfoNCE do CLIP [@radford2021clip] — dependente de uma
+      barreira global de *softmax* sobre a matriz $B \times B$
+      ([Cap. 04](cap04#cap04-eq-infonce-clip) e
+      [Cap. 05](cap05#cap05-eq-memoria-allgather)) — à perda sigmoide pareada do
+      SigLIP [@zhai2023siglip], cuja fatoração em blocos (*chunked*) reduz a
+      memória de similaridade por $D^2$ entre $D$ aceleradores
+      ([Cap. 05](cap05#cap05-eq-siglip-loss) e
+      [Cap. 05](cap05#cap05-eq-siglip-chunked)):
+
+  - type: formula
+    id: apendice-a-eq-parte2-contrastivo
+    label: "(A.3)"
+    latex: |
+      \begin{aligned}
+      S_{ij} &= \frac{\mathbf{v}_i^\top \mathbf{t}_j}{\tau}, \qquad
+      M_{\text{CLIP}}(B) = 4\,B^2\text{ B}, \\
+      \mathcal{L}_{\text{CLIP}} &= -\frac{1}{2B}\sum_{i=1}^{B}
+        \left(\log \frac{e^{S_{ii}}}{\sum_{j=1}^{B} e^{S_{ij}}}
+            + \log \frac{e^{S_{ii}}}{\sum_{j=1}^{B} e^{S_{ji}}}\right), \\
+      \mathcal{L}_{\text{SigLIP}} &= -\frac{1}{B}\sum_{i=1}^{B}\sum_{j=1}^{B}
+        \log \sigma\!\bigl(z_{ij}\,(t\,\mathbf{v}_i^\top \mathbf{t}_j + b)\bigr), \quad
+      z_{ij} = \begin{cases} +1, & i = j, \\ -1, & i \ne j, \end{cases} \\
+      M_{\text{chunk}}(B, D) &= 4\!\left(\frac{B}{D}\right)^2 = \frac{M_{\text{CLIP}}(B)}{D^2}, \\
+      \frac{\partial \mathcal{L}_{\text{SigLIP}}}{\partial \mathbf{v}_i}
+      &= -\frac{t}{B}(1 - p_{ii})\mathbf{t}_i + \frac{t}{B}\sum_{j \ne i} p_{ij}\,\mathbf{t}_j
+      \end{aligned}
+    intuition: >-
+      Enquanto o CLIP exige reunir todos os $B$ pares para calcular a função de
+      partição da *softmax*, o SigLIP avalia cada par $(i, j)$ de forma
+      independente, permitindo lotes de $32\,768$ pares sem explosão de VRAM.
+    annotations:
+      - symbol: 't,\; b,\; p_{ij}'
+        meaning: 'Escala positiva $t = \exp(\alpha)$ (equivalente a $1/\tau$), viés inicializado negativo ($b \approx -10$) para evitar explosão em $B^2 - B$ negativos e probabilidade sigmoide $p_{ij} = \sigma(t\,\mathbf{v}_i^\top \mathbf{t}_j + b)$ ([Cap. 05](cap05#cap05-eq-siglip-grad)).'
+      - symbol: 'D'
+        meaning: 'Número de dispositivos que trocam blocos locais de tamanho $B/D$ em anel no SigLIP *chunked* ([Cap. 05](cap05#cap05-eq-siglip-chunked)).'
+
+  - type: paragraph
+    text: >-
+      A ponte entre o codificador visual e o LLM é governada pelo conector
+      multimodal — projetor MLP [@liu2023llava15], *PatchMerger* $2 \times 2$
+      [@chen2023internvl; @wang2024qwen2vl] ou *Perceiver Resampler*
+      [@alayrac2022flamingo] ([Cap. 06](cap06#cap06-eq-projetor-mlp),
+      [Cap. 06](cap06#cap06-eq-patchmerger) e
+      [Cap. 06](cap06#cap06-eq-perceiver)) — e pela máscara híbrida que libera
+      atenção bidirecional no bloco visual $\mathcal{V}$ preservando causalidade
+      no texto ([Cap. 07](cap07#cap07-eq-mascara-hibrida) e
+      [Cap. 07](cap07#cap07-eq-pares-ativos)):
+
+  - type: formula
+    id: apendice-a-eq-parte2-conectores-fusao
+    label: "(A.4)"
+    latex: |
+      \begin{aligned}
+      \Theta_{\text{MLP}} &= d_{\text{mid}}(d_v + 1) + d(d_{\text{mid}} + 1), \qquad
+      N_v'^{\,\text{PM}} = \frac{N_v}{4}, \\
+      \operatorname{FLOPs}_{\text{Perceiver}} &= 4 L_c Q N_v d_c, \\
+      M^{\text{hib}}_{i,j} &=
+      \begin{cases}
+        0, & \text{se } j \le i \;\text{ ou }\; (i \in \mathcal{V} \text{ e } j \in \mathcal{V}), \\
+        -\infty, & \text{caso contrário,}
+      \end{cases} \\
+      A_{\text{causal}} &= \frac{T_{\text{tot}}(T_{\text{tot}} + 1)}{2}, \qquad
+      A_{\text{hib}} = A_{\text{causal}} + \frac{N_v'(N_v' - 1)}{2}, \\
+      \Delta_{\text{rel}} &= \frac{N_v'(N_v' - 1)}{T_{\text{tot}}(T_{\text{tot}} + 1)}
+      \end{aligned}
+    intuition: >-
+      O *PatchMerger* preserva topologia 2D cortando $N_v$ em $4\times$, o
+      Perceiver fixa $N_v' = Q$ ao preço de perder detalhe fino e a máscara
+      híbrida acrescenta exatamente $\binom{N_v'}{2}$ pares ativos sobre o
+      triângulo causal.
+    annotations:
+      - symbol: 'L_c,\; Q,\; d_c'
+        meaning: 'Camadas de atenção cruzada, número fixo de consultas latentes aprendidas ($N_v'' = Q$) e largura do *Perceiver Resampler* ([Cap. 06](cap06#cap06-eq-perceiver)).'
+      - symbol: '\Delta_{\text{rel}}'
+        meaning: 'Acréscimo relativo de pares ativos na máscara híbrida; tende a $+100\%$ quando $N_v'' \approx T_{\text{tot}}$ ([Cap. 07](cap07#cap07-eq-pares-ativos)).'
+
+  - type: heading
+    id: apendice-a-parte-3
+    level: 2
+    text: 'Parte III: dados, FLOPs e paralelismo'
+
+  - type: paragraph
+    text: >-
+      A Parte III quantifica o treinamento em escala desde a curadoria até o
+      cluster multi-GPU. O funil multiplicativo de filtragem e a fração de
+      *tokens* efetivamente supervisionados $\rho_{\text{sup}}$ medem quanto do
+      orçamento gera gradiente textual ([Cap. 08](cap08#cap08-eq-retencao-funil)
+      e [Cap. 08](cap08#cap08-eq-prop-supervisao)), enquanto o descongelamento em
+      estágios separa a memória estática AdamW entre parâmetros treináveis e
+      congelados ([Cap. 09](cap09#cap09-eq-memoria-adamw) e
+      [Cap. 09](cap09#cap09-eq-gradiente-misto)):
+
+  - type: formula
+    id: apendice-a-eq-parte3-dados-memoria
+    label: "(A.5)"
+    latex: |
+      \begin{aligned}
+      r_{\text{ef}} &= \frac{N_{\text{final}}}{N_0} = \prod_{k=1}^{K} r_k, \\
+      \rho_{\text{sup}} &= \frac{D_{\text{txt}}}{D_{\text{vis}} + D_{\text{txt}}}
+      = \alpha_{\text{txt}} + (1 - \alpha_{\text{txt}})\,\frac{1}{1 + \gamma}, \\
+      M_{\text{otim}}(\Psi_{\text{tr}}, \Psi_{\text{cong}}) &= 16\,\Psi_{\text{tr}} + 2\,\Psi_{\text{cong}} \;\;(\text{bytes}), \\
+      \eta_{\text{ViT},\max} &= \rho_v\,\eta_{\text{LLM},\max}, \qquad
+      p_{\text{txt}}^* = \frac{-c\,r}{1 - c\,r} \;\;(c < 0)
+      \end{aligned}
+    intuition: >-
+      Cada parâmetro congelado custa apenas $2\text{ B}$ em `BF16` em vez de
+      $16\text{ B}$ com gradientes e estados AdamW `FP32`, e manter uma fração
+      mínima $p_{\text{txt}}^*$ de texto puro impede o esquecimento linguístico
+      sob gradientes conflitantes ($c < 0$).
+    annotations:
+      - symbol: '\gamma,\; \alpha_{\text{txt}}'
+        meaning: 'Razão média de *tokens* visuais por *token* textual em amostras multimodais ($\gamma = \bar{N}_v'' / \bar{T}_{\text{txt}}$) e fração do orçamento dedicada a texto puro ([Cap. 08](cap08#cap08-eq-prop-supervisao)).'
+      - symbol: '\Psi_{\text{tr}},\; \Psi_{\text{cong}}'
+        meaning: 'Parâmetros treináveis ($16\text{ B}$: pesos `BF16`, gradientes `BF16`, mestre + momentos `FP32`) e congelados ($2\text{ B}$ apenas em `BF16`) ([Cap. 09](cap09#cap09-eq-memoria-adamw)).'
+
+  - type: paragraph
+    text: >-
+      No custo computacional e distribuído, a decomposição aditiva
+      $C_{\text{VLM}} = C_{\text{ViT}} + C_{\text{proj}} + C_{\text{LLM}}$
+      separa termos lineares e quadráticos ([Cap. 10](cap10#cap10-eq-flops-vlm)
+      e [Cap. 10](cap10#cap10-eq-limiares-quadraticos)), o empacotamento
+      `cu_seqlens` com *FlashAttention* [@dao2022flashattention] elimina o
+      desperdício de *padding* ([Cap. 10](cap10#cap10-eq-packing-economia)),
+      a eficiência de passo $\eta_{\text{step}}$ mede ociosidade por
+      desequilíbrio entre *ranks* ([Cap. 11](cap11#cap11-eq-eficiencia-passo))
+      e a razão entre *Ring Attention* e *DeepSpeed-Ulysses* determina qual
+      paralelismo de contexto comunica menos sob GQA
+      ([Cap. 11](cap11#cap11-eq-comm-ulysses) e
+      [Cap. 11](cap11#cap11-eq-comm-ring)):
+
+  - type: formula
+    id: apendice-a-eq-parte3-flops-dist
+    label: "(A.6)"
+    latex: |
+      \begin{aligned}
+      C_{\text{VLM}} &= \underbrace{2 N_{\text{ViT}}^{\text{mat}} N_v + 4 L_v N_v^2 d_v}_{C_{\text{ViT}}}
+      + \underbrace{2 N_{\text{proj}} N_v'}_{C_{\text{proj}}} \\
+      &\quad + \underbrace{2 N_{\text{LLM}}^{\text{mat}} T_{\text{tot}} + 4 \eta_{\text{mask}} L T_{\text{tot}}^2 d}_{C_{\text{LLM}}}, \\
+      C_{\text{treino}} &= 3\,C_{\text{VLM}}, \qquad
+      \eta_{\text{step}} = \frac{\sum_{r=0}^{G-1} C_r}{G \max_{0 \le r < G} C_r}, \\
+      V_{\text{Ulysses}} &= \frac{P_{\text{sp}} - 1}{P_{\text{sp}}}\cdot\frac{T}{P_{\text{sp}}}\cdot 2(d + d_{\text{kv}})\,b, \\
+      V_{\text{Ring}} &= (P_{\text{sp}} - 1)\cdot\frac{T}{P_{\text{sp}}}\cdot 2 d_{\text{kv}}\,b, \qquad
+      \frac{V_{\text{Ring}}}{V_{\text{Ulysses}}} = \frac{P_{\text{sp}}\,d_{\text{kv}}}{d + d_{\text{kv}}}
+      \end{aligned}
+    intuition: >-
+      O *rank* mais lento dita o relógio do passo inteiro ($\eta_{\text{step}}$),
+      e sob GQA ($d_{\text{kv}} \ll d$) o paralelismo *Ring* comunica menos que
+      *Ulysses* quando $P_{\text{sp}}$ é moderado, mas *Ulysses* vence para
+      grupos grandes desde que $P_{\text{sp}} \le n_{\text{kv}}$.
+    annotations:
+      - symbol: '\eta_{\text{mask}}'
+        meaning: 'Fator da máscara de atenção no LLM: $1$ para atenção densa/híbrida no bloco visual e $1/2$ para atenção causal pura ([Cap. 10](cap10#cap10-eq-flops-vlm)).'
+      - symbol: 'P_{\text{sp}},\; d_{\text{kv}}'
+        meaning: 'Grau de paralelismo de sequência e dimensão agregada de chaves/valores $d_{\text{kv}} = n_{\text{kv}} d_k$ ([Cap. 11](cap11#cap11-eq-comm-ulysses)).'
+
+  - type: paragraph
+    text: >-
+      A tabela abaixo congela as constantes de *forward* ($B = 1$) do
+      *Prisma-8B* que alimentam todos os cálculos de FLOPs, *packing*, vídeo e
+      *prefill* das Partes III a V ([Cap. 10](cap10#cap10-tab-prisma8b-constantes)).
+
+  - type: table
+    id: apendice-a-tab-prisma8b-flops
+    caption: 'Constantes de contabilidade de FLOPs (*forward*, $B = 1$) e limiares quadráticos no *Prisma-8B*.'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Submodelo do *Prisma-8B*'
+      - 'Comprimento'
+      - 'Pesos ($N_{\text{mat}}$)'
+      - 'Linear / *token*'
+      - 'Quadrático e cruzamento'
+    align:
+      - left
+      - center
+      - right
+      - right
+      - right
+    rows:
+      - - '**ViT** ($L_v = 27, d_v = 1\,152, d_{\text{ff},v} = 4\,304$)'
+        - '$N_v = 4 N_v''$'
+        - '$411{,}75\text{ M}$'
+        - '$0{,}8235\text{ GFLOPs}$'
+        - '$124\,416\,N_v^2$ ($N_v^\star = 6\,608$)'
+      - - '***PatchMerger* $2 \times 2$** ($4 d_v \to d \to d$)'
+        - '$N_v''$'
+        - '$35{,}65\text{ M}$'
+        - '$0{,}0713\text{ GFLOPs}$'
+        - '$0$ (puramente linear)'
+      - - '**LLM 8B** ($L = 32, d = 4\,096, n_{\text{kv}} = 8$)'
+        - '$T_{\text{tot}}$'
+        - '$6{,}979\text{ B}$'
+        - '$13{,}9586\text{ GFLOPs}$'
+        - '$524\,288\,\eta_{\text{mask}} T_{\text{tot}}^2$ ($T^\star = 26\,624 / 53\,248$)'
+
+  - type: heading
+    id: apendice-a-parte-4
+    level: 2
+    text: 'Parte IV: pós-treino, *grounding* e vídeo'
+
+  - type: paragraph
+    text: >-
+      Na Parte IV, o ajuste fino visual com LoRA [@hu2021lora] mantém os pesos
+      base congelados e funde $\frac{\alpha}{r}\mathbf{B}\mathbf{A}$ sem custo
+      adicional na inferência ([Cap. 12](cap12#cap12-eq-lora-parametrizacao) e
+      [Cap. 12](cap12#cap12-eq-lora-fusao)). Para combater a cegueira visual do
+      DPO padrão [@rafailov2023direct], o mDPO [@wang2024mdpo] acrescenta a
+      margem condicional sobre imagem degradada $\tilde{I}$ ($\mathcal{L}_{\text{CoPO}}$)
+      e a âncora de recompensa ($\mathcal{L}_{\text{anc}}$)
+      ([Cap. 13](cap13#cap13-eq-mdpo-total)), enquanto o GRPO
+      [@shao2024deepseekmath] normaliza recompensas verificáveis em grupos de
+      $G$ trajetórias sem rede crítica ([Cap. 13](cap13#cap13-eq-grpo-vantagem)
+      e [Cap. 13](cap13#cap13-eq-grpo-objetivo)):
+
+  - type: formula
+    id: apendice-a-eq-parte4-alinhamento
+    label: "(A.7)"
+    latex: |
+      \begin{aligned}
+      \mathbf{W}' &= \mathbf{W}_0 + \frac{\alpha}{r}\,\mathbf{B}\mathbf{A}, \qquad
+      \psi_{\text{LoRA}} = r\,(d_{\text{in}} + d_{\text{out}}), \\
+      \mathcal{L}_{\text{mDPO}}(\theta)
+      &= \underbrace{-\log \sigma\!\bigl(\hat{r}_\theta(I, x, y_w) - \hat{r}_\theta(I, x, y_l)\bigr)}_{\mathcal{L}_{\text{DPO}}} \\
+      &\quad + \underbrace{-\log \sigma\!\bigl(\hat{r}_\theta(I, x, y_w) - \hat{r}_\theta(\tilde{I}, x, y_w)\bigr)}_{\mathcal{L}_{\text{CoPO}}} \\
+      &\quad + \underbrace{-\log \sigma\!\bigl(\hat{r}_\theta(I, x, y_w) - \delta_{\text{anc}}\bigr)}_{\mathcal{L}_{\text{anc}}}, \\
+      A_i &= \frac{R_i - \bar{R}}{\sigma_R + \epsilon}, \\
+      \mathcal{J}_{\text{GRPO}}(\theta)
+      &= \frac{1}{G}\sum_{i=1}^{G}\frac{1}{|o_i|}\sum_{t=1}^{|o_i|}
+      \Bigl[\min\!\bigl(\rho_{i,t} A_i,\, \operatorname{clip}(\rho_{i,t}, 1 \pm \varepsilon_{\text{clip}}) A_i\bigr) \\
+      &\qquad\qquad\qquad\qquad - \beta_{\text{KL}}\,\widehat{\mathbb{D}}_{\text{KL}}(\pi_\theta \,\|\, \pi_{\text{ref}})\Bigr]
+      \end{aligned}
+    intuition: >-
+      $\mathcal{L}_{\text{CoPO}}$ obriga a resposta escolhida a depender da
+      imagem íntegra $I$ em vez do *prior* textual, $\mathcal{L}_{\text{anc}}$
+      impede o colapso simultâneo de verossimilhança e o GRPO dispensa o
+      crítico usando a média do grupo como *baseline*.
+    annotations:
+      - symbol: '\hat{r}_\theta(I, x, y)'
+        meaning: 'Recompensa implícita $\beta \log \bigl(\pi_\theta(y \mid I, x)/\pi_{\text{ref}}(y \mid I, x)\bigr)$ ([Cap. 13](cap13#cap13-eq-dpo-padrao)).'
+      - symbol: '\rho_{i,t},\; \widehat{\mathbb{D}}_{\text{KL}}'
+        meaning: 'Razão de importância $\pi_\theta / \pi_{\text{old}}$ e estimador não negativo $\pi_{\text{ref}}/\pi_\theta - \log(\pi_{\text{ref}}/\pi_\theta) - 1$ ([Cap. 13](cap13#cap13-eq-grpo-objetivo)).'
+
+  - type: paragraph
+    text: >-
+      Em localização espacial e leitura de documentos, caixas delimitadoras são
+      discretizadas em $Q$ compartimentos uniformes e avaliadas por IoU e GIoU
+      ([Cap. 14](cap14#cap14-eq-quantizacao-caixa),
+      [Cap. 14](cap14#cap14-eq-iou) e [Cap. 14](cap14#cap14-eq-giou)), enquanto
+      o OCR em páginas densas depende da altura-x efetiva e da métrica ANLS
+      [@mathew2020docvqa] ([Cap. 14](cap14#cap14-eq-xheight) e
+      [Cap. 14](cap14#cap14-eq-anls)). Em vídeo, a compressão temporal limita o
+      orçamento $N_{\text{vid}}$ e o M-RoPE 3D [@wang2024qwen2vl] particiona
+      $d_k = d_t + d_y + d_x$ para codificar tempo, altura e largura reduzindo-se
+      exatamente ao RoPE 1D no texto ([Cap. 15](cap15#cap15-eq-tokens-video),
+      [Cap. 15](cap15#cap15-eq-compressao-video) e
+      [Cap. 15](cap15#cap15-eq-mrope-3d)):
+
+  - type: formula
+    id: apendice-a-eq-parte4-grounding-video
+    label: "(A.8)"
+    latex: |
+      \begin{aligned}
+      q_x(x) &= \operatorname{clip}\!\left(\left\lfloor \frac{x}{W}\,Q \right\rfloor,\, 0,\, Q - 1\right), \qquad
+      \hat{x}(q_x) = \frac{q_x + 0{,}5}{Q}\,W, \\
+      \operatorname{IoU}(A, B) &= \frac{|A \cap B|}{|A| + |B| - |A \cap B|}, \\
+      \operatorname{GIoU}(A, B) &= \operatorname{IoU}(A, B) - \frac{|C| - |A \cup B|}{|C|}, \\
+      s_{\text{ANLS}}(\hat{y}, y) &= \begin{cases}
+        1 - \dfrac{d_{\text{Lev}}(\hat{y}, y)}{\max(|\hat{y}|, |y|)}, & \text{se } \operatorname{NL}(\hat{y}, y) < \tau, \\
+        0, & \text{caso contrário,}
+      \end{cases} \\
+      T_f &= \min\!\bigl(\lfloor D \cdot \text{FPS} \rfloor,\, T_{\max}\bigr), \qquad
+      N_{\text{vid}} = \left\lceil \frac{T_f}{s_t} \right\rceil \frac{H' W'}{m^2 P^2}, \\
+      R_{\Theta;\,(t, y, x)}^{(3\text{D})} &= \operatorname{diag}\!\Bigl(R_{\Theta_t, t}^{(d_t)},\; R_{\Theta_y, y}^{(d_y)},\; R_{\Theta_x, x}^{(d_x)}\Bigr), \quad
+      d_t + d_y + d_x = d_k
+      \end{aligned}
+    intuition: >-
+      Quantizar em $Q$ compartimentos limita o erro de reconstrução a
+      $W/(2Q)$, GIoU continua fornecendo gradiente quando caixas não se tocam e
+      atribuir $(t, y, x) = (p, p, p)$ aos *tokens* de texto faz o M-RoPE 3D
+      colapsar exatamente no RoPE 1D.
+    annotations:
+      - symbol: 'C,\; \tau'
+        meaning: 'Menor caixa fechada contendo $A \cup B$ no GIoU ([Cap. 14](cap14#cap14-eq-giou)) e limiar de distância de Levenshtein normalizada no ANLS (padrão $\tau = 0{,}5$, [Cap. 14](cap14#cap14-eq-anls)).'
+      - symbol: 'D,\; s_t'
+        meaning: 'Duração do vídeo em segundos e fator de redução temporal (*stride* $P_t$ na `Conv3d` ou agrupamento temporal, [Cap. 15](cap15#cap15-eq-tokens-video)).'
+
+  - type: heading
+    id: apendice-a-parte-5
+    level: 2
+    text: 'Parte V: inferência, alucinação e unificação'
+
+  - type: paragraph
+    text: >-
+      A Parte V fecha o ciclo com física de inferência, sistemas de *serving*,
+      confiabilidade e geração nativa. O tempo até o primeiro *token* (TTFT)
+      somado pelo ViT, projetor e *prefill* contrasta com o TPOT limitado pela
+      largura de banda HBM ([Cap. 16](cap16#cap16-eq-ttft-tpot)). No
+      *Prisma-8B*, cada *token* visual em `BF16` consome exatamente
+      $2 \cdot 32 \cdot 8 \cdot 128 \cdot 2 = 128\text{ KiB}$ de *KV cache*; a
+      poda *FastV* [@chen2024fastv] corta tanto os FLOPs pós-camada $K$ quanto
+      o cache visual ([Cap. 16](cap16#cap16-eq-fastv-economia)), a paginação em
+      blocos $B_{\text{blk}}$ [@kwon2023efficient] quantifica a fragmentação
+      interna do *prefix caching* ([Cap. 17](cap17#cap17-eq-paginacao-prefixo))
+      e a quantização assimétrica protege ViT e projetor em `BF16` comprimindo o
+      LLM para `W4A16` ([Cap. 17](cap17#cap17-eq-quant-afim-grupo)):
+
+  - type: formula
+    id: apendice-a-eq-parte5-inferencia-serving
+    label: "(A.9)"
+    latex: |
+      \begin{aligned}
+      \text{TTFT} &\ge \frac{B\,(C_{\text{ViT}} + C_{\text{proj}} + C_{\text{LLM}}(T_0))}{F_{\text{peak}}}, \\
+      \text{TPOT} &\ge \frac{M_{\text{pesos}} + M_{\text{KV}}(B, T_{\text{tot}})}{\text{BW}_{\text{HBM}}}, \\
+      M_{\text{KV}}(B, T_{\text{tot}}) &= B\,T_{\text{tot}}\,(2 L n_{\text{kv}} d_k b), \\
+      \rho_{\text{KV}}^{\text{vis}}(K, R) &= \frac{K N_v' + (L - K)\lceil R N_v' \rceil}{L N_v'}, \\
+      \frac{K}{L} + \left(1 - \frac{K}{L}\right)\gamma^2 &\le \rho_{\text{FLOPs}}^{\text{LLM}}(K, R)
+      \le \frac{K}{L} + \left(1 - \frac{K}{L}\right)\gamma, \\
+      \Delta_{\text{VLM}} &= (1 - \alpha_{\text{enc}})\bigl(1 - \rho_{\text{FLOPs}}^{\text{LLM}}\bigr), \\
+      f_{\text{int}} &= \frac{\lceil T / B_{\text{blk}} \rceil B_{\text{blk}} - T}{\lceil T / B_{\text{blk}} \rceil B_{\text{blk}}}, \\
+      b_{\text{eff}}(k, g) &= \frac{k + 32 / g}{8}\;\text{B/peso}, \\
+      M_{\text{pesos}} &= N_{\text{ViT}} b_{\text{ViT}} + N_{\text{proj}} b_{\text{proj}} + N_{\text{LLM}} b_{\text{LLM}}
+      \end{aligned}
+    intuition: >-
+      A poda *FastV* economiza até a fração do LLM sujeita ao teto de Amdahl
+      $(1 - \alpha_{\text{enc}})$, o *prefix caching* evita recomputar o prefixo
+      visual em múltiplos turnos e manter ViT e conector em `BF16` preserva OCR
+      com quase a mesma latência de *decode* de um modelo todo em `INT4`.
+    annotations:
+      - symbol: '\gamma,\; \alpha_{\text{enc}}'
+        meaning: 'Razão pós-poda $\gamma = T_1 / T_0$ com $T_1 = \lceil R N_v'' \rceil + T_{\text{txt}}$ e fração de FLOPs gasta no codificador visual + conector ([Cap. 16](cap16#cap16-eq-cotas-fastv)).'
+      - symbol: 'B_{\text{blk}},\; b_{\text{eff}}(k, g)'
+        meaning: 'Tamanho da página de *KV cache* em *PagedAttention* ([Cap. 17](cap17#cap17-eq-paginacao-prefixo)) e bytes efetivos por peso na quantização afim de $k$ bits com escala e ponto zero `FP16` a cada $g$ pesos ([Cap. 17](cap17#cap17-eq-quant-afim-grupo)).'
+
+  - type: paragraph
+    text: >-
+      No diagnóstico de alucinação visual, a Decodificação Contrastiva Visual
+      (VCD) [@leng2023vcd] amplifica o sinal da imagem íntegra frente a uma
+      cópia distorcida $I'$ dentro do conjunto de plausibilidade
+      $\mathcal{V}_{\text{head}}$ ([Cap. 18](cap18#cap18-eq-vcd-logits) e
+      [Cap. 18](cap18#cap18-eq-vcd-plausibilidade)), auditada junto ao protocolo
+      POPE [@li2023pope] ([Cap. 18](cap18#cap18-eq-metricas-pope)). Por fim, na
+      fronteira de compreensão e geração unificadas, o VQ-VAE
+      [@vandenoord2017vqvae; @chameleon2024mixed] discretiza a imagem à taxa
+      $\text{bpp} = (\log_2 K_{\text{cb}})/f^2$ ([Cap. 19](cap19#cap19-eq-vqvae)),
+      enquanto *Flow Matching* [@lipman2022flow] e *Transfusion*
+      [@zhou2024transfusion] combinam entropia cruzada textual com regressão de
+      velocidade contínua ([Cap. 19](cap19#cap19-eq-flow-matching) e
+      [Cap. 19](cap19#cap19-eq-transfusion)):
+
+  - type: formula
+    id: apendice-a-eq-parte5-vcd-unificacao
+    label: "(A.10)"
+    latex: |
+      \begin{aligned}
+      \ell_{\text{VCD}}(y_t) &= (1 + \alpha)\,\ell_\theta(y_t \mid I, x, y_{<t}) - \alpha\,\ell_\theta(y_t \mid I', x, y_{<t}), \\
+      \mathcal{V}_{\text{head}} &= \Bigl\{w : p_\theta(w \mid I, \cdot) \ge \beta_{\text{plaus}} \max_{w'} p_\theta(w' \mid I, \cdot)\Bigr\}, \\
+      \operatorname{Prec} &= \frac{\text{VP}}{\text{VP} + \text{FP}}, \qquad
+      \operatorname{Rev} = \frac{\text{VP}}{\text{VP} + \text{FN}}, \\
+      F_1 &= \frac{2\,\operatorname{Prec}\cdot\operatorname{Rev}}{\operatorname{Prec} + \operatorname{Rev}}, \qquad
+      \text{Yes\%} = \frac{\text{VP} + \text{FP}}{N}, \\
+      R_{\text{img}} &= N_q \log_2 K_{\text{cb}}, \qquad
+      \text{bpp} = \frac{R_{\text{img}}}{H W} = \frac{\log_2 K_{\text{cb}}}{f^2}, \\
+      x_t &= (1 - t)\,x_0 + t\,x_1, \qquad
+      \mathcal{L}_{\text{unif}}(\theta) = \mathcal{L}_{\text{LM}}(\theta) + \lambda\,\mathcal{L}_{\text{FM}}(\theta), \\
+      \mathcal{L}_{\text{FM}}(\theta) &= \mathbb{E}\!\left[\bigl\|v_\theta(x_t, t, c) - (x_1 - x_0)\bigr\|_2^2\right]
+      \end{aligned}
+    intuition: >-
+      O termo contrastivo da VCD subtrai o *prior* linguístico cego à imagem ao
+      custo exato de $2\times$ no passe *forward*; já a unificação multimodal
+      troca a discretização com perda de *bits* do VQ-VAE pela trajetória linear
+      contínua do *Flow Matching* compartilhada no mesmo Transformer.
+    annotations:
+      - symbol: 'K_{\text{cb}},\; f'
+        meaning: 'Tamanho do livro de códigos (*codebook*) e fator de subamostragem espacial do tokenizador VQ-VAE ($N_q = (H/f)(W/f)$, [Cap. 19](cap19#cap19-eq-vqvae)).'
+      - symbol: '\lambda'
+        meaning: 'Peso de balanço entre a perda autorregressiva de texto $\mathcal{L}_{\text{LM}}$ e a perda de *Flow Matching* $\mathcal{L}_{\text{FM}}$ no *Transfusion* ([Cap. 19](cap19#cap19-eq-transfusion)).'
+
+  - type: paragraph
+    text: >-
+      A tabela consolidada abaixo reúne os valores numéricos congelados do
+      *Prisma-Nano* e do *Prisma-8B* para verificação rápida de ordens de
+      grandeza em inferência, *KV cache* e quantização assimétrica
+      ([Cap. 00](cap00#cap00-tab-prisma-specs) e
+      [Cap. 17](cap17#cap17-tab-quantizacao-prisma8b)).
+
+  - type: table
+    id: apendice-a-tab-resumo-prisma
+    caption: 'Referência numérica rápida para *Prisma-Nano* e *Prisma-8B* em inferência e quantização (`BF16`, $b = 2\text{ B}$).'
+    variant: data
+    row_headers: true
+    columns:
+      - 'Grandeza operacional'
+      - 'Fórmula'
+      - '*Prisma-Nano*'
+      - '*Prisma-8B*'
+    align:
+      - left
+      - left
+      - right
+      - right
+    rows:
+      - - 'Codificador visual ($L_v, d_v, P$)'
+        - 'Grade $N_v = (H/P)(W/P)$'
+        - '$(2, 96, 16)$'
+        - '$(27, 1\,152, 14)$'
+      - - '*Backbone* LLM ($L, d, h, n_{\text{kv}}, d_k$)'
+        - '$d = h\,d_k$, GQA'
+        - '$(4, 128, 4, 2, 32)$'
+        - '$(32, 4\,096, 32, 8, 128)$'
+      - - '*KV cache* por *token* em `BF16`'
+        - '$2 L n_{\text{kv}} d_k \cdot 2$'
+        - '**$1\text{ KiB}$**'
+        - '**$128\text{ KiB}$**'
+      - - '*KV cache* de $1\,024$ *tokens* visuais ($B = 1$)'
+        - '$1\,024 \cdot M_{\text{KV/tok}}$'
+        - '$1\text{ MiB}$'
+        - '$128\text{ MiB}$'
+      - - 'VRAM de pesos (`BF16` puro)'
+        - '$2\,(N_{\text{ViT}} + N_{\text{proj}} + N_{\text{LLM}})$'
+        - '$2{,}32\text{ MiB}$'
+        - '$15{,}79\text{ GiB}$'
+      - - 'VRAM assimétrica (LLM `W4A16` $g = 128$ + ViT/Proj `BF16`)'
+        - '$M_{\text{pesos}}$ em [(A.9)](#apendice-a-eq-parte5-inferencia-serving)'
+        - '—'
+        - '**$4{,}81\text{ GiB}$** ($-69{,}6\%$)'
+      - - 'Leitura por passo de *decode* (assimétrica vs. `BF16`)'
+        - '$N_{\text{LLM}} b_{\text{LLM}}$'
+        - '—'
+        - '$3{,}97\text{ GiB}$ vs. $14{,}96\text{ GiB}$'
+
+  - type: callout
+    variant: note
+    id: apendice-a-nota-unidades
+    title: 'Conversão binária para decimal ao estimar TPOT'
+    blocks:
+      - type: paragraph
+        text: >-
+          Ao calcular pisos de latência como
+          $\text{TPOT} \ge (M_{\text{pesos}} + M_{\text{KV}})/\text{BW}_{\text{HBM}}$
+          em uma H100 ($3{,}35\text{ TB/s} = 3{,}35 \times 10^{12}\text{ B/s}$),
+          converta sempre `GiB` para **bytes exatos** ($1\text{ GiB} = 2^{30}\text{ B}$)
+          antes de dividir pela largura de banda decimal ([Cap. 16](cap16#cap16-eq-ttft-tpot)).
+          Dividir `GiB` diretamente por `TB/s` subestima a latência real em
+          $7{,}37\%$.
+
+  - type: references
+    title: 'Referências das fórmulas consolidadas'
+    items:
+      - cite: dosovitskiy2020vit
+        context: 'Patchificação linear, equivalência convolucional e blocos do *Vision Transformer* (ViT).'
+      - cite: dehghani2023navit
+        context: 'Resolução nativa e empacotamento sem recorte (*NaViT*).'
+      - cite: he2021mae
+        context: 'Reconstrução mascarada e economia quadrática no pré-treinamento visual MAE.'
+      - cite: oquab2023dinov2
+        context: 'Autodestilação com média móvel exponencial e centralização no DINOv2.'
+      - cite: darcet2023registers
+        context: '*Register tokens* e análise de artefatos de atenção em ViTs.'
+      - cite: radford2021clip
+        context: 'Alinhamento contrastivo dual-encoder e perda simétrica InfoNCE.'
+      - cite: zhai2023siglip
+        context: 'Perda sigmoide pareada e algoritmo *chunked* de escala de lote no SigLIP.'
+      - cite: alayrac2022flamingo
+        context: '*Perceiver Resampler* com consultas latentes fixas e atenção cruzada.'
+      - cite: liu2023llava15
+        context: 'Projetor MLP de duas camadas e receitas de alta resolução.'
+      - cite: chen2023internvl
+        context: 'Fusão espacial *pixel unshuffle* $2 \times 2$ para redução $4\times$ de *tokens* visuais.'
+      - cite: wang2024qwen2vl
+        context: 'Resolução dinâmica nativa, *PatchMerger* e codificação posicional M-RoPE 3D.'
+      - cite: dao2022flashattention
+        context: 'Atenção exata consciente de HBM e empacotamento `cu_seqlens` em comprimentos variáveis.'
+      - cite: hu2021lora
+        context: 'Adaptação de baixo posto LoRA e fusão exata de pesos em ajuste fino multimodal.'
+      - cite: rafailov2023direct
+        context: 'Formulação base de Otimização Direta de Preferências (DPO).'
+      - cite: wang2024mdpo
+        context: 'Otimização condicional de preferências visuais (mDPO) com $\mathcal{L}_{\text{CoPO}}$ e âncora.'
+      - cite: shao2024deepseekmath
+        context: 'Algoritmo GRPO de vantagem relativa em grupo aplicado a raciocínio verificável.'
+      - cite: mathew2020docvqa
+        context: 'Avaliação de documentos densos e métrica de similaridade normalizada ANLS.'
+      - cite: chen2024fastv
+        context: 'Poda dinâmica de *tokens* visuais após camadas iniciais (*FastV*) e economia de FLOPs/*KV cache*.'
+      - cite: kwon2023efficient
+        context: '*PagedAttention*, paginação em blocos e compartilhamento de prefixos visuais.'
+      - cite: leng2023vcd
+        context: 'Decodificação Contrastiva Visual (VCD) e conjunto de plausibilidade $\mathcal{V}_{\text{head}}$.'
+      - cite: li2023pope
+        context: 'Protocolo POPE e métricas de sondagem para alucinação de objetos.'
+      - cite: vandenoord2017vqvae
+        context: 'Quantização vetorial (VQ-VAE), *codebook* discreto e estimador de passo direto (STE).'
+      - cite: chameleon2024mixed
+        context: 'Modelagem *early-fusion* sobre *tokens* visuais discretos e taxa de bits visual.'
+      - cite: lipman2022flow
+        context: 'Treinamento generativo contínuo por campos vetoriais determinísticos (*Flow Matching*).'
+      - cite: zhou2024transfusion
+        context: 'Objetivo unificado combinando entropia cruzada textual e *Flow Matching* contínuo.'

@@ -15,6 +15,7 @@
 | 04 | `macroeconomia-moeda` — Macroeconomia, Moeda e Crises | Economia & Finanças | `introdutorio` | `empirico` | 16 cap. · 3 ap. | `1.0` | `publicado` | `china-moderna` | [SPEC](books/macroeconomia-moeda/SPEC.md) · [book.yaml](books/macroeconomia-moeda/book.yaml) |
 | 05 | `matematica-discreta` — Matemática Discreta e Lógica | Matemática | `academico` | `formal` | 20 cap. · 3 ap. | `1.0` | `publicado` | `algebra-linear` | [SPEC](books/matematica-discreta/SPEC.md) · [book.yaml](books/matematica-discreta/book.yaml) |
 | 06 | `escrita-argumentacao` — A Arte de Expor Ideias | Cultura & Argumentação | `pratico` | `argumentativo` | 16 cap. · 3 ap. | `1.0` | `publicado` | `matematica-discreta`, `transformers-llms` | [SPEC](books/escrita-argumentacao/SPEC.md) · [book.yaml](books/escrita-argumentacao/book.yaml) |
+| 07 | `visao-linguagem-vlms` — Modelos Visão-Linguagem (VLMs) | Inteligência Artificial | `academico` | `construtivo` | 20 cap. · 3 ap. | `1.0` | `publicado` | `transformers-llms`, `algebra-linear` | [SPEC](books/visao-linguagem-vlms/SPEC.md) · [book.yaml](books/visao-linguagem-vlms/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Perfil:** `introdutorio`, `pratico` ou `academico` (eixo de profundidade e *scaffolding*).

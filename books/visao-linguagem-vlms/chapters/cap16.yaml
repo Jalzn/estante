@@ -1,0 +1,765 @@
+id: cap16
+kind: chapter
+number: "16"
+title: 'Física da Inferência Multimodal: *Prefill* Visual, *KV Cache* e Poda de Tokens (*FastV* / *ToMe*)'
+summary: 'Três fases da inferência multimodal na H100 (Encode, Prefill e Decode), orçamento de TTFT, TPOT e KV cache visual, poda dinâmica FastV após a camada K, fusão bipartida ToMe com atenção proporcional e implementação verificável em PyTorch.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Num modelo de chat textual, o gargalo de latência costuma estar na geração palavra por palavra. Num VLM que recebe uma página A4 de $1\,024$ *tokens* visuais ou um clipe de $7\,680$ *tokens* de vídeo ([Capítulo 15](cap15#cap15-we-orcamento-mrope)), o gargalo inverte: o tempo até o primeiro *token* explode porque o *prefill* visual domina computação e HBM. Contudo, a atenção sobre os *tokens* visuais despenca abruptamente já após a segunda camada do decodificador. Como podar ou fundir essa redundância sem retreinar o modelo?'
+
+  - type: chapter_contract
+    context: 'Liga conectores ([Capítulo 06](cap06#cap06-we-orcamento-prisma8b)), FLOPs ([Capítulo 10](cap10#cap10-eq-flops-vlm)) e *KV cache* de vídeo ([Capítulo 15](cap15#cap15-we-orcamento-mrope)) à inferência do *Prisma-8B*.'
+    prerequisites:
+      - '*Prisma-8B* e $128\text{ KiB/token}$ de *KV cache* ([Tabela 0.3](cap00#cap00-tab-prisma-specs)) e conectores ([Capítulo 06](cap06#cap06-we-orcamento-prisma8b)).'
+      - 'Decomposição $C_{\text{VLM}}$ ([Equação (10.1)](cap10#cap10-eq-flops-vlm)) e vídeo ([Capítulo 15](cap15#cap15-we-orcamento-mrope)).'
+      - 'Modelo *Roofline* (*compute-bound* vs. *memory-bandwidth-bound*).'
+    objectives:
+      - 'Decompor TTFT, TPOT e *KV cache* nas três fases (*Encode*, *Prefill*, *Decode*).'
+      - 'Derivar a economia fechada de FLOPs e *KV cache* do *FastV* $(K, R)$ e seu teto de Amdahl.'
+      - 'Contrastar *FastV* com a fusão bipartida *ToMe* sob atenção proporcional ($+\log s_j$).'
+      - 'Implementar `fastv_prune_visual_tokens` e `bipartite_token_merge` em PyTorch.'
+    key_terms:
+      - term: 'TTFT e TPOT'
+        role: 'Tempo até o primeiro *token* e tempo por *token* gerado.'
+      - term: 'Poda *FastV* $(K, R)$'
+        role: 'Descarte de $(1-R)N_v''$ *tokens* visuais após a camada $K$, preservando o texto.'
+      - term: 'Fusão *ToMe* $(r, s_i)$'
+        role: 'Fusão bipartida de $r$ pares por bloco ViT ponderada pela massa $s_i$.'
+      - term: 'Atenção proporcional ($+\log s_j$)'
+        role: 'Correção nos *logits* que preserva o peso estatístico de *tokens* fundidos.'
+
+  - type: heading
+    id: cap16-fases-inferencia-multimodal
+    level: 2
+    text: 'Três fases da inferência multimodal'
+
+  - type: paragraph
+    text: 'Servir um lote $B$ atravessa três fases: ***Encode*** (ViT sobre $N_v$ *patches* e conector emitindo $N_v''$ *tokens*), ***Prefill*** (decodificador em paralelo sobre $T_0 = N_v'' + T_{\text{txt}}$ preenchendo o *KV cache*) e ***Decode*** (geração autorregressiva de $1$ *token* por passo lendo pesos e *KV cache* da HBM).'
+
+  - type: paragraph
+    text: 'As duas primeiras definem o **TTFT** (*Time to First Token*); a terceira governa o **TPOT** (*Time Per Output Token*, tempo por *token* gerado). Usaremos três submetas fixas: **(1) decompor latência e memória (*Encode*, *Prefill*, *Decode*)**, **(2) calcular economia de FLOPs e *KV cache* sob *FastV* $(K, R)$** e **(3) auditar poda dinâmica e fusão bipartida sem retreino**.'
+
+  - type: paragraph
+    text: 'Na H100 SXM5 em `BF16` ($F_{\text{peak}} = 989\text{ TFLOP/s}$, $\text{BW}_{\text{HBM}} = 3{,}35\text{ TB/s}$), o joelho *Roofline* vale $I^\star = F_{\text{peak}} / \text{BW}_{\text{HBM}} \approx 295{,}2\text{ FLOP/byte}$. Com atenção consciente de memória [@dao2022flashattention] e projeções lineares em `BF16` ($\approx B T$ FLOP/byte), um *prompt* multimodal ($T_0 = 1\,280 \gg 295{,}2$) já é *compute-bound* em $B = 1$, enquanto o *decode* ($T = 1$) segue limitado pela banda HBM para $B < 295$.'
+
+  - type: formula
+    id: cap16-eq-ttft-tpot
+    label: "(16.1)"
+    latex: |
+      \begin{aligned}
+        \text{TTFT} &= t_{\text{ViT}} + t_{\text{proj}} + t_{\text{prefill}}
+        \;\ge\; \frac{B \cdot \bigl(C_{\text{ViT}} + C_{\text{proj}} + C_{\text{LLM}}(T_0)\bigr)}{F_{\text{peak}}}, \\
+        \text{TPOT} &\;\ge\; \frac{M_{\text{pesos}} + M_{\text{KV}}(B, T_{\text{tot}})}{\text{BW}_{\text{HBM}}},
+        \qquad
+        M_{\text{KV}}(B, T_{\text{tot}}) = B \cdot T_{\text{tot}} \cdot \bigl(2 L n_{\text{kv}} d_k b\bigr)
+      \end{aligned}
+    intuition: 'O TTFT mede os FLOPs acumulados de *Encode* e *Prefill* sobre $T_0$, enquanto o TPOT mede a leitura HBM dos pesos do LLM somada ao *KV cache* visual a cada passo.'
+    annotations:
+      - symbol: 'F_{\text{peak}},\; \text{BW}_{\text{HBM}}'
+        meaning: 'Throughput `989 TFLOP/s BF16` e banda `3,35 TB/s` da H100.'
+      - symbol: 'M_{\text{pesos}}'
+        meaning: 'Pesos lidos no *decode* ($7{,}505\text{ B}$ ativos em `BF16` $= 15{,}01\text{ GB}$ no *Prisma-8B*).'
+      - symbol: '2 L n_{\text{kv}} d_k b'
+        meaning: '*KV cache* por *token* ($128\text{ KiB}$ no *Prisma-8B*, [Tabela 0.3](cap00#cap00-tab-prisma-specs)).'
+
+  - type: paragraph
+    text: 'Testemos extremos na [Equação (16.1)](#cap16-eq-ttft-tpot) no *Prisma-8B* ($N_{\text{dec}} = N_{\text{LLM}}^{\text{mat}} + |V| d + (2L+1)d = 7{,}505\text{ B}$). Em $B = 1$ com $T_0 = 1\,280$ ($160\text{ MiB} \approx 0{,}168\text{ GB}$), o *KV cache* acrescenta $1{,}1\%$ aos $15{,}01\text{ GB}$ de pesos ($\text{TPOT} \ge 4{,}53\text{ ms}$). Em $B = 16$ com clipes de $7\,680$ *tokens* ($T_0 = 7\,936$), o *KV cache* alcança $15{,}50\text{ GiB}$ ($16{,}64\text{ GB}$), supera os pesos e dobra o TPOT para $9{,}45\text{ ms}$.'
+
+  - type: heading
+    id: cap16-poda-dinamica-fastv
+    level: 2
+    text: 'Poda dinâmica em tempo de teste: FastV'
+
+  - type: paragraph
+    text: 'Inspecionando mapas internos de VLMs treinados, Chen et al. [@chen2024fastv] observaram que a informação visual concentra-se nos *tokens* âncora e no texto já nas camadas iniciais ($1 \le \ell \le K$, tipicamente $K = 2$). Após a camada $K$, a atenção recebida pela maioria dos *tokens* visuais cai perto de zero.'
+
+  - type: paragraph
+    text: 'O ***FastV*** [@chen2024fastv] explora esse fenômeno em tempo de teste, sem retreino. As $K$ primeiras camadas rodam sobre $T_0 = N_v'' + T_{\text{txt}}$. Na camada $K$, cada *token* visual $j \in \mathcal{V}$ recebe o *score* médio $s_j = \frac{1}{h T_0}\sum_{a=1}^h \sum_{i=1}^{T_0} A^{(K)}_{a,i,j}$.'
+
+  - type: paragraph
+    text: 'Mantêm-se apenas os $N_v^{\text{ret}} = \lceil R N_v'' \rceil$ *tokens* visuais de maior *score* (preservando ordem e posições originais) mais **$100\%$ dos $T_{\text{txt}}$ *tokens* textuais**. Nas $L - K$ camadas profundas, *prefill* e *KV cache* caem para $T_1 = \lceil R N_v'' \rceil + T_{\text{txt}}$. Com $c_{\text{lin}} = 2 N_{\text{LLM}}^{\text{mat}} / L = 0{,}4362\text{ GFLOPs}$ por *token* e camada ([Equação (10.1)](cap10#cap10-eq-flops-vlm)), obtemos a economia fechada:'
+
+  - type: formula
+    id: cap16-eq-fastv-economia
+    label: "(16.2)"
+    latex: |
+      \begin{aligned}
+        T_0 &= N_v' + T_{\text{txt}}, \qquad
+        T_1 = \lceil R N_v' \rceil + T_{\text{txt}}, \\
+        C_{\text{LLM}}^{\text{FastV}}(K, R)
+        &= K \bigl(c_{\text{lin}} T_0 + 4\eta_{\text{mask}} d T_0^2\bigr)
+        + (L - K) \bigl(c_{\text{lin}} T_1 + 4\eta_{\text{mask}} d T_1^2\bigr), \\
+        M_{\text{KV}}^{\text{FastV}}(K, R)
+        &= B \cdot \bigl(K T_0 + (L - K) T_1\bigr) \cdot \bigl(2 n_{\text{kv}} d_k b\bigr),
+        \qquad
+        \rho_{\text{KV}}^{\text{vis}}(K, R) = \frac{K N_v' + (L - K)\lceil R N_v' \rceil}{L N_v'}
+      \end{aligned}
+    intuition: 'Paga-se $T_0$ apenas nas $K$ camadas iniciais e o comprimento reduzido $T_1$ nas $L - K$ camadas restantes, cortando FLOPs lineares, atenção quadrática e *KV cache*.'
+    annotations:
+      - symbol: 'K,\; R \in (0, 1]'
+        meaning: 'Camada de poda (ex.: $K = 2$) e fração de *tokens* visuais retidos.'
+      - symbol: 'c_{\text{lin}} = 2 N_{\text{LLM}}^{\text{mat}} / L'
+        meaning: 'FLOPs lineares por *token* e camada ($436{,}21\text{ MFLOPs}$ no *Prisma-8B*).'
+      - symbol: '2 n_{\text{kv}} d_k b'
+        meaning: '*KV cache* por *token* em $1$ camada ($4\text{ KiB}$ no *Prisma-8B* em `BF16`).'
+
+  - type: paragraph
+    text: 'Chequemos extremos na [Equação (16.2)](#cap16-eq-fastv-economia): em $R = 1$ ou $K = L$, volta $100\%$ do custo; quando $R \to 0$ com $K = 2, L = 32$, o *KV cache* visual atinge o piso $K/L = 6{,}25\%$, enquanto o texto impõe piso linear no LLM. A proposição abaixo enquadra essa aceleração.'
+
+  - type: callout
+    variant: proposition
+    id: cap16-prop-limites-fastv
+    title: 'Cotas de economia do FastV e limite de Amdahl no TTFT'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $\gamma = T_1 / T_0 \in (0, 1]$ e $\alpha_{\text{enc}} = (C_{\text{ViT}} + C_{\text{proj}}) / C_{\text{VLM}}(T_0)$. A fração retida de FLOPs no LLM $\rho_{\text{FLOPs}}^{\text{LLM}}$ e a economia total no *forward* $\Delta_{\text{VLM}} = 1 - C_{\text{VLM}}^{\text{FastV}} / C_{\text{VLM}}(T_0)$ satisfazem:'
+      - type: formula
+        id: cap16-eq-cotas-fastv
+        label: "(16.3)"
+        latex: |
+          \frac{K}{L} + \left(1 - \frac{K}{L}\right)\gamma^2
+          \;\le\; \rho_{\text{FLOPs}}^{\text{LLM}}(K, R)
+          \;\le\; \frac{K}{L} + \left(1 - \frac{K}{L}\right)\gamma,
+          \qquad
+          \Delta_{\text{VLM}} = \bigl(1 - \alpha_{\text{enc}}\bigr)\bigl(1 - \rho_{\text{FLOPs}}^{\text{LLM}}\bigr)
+        intuition: 'O ganho no LLM varia entre $\gamma$ (regime linear) e $\gamma^2$ (regime quadrático), mas o ViT intacto impõe teto de Amdahl $1 - \alpha_{\text{enc}}$ ao TTFT.'
+    proof:
+      idea: 'Combinamos o escalonamento linear ($\gamma$) e quadrático ($\gamma^2 \le \gamma$) por camada e isolamos $C_{\text{ViT}} + C_{\text{proj}}$ invariantes à poda.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Cota por camada.** Com $u = c_{\text{lin}} T_0 > 0$ e $v = 4\eta_{\text{mask}} d T_0^2 \ge 0$, o custo em $T_1 = \gamma T_0$ vale $\gamma u + \gamma^2 v$. Como $\gamma^2 \le \gamma$, segue $\gamma^2(u + v) \le \gamma u + \gamma^2 v \le \gamma(u + v)$.'
+        - type: paragraph
+          text: '**Passo 2 — Média nas $L$ camadas.** Dividindo $C_{\text{LLM}}^{\text{FastV}}$ por $L(u + v)$, obtemos $\rho_{\text{FLOPs}}^{\text{LLM}} = \frac{K}{L} + (1 - \frac{K}{L})\frac{\gamma u + \gamma^2 v}{u + v}$, provando as desigualdades.'
+        - type: paragraph
+          text: '**Passo 3 — Amdahl.** Como $C_{\text{enc}} = \alpha_{\text{enc}} C_{\text{VLM}}(T_0)$ não muda, $C_{\text{VLM}}^{\text{FastV}} / C_{\text{VLM}}(T_0) = \alpha_{\text{enc}} + (1 - \alpha_{\text{enc}})\rho_{\text{FLOPs}}^{\text{LLM}}$, logo $\Delta_{\text{VLM}} = (1 - \alpha_{\text{enc}})(1 - \rho_{\text{FLOPs}}^{\text{LLM}})$. $\square$'
+
+  - type: paragraph
+    text: 'Acompanhe na animação abaixo como a atenção visual colapsa após as camadas iniciais e como o *FastV* descarta a fração $(1 - R)$ preservando $100\%$ do texto.'
+
+  - type: animation
+    id: cap16-anim-fastv
+    title: 'Poda dinâmica de tokens visuais no FastV após a camada K'
+    engine: manim_video
+    src: 'assets/animations/poda-tokens-visuais-fastv.mp4'
+    poster: 'assets/animations/poda-tokens-visuais-fastv-poster.png'
+    caption: 'Fluxo integral nas camadas $1 \dots K$ e poda dos *tokens* visuais de baixa atenção nas camadas $K+1 \dots L$ no *FastV*.'
+    alt: 'Animação em cinco passos mostrando o prefill denso nas 32 camadas, a concentração de atenção nas camadas iniciais, o corte FastV após K = 2 preservando 100% do texto, o fluxo enxuto nas 30 camadas profundas e a economia exata de FLOPs e KV cache no Prisma-8B.'
+    steps:
+      - time_s: 0.0
+        label: '1. Prefill denso (1.280 tokens)'
+        note: 'Todos os $1\,024$ *tokens* visuais e $256$ textuais entram na pilha de $32$ camadas.'
+      - time_s: 3.5
+        label: '2. Atenção concentrada em L1..L2'
+        note: 'O perfil assimétrico revela que o topo $R = 50\%$ já concentra $76{,}3\%$ da massa de atenção visual.'
+      - time_s: 7.4
+        label: '3. Corte FastV após K = 2'
+        note: 'Descartam-se $512$ *tokens* visuais redundantes mantendo $512$ salientes (com `pos_ids`) e $100\%$ do texto.'
+      - time_s: 10.7
+        label: '4. Fluxo enxuto em L3..L32'
+        note: 'As $30$ camadas profundas operam sobre $768$ *tokens* ($-40{,}0\%$ em relação ao *prefill* denso).'
+      - time_s: 14.1
+        label: '5. Economia exata no Prisma-8B'
+        note: 'Os FLOPs de *prefill* caem $-38{,}5\%$ ($1{,}63\times$) e o *KV cache* encolhe exatos $-37{,}5\%$ ($160 \to 100\text{ MiB}$).'
+
+  - type: paragraph
+    text: 'Compare no gráfico seguinte os FLOPs relativos de *prefill* no LLM e o *KV cache* visual relativo no *Prisma-8B* ($L = 32, N_v'' = 1\,024, T_{\text{txt}} = 256$) para $K = 2$ versus $K = 8$ ao longo de $R \in \{100\%, 75\%, 50\%, 35\%, 25\%, 15\%\}$.'
+
+  - type: chart
+    id: cap16-chart-pruning
+    title: 'FLOPs relativos de prefill no LLM e KV cache visual sob FastV no Prisma-8B'
+    kind: line
+    y_scale: linear
+    x_label: 'Fração de tokens visuais mantidos (R)'
+    y_label: 'Custo relativo à linha de base'
+    y_unit: '%'
+    y_min: 0
+    y_max: 118
+    labels:
+      - '100%'
+      - '75%'
+      - '50%'
+      - '35%'
+      - '25%'
+      - '15%'
+    series:
+      - name: 'FLOPs prefill LLM (K = 8)'
+        style: dashed
+        values: [100.0, 84.45, 69.17, 60.18, 54.17, 48.27]
+      - name: 'KV cache visual (K = 8)'
+        style: dotted
+        values: [100.0, 81.25, 62.50, 51.29, 43.75, 36.28]
+      - name: 'FLOPs prefill LLM (K = 2)'
+        style: solid
+        values: [100.0, 80.56, 61.47, 50.22, 42.72, 35.34]
+      - name: 'KV cache visual (K = 2)'
+        style: dotted
+        values: [100.0, 76.56, 53.13, 39.12, 29.69, 20.35]
+    annotations:
+      - axis: x
+        at: '50%'
+        label: 'FastV padrão (K=2)'
+      - axis: x
+        at: '25%'
+        label: 'Poda 4K (risco OCR)'
+    caption: 'FLOPs relativos de *prefill* no LLM ($\eta_{\text{mask}} = 1$) e *KV cache* visual puro no *Prisma-8B* ($L = 32, N_v'' = 1\,024, T_{\text{txt}} = 256$) para $K = 2$ vs. $K = 8$.'
+    alt: 'Gráfico de linhas mostrando o custo relativo em porcentagem quando R varia de 100% a 15%: FLOPs prefill LLM (K=8) cai para 48,27%; KV cache visual (K=8) cai para 36,28%; FLOPs prefill LLM (K=2) cai para 35,34%; KV cache visual (K=2) cai para 20,35%. Anotações marcam 50% e 25%.'
+    source: 'Verificado em `verification/cap16_verify.py::verify_chart_series`.'
+
+  - type: paragraph
+    text: 'Adiar a poda de $K = 2$ para $K = 8$ desperdiça $6$ camadas integrais ($18{,}75\%$ do LLM), somando $+7{,}70$ pontos percentuais de FLOPs e $+9{,}38$ pontos de *KV cache* visual em $R = 50\%$. Além disso, a curva de FLOPs permanece acima da de *KV cache* visual porque os $256$ *tokens* textuais jamais são podados.'
+
+  - type: paragraph
+    text: 'Explore esses regimes no laboratório abaixo, prevendo primeiro como `Fração de tokens visuais mantidos (R)` e `Tamanho do lote (B)` alteram TTFT e TPOT.'
+
+  - type: interactive_lab
+    id: cap16-lab-inference
+    title: 'Laboratório de inferência multimodal e poda FastV no Prisma-8B'
+    widget: 'vlm-inference-pruning-lab'
+    props:
+      visualTokens: 1024
+      textTokens: 256
+      pruneLayerK: 2
+      retainRatio: 0.50
+      batchSize: 4
+    predict_prompt: 'Com `Tokens visuais de entrada (Nᵥ'')` em $1\,024$, `Tokens textuais do prompt (T_txt)` em $256$ e `Tamanho do lote (B)` em $4$, preveja FLOPs do LLM, *KV cache* e TPOT entre `Sem poda (linha de base)`, `FastV padrão (K = 2, R = 50%)` e `Poda agressiva 4K (K = 2, R = 25%)`.'
+    instructions: 'Ajuste `Tokens visuais de entrada (Nᵥ'')`, `Tokens textuais do prompt (T_txt)`, `Camada de poda FastV (K)`, `Fração de tokens visuais mantidos (R)` e `Tamanho do lote (B)`, ou alterne `Sem poda (linha de base)`, `FastV padrão (K = 2, R = 50%)` e `Poda agressiva 4K (K = 2, R = 25%)`.'
+    fallback_summary: 'Com “Tokens visuais de entrada (Nᵥ'')” em 1 024, “Tokens textuais do prompt (T_txt)” em 256 e “Tamanho do lote (B)” em 4, “Sem poda (linha de base)” exige 18,73 TFLOPs/amostra no LLM e 640 MiB de KV cache; “FastV padrão (K = 2, R = 50%)” reduz os FLOPs do LLM em 38,53% e o KV total para 400 MiB (KV visual -46,88%); “Poda agressiva 4K (K = 2, R = 25%)” amplia ainda mais a folga de prefill e HBM sob risco de perda em texto miúdo.'
+
+  - type: paragraph
+    text: 'Variar `Tamanho do lote (B)` no laboratório confirma o contraste físico: em uma foto isolada o TPOT quase não muda, mas em lotes altos ou vídeo a compactação do *KV cache* alivia diretamente a largura de banda HBM. Na contabilidade de pesos lidos no *decode* do *Prisma-8B* em `BF16`, o laboratório e a [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b) incluem todos os $8{,}030\text{ B}$ pesos do LLM ($14{,}96\text{ GiB} = 16{,}061\text{ GB}$), ao passo que o [Exemplo 16.1](#cap16-we-fastv-h100) usa o piso estrito $M_{\text{pesos}} = 15{,}010\text{ GB}$ ($7{,}505\text{ B}$ sem `tok_embed`, descontando $0{,}98\text{ GiB}$ da tabela de *embeddings* porque só a linha do *token* gerado é acessada).'
+
+  - type: checkpoint
+    id: cap16-chk-fastv-amdahl
+    title: 'Por que podar em $K = 2$ não zera o TTFT?'
+    prompt: 'Se um *prompt* no *Prisma-8B* gasta $40\%$ dos FLOPs no ViT + conector e $60\%$ no LLM, qual é a redução percentual no TTFT total (regime *compute-bound*) quando o *FastV* corta $70\%$ dos FLOPs do LLM?'
+    answer:
+      - type: paragraph
+        text: 'Vale $(1 - 0{,}40) \times 70\% = \mathbf{42\%}$ (o TTFT cai para $40\% + 0{,}30 \times 60\% = 58\%$). O ViT intacto impõe piso de $40\%$. Critério: acertou se aplicou a [Equação (16.3)](#cap16-eq-cotas-fastv) com $(1 - \alpha_{\text{enc}}) = 0{,}60$.'
+
+  - type: heading
+    id: cap16-fusao-tokens-tome
+    level: 2
+    text: 'Fusão bipartida de tokens sem retreino: ToMe'
+
+  - type: paragraph
+    text: 'O *FastV* deixa intacto o ViT, que em imagens 4K nativas responde por até $40{,}6\%$ dos FLOPs ([Capítulo 10](cap10#cap10-chart-flops-vlm)), e descarta vetores em vez de combiná-los. O ***ToMe*** (*Token Merging*, fusão de *tokens*) [@bolya2022tome] atua dentro de cada bloco do ViT, entre autoatenção e MLP, fundindo os $r$ pares mais redundantes sem retreino.'
+
+  - type: paragraph
+    text: 'Para evitar comparação $O(N^2)$ de todos contra todos, o *ToMe* executa **pareamento bipartido suave** em quatro passos:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Partição bipartida alternada ($A, B$)'
+        text: 'Separa índices pares ($A$) e ímpares ($B$) para parear vizinhos locais redundantes.'
+      - title: 'Similaridade cosseno nas chaves $\mathbf{K}$'
+        text: 'Usa as chaves de autoatenção normalizadas em $L_2$ para ligar cada $i \in A$ ao destino $j^\star(i) = \arg\max_{j \in B} \hat{\mathbf{k}}^{(A)\top}_i \hat{\mathbf{k}}^{(B)}_j$.'
+      - title: 'Seleção dos $r$ pares mais similares'
+        text: 'Ordena as arestas por cosseno decrescente e funde os $r$ pares de topo, mantendo os demais $|A| - r$ intactos.'
+      - title: 'Fusão ponderada e atenção proporcional'
+        text: 'Cada *token* carrega massa $s_i \ge 1$ (inicialmente $1$). Fundem-se vetores por média ponderada, somam-se massas e adiciona-se $+\log s_j$ aos *logits* nas camadas seguintes.'
+
+  - type: formula
+    id: cap16-eq-tome-merge
+    label: "(16.4)"
+    latex: |
+      \tilde{\mathbf{x}}_j = \frac{s_j \mathbf{x}_j + \sum_{i \in \mathcal{M}(j)} s_i \mathbf{x}_i}{s_j + \sum_{i \in \mathcal{M}(j)} s_i},
+      \qquad
+      \tilde{s}_j = s_j + \sum_{i \in \mathcal{M}(j)} s_i,
+      \qquad
+      \mathbf{A} = \operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_k}} + \log \mathbf{s}\right)
+    intuition: 'A média ponderada conserva a massa $\sum s_i = N_v$ e o momento $\sum s_i \mathbf{x}_i$, enquanto $+\log s_j$ preserva o peso de $s_j$ *patches* fundidos na *softmax*.'
+    annotations:
+      - symbol: '\mathcal{M}(j) \subseteq A'
+        meaning: '*Tokens* de $A$ dentre os $r$ pares que convergem ao destino $j \in B$.'
+      - symbol: 's_i \ge 1'
+        meaning: 'Contagem de *patches* originais absorvidos pelo *token* $i$.'
+      - symbol: '+\log \mathbf{s}'
+        meaning: 'Viés proporcional somado às colunas de chaves antes da *softmax*.'
+
+  - type: paragraph
+    text: 'No extremo de $m$ *patches* idênticos fundidos ($\tilde{s} = m$), a [Equação (16.4)](#cap16-eq-tome-merge) entrega $\tilde{\mathbf{x}} = \mathbf{x}$ e $\exp(\ell + \log m) = m\exp(\ell)$, reproduzindo exatamente a soma original. Após $L_v$ blocos, o comprimento cai para $N_{\text{out}} = N_v - L_v r$, acelerando ViT e LLM.'
+
+  - type: table
+    id: cap16-tab-fastv-vs-tome
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação entre *PatchMerger* $2\times 2$ (estático), *ToMe* (fusão no ViT) e *FastV* (poda no LLM).'
+    columns:
+      - 'Mecanismo'
+      - 'Onde atua'
+      - 'Critério e operação'
+      - 'Retreino'
+      - 'O que acelera'
+    align: [left, left, left, center, left]
+    rows:
+      - - '***PatchMerger* $2\times 2$** [@wang2024qwen2vl]'
+        - 'Conector (pós-ViT)'
+        - 'Grade $2\times 2$; projeção aprendida'
+        - 'Sim'
+        - 'LLM (*prefill* e *KV*)'
+      - - '***ToMe*** [@bolya2022tome]'
+        - 'Blocos do ViT'
+        - 'Cosseno em $\mathbf{K}$; fusão ($+\log s$)'
+        - 'Não'
+        - 'ViT, conector e LLM'
+      - - '***FastV*** [@chen2024fastv]'
+        - 'Camadas $K+1 \dots L$'
+        - 'Atenção na camada $K$; descarte'
+        - 'Não'
+        - 'LLM pós-$K$ (*prefill* e *KV*)'
+
+  - type: paragraph
+    text: 'Apesar de operarem sem retreino, poda e fusão agressivas escondem dois riscos práticos graves em OCR e localização espacial.'
+
+  - type: callout
+    variant: pitfall
+    id: cap16-pitfall-ocr-poda
+    title: 'Armadilha: poda agressiva em OCR e reindexação de M-RoPE'
+    blocks:
+      - type: paragraph
+        text: 'Em tabelas densas e OCR ([Capítulo 14](cap14)), um dígito crítico pode receber baixa atenção na camada $K = 2$; usar $R \le 25\%$ ou $r$ alto apaga texto fino. Além disso, renumerar sobreviventes do *FastV* como $0, 1, \dots, T_1 - 1$ destrói as distâncias relativas do M-RoPE ([Capítulo 15](cap15#cap15-eq-mrope-3d)): mantenha sempre os `pos_ids` originais.'
+
+  - type: paragraph
+    text: 'Confira o efeito exato da atenção proporcional antes do orçamento na H100.'
+
+  - type: checkpoint
+    id: cap16-chk-tome-proporcional
+    title: 'Por que o ToMe soma $+\log s_j$ nos *logits*?'
+    prompt: 'Quatro *patches* idênticos de céu fundiram-se em $s_1 = 4$, restando $1$ *token* de objeto ($s_2 = 1$). Com *logits* brutos $\ell_1 = \ell_2 = 0$, qual atenção o *token* fundido recebe **sem** e **com** $+\log s_j$?'
+    answer:
+      - type: paragraph
+        text: '**Sem** $+\log s_j$: $1/2 = 50\%$, subestimando em $4\times$ o fundo. **Com** $+\log s_j$: $\operatorname{softmax}([\log 4, 0])$ dá $p_1 = 4/5 = \mathbf{80\%}$ e $p_2 = 20\%$, idêntico aos $5$ *patches* originais. Critério: acertou se ligou $\exp(\ell + \log s) = s\exp(\ell)$ à equivalência com $5$ *patches*.'
+
+  - type: heading
+    id: cap16-orcamento-implementacao
+    level: 2
+    text: 'Orçamento na H100 e código executável'
+
+  - type: paragraph
+    text: 'Apliquemos as três submetas ao *Prisma-8B* numa H100 (`989 TFLOP/s BF16`, `3,35 TB/s HBM`) para quantificar TTFT, *KV cache* e TPOT sob *FastV*.'
+
+  - type: worked_example
+    id: cap16-we-fastv-h100
+    kind: worked_example
+    title: 'Exemplo 16.1: FastV ($K = 2, R = 50\%$) no Prisma-8B em uma H100'
+    setup: 'No *Prisma-8B* ($L = 32$, [Tabela 10.1](cap10#cap10-tab-prisma8b-constantes), $M_{\text{pesos}} = 15{,}010\text{ GB}$, $128\text{ KiB/token}$, $\eta_{\text{mask}} = 1$) na H100 (`989 TFLOP/s`, `3,35 TB/s`) com lote $B = 4$, página A4 de $N_v = 4\,096 \to N_v'' = 1\,024$ e $T_{\text{txt}} = 256$ ($T_0 = 1\,280$): audite FLOPs, TTFT, *KV cache* e TPOT sob *FastV* ($K = 2, R = 50\%$).'
+    verified_by: 'verification/cap16_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Linha de base sem poda ($T_0 = 1\,280, B = 4$)'
+        subgoal: '1. Decompor latência e memória (Encode, Prefill, Decode)'
+        text: 'Pela [Equação (10.1)](cap10#cap10-eq-flops-vlm) ($C_{\text{cam}}(1\,280) = 558{,}35 + 26{,}84 = 585{,}19\text{ GFLOPs}$):'
+        formula: |
+          \begin{aligned}
+            C_{\text{ViT}} &= 5{,}460\text{ T}, \quad
+            C_{\text{proj}} = 0{,}073\text{ T}, \quad
+            C_{\text{LLM}}(1\,280) = 18{,}726\text{ T}, \quad
+            C_{\text{VLM}} = 24{,}259\text{ TFLOPs}, \\
+            \text{TTFT}_{\text{base}} &\ge \frac{4 \cdot 24{,}259}{989} = \mathbf{98{,}12\text{ ms}}, \qquad
+            \text{TPOT}_{\text{base}} \ge \frac{15{,}010 + 0{,}671}{3\,350} = \mathbf{4{,}681\text{ ms}}.
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'Em $B = 4$, o *KV cache* soma $4 \cdot 1\,280 \cdot 128\text{ KiB} = \mathbf{640{,}0\text{ MiB}}$ ($512\text{ MiB}$ visuais + $128\text{ MiB}$ textuais; $0{,}671\text{ GB}$).'
+      - label: 'Passo 2 — Economia de FLOPs e KV cache com FastV ($K = 2, R = 50\%$)'
+        subgoal: '2. Calcular economia de FLOPs e KV cache sob FastV (K, R)'
+        text: 'Com $N_v^{\text{ret}} = 512$ e $T_1 = 768$ ($C_{\text{cam}}(768) = 335{,}01 + 9{,}66 = 344{,}67\text{ GFLOPs}$), a [Equação (16.2)](#cap16-eq-fastv-economia) fornece:'
+        formula: |
+          \begin{aligned}
+            C_{\text{LLM}}^{\text{FastV}} &= 2 \cdot 585{,}19 + 30 \cdot 344{,}67 = \mathbf{11{,}511\text{ TFLOPs}} \;\;(\mathbf{-38{,}53\%}), \\
+            M_{\text{KV}}^{\text{FastV}} &= 4 \cdot \bigl(2 \cdot 1\,280 + 30 \cdot 768\bigr) \cdot 4\text{ KiB} = \mathbf{400{,}0\text{ MiB}} \;\;(\mathbf{-37{,}50\%}).
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'O *KV cache* visual cai de $512{,}0\text{ MiB}$ para $272{,}0\text{ MiB}$ (**$-46{,}88\%$**); os $128{,}0\text{ MiB}$ textuais mantêm-se.'
+      - label: 'Passo 3 — TTFT ponta a ponta e TPOT em $B = 4$'
+        subgoal: '2. Calcular economia de FLOPs e KV cache sob FastV (K, R)'
+        text: 'Com ViT + conector intactos ($5{,}533\text{ TFLOPs}$, $\alpha_{\text{enc}} = 22{,}81\%$), $C_{\text{VLM}}^{\text{FastV}} = 17{,}044\text{ TFLOPs}$ (**$-29{,}74\%$**):'
+        formula: |
+          \text{TTFT}_{\text{FastV}} \ge \frac{4 \cdot 17{,}044}{989} = \mathbf{68{,}93\text{ ms}}\;\;(1{,}42\times),
+          \qquad
+          \text{TPOT}_{\text{FastV}} \ge \frac{15{,}010 + 0{,}419}{3\,350} = \mathbf{4{,}606\text{ ms}}\;\;(-1{,}60\%).
+      - label: 'Passo 4 — Salto para vídeo ($N_v'' = 7\,680, T_{\text{txt}} = 256, B = 4$)'
+        subgoal: '3. Auditar poda dinâmica e fusão bipartida sem retreino'
+        faded: true
+        prompt: 'Mantendo $B = 4$ e *FastV* ($K = 2, R = 50\%$) sobre um clipe de $N_v'' = 7\,680$ ($T_0 = 7\,936, T_1 = 4\,096$), calcule o *KV cache* (GiB) e o TPOT antes e depois da poda.'
+        text: 'Sem poda, o *KV cache* vale $\mathbf{3{,}875\text{ GiB}}$ ($4{,}161\text{ GB}$) e $\text{TPOT}_{\text{base}} = \mathbf{5{,}723\text{ ms}}$. Com *FastV* ($K = 2, R = 50\%$), cai para $\mathbf{2{,}117\text{ GiB}}$ ($2{,}273\text{ GB}$), levando o TPOT a $\mathbf{5{,}159\text{ ms}}$ (**$-9{,}85\%$**).'
+    takeaway: 'Em uma página A4, *FastV* ($K = 2, R = 50\%$) acelera o TTFT em $1{,}42\times$ com ganho pequeno no TPOT ($-1{,}60\%$); em vídeo ou lotes grandes, a poda de *KV cache* reduz diretamente o TPOT.'
+
+  - type: paragraph
+    text: 'Implementemos `fastv_prune_visual_tokens` e `bipartite_token_merge` em PyTorch, auditando *shapes*, preservação de $100\%$ do texto e dos `pos_ids`, e conservação exata de massa e momento no *ToMe*.'
+
+  - type: codewalk
+    id: cap16-code-fastv-tome
+    title: 'Poda dinâmica FastV e fusão bipartida ToMe verificáveis em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import math
+      import torch
+      import torch.nn.functional as F
+
+
+      def fastv_prune_visual_tokens(
+          hidden: torch.Tensor,
+          attn_weights: torch.Tensor,
+          n_vis: int,
+          retain_ratio: float,
+          pos_ids: torch.Tensor,
+      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          """Poda FastV apos camada K mantendo 100% do texto e pos_ids originais."""
+          bsz, t_tot, dim = hidden.shape
+          n_keep = max(1, math.ceil(retain_ratio * n_vis))
+          vis_scores = attn_weights[:, :, :, :n_vis].mean(dim=(1, 2))
+          keep_vis = vis_scores.topk(n_keep, dim=-1).indices.sort(dim=-1).values
+          txt_idx = torch.arange(n_vis, t_tot, device=hidden.device).expand(bsz, -1)
+          keep_all = torch.cat([keep_vis, txt_idx], dim=1)
+          idx_exp = keep_all.unsqueeze(-1).expand(-1, -1, dim)
+          return hidden.gather(1, idx_exp), pos_ids.gather(1, keep_all), keep_vis
+
+
+      def bipartite_token_merge(
+          x: torch.Tensor,
+          keys: torch.Tensor,
+          r: int,
+          sizes: torch.Tensor | None = None,
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          """Fusao bipartida ToMe reduzindo N em r tokens com conservacao de massa."""
+          bsz, n_tok, dim = x.shape
+          if sizes is None:
+              sizes = torch.ones((bsz, n_tok), dtype=x.dtype, device=x.device)
+          a, b = x[:, 0::2], x[:, 1::2]
+          s_a, s_b = sizes[:, 0::2], sizes[:, 1::2]
+          r = min(r, a.size(1))
+          k_a = F.normalize(keys[:, 0::2], dim=-1)
+          k_b = F.normalize(keys[:, 1::2], dim=-1)
+          node_max, node_idx = (k_a @ k_b.transpose(-1, -2)).max(dim=-1)
+          edge_order = node_max.argsort(dim=-1, descending=True)
+          src_idx, unm_idx = edge_order[:, :r], edge_order[:, r:]
+          dst_idx = node_idx.gather(1, src_idx)
+
+          src_w = s_a.gather(1, src_idx)
+          src_xw = (a * s_a.unsqueeze(-1)).gather(
+              1, src_idx.unsqueeze(-1).expand(-1, -1, dim)
+          )
+          dst_xw = (b * s_b.unsqueeze(-1)).scatter_add(
+              1, dst_idx.unsqueeze(-1).expand(-1, -1, dim), src_xw
+          )
+          dst_s = s_b.scatter_add(1, dst_idx, src_w)
+          unm_a = a.gather(1, unm_idx.unsqueeze(-1).expand(-1, -1, dim))
+          unm_s = s_a.gather(1, unm_idx)
+          x_out = torch.cat([unm_a, dst_xw / dst_s.unsqueeze(-1)], dim=1)
+          return x_out, torch.cat([unm_s, dst_s], dim=1)
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(16)
+          B, N_v, T_txt, H, D = 2, 16, 6, 4, 32
+          h = torch.randn(B, N_v + T_txt, D)
+          attn = torch.softmax(torch.randn(B, H, N_v + T_txt, N_v + T_txt), dim=-1)
+          pos = torch.arange(N_v + T_txt).expand(B, -1)
+          h_p, pos_p, keep_v = fastv_prune_visual_tokens(h, attn, N_v, 0.5, pos)
+          assert h_p.shape == (B, 8 + T_txt, D)
+          assert torch.equal(h_p[:, 8:], h[:, N_v:])
+          assert torch.equal(pos_p[:, :8], keep_v)
+
+          x_v, k_v = torch.randn(B, N_v, D), torch.randn(B, N_v, D)
+          s0 = torch.ones(B, N_v)
+          x_m, s_m = bipartite_token_merge(x_v, k_v, r=4, sizes=s0)
+          assert x_m.shape == (B, N_v - 4, D)
+          assert torch.allclose(s_m.sum(dim=-1), s0.sum(dim=-1))
+          assert torch.allclose(
+              (x_m * s_m.unsqueeze(-1)).sum(dim=1),
+              (x_v * s0.unsqueeze(-1)).sum(dim=1),
+              atol=1e-5,
+          )
+          print(f"fastv={tuple(h_p.shape)}, tome={tuple(x_m.shape)}, mass={s_m[0].sum().item():.1f}")
+    annotations:
+      - lines: "7-22"
+        note: '**3. *FastV*:** `mean(dim=(1, 2))` ranqueia atenção recebida; `.sort()` conserva ordem espacial, `pos_ids` e texto intacto.'
+        shape: '(B, T_0, D) -> (B, T_1, D)'
+        eq_ref: '#cap16-eq-fastv-economia'
+      - lines: "35-43"
+        note: '**3. *ToMe* (pareamento):** divide pares/ímpares, normaliza chaves $\mathbf{K}$ e escolhe os $r$ maiores cossenos.'
+        shape: 'scores: (B, N_A, N_B)'
+        eq_ref: '#cap16-eq-tome-merge'
+      - lines: "45-56"
+        note: '**3. *ToMe* (fusão):** `scatter_add` soma massas e vetores ponderados mesmo com múltiplos pares no mesmo destino.'
+        shape: 'x_out: (B, N - r, D)'
+        eq_ref: '#cap16-eq-tome-merge'
+      - lines: "66-78"
+        note: 'Audita texto intacto no *FastV* e conservação de $\sum s_i$ e $\sum s_i \mathbf{x}_i$ no *ToMe*.'
+        shape: 'fastv=(2, 14, 32), tome=(2, 12, 32)'
+
+  - type: paragraph
+    text: 'A saída `fastv=(2, 14, 32), tome=(2, 12, 32), mass=16.0` confirma *shapes*, texto e `pos_ids` preservados no *FastV* e conservação exata de massa e momento no *ToMe*. No [Capítulo 17](cap17), escalamos essas ideias para *serving* desacoplado *Encode–Prefill–Decode*, cache de prefixos visuais em *PagedAttention* [@kwon2023efficient] e quantização assimétrica.'
+
+  - type: heading
+    id: cap16-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap16-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap16
+      - cap06
+    title: 'FLOPs e *KV cache* no FastV ($K = 4, R = 25\%$)'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B* ($L = 32$, $\eta_{\text{mask}} = 1$, [Tabela 10.1](cap10#cap10-tab-prisma8b-constantes)), uma página gera $N_v'' = 2\,048$ pós-*PatchMerger* ([Capítulo 06](cap06#cap06-we-orcamento-prisma8b)) e $T_{\text{txt}} = 512$ ($T_0 = 2\,560$). Sob *FastV* ($K = 4, R = 25\%$): **(a)** ache $N_v^{\text{ret}}$, $T_1$ e o corte do *KV cache* visual; **(b)** calcule a **economia percentual nos FLOPs de *prefill* do LLM** (em `%`) e informe no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $T_1 = 512 + 512$ e avalie uma camada em $T_0$ e $T_1$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(16.2)](#cap16-eq-fastv-economia) com $c_{\text{lin}} = 0{,}436208\text{ G}$ e $4d = 16\,384$.'
+    numeric_check:
+      expected: 54.34
+      tol_abs: 0.15
+      unit: '%'
+      placeholder: 'Ex.: 48,5'
+      traps:
+        - value: 45.66
+          tol_abs: 0.15
+          feedback: 'Fração retida ($\rho_{\text{FLOPs}}$), não a economia ($100\% - \rho_{\text{FLOPs}}$).'
+        - value: 65.63
+          tol_abs: 0.15
+          feedback: 'Corte do *KV cache* visual puro; os $512$ *tokens* textuais ficam nas $32$ camadas.'
+        - value: 62.11
+          tol_abs: 0.15
+          feedback: 'Faltou manter $T_0 = 2\,560$ nas $K = 4$ camadas iniciais.'
+        - value: 58.22
+          tol_abs: 0.15
+          feedback: 'Valor para $K = 2$; o enunciado fixa $K = 4$.'
+    solution:
+      strategy: 'Avaliar $C_{\text{cam}}$ em $2\,560$ e $1\,024$ e ponderar por $4$ e $28$ camadas na [Equação (16.2)](#cap16-eq-fastv-economia).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Retemos $N_v^{\text{ret}} = 512$ e $T_1 = 1\,024$. No *KV cache* visual, $\rho_{\text{KV}}^{\text{vis}} = (4 + 28 \cdot 0{,}25)/32 = 34{,}38\%$, gerando corte de **$65{,}63\%$**.'
+        - type: paragraph
+          text: '**(b)** Por camada: $C_{\text{cam}}(2\,560) = 1\,116{,}69 + 107{,}37 = 1\,224{,}07\text{ GFLOPs}$; $C_{\text{cam}}(1\,024) = 446{,}68 + 17{,}18 = 463{,}86\text{ GFLOPs}$ (razão $37{,}89\%$). Ponderando $4$ e $28$ camadas, $\rho_{\text{FLOPs}}^{\text{LLM}} = 45{,}66\%$, logo a economia vale **$\mathbf{54{,}34\%}$**.'
+      audit_points:
+        - 'Obteve $T_1 = 1\,024$ e corte visual de $65{,}63\%$.'
+        - 'Incluiu linear e quadrático em $2\,560$ e $1\,024$, chegando a $54{,}34\%$.'
+      common_pitfall: 'Usar $(28/32)(1 - 0{,}25) = 65{,}63\%$, omitindo os $512$ *tokens* textuais.'
+      sanity_check: 'Para $\gamma = 0{,}4$, [(16.3)](#cap16-eq-cotas-fastv) enquadra $45{,}66\%$ entre $26{,}5\%$ e $47{,}5\%$.'
+      insight: 'O texto preservado impõe piso de custo no LLM mesmo em $R = 25\%$.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap16-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap16
+      - cap15
+    title: 'Decode em vídeo: lote $B$, *KV cache* e $B_{\max}$'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B* na H100 ($3{,}35\text{ TB/s}$, $M_{\text{pesos}} = 15{,}010\text{ GB}$, $128\text{ KiB/token}$) servindo o clipe de $1\text{ min}$ ([Capítulo 15](cap15#cap15-lab-video-budget), $N_{\text{vid}} = 7\,680$, $T_{\text{txt}} = 256 \Rightarrow T_0 = 7\,936$): **(a)** ache *KV cache* (GiB/GB) e TPOT em $B = 1$; **(b)** repita em $B = 16$; **(c)** aplique *FastV* ($K = 2, R = 25\%$) em $B = 16$; **(d)** ache $B_{\max}$ em $60\text{ GiB}$ livres sem poda vs. com *FastV*.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $8\,192$ *tokens/GiB* e converta GiB em GB ($\times 1{,}07374$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine [(16.1)](#cap16-eq-ttft-tpot) e [(16.2)](#cap16-eq-fastv-economia).'
+    solution:
+      strategy: 'Calcular o *KV cache* por sequência sem e com *FastV*, escalar por $B$ na banda HBM e dividir $60\text{ GiB}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Para um único clipe ($B = 1$), o *KV cache* ocupa $7\,936/8\,192 = \mathbf{0{,}9688\text{ GiB}}$ ($1{,}040\text{ GB}$), gerando piso $\text{TPOT} = (15{,}010 + 1{,}040)/3\,350 = \mathbf{4{,}791\text{ ms}}$.'
+        - type: paragraph
+          text: '**(b)** Em $B = 16$, a memória de *KV cache* salta para $\mathbf{15{,}50\text{ GiB}}$ ($16{,}643\text{ GB}$), superando os pesos do modelo e elevando o TPOT para $\mathbf{9{,}449\text{ ms}}$.'
+        - type: paragraph
+          text: '**(c)** Sob *FastV* ($K = 2, R = 25\%$), o comprimento cai para $T_1 = 2\,176$ e a média nas camadas vale $2\,536$ ($0{,}3096\text{ GiB/req}$). Em $B = 16$, o *KV cache* desce para $\mathbf{4{,}953\text{ GiB}}$ ($5{,}318\text{ GB}$) e o TPOT para $\mathbf{6{,}068\text{ ms}}$ ($-35{,}78\%$).'
+        - type: paragraph
+          text: '**(d)** Em $60\text{ GiB}$ livres, cabem $B_{\max}^{\text{base}} = \mathbf{61}$ sequências sem poda contra $B_{\max}^{\text{FastV}} = \mathbf{193}$ com *FastV* ($3{,}16\times$ mais concorrência).'
+      audit_points:
+        - 'Converteu GiB em GB antes de dividir por $3{,}35\text{ TB/s}$.'
+        - 'Verificou *KV cache* $>$ pesos em $B = 16$, $\text{TPOT} = 6{,}07\text{ ms}$ pós-poda e $B_{\max}: 61 \to 193$.'
+      common_pitfall: 'Dividir GiB diretamente por $3\,350\text{ GB/s}$, subestimando o tráfego em $7{,}4\%$.'
+      sanity_check: '$193 / 61 = 3{,}16\times \approx 7\,936 / 2\,536 = 3{,}13\times$.'
+      insight: 'Em vídeo em lote, a poda triplica a concorrência máxima na HBM.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap16-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap16
+      - cap10
+      - cap15
+    title: 'Tese: TTFT em 4K nativo e reindexação pós-poda'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute: “No *Prisma-8B* em 4K nativo ($N_v = 16\,384 \to N_v'' = 4\,096$, $T_{\text{txt}} = 128$, $\eta_{\text{mask}} = 1$), *FastV* ($K = 2, R = 25\%$) reduz o TTFT total (ViT + conector + LLM) em mais de $65\%$; além disso, após podar na camada $2$, basta reindexar sobreviventes em $0 \dots T_1 - 1$ para manter o M-RoPE válido.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Cheque a fração do ViT em $N_v'' = 4\,096$ e $(\Delta t, \Delta y, \Delta x)$ no M-RoPE.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(10.1)](cap10#cap10-eq-flops-vlm), [(16.3)](#cap16-eq-cotas-fastv) e [(15.4)](cap15#cap15-eq-mrope-relativo).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual o teto total se ViT + projetor somam mais de $40\%$?'
+    solution:
+      verdict: 'Falsa em ambas: o ViT limita a queda total do TTFT a $41{,}83\%$ ($< 65\%$), e reindexar quebra o M-RoPE.'
+      strategy: 'Aplicar [(10.1)](cap10#cap10-eq-flops-vlm) com Amdahl [(16.3)](#cap16-eq-cotas-fastv) e checar [(15.4)](cap15#cap15-eq-mrope-relativo).'
+      steps:
+        - type: paragraph
+          text: '**1.ª cláusula:** em $N_v'' = 4\,096$, $C_{\text{ViT}} = 46{,}89$, $C_{\text{proj}} = 0{,}29$ e $C_{\text{LLM}} = 68{,}32\text{ TFLOPs}$ (total $115{,}50\text{ T}$; $\alpha_{\text{enc}} = 40{,}85\%$). Sob *FastV* ($T_1 = 1\,152$), $C_{\text{LLM}}$ cai para $20{,}00\text{ T}$ ($-70{,}73\%$). Por [(16.3)](#cap16-eq-cotas-fastv), o TTFT total cai só $(1 - 0{,}4085)\cdot 70{,}73\% = \mathbf{41{,}83\%}$ ($67{,}18\text{ T}$).'
+        - type: paragraph
+          text: '**2.ª cláusula:** o M-RoPE codifica $(\Delta t, \Delta y, \Delta x)$ a partir das coordenadas originais. Renumerar sobreviventes em $0 \dots T_1 - 1$ apaga lacunas espaciais reais e descalibraria as camadas profundas.'
+      audit_points:
+        - 'Refutou ambas as cláusulas com $\alpha_{\text{enc}} = 40{,}85\%$ e queda total de $41{,}83\%$.'
+        - 'Explicou que manter `pos_ids` originais preserva $(\Delta t, \Delta y, \Delta x)$.'
+      common_pitfall: 'Confundir a queda isolada do LLM ($70{,}73\%$) com a queda do TTFT total.'
+      sanity_check: 'Mesmo zerando o LLM, o teto seria $100\% - 40{,}85\% = 59{,}15\% < 65\%$.'
+      insight: 'Em 4K nativo, acelerar o ViT (*ToMe* ou janelas) é obrigatório junto ao *FastV*.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap16-ex-04
+    number: 4
+    level: application
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap16
+      - cap06
+    title: 'Contagem de tokens no ToMe e atenção proporcional'
+    prompt:
+      - type: paragraph
+        text: 'Aplique *ToMe* [@bolya2022tome] ao ViT do *Prisma-8B* ($L_v = 27$) sobre $N_v = 1\,024$ *patches* com $r = 24$ por bloco. **(a)** Calcule $N_{\text{out}}$ e a massa média $\bar{s}$. **(b)** Numa cabeça proporcional ([(16.4)](#cap16-eq-tome-merge)) com $3$ *tokens* de massas $\mathbf{s} = [3, 2, 1]$ e *logits* $[0,\, \ln 2,\, \ln 3]$, calcule a **atenção proporcional (em `%`) do *token* $1$** e informe no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $\sum s_i = N_v$ em (a) e $s_j e^{\ell_j}$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(16.4)](#cap16-eq-tome-merge) nos pesos $s_j e^{\ell_j}$.'
+    numeric_check:
+      expected: 30.0
+      tol_abs: 0.1
+      unit: '%'
+      placeholder: 'Ex.: 25,0'
+      traps:
+        - value: 16.67
+          tol_abs: 0.15
+          feedback: 'Faltou $+\log s_j$; você calculou $1/(1+2+3) = 16{,}67\%$.'
+        - value: 50.0
+          tol_abs: 0.1
+          feedback: 'Você usou só $3/(3+2+1) = 50{,}0\%$, ignorando os *logits*.'
+        - value: 40.0
+          tol_abs: 0.1
+          feedback: 'Essa é a atenção do *token* $2$ ($2 \cdot 2 / 10$), não do *token* $1$.'
+        - value: 33.33
+          tol_abs: 0.15
+          feedback: 'Distribuição uniforme $1/3$ ignora massas e *logits*.'
+    solution:
+      strategy: 'Subtrair $L_v r$ para $N_{\text{out}}$ e avaliar $\operatorname{softmax}(\boldsymbol{\ell} + \log \mathbf{s})$ via $s_j e^{\ell_j}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Em $27$ blocos fundindo $24$ pares por bloco, restam $N_{\text{out}} = 1\,024 - 648 = \mathbf{376}$ *tokens* ($-63{,}28\%$). Pela conservação $\sum s_i = 1\,024$, a massa média é $\bar{s} = 1\,024/376 \approx \mathbf{2{,}723}$.'
+        - type: paragraph
+          text: '**(b)** Os pesos $w_j = s_j e^{\ell_j}$ valem $w_1 = 3\cdot 1 = 3$, $w_2 = 2\cdot 2 = 4$ e $w_3 = 1\cdot 3 = 3$, com soma $Z = 10$. Logo $\mathbf{p} = [30{,}0\%,\, 40{,}0\%,\, 30{,}0\%]$ e o *token* $1$ recebe **$\mathbf{30{,}0\%}$** (contra $16{,}67\%$ sem $+\log s_j$).'
+      audit_points:
+        - 'Obteve $N_{\text{out}} = 376$ e massa média $\bar{s} \approx 2{,}723$.'
+        - 'Calculou $w = [3, 4, 3]$, $Z = 10$ e $p_1 = 30{,}0\%$.'
+      common_pitfall: 'Omitir $s_j$ (dando $16{,}67\%$) ou somar $s_j$ em vez de $\log s_j$.'
+      sanity_check: 'Nos $6$ *patches* originais ($[0,0,0,\ln 2,\ln 2,\ln 3]$), o grupo $1$ soma $3/10 = 30{,}0\%$.'
+      insight: '*ToMe* quebra a grade $2\times 2$, substituindo ou sucedendo conectores rígidos ([Capítulo 06](cap06)).'
+      verified_by: 'verification/cap16_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap16-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap16
+      - cap15
+      - cap10
+      - cap06
+    title: 'Ganho superlinear do FastV em vídeo longo'
+    prompt:
+      - type: paragraph
+        text: 'Retome o vídeo de $120\text{ s}$ ([Capítulo 15](cap15#cap15-ex-05): $N_{\text{vid}} = 30\,720$, $T_{\text{txt}} = 256 \Rightarrow T_0 = 30\,976 > T^\star = 26\,624$, $\eta_{\text{mask}} = 1$, $C_{\text{ViT}} = 116{,}85\text{ T}$, $C_{\text{proj}} = 2{,}19\text{ T}$) em $B = 2$ na H100 (`989 TFLOP/s`, `3,35 TB/s`, $M_{\text{pesos}} = 15{,}010\text{ GB}$). Sob *FastV* ($K = 2, R = 25\%$): **(a)** ache $C_{\text{LLM}}^{\text{FastV}}$, $C_{\text{VLM}}^{\text{FastV}}$ e TTFT ($B = 2$); **(b)** ache *KV cache* e corte no TPOT; **(c)** explique o ganho superlinear.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie $T_1 = 7\,936$ separando termos linear e quadrático.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(16.2)](#cap16-eq-fastv-economia), [(16.3)](#cap16-eq-cotas-fastv) e [Capítulo 15](cap15#cap15-ex-05).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Como escala o termo dominante $T^2$ acima de $T^\star$ sob $\gamma \approx 0{,}256$?'
+    solution:
+      strategy: 'Comparar FLOPs lineares e quadráticos em $30\,976$ vs. $7\,936$, propagar para TTFT/TPOT em $B = 2$ e usar $\gamma^2$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Base: $C_{\text{LLM}} = 935{,}44\text{ T}$, $C_{\text{VLM}} = 1\,054{,}48\text{ T}$ e $\text{TTFT}_{\text{base}} = \mathbf{2{,}132\text{ s}}$. Com *FastV* ($T_1 = 7\,936$), $C_{\text{cam}}(7\,936) = 3{,}462 + 1{,}032 = 4{,}494\text{ T}$, logo $C_{\text{LLM}}^{\text{FastV}} = \mathbf{193{,}27\text{ T}}$ (**$-79{,}34\%$**), $C_{\text{VLM}}^{\text{FastV}} = \mathbf{312{,}31\text{ T}}$ (**$-70{,}38\%$**) e $\text{TTFT}_{\text{FastV}} = \mathbf{0{,}632\text{ s}}$ ($3{,}38\times$).'
+        - type: paragraph
+          text: '**(b)** Em $B = 2$, *KV cache* cai de $\mathbf{7{,}563\text{ GiB}}$ ($8{,}120\text{ GB}$) para $\mathbf{2{,}289\text{ GiB}}$ ($2{,}458\text{ GB}$, $-69{,}73\%$), reduzindo o TPOT de $\mathbf{6{,}904\text{ ms}}$ para $\mathbf{5{,}214\text{ ms}}$ (**$-24{,}48\%$**).'
+        - type: paragraph
+          text: '**(c)** Os *tokens* médios caem $69{,}73\%$, mas o LLM cai **$79{,}34\%$** porque $T_0 > T^\star$: a atenção ($53{,}78\%$ do LLM) encolhe por $\gamma^2 = 0{,}0656$ ($-93{,}44\%$) nas $30$ camadas podadas.'
+      audit_points:
+        - 'Obteve $C_{\text{LLM}}^{\text{FastV}} = 193{,}27\text{ T}$ ($-79{,}34\%$) e TTFT $2{,}132 \to 0{,}632\text{ s}$.'
+        - 'Calculou *KV cache* $7{,}56 \to 2{,}29\text{ GiB}$, TPOT $-24{,}48\%$ e explicou $79{,}34\% > 69{,}73\%$ via $\gamma^2$.'
+      common_pitfall: 'Estimar a queda do LLM pela média linear de *tokens* ($69{,}73\%$).'
+      sanity_check: 'Com $\alpha_{\text{enc}} = 11{,}29\%$, [(16.3)](#cap16-eq-cotas-fastv) dá $(1 - 0{,}1129)\cdot 79{,}34\% = 70{,}38\%$, exato.'
+      insight: 'Em vídeo longo ($\alpha_{\text{enc}}$ pequeno e $T_0 > T^\star$), *FastV* alcança aceleração superlinear.'
+      verified_by: 'verification/cap16_verify.py::verify_ex_05'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: chen2024fastv
+        context: 'Propõe *FastV*, mostrando o colapso de atenção visual após a camada $K = 2$ e a poda sem retreino.'
+      - cite: bolya2022tome
+        context: 'Introduz *Token Merging* (*ToMe*) via pareamento bipartido sobre chaves $\mathbf{K}$ e atenção proporcional.'
+      - cite: wang2024qwen2vl
+        context: 'Referência de *PatchMerger* $2\times 2$ e coordenadas M-RoPE preservadas após poda.'
+      - cite: dao2022flashattention
+        context: 'Base do *prefill* *compute-bound* e leitura eficiente de *KV cache* em sequências visuais longas.'
+      - cite: kwon2023efficient
+        context: 'Paginação de *KV cache* (*PagedAttention*) para compactação e compartilhamento em *serving*.'

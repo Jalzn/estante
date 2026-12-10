@@ -1,0 +1,1037 @@
+id: pratica-parte-05
+kind: practice
+number: "P5"
+title: 'Caderno de Problemas — Parte V: Inferência Multimodal, Alucinação Visual, Avaliação e Fronteira Unificada'
+summary: 'Quatorze problemas Paper-First intercalando física da inferência multimodal (TTFT, TPOT e KV cache na H100), poda dinâmica FastV, fusão bipartida ToMe com atenção proporcional, serving EPD, prefix caching visual em PagedAttention, quantização assimétrica sob outliers, alucinação visual, VCD, POPE, ganho visual líquido, segurança adversarial, VQ-VAE/FSQ e Flow Matching/Transfusion.'
+status: revisado
+practice_time_min: 227
+covers_chapters:
+  - cap16
+  - cap17
+  - cap18
+  - cap19
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Este caderno reúne quatorze problemas para resolver integralmente no papel, com lápis e borracha, articulando os mecanismos do [Capítulo 16](cap16), do [Capítulo 17](cap17), do [Capítulo 18](cap18) e do [Capítulo 19](cap19) com pontes para as Partes anteriores. O orçamento total de $227\text{ min}$ (três horas e quarenta e sete minutos) foi planejado para duas ou três sessões separadas, nunca para uma sentada única: abra cada camada de dica apenas quando travar de fato, confira o verificador silencioso nas seis questões de resposta escalar e audite sua folha ponto a ponto contra o gabarito.'
+
+  - type: heading
+    id: pratica-parte-05-inferencia-poda-serving
+    level: 2
+    text: 'Inferência, poda e serving multimodal'
+
+  - type: exercise
+    id: pratica-parte-05-ex-01
+    number: 1
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap16
+      - cap17
+    title: 'Paginação em PagedAttention, poda FastV em lote e cache de prefixos'
+    prompt:
+      - type: paragraph
+        text: 'Um servidor *PagedAttention* [@kwon2023efficient] ($B_{\text{blk}} = 16$) executa o *Prisma-8B* ($L = 32$, $4\text{ KiB/token/camada}$, $128\text{ KiB/token}$ no total, [Tabela 0.3](cap00#cap00-tab-prisma-specs)) sobre uma folha técnica que gera $N_v'' = 1\,536$ *tokens* visuais pós-*PatchMerger* e $T_{\text{txt}} = 192$ *tokens* textuais ($T_0 = 1\,728$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Sem poda, calcule quantas páginas físicas de $B_{\text{blk}} = 16$ a sequência aloca, a fragmentação interna $f_{\text{int}}$ pela [Equação (17.2)](cap17#cap17-eq-paginacao-prefixo) e a memória de *KV cache* em `MiB` para $B = 1$.'
+          - title: '(b)'
+            text: 'Ativando *FastV* [@chen2024fastv] com $K = 2$ e $R = 50\%$ preservando $100\%$ do texto, encontre $T_1$, o número de páginas físicas alocadas por camada nas camadas $1\dots 2$ versus $3\dots 32$, e a **memória total de *KV cache* (em `MiB`, duas casas decimais) para um lote $B = 8$**. Informe esse valor no verificador.'
+          - title: '(c)'
+            text: 'Se a mesma folha técnica recebe $M = 4$ perguntas distintas ($T_q = 64$ cada) sob máscara causal estrita com *prefix caching* visual ativo sem poda (`[imagem, pergunta]`), calcule a taxa global de acerto de *tokens* nos $4$ turnos.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Verifique primeiro se $T_0$, $T_1$ e $N_v''$ são múltiplos exatos de $B_{\text{blk}} = 16$, e contabilize separadamente as $K = 2$ camadas densas e as $L - K = 30$ camadas podadas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine a [Equação (16.2)](cap16#cap16-eq-fastv-economia) para $M_{\text{KV}}^{\text{FastV}}(K, R)$ com a [Equação (17.2)](cap17#cap17-eq-paginacao-prefixo) para paginação e acertos nos turnos $2$ a $4$.'
+    numeric_check:
+      expected: 1008.0
+      tol_abs: 0.5
+      unit: 'MiB'
+      placeholder: 'Ex.: 1240,5'
+      traps:
+        - value: 1728.0
+          tol_abs: 1.0
+          feedback: 'Esse valor corresponde ao lote $B = 8$ sem nenhuma poda ($8 \times 216\text{ MiB}$).'
+        - value: 960.0
+          tol_abs: 1.0
+          feedback: 'Você aplicou $T_1 = 960$ em todas as $32$ camadas, esquecendo que as camadas $1\dots K$ mantêm $T_0 = 1\,728$.'
+        - value: 1056.0
+          tol_abs: 1.0
+          feedback: 'Esse valor corresponde a podar em $K = 4$; o enunciado especifica $K = 2$.'
+        - value: 918.0
+          tol_abs: 1.0
+          feedback: 'Você podou também $50\%$ dos $192$ *tokens* textuais; no *FastV*, $100\%$ do texto é mantido.'
+        - value: 126.0
+          tol_abs: 1.0
+          feedback: 'Esse é o *KV cache* de apenas $B = 1$ amostra; multiplique pelo lote $B = 8$.'
+    solution:
+      strategy: 'Verificar o alinhamento em páginas de $16$ *tokens*, somar os *slots* de *KV cache* nas $2$ camadas densas e nas $30$ podadas pela [Equação (16.2)](cap16#cap16-eq-fastv-economia) e contabilizar os $3$ turnos quentes no cache.'
+      steps:
+        - type: paragraph
+          text: '**(a) Alocação base ($B = 1$):** como $1\,728 = 108 \times 16$, a sequência ocupa exatamente $n_{\text{blk}} = \mathbf{108}$ páginas físicas por camada, com fragmentação interna $f_{\text{int}} = \mathbf{0{,}00\%}$. A memória de *KV cache* vale $1\,728 \times 128\text{ KiB} / 1\,024 = \mathbf{216{,}0\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(b) Poda *FastV* ($K = 2, R = 50\%$) em $B = 8$:** retêm-se $N_v^{\text{ret}} = 0{,}5 \times 1\,536 = 768$ *tokens* visuais mais $192$ textuais, logo $T_1 = \mathbf{960}$ *tokens* ($960 / 16 = \mathbf{60}$ páginas por camada nas camadas $3\dots 32$, contra $\mathbf{108}$ páginas nas camadas $1\dots 2$). Pela [Equação (16.2)](cap16#cap16-eq-fastv-economia):'
+        - type: formula
+          latex: |
+            M_{\text{KV}}^{\text{FastV}}(2, 0{,}5)
+            = 8 \cdot \bigl(2 \cdot 1\,728 + 30 \cdot 960\bigr) \cdot 4\text{ KiB}
+            = 8 \cdot 32\,256 \cdot 4\text{ KiB}
+            = 8 \cdot 126{,}0\text{ MiB}
+            = \mathbf{1\,008{,}0\text{ MiB}}
+        - type: paragraph
+          text: '**(c) Cache de prefixos em $M = 4$ turnos ($T_q = 64$):** cada turno tem $T = 1\,536 + 64 = 1\,600$ *tokens* ($6\,400$ no total). Como $1\,536 = 96 \times 16$ fecha $96$ páginas puramente visuais, o turno $1$ é frio e os turnos $2, 3, 4$ acertam $3 \times 1\,536 = 4\,608$ *tokens*, fornecendo taxa global de acerto $4\,608 / 6\,400 = \mathbf{72{,}00\%}$.'
+      audit_points:
+        - 'Confirmou $108$ páginas, $f_{\text{int}} = 0\%$ e $216{,}0\text{ MiB}$ em $B = 1$ sem poda.'
+        - 'Separou $108$ páginas nas camadas $1\dots 2$ de $60$ páginas nas camadas $3\dots 32$ mantendo $192$ *tokens* textuais, chegando a $1\,008{,}0\text{ MiB}$ em $B = 8$.'
+        - 'Obteve taxa global de acerto de $72{,}00\%$ com turno $1$ frio e $3$ turnos quentes de $1\,536$ *tokens*.'
+      common_pitfall: 'Podar os $192$ *tokens* textuais junto com os visuais (dando $918\text{ MiB}$) ou esquecer de manter $T_0$ completo nas $K = 2$ camadas iniciais ($960\text{ MiB}$).'
+      alternative_approach:
+        title: 'Via comprimento médio efetivo por camada'
+        steps:
+          - type: paragraph
+            text: 'A média ponderada nas $32$ camadas vale $\bar{T} = (2 \cdot 1\,728 + 30 \cdot 960)/32 = 1\,008$ *tokens*. Como cada *token* consome $1/8\text{ MiB}$ nas $32$ camadas e há $B = 8$ sequências, o produto $(8 \cdot 1/8) \cdot 1\,008$ devolve imediatamente $\mathbf{1\,008{,}0\text{ MiB}}$.'
+      sanity_check: 'A economia total de *KV cache* é $1 - 1\,008 / 1\,728 = 41{,}67\%$, estritamente abaixo do corte visual puro $(30/32) \cdot 50\% = 46{,}88\%$ por causa dos $192$ *tokens* textuais intocados.'
+      insight: 'Alinhar tanto $N_v''$ quanto $T_1$ a múltiplos de $B_{\text{blk}} = 16$ zera a fragmentação interna tanto sob *prefix caching* quanto sob *FastV*.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: pratica-parte-05-ex-02
+    number: 2
+    archetype: variation_chain
+    difficulty: 1
+    paper_time_min: 12
+    source_chapters:
+      - cap10
+      - cap16
+    title: 'Cadeia de variação no laboratório de inferência e poda FastV'
+    prompt:
+      - type: paragraph
+        text: 'Considere o modelo analítico do [Laboratório de Inferência Multimodal e Poda FastV](cap16#cap16-lab-inference) para o *Prisma-8B* em $1\times$ H100 (`989 TFLOP/s` BF16, banda HBM `3,35 TB/s`, $L = 32$, $d = 4\,096$, $N_{\text{cam}}^{\text{mat}} = 218\,103\,808$ por camada pela [Tabela 10.1](cap10#cap10-tab-prisma8b-constantes), $\eta_{\text{mask}} = 1$, $4\text{ KiB/token/camada}$, pesos do LLM em BF16 de $14{,}9575\text{ GiB}$ — $8{,}030\text{ B}$ pesos $= 16{,}0605\text{ GB}$ — e retenção estimada de atenção $R^{0{,}28 + 0{,}22/K}$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'No *preset* `Sem poda (linha de base)` (`Tokens visuais de entrada (Nᵥ'')` $= 1\,024$, `Tokens textuais do prompt (T_txt)` $= 256$, `Tamanho do lote (B)` $= 4$), calcule os FLOPs de *prefill* do lote em `TFLOPs`, o TTFT (*Time to First Token*, tempo até o primeiro *token*) em `ms` e o *KV cache* em `MiB`.'
+          - title: '(b)'
+            text: 'Alterne para `FastV padrão (K = 2, R = 50%)`: calcule os novos FLOPs de *prefill* do lote, a aceleração (`base / fastv`), a redução percentual do *KV cache* e a massa de atenção visual retida.'
+          - title: '(c)'
+            text: 'Alterne para `Poda agressiva 4K (K = 2, R = 25%)` (`Tokens visuais de entrada (Nᵥ'')` $= 4\,096$, `Tokens textuais do prompt (T_txt)` $= 256$, `Camada de poda FastV (K)` $= 2$, `Fração de tokens visuais mantidos (R)` $= 25\%$, `Tamanho do lote (B)` $= 4$): calcule o **TTFT com *FastV* (em `ms`, duas casas decimais)** e a massa de atenção visual retida. Informe esse TTFT no verificador.'
+          - title: '(d)'
+            text: 'Partindo de `Poda agressiva 4K (K = 2, R = 25%)`, eleve `Tamanho do lote (B)` de $4$ para $32$: calcule o *KV cache* (em `GiB`) antes e depois da poda, o TPOT (*Time Per Output Token*, tempo por *token* gerado, em `ms/token`) antes e depois, e a fração da banda de *decode* gasta com *KV cache* após a poda.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em cada *preset*, avalie primeiro o custo de uma única camada $C_{\text{cam}}(T) = 2 N_{\text{cam}}^{\text{mat}} T + 4 d T^2$ para $T_0$ e $T_1$, depois pondere pelas $K$ camadas densas e $L - K$ camadas podadas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as [Equações (10.1)](cap10#cap10-eq-flops-vlm), [(16.1)](cap16#cap16-eq-ttft-tpot) e [(16.2)](cap16#cap16-eq-fastv-economia), lembrando de converter `GiB` em bytes ($\times 2^{30}$) antes de dividir por `3,35 TB/s` em (d).'
+    numeric_check:
+      expected: 88.87
+      tol_abs: 0.25
+      unit: 'ms'
+      placeholder: 'Ex.: 112,40'
+      traps:
+        - value: 285.86
+          tol_abs: 0.5
+          feedback: 'Esse é o TTFT da linha de base 4K sem poda ($282{,}71\text{ TFLOPs}$); aplique *FastV* ($K = 2, R = 25\%$).'
+        - value: 22.22
+          tol_abs: 0.25
+          feedback: 'Esse valor corresponde a $B = 1$; multiplique pelo `Tamanho do lote (B)` $= 4$.'
+        - value: 46.55
+          tol_abs: 0.25
+          feedback: 'Você avaliou o *preset* `FastV padrão (K = 2, R = 50%)` ($N_v'' = 1\,024$), não `Poda agressiva 4K (K = 2, R = 25%)`.'
+        - value: 83.1
+          tol_abs: 0.25
+          feedback: 'Você omitiu a parcela quadrática de atenção $4 d T^2$ nos FLOPs de *prefill*.'
+        - value: 75.74
+          tol_abs: 0.25
+          feedback: 'Você usou $T_1 = 1\,280$ em todas as $32$ camadas, esquecendo as $K = 2$ camadas densas sobre $T_0 = 4\,352$.'
+    solution:
+      strategy: 'Calcular $C_{\text{cam}}(T)$ nos três *presets* do [Laboratório de Inferência Multimodal e Poda FastV](cap16#cap16-lab-inference), dividir por `989 TFLOP/s` para obter TTFT e comparar leitura HBM de $14{,}9575\text{ GiB}$ ($16{,}0605\text{ GB}$) de pesos do LLM mais *KV cache* em $B = 32$.'
+      steps:
+        - type: paragraph
+          text: '**(a) `Sem poda (linha de base)` ($T_0 = 1\,280, B = 4$):** em $1$ camada, $C_{\text{cam}}(1\,280) = 558{,}35 + 26{,}84 = 585{,}19\text{ GFLOPs}$. No lote $B = 4$ e $32$ camadas, temos $C_{\text{base}} = 4 \cdot 32 \cdot 585{,}19\text{ G} = \mathbf{74{,}90\text{ TFLOPs}}$, $\text{TTFT} = 74{,}90 / 989 \times 1\,000 = \mathbf{75{,}74\text{ ms}}$ e $M_{\text{KV}} = 4 \cdot 1\,280 \cdot 128\text{ KiB} = \mathbf{640{,}0\text{ MiB}}$.'
+        - type: paragraph
+          text: '**(b) `FastV padrão (K = 2, R = 50%)` ($T_1 = 768, B = 4$):** com $C_{\text{cam}}(768) = 335{,}01 + 9{,}66 = 344{,}67\text{ GFLOPs}$, os FLOPs do lote caem para $4(2 \cdot 585{,}19 + 30 \cdot 344{,}67)\text{ G} = \mathbf{46{,}04\text{ TFLOPs}}$ ($-38{,}53\%$, aceleração de $\mathbf{1{,}63\times}$). O *KV cache* recua para $\mathbf{400{,}0\text{ MiB}}$ ($\mathbf{-37{,}50\%}$) e a atenção retida vale $0{,}50^{0{,}39} \approx \mathbf{76{,}3\%}$.'
+        - type: paragraph
+          text: '**(c) `Poda agressiva 4K (K = 2, R = 25%)` ($T_0 = 4\,352, T_1 = 1\,280, B = 4$):** em $1$ camada densa, $C_{\text{cam}}(4\,352) = 1\,898{,}38 + 310{,}31 = 2\,208{,}69\text{ GFLOPs}$ (linha de base: $282{,}71\text{ TFLOPs}$, TTFT $= 285{,}86\text{ ms}$). Com *FastV*:'
+        - type: formula
+          latex: |
+            C_{\text{FastV}} = 4 \bigl(2 \cdot 2\,208{,}69 + 30 \cdot 585{,}19\bigr)\text{ G}
+            = \mathbf{87{,}89\text{ TFLOPs}},
+            \qquad
+            \text{TTFT}_{\text{FastV}} = \frac{87{,}89}{989} \times 1\,000 = \mathbf{88{,}87\text{ ms}}
+        - type: paragraph
+          text: 'A economia no LLM atinge $-68{,}91\%$ ($3{,}22\times$), mas a massa de atenção visual retida recua para $0{,}25^{0{,}39} \approx \mathbf{58{,}2\%}$ (zona de risco para OCR miúdo).'
+        - type: paragraph
+          text: '**(d) Lote $B = 32$ em 4K:** sem poda, $M_{\text{KV}} = 32 \cdot 4\,352 / 8\,192 = \mathbf{17{,}00\text{ GiB}}$ ($18{,}2536\text{ GB}$), levando o TPOT com $14{,}9575\text{ GiB}$ ($16{,}0605\text{ GB}$) de pesos do LLM a $(16{,}0605 + 18{,}2536)/3{,}35 = \mathbf{10{,}24\text{ ms/token}}$. Com *FastV*, o *KV cache* cai para $32 \cdot (2 \cdot 4\,352 + 30 \cdot 1\,280) \cdot 4\text{ KiB} = \mathbf{5{,}75\text{ GiB}}$ ($6{,}1740\text{ GB}$), derrubando o TPOT para $(16{,}0605 + 6{,}1740)/3{,}35 = \mathbf{6{,}64\text{ ms/token}}$ ($-35{,}2\%$) com participação de $5{,}75 / (14{,}9575 + 5{,}75) = \mathbf{27{,}8\%}$ da banda de *decode* (em $B = 4$, o TPOT varia de $4{,}99$ para $4{,}92\text{ ms/token}$ no *FastV* padrão e de $5{,}48$ para $5{,}02\text{ ms/token}$, ou $-8{,}23\%$, na poda 4K).'
+      audit_points:
+        - 'Obteve $74{,}90\text{ TFLOPs}$, $75{,}74\text{ ms}$ e $640{,}0\text{ MiB}$ em `Sem poda (linha de base)`.'
+        - 'Calculou $46{,}04\text{ TFLOPs}$ ($1{,}63\times$), $-37{,}50\%$ no *KV cache* e $76{,}3\%$ de atenção retida em `FastV padrão (K = 2, R = 50%)`.'
+        - 'Encontrou $87{,}89\text{ TFLOPs}$, $\text{TTFT} = 88{,}87\text{ ms}$ e $58{,}2\%$ de atenção em `Poda agressiva 4K (K = 2, R = 25%)`.'
+        - 'Demonstrou em $B = 32$ a queda do *KV cache* de $17{,}00$ para $5{,}75\text{ GiB}$, TPOT de $10{,}24$ para $6{,}64\text{ ms/token}$ e $27{,}8\%$ da banda.'
+      common_pitfall: 'Omitir o termo quadrático $4 d T^2$ (subestimando o TTFT 4K para $83{,}10\text{ ms}$) ou dividir `GiB` diretamente por `3,35 TB/s` sem multiplicar por $1{,}07374$.'
+      sanity_check: 'Para $R = 25\%$ e $K = 2$, $\gamma = 1\,280 / 4\,352 \approx 0{,}2941$; pela [Equação (16.3)](cap16#cap16-eq-cotas-fastv), a fração retida $87{,}89 / 282{,}71 = 31{,}09\%$ situa-se exatamente dentro da faixa $[14{,}36\%,\; 33{,}82\%]$.'
+      insight: 'Em $B = 4$, o *KV cache* é menor que os pesos e o ganho do *FastV* concentra-se no TTFT; ao subir `Tamanho do lote (B)` para $32$, o *KV cache* sem poda supera os $14{,}96\text{ GiB}$ de pesos do LLM e a poda passa a acelerar drasticamente também o TPOT.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: pratica-parte-05-ex-03
+    number: 3
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap06
+      - cap16
+      - cap17
+    title: 'Fusão bipartida ToMe no ViT, enlace EPD e atenção proporcional'
+    prompt:
+      - type: paragraph
+        text: 'Em um *cluster* EPD (*Encode–Prefill–Decode*, [Equação (17.1)](cap17#cap17-eq-epd-latencia)) conectado por enlace RDMA (*Remote Direct Memory Access*) de $50\text{ GB/s}$ (`BF16`, $b = 2\text{ B}$), o ViT do *Prisma-8B* ($L_v = 27$, $d_v = 1\,152$) recebe uma imagem de $N_v = 1\,296$ *patches* ($36 \times 36$) acoplado a um projetor MLP direto ($d_v \to d = 4\,096$, [Capítulo 06](cap06#cap06-eq-projetor-mlp)).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Aplicando *ToMe* [@bolya2022tome] com $r = 32$ pares fundidos por bloco nas $27$ camadas do ViT, calcule o número final de *tokens* $N_{\text{out}}$, a massa média $\bar{s}$, o volume de rede $V_{\text{enc}\to\text{pref}}$ (em `MiB`) antes e depois do *ToMe*, e o tempo de transferência no enlace de $50\text{ GB/s}$.'
+          - title: '(b)'
+            text: 'Em uma cabeça de atenção proporcional ([Equação (16.4)](cap16#cap16-eq-tome-merge)), quatro *tokens* sobreviventes carregam massas $\mathbf{s} = [7, 2, 4, 1]$ e *logits* brutos $\boldsymbol{\ell} = [0,\; \ln 3,\; \ln 2,\; \ln 4]$. Calcule a **atenção proporcional do *token* $3$ (de massa $s_3 = 4$), em `%` (duas casas decimais)**, e informe no verificador.'
+          - title: '(c)'
+            text: 'Explique por que inserir *ToMe* dentro do ViT torna incompatível um *PatchMerger* $2 \times 2$ regular imediatamente após o ViT, indicando qual família de conector da [Tabela 6.1](cap06#cap06-tab-conectores) continua válida.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Lembre que o *ToMe* conserva a massa total $\sum s_i = N_v$, e que na *softmax* com viés $+\log s_j$ cada termo exponencial torna-se $s_j e^{\ell_j}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (16.4)](cap16#cap16-eq-tome-merge), a [Equação (17.1)](cap17#cap17-eq-epd-latencia) para $V_{\text{enc}\to\text{pref}} = N_v'' d b$ e a comparação estrutural da [Tabela 6.1](cap06#cap06-tab-conectores).'
+    numeric_check:
+      expected: 32.0
+      tol_abs: 0.1
+      unit: '%'
+      placeholder: 'Ex.: 26,50'
+      traps:
+        - value: 20.0
+          tol_abs: 0.1
+          feedback: 'Você omitiu o termo $+\log s_j$ da atenção proporcional, calculando apenas $e^{\ln 2} / (1 + 3 + 2 + 4) = 20{,}00\%$.'
+        - value: 28.57
+          tol_abs: 0.1
+          feedback: 'Você calculou apenas a fração de massa $4 / (7 + 2 + 4 + 1) = 28{,}57\%$, ignorando os *logits* brutos.'
+        - value: 8.81
+          tol_abs: 0.1
+          feedback: 'Você somou $+s_j$ diretamente aos *logits* em vez de $+\log s_j$, distorcendo exponencialmente as probabilidades.'
+        - value: 24.0
+          tol_abs: 0.1
+          feedback: 'Esse valor ($6/25$) corresponde ao *token* $2$ ($s_2 = 2, \ell_2 = \ln 3$), não ao *token* $3$.'
+    solution:
+      strategy: 'Subtrair $L_v r$ para obter $N_{\text{out}}$ e o volume RDMA pós-conector, avaliar $\operatorname{softmax}(\boldsymbol{\ell} + \log \mathbf{s})$ via $s_j e^{\ell_j}$ e checar a topologia espacial exigida pelo *PatchMerger*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Redução no ViT e tráfego EPD:** ao fundir $r = 32$ pares em cada um dos $27$ blocos, restam $N_{\text{out}} = 1\,296 - 27 \cdot 32 = \mathbf{432}$ *tokens* ($-66{,}67\%$) com massa média $\bar{s} = 1\,296 / 432 = \mathbf{3{,}00}$. Pela [Equação (17.1)](cap17#cap17-eq-epd-latencia) com $d = 4\,096$ e $b = 2\text{ B}$:'
+        - type: formula
+          latex: |
+            V_{\text{base}} = \frac{1\,296 \cdot 4\,096 \cdot 2}{2^{20}} = \mathbf{10{,}125\text{ MiB}}\;\;(0{,}2123\text{ ms}),
+            \qquad
+            V_{\text{ToMe}} = \frac{432 \cdot 4\,096 \cdot 2}{2^{20}} = \mathbf{3{,}375\text{ MiB}}\;\;(0{,}0708\text{ ms})
+        - type: paragraph
+          text: '**(b) Atenção proporcional:** pela [Equação (16.4)](cap16#cap16-eq-tome-merge), os pesos não normalizados $w_j = s_j e^{\ell_j}$ valem $w_1 = 7 \cdot 1 = 7$, $w_2 = 2 \cdot 3 = 6$, $w_3 = 4 \cdot 2 = 8$ e $w_4 = 1 \cdot 4 = 4$, somando $Z = 7 + 6 + 8 + 4 = 25$. Portanto, $\mathbf{p} = [28{,}00\%,\; 24{,}00\%,\; \mathbf{32{,}00\%},\; 16{,}00\%]$ e o *token* $3$ recebe exatos $\mathbf{32{,}00\%}$.'
+        - type: paragraph
+          text: '**(c) Incompatibilidade com *PatchMerger* $2 \times 2$:** o *ToMe* funde pares de *tokens* segundo similaridade cosseno nas chaves $\mathbf{K}$, destruindo a grade retangular regular $G_h \times G_w$ e produzindo um conjunto não estruturado de $N_{\text{out}}$ vetores com massas desiguais. Como o *PatchMerger* $2 \times 2$ exige vizinhança espacial contígua em blocos $2 \times 2$ ([Capítulo 06](cap06#cap06-eq-patchmerger)), ele deixa de ser aplicável; conectores agnósticos à grade como projetor **MLP** por *token*, ***Perceiver Resampler*** ou **Q-Former** ([Tabela 6.1](cap06#cap06-tab-conectores)) continuam plenamente compatíveis.'
+      audit_points:
+        - 'Obteve $N_{\text{out}} = 432$, $\bar{s} = 3{,}00$ e queda de $10{,}125\text{ MiB}$ ($0{,}2123\text{ ms}$) para $3{,}375\text{ MiB}$ ($0{,}0708\text{ ms}$).'
+        - 'Calculou $w = [7, 6, 8, 4]$, $Z = 25$ e $p_3 = 8/25 = 32{,}00\%$ com atenção proporcional.'
+        - 'Justificou a incompatibilidade do *PatchMerger* $2 \times 2$ pela quebra da topologia de grade regular e indicou conectores compatíveis.'
+      common_pitfall: 'Omitir $+\log s_j$ (obtendo $20{,}00\%$) ou somar $+s_j$ linearmente ao *logit* ($8{,}81\%$), distorcendo a equivalência com os $14$ *patches* originais.'
+      alternative_approach:
+        title: 'Verificação pela expansão em 14 patches unitários'
+        steps:
+          - type: paragraph
+            text: 'Expandindo os $4$ grupos nos seus $7 + 2 + 4 + 1 = 14$ *patches* unitários com *logits* replicados ($7$ cópias de $0$, $2$ de $\ln 3$, $4$ de $\ln 2$ e $1$ de $\ln 4$), a função de partição é $7(1) + 2(3) + 4(2) + 1(4) = 25$, e a soma das $4$ probabilidades do grupo $3$ vale $4 \cdot (2/25) = \mathbf{32{,}00\%}$.'
+      sanity_check: 'A soma das quatro probabilidades $28\% + 24\% + 32\% + 16\% = 100\%$, e a redução de $V_{\text{enc}\to\text{pref}}$ ($-66{,}67\%$) iguala exatamente $1 - 432/1\,296$.'
+      insight: 'Diferente do *FastV*, o *ToMe* encolhe a sequência ainda dentro do nó *Encode*, reduzindo simultaneamente FLOPs do ViT, tráfego RDMA para o nó *Prefill* e *KV cache* no LLM.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: pratica-parte-05-ex-04
+    number: 4
+    archetype: claim_eval
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap07
+      - cap16
+      - cap17
+    title: 'Avaliação de teses: poda com cache, máscara híbrida multi-imagem e ViT em INT4'
+    prompt:
+      - type: paragraph
+        text: 'Classifique cada afirmação abaixo como verdadeira, falsa ou condicional, apresentando prova curta ou contraexemplo mínimo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Em um servidor com *prefix caching* visual sob máscara causal estrita, se uma requisição de OCR rodar sobre a imagem $I$ sem poda ($R = 100\%$) e outra requisição de resumo rodar sobre a mesma imagem $I$ com *FastV* ($K = 2, R = 50\%$), ambas podem compartilhar $100\%$ das $32$ camadas de páginas físicas de *KV cache* visual sem recomputação.”'
+          - title: '(b)'
+            text: '“Em um VLM com máscara híbrida visual por imagem ([Equação (7.3)](cap07#cap07-eq-mascara-hibrida)) na ordem `[sistema, imagem_1, imagem_2, pergunta]`, substituir `imagem_2` por outra foto mantendo `sistema` e `imagem_1` idênticos preserva intactos os estados $\mathbf{K}^{(\ell)}$ e $\mathbf{V}^{(\ell)}$ de `imagem_1` em todas as $L$ camadas.”'
+          - title: '(c)'
+            text: '“No *Prisma-8B* em $B = 1$ na H100 (`3,35 TB/s`), quantizar `ViT + PatchMerger` de BF16 para W4A16 ($g = 128$) reduz o TPOT e o TTFT na mesma proporção em que encolhe a VRAM total de pesos.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe em cada item: (a) quais camadas têm sequência idêntica antes e depois de $K$; (b) qual é a vizinhança $\mathcal{N}(i)$ de `imagem_1`; (c) quais módulos executam e limitam banda no *decode* versus *prefill*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Apoie a análise na [Equação (7.3)](cap07#cap07-eq-mascara-hibrida), na [Equação (16.2)](cap16#cap16-eq-fastv-economia), na [Proposição 17.1](cap17#cap17-prop-invariancia-mascara) e na [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b).'
+    solution:
+      verdict: '(a) **Falsa** (compartilhamento vale apenas nas $K = 2$ camadas pré-poda, não nas $32$); (b) **Verdadeira**; (c) **Falsa**.'
+      strategy: 'Auditar a dependência funcional camada a camada nos três mecanismos: política de poda após $K$, conjunto de atenção $\mathcal{N}(i)$ de `imagem_1` e participação de ViT/conector no *decode*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa (condicional apenas às camadas $1\dots K$):** nas $K = 2$ camadas iniciais densas, o prefixo visual coincide e pode ser compartilhado. A partir da camada $K + 1 = 3$, porém, o *FastV* descarta $50\%$ dos *tokens* visuais segundo os escores de atenção daquela requisição (que dependem inclusive dos *tokens* textuais do *prompt*), produzindo um subconjunto de chaves/valores incompatível com o *KV cache* denso da requisição $R = 100\%$. Compartilhar páginas profundas exige mesma política de poda e mesmo conjunto sobrevivente.'
+        - type: paragraph
+          text: '**(b) Verdadeira:** na máscara híbrida visual por imagem ([Equação (7.3)](cap07#cap07-eq-mascara-hibrida)), todo *token* $i \in \mathcal{V}_1$ (`imagem_1`) possui vizinhança $\mathcal{N}(i) = \mathcal{S} \cup \mathcal{V}_1$, excluindo estritamente $\mathcal{V}_2$ (`imagem_2`) e a pergunta $\mathcal{Q}$. Por indução em $\ell = 1, \dots, L$ (como na [Proposição 17.1](cap17#cap17-prop-invariancia-mascara)), $\mathbf{H}_{\mathcal{V}_1}^{(\ell)}$, $\mathbf{K}_{\mathcal{V}_1}^{(\ell)}$ e $\mathbf{V}_{\mathcal{V}_1}^{(\ell)}$ não dependem de `imagem_2`, permitindo reaproveitar integralmente as páginas de `imagem_1`.'
+        - type: paragraph
+          text: '**(c) Falsa:** no *Prisma-8B*, ViT + *PatchMerger* somam apenas $5{,}28\%$ dos pesos ($447{,}4\text{ M}$ de $8{,}478\text{ B}$), reduzindo a VRAM total em só $0{,}612\text{ GiB}$ ($-3{,}88\%$ sobre BF16). Mais grave: durante o *decode* autorregressivo, ViT e conector **não são lidos** (a redução no TPOT é exatamente **$0\%$**), e no *prefill* em alta resolução o ViT é *compute-bound* enquanto W4A16 dequantiza para BF16 antes da multiplicação matricial.'
+      audit_points:
+        - 'Em (a), distinguiu o reuso válido nas camadas $1\dots 2$ da quebra de compatibilidade nas camadas $3\dots 32$ após a poda dependente da pergunta.'
+        - 'Em (b), provou por indução via $\mathcal{N}(i) = \mathcal{S} \cup \mathcal{V}_1$ que trocar `imagem_2` não altera $\mathbf{K}_{\mathcal{V}_1}^{(\ell)}, \mathbf{V}_{\mathcal{V}_1}^{(\ell)}$.'
+        - 'Em (c), mostrou ganho exatamente nulo ($0\%$) no TPOT porque ViT e conector não participam do *decode*, além do baixo peso na VRAM ($5{,}28\%$).'
+      common_pitfall: 'Achar que *prefix caching* e *FastV* compõem livremente em todas as $32$ camadas, ou supor que toda redução de VRAM se traduz proporcionalmente em menor TPOT.'
+      sanity_check: 'Em um teste numérico com atenção mascarada em PyTorch para $T = 13$ (`2 sys + 4 img1 + 4 img2 + 3 q`), alterar `img2` gera diferença máxima $< 10^{-6}$ na saída de `img1` e $> 0{,}1$ na saída de `img2`.'
+      insight: 'Em *serving* multimodal, o reuso de *KV cache* obedece estritamente ao grafo de dependência causal/híbrida e à política de retenção de *tokens* em cada camada.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_04'
+
+  - type: heading
+    id: pratica-parte-05-quantizacao-alucinacao-avaliacao
+    level: 2
+    text: 'Quantização, alucinação e avaliação'
+
+  - type: exercise
+    id: pratica-parte-05-ex-05
+    number: 5
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap10
+      - cap13
+      - cap17
+      - cap18
+    title: 'Cadeia de variação: quantização assimétrica, custo 2× da VCD e troca por mDPO'
+    prompt:
+      - type: paragraph
+        text: 'Um serviço de apoio diagnóstico executa o *Prisma-8B* ($N_{\text{ViT}} = 411{,}75\text{ M}$, $N_{\text{proj}} = 35{,}65\text{ M}$, $N_{\text{LLM}} = 8{,}030\text{ B}$, $128\text{ KiB/token}$ de *KV cache*, [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b)) em $1\times$ H100 (`80 GiB`, banda HBM `3,35 TB/s`, reservando `10,0 GiB` para ativações e *runtime*), atendendo lotes de $B = 16$ laudos com $N_v'' = 1\,024$ *tokens* visuais e $T_{\text{txt}} = 256$ ($T_0 = 1\,280$):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Em **BF16 puro** ($14{,}9575\text{ GiB}$ de pesos do LLM lidos no *decode*), compare a memória de *KV cache* e o piso de TPOT para $B = 16$ sem VCD (*Visual Contrastive Decoding*, Decodificação Contrastiva Visual) versus com **VCD ativa** ([Proposição 18.1](cap18#cap18-prop-vcd-cancelamento), $2\times$ *KV cache*, mesma leitura de pesos em lote $2B = 32$).'
+          - title: '(b)'
+            text: 'Ative **quantização assimétrica** (LLM em W4A16 $g = 128$ ocupando $3{,}9731\text{ GiB}$; ViT + *PatchMerger* em BF16 somando $0{,}8334\text{ GiB}$, total $4{,}8065\text{ GiB}$) mantendo a **VCD ativa** em $B = 16$: calcule a VRAM total residente (pesos + *KV cache* $2\times$) e o novo TPOT, comparando-o ao cenário BF16 sem VCD de (a).'
+          - title: '(c)'
+            text: 'Em $B = 16$ com VCD e W4A16, explique o que ocorre com a taxa de acerto do *prefix caching* visual se o ruído da imagem degradada $I''$ for sorteado com semente aleatória diferente a cada consulta sobre o mesmo exame, versus uma semente determinística derivada do resumo SHA-256 de $I$.'
+          - title: '(d)'
+            text: 'Substitua a VCD por alinhamento **mDPO** ([Capítulo 13](cap13#cap13-eq-mdpo-total)) mantendo W4A16 assimétrica: calcule o novo TPOT em $B = 16$ e a concorrência máxima $B_{\max}$ na mesma H100 com VCD versus com mDPO.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro o *KV cache* de $1$ requisição ($1\,280 / 8\,192\text{ GiB}$), escale por $B = 16$ (e por $2\times$ sob VCD) e lembre que o *decode* lê apenas pesos do LLM + *KV cache*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (16.1)](cap16#cap16-eq-ttft-tpot), a [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b) e a [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento), convertendo `GiB` em `GB` ($\times 1{,}07374$) antes de dividir por `3,35 TB/s`.'
+    solution:
+      strategy: 'Propagar o fator $2\times$ do *KV cache* da VCD e o corte $3{,}76\times$ dos pesos do LLM sob W4A16 na equação de banda HBM, contrastando em seguida com a inferência $1\times$ do mDPO.'
+      steps:
+        - type: paragraph
+          text: '**(a) BF16 sem VCD vs. com VCD ($B = 16$):** cada sequência de $1\,280$ *tokens* ocupa $1\,280 / 8\,192 = 0{,}15625\text{ GiB}$ de *KV cache*, logo $B = 16$ consome $\mathbf{2{,}50\text{ GiB}}$ sem VCD e $\mathbf{5{,}00\text{ GiB}}$ com VCD ($2\times$). Somando os $14{,}9575\text{ GiB}$ do LLM em BF16 e convertendo para GB ($\times 1{,}073741824$):'
+        - type: formula
+          latex: |
+            \text{TPOT}_{\text{BF16}} = \frac{(14{,}9575 + 2{,}50) \cdot 1{,}07374}{3{,}35} = \mathbf{5{,}60\text{ ms}},
+            \qquad
+            \text{TPOT}_{\text{BF16+VCD}} = \frac{(14{,}9575 + 5{,}00) \cdot 1{,}07374}{3{,}35} = \mathbf{6{,}40\text{ ms}}
+        - type: paragraph
+          text: '**(b) Quantização assimétrica W4A16 + VCD ($B = 16$):** a VRAM total residente cai para $4{,}8065 + 5{,}00 = \mathbf{9{,}81\text{ GiB}}$. Como o *decode* lê apenas o LLM W4A16 ($3{,}9731\text{ GiB}$) mais os $5{,}00\text{ GiB}$ de *KV cache* $2\times$, o TPOT despenca para $(3{,}9731 + 5{,}00) \cdot 1{,}07374 / 3{,}35 = \mathbf{2{,}88\text{ ms}}$ — quase **$2\times$ mais rápido** que o BF16 sem VCD ($5{,}60\text{ ms}$).'
+        - type: paragraph
+          text: '**(c) Semente de $I''$ e *prefix caching*:** se $I''$ usar ruído aleatório novo a cada turno, seu resumo SHA-256 muda em toda consulta e a taxa de acerto do ramo degradado zera ($0\%$), forçando ViT + *prefill* completo de $I''$ a cada pergunta. Derivar a semente de ruído deterministicamente a partir do SHA-256 de $I$ produz sempre o mesmo $I''$, elevando o acerto de ambos os ramos ($I$ e $I''$) ao mesmo patamar em consultas repetidas.'
+        - type: paragraph
+          text: '**(d) Troca por mDPO ($1\times$ inferência) com W4A16:** o mDPO paga custo extra apenas no pós-treinamento, removendo o ramo $I''$ na inferência ([Capítulo 13](cap13#cap13-eq-mdpo-total)). Em $B = 16$, o *KV cache* volta a $2{,}50\text{ GiB}$ e o TPOT cai para $(3{,}9731 + 2{,}50) \cdot 1{,}07374 / 3{,}35 = \mathbf{2{,}07\text{ ms}}$. Na folga de VRAM para *KV cache* ($80 - 10 - 4{,}8065 = 65{,}1935\text{ GiB}$), a concorrência máxima dobra de $B_{\max}^{\text{VCD}} = \lfloor 65{,}1935 / 0{,}3125 \rfloor = \mathbf{208}$ para $B_{\max}^{\text{mDPO}} = \lfloor 65{,}1935 / 0{,}15625 \rfloor = \mathbf{417}$ requisições.'
+      audit_points:
+        - 'Obteve *KV cache* $2{,}50\text{ GiB} \to 5{,}00\text{ GiB}$ e TPOT $5{,}60\text{ ms} \to 6{,}40\text{ ms}$ em BF16.'
+        - 'Calculou VRAM residente $9{,}81\text{ GiB}$ e TPOT $2{,}88\text{ ms}$ sob W4A16 + VCD (excluindo ViT e conector do *decode*).'
+        - 'Explicou a quebra de cache sob ruído não determinístico em $I''$ e a correção via semente por SHA-256.'
+        - 'Obteve TPOT $= 2{,}07\text{ ms}$ e salto de concorrência $B_{\max}: 208 \to 417$ ao migrar de VCD para mDPO.'
+      common_pitfall: 'Incluir os $0{,}8334\text{ GiB}$ de ViT + *PatchMerger* na leitura de *decode* ou supor que a VCD dobra também a leitura de pesos do LLM (que é amortizada no lote $2B$).'
+      sanity_check: 'A razão $417 / 208 = 2{,}005 \approx 2\times$ reflete exatamente a eliminação do segundo ramo de *KV cache*.'
+      insight: 'Quantização assimétrica W4A16 compra folga de banda suficiente para bancar a VCD em tempo real sobre modelos congelados, mas alinhar o modelo via mDPO ainda dobra a concorrência máxima de *KV cache*.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_05'
+
+  - type: exercise
+    id: pratica-parte-05-ex-06
+    number: 6
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap13
+      - cap14
+      - cap18
+    title: 'Auditoria POPE, ganho visual líquido em DocVQA e limiar α* na VCD'
+    prompt:
+      - type: paragraph
+        text: 'Dois modelos derivados do *Prisma-8B* — **Modelo A** (Visual SFT padrão) e **Modelo B** (alinhado com mDPO, [Capítulo 13](cap13#cap13-eq-mdpo-total)) — passam pela mesma suíte de diagnóstico visual:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'No POPE *Adversarial* [@li2023pope] balanceado ($N = 800$: $400$ objetos presentes, $400$ ausentes), o Modelo A obtém $\text{VP} = 368$ e $\text{VN} = 152$, enquanto o Modelo B obtém $\text{VP} = 340$ e $\text{VN} = 340$. Calcule Acurácia, Precisão, Revocação, $F_1$ e $\text{Yes\%}$ para A e B, identificando qual sofre de viés afirmativo.'
+          - title: '(b)'
+            text: 'Em faturas estilo DocVQA [@mathew2020docvqa] medidas por ANLS ([Equação (14.5)](cap14#cap14-eq-anls)), o Modelo A marca $0{,}74$ com imagem e $0{,}38$ no *baseline* cego ($\varnothing$), enquanto o Modelo B marca $0{,}81$ com imagem e $0{,}29$ cego. Calcule o ganho visual líquido $\Delta_{\text{vis}}$ de cada modelo.'
+          - title: '(c)'
+            text: 'Em uma cena onde o Modelo A ainda alucina, quatro candidatos $[w_{\text{hal}}, w_{\text{real}}, w_{\text{aux}}, w_{\text{cauda}}]$ apresentam *logits* $\ell(\cdot \mid I) = [3{,}60,\; 2{,}70,\; 1{,}40,\; -2{,}40]$ e $\ell(\cdot \mid I'') = [3{,}20,\; 0{,}80,\; 1{,}00,\; -14{,}00]$. Sob filtro $\beta_{\text{plaus}} = 0{,}10$, verifique quais entram em $\mathcal{V}_{\text{head}}$ e calcule o **menor $\alpha^\star > 0$** para que $\ell_{\text{VCD}}(w_{\text{real}}) \ge \ell_{\text{VCD}}(w_{\text{hal}})$. Informe $\alpha^\star$ (duas casas decimais) no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), recupere $\text{FN}$ e $\text{FP}$ pelos totais de $400$ por classe; em (c), teste a razão $\exp(\ell(w \mid I) - \ell_{\max}) \ge 0{,}10$ antes de resolver a inequação linear em $\alpha$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as [Equações (18.2)](cap18#cap18-eq-vcd-logits), [(18.3)](cap18#cap18-eq-vcd-plausibilidade), [(18.4)](cap18#cap18-eq-ganho-visual) e [(18.5)](cap18#cap18-eq-metricas-pope).'
+    numeric_check:
+      expected: 0.6
+      tol_abs: 0.01
+      placeholder: 'Ex.: 0,85'
+      traps:
+        - value: 0.47
+          tol_abs: 0.01
+          feedback: 'Você ignorou a queda residual $\Delta\ell(w_{\text{hal}}) = 0{,}40$, dividindo $0{,}90$ apenas por $1{,}90$.'
+        - value: 0.39
+          tol_abs: 0.01
+          feedback: 'Você somou os dois contrastes ($1{,}90 + 0{,}40$) no denominador em vez de subtrair $\Delta\ell(w_{\text{hal}})$.'
+        - value: 1.6
+          tol_abs: 0.01
+          feedback: 'Esse valor corresponde a $1 + \alpha^\star$; o enunciado pede o coeficiente $\alpha^\star$.'
+        - value: 2.25
+          tol_abs: 0.01
+          feedback: 'Você dividiu a lacuna inicial ($0{,}90$) pelo contraste de $w_{\text{hal}}$ ($0{,}40$) em vez da diferença dos contrastes.'
+    solution:
+      strategy: 'Fechar a matriz de confusão balanceada do POPE, subtrair os *baselines* cegos em ANLS e resolver o cruzamento linear $\ell_{\text{VCD}}(w_{\text{real}}) = \ell_{\text{VCD}}(w_{\text{hal}})$ dentro de $\mathcal{V}_{\text{head}}$.'
+      steps:
+        - type: paragraph
+          text: '**(a) Auditoria POPE ($400$ presentes, $400$ ausentes):** no Modelo A, $\text{FN} = 400 - 368 = 32$ e $\text{FP} = 400 - 152 = 248$. Logo $\operatorname{Acc}_A = 520 / 800 = \mathbf{65{,}00\%}$, $\text{Yes\%}_A = 616 / 800 = \mathbf{77{,}00\%}$, $\operatorname{Prec}_A = 368 / 616 \approx \mathbf{0{,}5974}$, $\operatorname{Rev}_A = 368 / 400 = \mathbf{0{,}9200}$ e $F_{1,A} = 2(368)/(736 + 248 + 32) = 92/127 \approx \mathbf{0{,}7244}$. No Modelo B, $\text{FN} = \text{FP} = 60$, dando $\operatorname{Acc}_B = \operatorname{Prec}_B = \operatorname{Rev}_B = F_{1,B} = \mathbf{0{,}8500}$ ($85{,}00\%$) e $\text{Yes\%}_B = \mathbf{50{,}00\%}$. O Modelo A exibe forte viés afirmativo ($77{,}0\%$ vs. $50{,}0\%$): sua Revocação alta mascara $248$ alucinações.'
+        - type: paragraph
+          text: '**(b) Ganho visual líquido em DocVQA:** pela [Equação (18.4)](cap18#cap18-eq-ganho-visual), $\Delta_{\text{vis}}(A) = 0{,}74 - 0{,}38 = \mathbf{0{,}36}$ e $\Delta_{\text{vis}}(B) = 0{,}81 - 0{,}29 = \mathbf{0{,}52}$. Embora a diferença de ANLS bruto seja de $+0{,}07$, o ganho visual líquido do Modelo B é $+0{,}16$ maior porque o mDPO reduziu chutes puramente textuais.'
+        - type: paragraph
+          text: '**(c) Filtro $\mathcal{V}_{\text{head}}$ e limiar $\alpha^\star$:** com líder $\ell_{\max} = 3{,}60$, as razões relativas em $I$ valem $e^{-0{,}90} \approx 0{,}4066 \ge 0{,}10$ ($w_{\text{real}}$ entra), $e^{-2{,}20} \approx 0{,}1108 \ge 0{,}10$ ($w_{\text{aux}}$ entra) e $e^{-6{,}00} \approx 0{,}0025 < 0{,}10$ ($w_{\text{cauda}}$ é descartado com $-\infty$). Os contrastes são $\Delta\ell(w_{\text{real}}) = 2{,}70 - 0{,}80 = 1{,}90$ e $\Delta\ell(w_{\text{hal}}) = 3{,}60 - 3{,}20 = 0{,}40$. Pela [Equação (18.2)](cap18#cap18-eq-vcd-logits):'
+        - type: formula
+          latex: |
+            2{,}70 + 1{,}90\,\alpha \;\ge\; 3{,}60 + 0{,}40\,\alpha
+            \;\iff\; 1{,}50\,\alpha \;\ge\; 0{,}90
+            \;\iff\; \alpha^\star = \mathbf{0{,}60}
+      audit_points:
+        - 'Obteve no Modelo A $\operatorname{Acc} = 65{,}0\%$, $\text{Yes\%} = 77{,}0\%$, $\operatorname{Prec} = 0{,}5974$, $F_1 = 0{,}7244$ e no Modelo B $0{,}8500$ com $\text{Yes\%} = 50{,}0\%$.'
+        - 'Calculou $\Delta_{\text{vis}}(A) = 0{,}36$ e $\Delta_{\text{vis}}(B) = 0{,}52$.'
+        - 'Descartou apenas $w_{\text{cauda}}$ ($e^{-6} < 0{,}10$) e obteve $\alpha^\star = 0{,}90 / (1{,}90 - 0{,}40) = 0{,}60$.'
+      common_pitfall: 'Avaliar o Modelo A apenas pela Revocação ($92\%$) ou desprezar a queda $0{,}40$ de $w_{\text{hal}}$ sob ruído (obtendo $\alpha^\star = 0{,}47$).'
+      alternative_approach:
+        title: 'Inspeção direta do valor de empate nos logits contrastivos'
+        steps:
+          - type: paragraph
+            text: 'Reescrevendo $\ell_{\text{VCD}}(w) = (1 + \alpha)\ell(w \mid I) - \alpha\ell(w \mid I'')$, igualamos $(1+\alpha)(3{,}60) - 3{,}20\alpha = (1+\alpha)(2{,}70) - 0{,}80\alpha \implies 3{,}60 + 0{,}40\alpha = 2{,}70 + 1{,}90\alpha \implies \alpha^\star = \mathbf{0{,}60}$, onde ambos empatam exatamente em $\ell_{\text{VCD}} = 3{,}84$.'
+      sanity_check: 'Sem o filtro $\mathcal{V}_{\text{head}}$, já em $\alpha = 0{,}60$ o absurdo $w_{\text{cauda}}$ saltaria para $1{,}6(-2{,}40) - 0{,}6(-14{,}00) = +4{,}56 > 3{,}84$, vencendo ambos os candidatos válidos.'
+      insight: 'O *baseline* cego frequentemente amplifica a vantagem real do mDPO: modelos menos dependentes do *prior* pontuam menos sem imagem e mais com imagem, alargando $\Delta_{\text{vis}}$.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_06'
+
+  - type: exercise
+    id: pratica-parte-05-ex-07
+    number: 7
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap16
+      - cap19
+      - cap15
+    title: 'Auditoria de código: três falhas silenciosas em FastV, ToMe e VQ-VAE'
+    prompt:
+      - type: paragraph
+        text: 'O módulo PyTorch abaixo combina três rotinas centrais da Parte V: poda de *tokens* visuais *FastV*, atenção proporcional no *ToMe* e quantização vetorial com estimador *straight-through* (STE). As três funções executam sem lançar exceções, mas o módulo contém **três falhas conceituais ou numéricas silenciosas** (uma por função). Localize cada falha, quantifique o desvio nos casos-teste fornecidos e escreva as correções mínimas.'
+      - type: codewalk
+        id: pratica-parte-05-code-auditoria-v5
+        title: 'Rotinas de FastV, ToMe e VQ-VAE sob auditoria'
+        language: python
+        executable: false
+        code: |
+          def fastv_prune_step(hidden, attn_weights, n_vis, retain_ratio, pos_ids):
+              bsz, t_tot, dim = hidden.shape
+              n_keep = max(1, math.ceil(retain_ratio * n_vis))
+              vis_scores = attn_weights[:, :, :, :n_vis].mean(dim=(1, 2))
+              keep_vis = vis_scores.topk(n_keep, dim=-1).indices
+              txt_idx = torch.arange(n_vis, t_tot, device=hidden.device).expand(bsz, -1)
+              keep_all = torch.cat([keep_vis, txt_idx], dim=1)
+              idx_exp = keep_all.unsqueeze(-1).expand(-1, -1, dim)
+              pos_out = torch.arange(keep_all.size(1), device=hidden.device).expand(bsz, -1)
+              return hidden.gather(1, idx_exp), pos_out
+
+          def tome_proportional_attn(q, k, v, sizes):
+              d_k = q.size(-1)
+              scores = (q @ k.transpose(-1, -2)) / math.sqrt(d_k) + sizes.unsqueeze(-2)
+              weights = F.softmax(scores, dim=-1)
+              return weights @ v, weights
+
+          def vq_ste_forward(z_e, codebook):
+              flat = z_e.reshape(-1, z_e.size(-1))
+              idx = torch.cdist(flat, codebook.weight).argmin(dim=-1).view(z_e.shape[:-1])
+              z_q = codebook(idx)
+              z_q_st = z_e + (z_q - z_e)
+              return z_q_st, idx
+      - type: paragraph
+        text: 'Casos-teste: **(i)** em `fastv_prune_step`, $10$ *tokens* visuais (`pos_ids = 0..9`) + $4$ textuais (`10..13`) com $R = 0{,}2$ onde os dois maiores *scores* visuais estão nas posições `[9, 1]`; **(ii)** em `tome_proportional_attn`, $2$ *tokens* com *logits* brutos `[0.0, 0.0]` e `sizes = [4.0, 1.0]`; **(iii)** em `vq_ste_forward`, retropropagar `loss_rec = z_q_st.pow(2).mean()` até `z_e` (`requires_grad=True`).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite separadamente: preservação de geometria posicional em `fastv_prune_step`, a forma funcional do viés de massa em `tome_proportional_attn` e o grafo de derivação automática em `vq_ste_forward`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte cada rotina com a [Equação (15.4)](cap15#cap15-eq-mrope-relativo), o [codewalk de FastV e ToMe](cap16#cap16-code-fastv-tome), a [Equação (16.4)](cap16#cap16-eq-tome-merge) e a [Proposição 19.1](cap19#cap19-prop-ste-vq).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Pergunte-se: (i) qual distância relativa entre índices sobrevive após `topk` e a reindexação final? (ii) na *softmax*, somar um termo $c_j$ ao *logit* multiplica o peso por $e^{c_j}$ — que função de $s_j$ recupera proporcionalidade linear? (iii) qual é a derivada de $z_e + (z_q - z_e)$ em relação a $z_e$ quando nenhuma subexpressão é congelada no grafo?'
+    solution:
+      strategy: 'Inspecionar a preservação de coordenadas e ordem no *FastV*, o termo de viés logarítmico no *ToMe* e o cancelamento simbólico do gradiente sem `.detach()` no STE.'
+      steps:
+        - type: paragraph
+          text: '**Falha 1 (`fastv_prune_step` — ordem e `pos_ids` corrompidos):** o código deixa `keep_vis` na ordem decrescente de *score* (`[9, 1]`, invertendo a leitura espacial) e sobrescreve `pos_out = torch.arange(keep_all.size(1))` (`[0, 1, 2, 3, 4, 5]`). No teste, a distância relativa original $\Delta = 9 - 1 = \mathbf{8}$ entre os dois *patches* colapsa para $\Delta'' = \mathbf{1}$ (e os *tokens* textuais saltam de `10..13` para `2..5`), corrompendo as rotações relativas do M-RoPE ([Equação (15.4)](cap15#cap15-eq-mrope-relativo)). **Correção:** `keep_vis = vis_scores.topk(n_keep, dim=-1).indices.sort(dim=-1).values` e `pos_out = pos_ids.gather(1, keep_all)`, restaurando `pos_out = [1, 9, 10, 11, 12, 13]` ($\Delta = 8$).'
+        - type: paragraph
+          text: '**Falha 2 (`tome_proportional_attn` — `+ sizes` em vez de `+ torch.log(sizes)`):** somar `sizes` diretamente nos *logits* transforma o peso proporcional $s_j$ em um fator exponencial $e^{s_j}$. No teste com *logits* `[0, 0]` e `sizes = [4, 1]`, o código defeituoso produz $e^4 / (e^4 + e^1) = \mathbf{95{,}26\%}$ em vez de $4 / (4 + 1) = \mathbf{80{,}00\%}$ (desvio de **$+15{,}26\text{ p.p.}$**). **Correção:** substituir `+ sizes.unsqueeze(-2)` por `+ torch.log(sizes.clamp(min=1.0)).unsqueeze(-2)`.'
+        - type: paragraph
+          text: '**Falha 3 (`vq_ste_forward` — ausência de `.detach()` no STE):** escrever `z_q_st = z_e + (z_q - z_e)` sem `.detach()` devolve o valor correto `z_q` no passo direto, mas no grafo de diferenciação automática os dois termos `z_e` se cancelam ($\partial z_q^{\text{st}} / \partial z_e = \mathbf{I} - \mathbf{I} = \mathbf{0}$, pois `z_q = codebook(idx)` não possui gradiente em relação a `z_e`). No teste, `z_e.grad` resulta **identicamente nulo** ($\mathbf{0}$), paralisando o codificador visual. **Correção:** `z_q_st = z_e + (z_q - z_e).detach()`, garantindo `z_e.grad == z_q_st.grad` conforme a [Proposição 19.1](cap19#cap19-prop-ste-vq).'
+      audit_points:
+        - 'Em `fastv_prune_step`, identificou a falta de `.sort()` e a reindexação destrutiva `arange` ($\Delta: 8 \to 1$), corrigindo com `.sort()` + `pos_ids.gather(1, keep_all)`.'
+        - 'Em `tome_proportional_attn`, quantificou o desvio $95{,}26\%$ vs. $80{,}00\%$ ($+15{,}26\text{ p.p.}$) e corrigiu para `torch.log(sizes)`.'
+        - 'Em `vq_ste_forward`, explicou o cancelamento simbólico $\mathbf{I} - \mathbf{I} = \mathbf{0}$ sem `.detach()`, mostrou `z_e.grad == 0` e corrigiu para `z_e + (z_q - z_e).detach()`.'
+      common_pitfall: 'Acreditar que `z_e + (z_q - z_e)` já implementa o STE por ser algebricamente igual a `z_q` no *forward*, sem inspecionar `z_e.grad` após `.backward()`.'
+      sanity_check: 'Com as três correções aplicadas em PyTorch: `pos_fix[0, 1] - pos_fix[0, 0] == 8`, `weights[0] == 0.8000` e `torch.allclose(z_e.grad, z_q_st.grad, atol=1e-7)` passam simultaneamente.'
+      insight: 'Falhas em coordenadas posicionais, escalas logarítmicas e *stop-gradient* jamais disparam erros de *shape* ou `NaN`, exigindo testes unitários orientados a invariantes matemáticos.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_07'
+
+  - type: exercise
+    id: pratica-parte-05-ex-08
+    number: 8
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap16
+      - cap17
+      - cap18
+    title: 'Derivação de erro sob outliers na quantização e cache determinístico para VCD'
+    prompt:
+      - type: paragraph
+        text: 'Construa duas análises formais conectando precisão numérica, *PagedAttention* e mitigação de alucinação em produção:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Considere um grupo de $g = 128$ pesos quantizados em $k = 4$ bits pela [Equação (17.3)](cap17#cap17-eq-quant-afim-grupo) com passo $s$ e ruído de arredondamento modelado como $e_j = \hat{w}_j - w_j \sim \mathcal{U}[-s/2,\; s/2]$ i.i.d. ($\operatorname{Var}(e_j) = s^2/12$). Suponha ativações $x_j \sim \mathcal{N}(0, 1)$ para $j = 2, \dots, g$, exceto um canal *outlier* $x_1 = \kappa\,\tilde{x}_1$ ($\tilde{x}_1 \sim \mathcal{N}(0, 1)$, $\kappa = 25$) compensado no peso por $w_1 = \tilde{w}_1 / \kappa$ (mantendo a saída $y = \mathbf{x}^\top\mathbf{w}$ inalterada). Derive a razão exata $\mathbb{E}[(\hat{y} - y)^2] / \mathbb{E}[(\hat{y}_{\text{base}} - y)^2]$ causada pelo *outlier* e mostre como um reescalonamento diagonal pré-quantização (*channel smoothing*) elimina a amplificação sem alterar a função linear.'
+          - title: '(b)'
+            text: 'Projete um protocolo de *prefix caching* visual em *PagedAttention* ($B_{\text{blk}} = 16$) compatível com **VCD** ([Equação (18.2)](cap18#cap18-eq-vcd-logits)) para atender $M = 5$ turnos independentes ($T_q = 48$ *tokens* de pergunta cada) sobre um documento de $7$ recortes *AnyRes* ($N_{v,\text{tile}} = 576 \to 144$, total $N_v'' = 1\,008$) no *Prisma-8B* ($\eta_{\text{mask}} = 1/2$): **(i)** especifique a chave determinística de $I''$; **(ii)** calcule páginas por turno, fragmentação e taxa global de acerto nos dois ramos; **(iii)** calcule os FLOPs acumulados nos $5$ turnos sem cache versus com cache determinístico.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), expanda $\hat{y} - y = \sum_{j=1}^g x_j e_j$ usando independência entre $x_j$ e $e_j$; em (b), trate o ramo $I''$ como um segundo prefixo imutável indexado por uma semente fixa derivada de $I$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (17.2)](cap17#cap17-eq-paginacao-prefixo), a [Equação (17.3)](cap17#cap17-eq-quant-afim-grupo) e a decomposição de FLOPs do [Exemplo 17.1](cap17#cap17-we-serving-quant).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), como $w_1 = \tilde{w}_1 / \kappa$ é menor que os demais $g - 1$ pesos, o passo $s$ continua governado pelos $127$ pesos normais — o que acontece ao multiplicar $e_1^2$ por $x_1^2 = \kappa^2 \tilde{x}_1^2$?'
+    solution:
+      strategy: 'Calcular a variância do erro linear ponderada por $\sum x_j^2$ sob passo $s$ fixo, neutralizar $\kappa$ via transformação diagonal inversível e aplicar a contabilidade de *PagedAttention* aos dois ramos da VCD.'
+      steps:
+        - type: paragraph
+          text: '**(a) Amplificação de *outliers* e *channel smoothing*:** como os $127$ pesos normais ditam o intervalo $[w_{\min}, w_{\max}]$, o passo $s$ permanece praticamente igual ao da camada base, e o erro quadrático médio da saída $\hat{y} - y = \sum_{j=1}^g x_j e_j$ vale:'
+        - type: formula
+          latex: |
+            \mathbb{E}\!\bigl[(\hat{y} - y)^2\bigr]
+            = \frac{s^2}{12}\sum_{j=1}^{g}\mathbb{E}[x_j^2]
+            = \frac{s^2}{12}\bigl(\kappa^2 + g - 1\bigr),
+            \qquad
+            \frac{\mathbb{E}[(\hat{y} - y)^2]}{\mathbb{E}[(\hat{y}_{\text{base}} - y)^2]}
+            = \frac{\kappa^2 + g - 1}{g}
+            = \frac{625 + 127}{128}
+            = \mathbf{5{,}875\times}
+        - type: paragraph
+          text: 'Esse fator analítico ($5{,}88\times$) explica diretamente o salto de $\approx 6{,}0\times$ no erro relativo medido empiricamente no [codewalk do Capítulo 17](cap17#cap17-code-cache-quant). Aplicando a transformação diagonal $\mathbf{x}'' = \mathbf{D}^{-1}\mathbf{x}$ e $\mathbf{w}'' = \mathbf{D}\mathbf{w}$ com $D_{11} = \kappa$ e $D_{jj} = 1$ ($j \ge 2$), preservamos exatamente $\mathbf{x}''^\top \mathbf{w}'' = \mathbf{x}^\top\mathbf{w}$, restauramos $w_1'' = \tilde{w}_1$ (sem aumentar $s$) e $x_1'' = \tilde{x}_1$, devolvendo o erro ao nível base ($1{,}00\times$).'
+        - type: paragraph
+          text: '**(b) Protocolo de cache determinístico para VCD ($M = 5, N_v'' = 1\,008, T_q = 48$):**'
+        - type: list
+          style: numbered
+          items:
+            - title: 'Chave determinística de $I''$'
+              text: 'Derivar a semente do gerador de ruído gaussiano via `seed = SHA-256(bytes(I) || ":vcd:Td")` e indexar as páginas do ramo ruidoso pela chave encadeada sob o identificador `SHA-256(I) || ":vcd:Td"`, tornando $I''$ idêntico entre turnos.'
+            - title: 'Paginação e taxa de acerto'
+              text: 'Cada turno tem $T = 1\,008 + 48 = 1\,056 = \mathbf{66}$ páginas exatas ($f_{\text{int}} = \mathbf{0{,}00\%}$), das quais $63$ são puramente visuais ($1\,008$ *tokens*). Nos $2$ ramos ($I$ e $I''$) em $5$ turnos ($1$ frio + $4$ quentes), os acertos somam $2 \cdot 4 \cdot 1\,008 = 8\,064$ sobre $2 \cdot 5 \cdot 1\,056 = 10\,560$ *tokens*, fornecendo taxa global de $\mathbf{76{,}36\%}$.'
+            - title: 'Economia de FLOPs nos $5$ turnos'
+              text: 'Por ramo, o turno frio custa $C_{\text{enc}} = 3{,}681\text{ T}$ mais $C_{\text{LLM}}^{\text{frio}}(1\,056) = 15{,}033\text{ T} = 18{,}714\text{ TFLOPs}$, e cada turno quente ($48$ *tokens* novos sobre $1\,008$ em cache) custa $0{,}696\text{ TFLOPs}$ pela [Equação (17.2)](cap17#cap17-eq-paginacao-prefixo). Nos $2$ ramos em $5$ turnos, o custo despenca de $2 \cdot 5 \cdot 18{,}714 = \mathbf{187{,}14\text{ TFLOPs}}$ sem cache para $2(18{,}714 + 4 \cdot 0{,}696) = \mathbf{43{,}00\text{ TFLOPs}}$ com cache (**$-77{,}02\%$**).'
+      audit_points:
+        - 'Derivou a razão exata $(\kappa^2 + g - 1)/g = 5{,}875\times$ em (a) e provou que $\mathbf{x}''^\top\mathbf{w}'' = \mathbf{x}^\top\mathbf{w}$ com $D_{11} = \kappa$ zera a amplificação.'
+        - 'Especificou a semente determinística via SHA-256 para $I''$ e obteve $66$ páginas, $f_{\text{int}} = 0\%$ e taxa de acerto de $76{,}36\%$.'
+        - 'Quantificou a queda acumulada nos $5$ turnos de $187{,}14$ para $43{,}00\text{ TFLOPs}$ ($-77{,}02\%$).'
+      common_pitfall: 'Esquecer que $I''$ precisa de semente determinística para acertar no cache ou dobrar apenas $C_{\text{LLM}}$ sem dobrar $C_{\text{enc}}$ na VCD sem cache.'
+      sanity_check: 'Em PyTorch com $g = 128$ e $\kappa = 25$, aplicar `x_out / scale_ch` e `w_out * scale_ch` preserva `x @ w.T` com erro $< 10^{-5}$ e devolve o MSE relativo exatamente ao valor da camada sem *outlier*.'
+      insight: 'O mesmo princípio que sustenta o *SmoothQuant* explica por que proteger ViT e projetor em BF16 é barato e eficaz, enquanto tornar $I''$ determinístico transforma o custo $2\times$ da VCD em um platô quase plano ao longo de diálogos multiturno.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_08'
+
+  - type: heading
+    id: pratica-parte-05-seguranca-fronteira-unificada
+    level: 2
+    text: 'Segurança e fronteira unificada'
+
+  - type: exercise
+    id: pratica-parte-05-ex-09
+    number: 9
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 16
+    source_chapters:
+      - cap01
+      - cap16
+      - cap19
+    title: 'Cadeia de variação na geração unificada: VQ-VAE, FSQ, Transfusion e banda HBM'
+    prompt:
+      - type: paragraph
+        text: 'Compare quatro configurações arquiteturais para gerar uma imagem RGB `512×512 px` ($24\text{ bpp}$ brutos) em um modelo nativo com *backbone* na escala do *Prisma-8B* ($128\text{ KiB/token}$ de *KV cache*, pesos ativos de *decode* em BF16 $= 15{,}01\text{ GB}$ por passo):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '**Autorregressivo VQ-VAE** (estilo Chameleon [@chameleon2024mixed]) com fator de redução $f = 8$ e *codebook* $K_{\text{cb}} = 16\,384$: calcule $N_q$, a taxa em `bpp`, a razão de compressão frente a $24\text{ bpp}$ e o *KV cache* ocupado pela imagem gerada em `MiB`.'
+          - title: '(b)'
+            text: '**Substituição por FSQ** (*Finite Scalar Quantization*, quantização escalar finita) com $d_{\text{fsq}} = 5$ canais e níveis $[8, 8, 5, 5, 5]$ mantendo $f = 16$: calcule o tamanho implícito $K_{\text{cb}}^{\text{FSQ}}$, a taxa em `bpp` (quatro casas decimais) e o número de passos sequenciais de *decode* em varredura causal.'
+          - title: '(c)'
+            text: '**Híbrido Contínuo Transfusion** [@zhou2024transfusion] sobre grade latente VAE $64 \times 64$ patchificada por DiT [@peebles2022dit] com lado $p = 2$ ([Equação (1.1)](cap01#cap01-eq-patchificacao)): calcule $N_q$, os pares ativos na máscara híbrida para um *prompt* textual de $T_{\text{txt}} = 128$ *tokens* e a **perda unificada $\mathcal{L}_{\text{unif}}$ (duas casas decimais)** pela [Equação (19.4)](cap19#cap19-eq-transfusion) para $\mathcal{L}_{\text{LM}} = 1{,}95$, $\lambda = 5$, $\mathbf{x}_1 = [2{,}5,\; -1{,}5,\; 0{,}5]^\top$, $\mathbf{x}_0 = [-0{,}5,\; 1{,}5,\; -0{,}5]^\top$ e $\mathbf{v}_\theta = [2{,}4,\; -2{,}2,\; 1{,}5]^\top$. **Informe $\mathcal{L}_{\text{unif}}$ no verificador.**'
+          - title: '(d)'
+            text: 'Compare o total de passagens de rede e o tráfego acumulado de leitura de pesos BF16 (`15,01 GB/passo`) para gerar a imagem `512×512` no Chameleon ($f = 16$, $1\,024$ passos causais) versus no Transfusion ($S = 25$ passos de Euler com $N_q = 1\,024$ *patches* em paralelo).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a)–(b), use $\text{bpp} = (\log_2 K_{\text{cb}}) / f^2$ com $K_{\text{cb}}^{\text{FSQ}} = \prod_j L_j$; em (c), some $\binom{N_q}{2}$ ao triângulo causal e avalie $\|\mathbf{v}_\theta - (\mathbf{x}_1 - \mathbf{x}_0)\|_2^2$ como soma dos quadrados das três coordenadas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique as [Equações (1.1)](cap01#cap01-eq-patchificacao), [(19.1)](cap19#cap19-eq-vqvae), [(19.3)](cap19#cap19-eq-flow-matching) e [(19.4)](cap19#cap19-eq-transfusion), além da [Tabela 19.1](cap19#cap19-tab-arquiteturas-unificadas).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (d), cada passo causal do Chameleon lê toda a matriz de pesos para emitir apenas $1$ *token* ($T = 1$, *memory-bound*), enquanto cada passo de Euler do Transfusion processa $1\,024$ *patches* de uma só vez.'
+    numeric_check:
+      expected: 8.2
+      tol_abs: 0.02
+      placeholder: 'Ex.: 6,45'
+      traps:
+        - value: 3.2
+          tol_abs: 0.02
+          feedback: 'Você omitiu o fator de escala $\lambda = 5$ sobre $\mathcal{L}_{\text{FM}}$ na [Equação (19.4)](cap19#cap19-eq-transfusion).'
+        - value: 4.03
+          tol_abs: 0.02
+          feedback: 'Você dividiu $\|\mathbf{v}_\theta - \mathbf{u}_t\|_2^2$ por $3$ (média por coordenada) em vez de usar a norma euclidiana ao quadrado da [Equação (19.3)](cap19#cap19-eq-flow-matching).'
+        - value: 7.54
+          tol_abs: 0.02
+          feedback: 'Você usou a norma $\|\mathbf{v}_\theta - \mathbf{u}_t\|_2$ sem elevar ao quadrado.'
+        - value: 314.2
+          tol_abs: 0.1
+          feedback: 'Você inverteu o sinal da velocidade alvo usando $\mathbf{x}_0 - \mathbf{x}_1$ em vez de $\mathbf{u}_t = \mathbf{x}_1 - \mathbf{x}_0$.'
+    solution:
+      strategy: 'Encadear taxa de bits de VQ-VAE e FSQ, contagem de pares na máscara híbrida DiT/Transfusion, regressão de velocidade em $\mathbb{R}^3$ e leitura acumulada de pesos na HBM.'
+      steps:
+        - type: paragraph
+          text: '**(a) VQ-VAE com $f = 8, K_{\text{cb}} = 16\,384$:** obtemos $N_q = (512/8)^2 = \mathbf{4\,096}$ *tokens* com $\log_2(16\,384) = 14$ bits cada, dando $\text{bpp} = 14 / 64 = \mathbf{0{,}21875\text{ bpp}}$ (compressão de $24 / 0{,}21875 \approx \mathbf{109{,}71\times}$). No *Prisma-8B*, esses $4\,096$ *tokens* ocupam $4\,096 \cdot 128\text{ KiB} / 1\,024 = \mathbf{512{,}0\text{ MiB}}$ de *KV cache*.'
+        - type: paragraph
+          text: '**(b) FSQ $[8, 8, 5, 5, 5]$ com $f = 16$:** o *codebook* implícito possui $K_{\text{cb}}^{\text{FSQ}} = 8 \cdot 8 \cdot 5 \cdot 5 \cdot 5 = \mathbf{8\,000}$ códigos ($\log_2 8\,000 \approx 12{,}9658$ bits), logo $\text{bpp} = 12{,}9658 / 256 \approx \mathbf{0{,}0506\text{ bpp}}$ com $N_q = (512/16)^2 = \mathbf{1\,024}$ passos causais em varredura *raster*.'
+        - type: paragraph
+          text: '**(c) Transfusion ($64 \times 64$, DiT $p = 2$, $T_{\text{txt}} = 128$):** pela [Equação (1.1)](cap01#cap01-eq-patchificacao), $N_q = (64/2)^2 = \mathbf{1\,024}$ *patches* latentes ($T_{\text{tot}} = 1\,152$). Os pares causais valem $1\,152 \cdot 1\,153 / 2 = 664\,128$, aos quais o bloco bidirecional visual soma $\binom{1\,024}{2} = 523\,776$, totalizando $\mathbf{1\,187\,904}$ pares ativos. Para a perda unificada, $\mathbf{u}_t = \mathbf{x}_1 - \mathbf{x}_0 = [3{,}0,\; -3{,}0,\; 1{,}0]^\top$ e o resíduo vale $\mathbf{v}_\theta - \mathbf{u}_t = [-0{,}6,\; 0{,}8,\; 0{,}5]^\top$:'
+        - type: formula
+          latex: |
+            \mathcal{L}_{\text{FM}} = (-0{,}6)^2 + 0{,}8^2 + 0{,}5^2 = 0{,}36 + 0{,}64 + 0{,}25 = 1{,}25,
+            \qquad
+            \mathcal{L}_{\text{unif}} = 1{,}95 + 5 \cdot 1{,}25 = \mathbf{8{,}20}
+        - type: paragraph
+          text: '**(d) Tráfego de pesos na HBM:** gerar $1\,024$ códigos no Chameleon exige $1\,024$ passos sequenciais de *decode* ($1\,024 \times 15{,}01 = \mathbf{15\,370{,}24\text{ GB}}$ lidos da HBM, limitado por banda). No Transfusion, $S = 25$ passos de Euler processam todos os $1\,024$ *patches* em paralelo por passo, lendo apenas $25 \times 15{,}01 = \mathbf{375{,}25\text{ GB}}$ (**$40{,}96\times$ menos tráfego de pesos**, operando em regime *compute-bound*).'
+      audit_points:
+        - 'Obteve em (a) $N_q = 4\,096$, $0{,}21875\text{ bpp}$ ($109{,}71\times$) e $512{,}0\text{ MiB}$ de *KV cache*.'
+        - 'Calculou em (b) $K_{\text{cb}}^{\text{FSQ}} = 8\,000$, $0{,}0506\text{ bpp}$ e $1\,024$ passos causais.'
+        - 'Obteve em (c) $N_q = 1\,024$, $1\,187\,904$ pares ativos, $\mathcal{L}_{\text{FM}} = 1{,}25$ e $\mathcal{L}_{\text{unif}} = 8{,}20$.'
+        - 'Contrastou $15\,370{,}24\text{ GB}$ ($1\,024$ passos) contra $375{,}25\text{ GB}$ ($25$ passos, $40{,}96\times$ menos leitura de pesos).'
+      common_pitfall: 'Dividir $\mathcal{L}_{\text{FM}}$ por $3$ (misturando a convenção `F.mse_loss` com a norma $\|\cdot\|_2^2$ da equação) ou ignorar que passos sequenciais em *raster* multiplicam a leitura de pesos por $N_q$.'
+      alternative_approach:
+        title: 'Contagem de pares ativos por partição de blocos'
+        steps:
+          - type: paragraph
+            text: 'Particionando a matriz $1\,152 \times 1\,152$ em texto–texto ($128 \cdot 129 / 2 = 8\,256$), imagem–texto ($1\,024 \cdot 128 = 131\,072$) e imagem–imagem completo ($1\,024^2 = 1\,048\,576$), a soma $8\,256 + 131\,072 + 1\,048\,576$ devolve exatamente $\mathbf{1\,187\,904}$ pares ativos.'
+      sanity_check: 'Reduzir $f$ de $16$ para $8$ quadruplica $N_q$ ($1\,024 \to 4\,096$) e quadruplica o *KV cache* ($128 \to 512\text{ MiB}$); em (d), $1\,024 / 25 = 40{,}96$ confere exatamente a razão de leituras de pesos.'
+      insight: 'A vantagem prática do Transfusion e do Show-o na geração não é só fidelidade visual: trocar $1\,024$ passos *memory-bound* por $25$ passos paralelos corta em mais de $40\times$ o tráfego de pesos na HBM.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_09'
+
+  - type: exercise
+    id: pratica-parte-05-ex-10
+    number: 10
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters:
+      - cap04
+      - cap07
+      - cap18
+      - cap19
+    title: 'Avaliação de teses: segurança em VQ-VAE, máscara do Show-o e VCD sob falha composicional'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação abaixo (classifique como verdadeira, falsa ou condicional, provando ou exibindo contraexemplo mínimo):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Trocar o codificador contínuo ViT por um tokenizador discreto VQ-VAE estilo Chameleon [@chameleon2024mixed] torna o VLM imune tanto a ataques adversariais $\ell_\infty$ por gradiente ([Equação (18.6)](cap18#cap18-eq-ataque-pgd)) quanto a injeções visuais de *prompt*.”'
+          - title: '(b)'
+            text: '“Em um modelo híbrido discreto estilo Show-o [@xie2024showo], aplicar atenção bidirecional sobre o bloco de *tokens* visuais discretos durante o treinamento não gera vazamento do alvo, diferentemente do que ocorreria sob a perda autorregressiva do Chameleon.”'
+          - title: '(c)'
+            text: '“Se um VLM baseado em codificador contrastivo CLIP ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)) inverte a relação espacial em uma questão do HallusionBench [@guan2023hallusionbench] (*“O círculo vermelho está à esquerda do quadrado azul?”*), ativar a VCD com $\alpha = 1{,}0$ garante a correção da resposta.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), analise separadamente o mecanismo de injeção de texto nos pixels e a aproximação de gradiente através da quantização; em (b), compare o que oculta o alvo em cada modelo; em (c), verifique o sinal de $\Delta\ell(w_{\text{real}}) - \Delta\ell(w_{\text{hal}})$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Consulte a [Equação (18.6)](cap18#cap18-eq-ataque-pgd), a [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento), a [Proposição 19.1](cap19#cap19-prop-ste-vq) e a [Tabela 19.1](cap19#cap19-tab-arquiteturas-unificadas).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), verifique se a discretização separa instruções impressas nos pixels do fluxo residual e se existem aproximações diferenciáveis através de `argmin`; em (c), examine os dois cenários possíveis para o sinal de $\Delta\ell(w_{\text{real}}) - \Delta\ell(w_{\text{hal}})$ quando o codificador visual confunde a relação espacial.'
+    solution:
+      verdict: '(a) **Falsa** em ambas as cláusulas; (b) **Verdadeira**; (c) **Falsa**.'
+      strategy: 'Expor a sobrevivência de texto malicioso e o gradiente substituto STE em (a), distinguir mascaramento `[MASK]` de deslocamento causal em (b) e construir um contraexemplo numérico de falha composicional em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa em ambas as cláusulas:** primeiro, a injeção visual de *prompt* baseia-se em instruções legíveis nos pixels que são preservadas pelo tokenizador VQ-VAE e entram no mesmo fluxo residual das instruções confiáveis ([Capítulo 07](cap07)), sem separação arquitetural entre plano de controle e plano de dados. Segundo, embora o operador `argmin` tenha derivada nula quase em toda parte, um atacante adaptativo substitui a etapa discreta pelo estimador *straight-through* ([Proposição 19.1](cap19#cap19-prop-ste-vq)) — estratégia conhecida como aproximação diferenciável reversa — ou otimiza $\delta$ diretamente no espaço contínuo $z_e$ antes da quantização.'
+        - type: paragraph
+          text: '**(b) Verdadeira:** no Chameleon, a perda $\mathcal{L}_{\text{LM}}$ prevê o *token* $i + 1$ a partir do estado na posição $i$, logo a atenção bidirecional deixaria a posição $i$ ler diretamente o alvo $i + 1$ e colapsaria o treino por vazamento. No Show-o [@xie2024showo], a perda é computada apenas sobre posições visuais substituídas por `[MASK]`, de modo que a própria corrupção oculta o alvo limpo enquanto a atenção bidirecional permite contexto 2D completo nos demais *tokens*.'
+        - type: paragraph
+          text: '**(c) Falsa:** a VCD amplifica a diferença de sensibilidade óptica $\Delta\ell(w_{\text{real}}) - \Delta\ell(w_{\text{hal}})$ ([Proposição 18.1](cap18#cap18-prop-vcd-cancelamento)). Quando o codificador CLIP age como *bag-of-words* ([Capítulo 04](cap04#cap04-zeroshot-gap-composicao)) e não codifica a relação espacial “à esquerda de”, o candidato errado pode até cair mais que o correto sob ruído: se $\ell(\cdot \mid I) = [2{,}2,\; 1{,}8]$ e $\ell(\cdot \mid I'') = [1{,}0,\; 0{,}9]$ para $[w_{\text{hal}}, w_{\text{real}}]$, então $\Delta\ell = [1{,}2,\; 0{,}9]$ e a VCD ($\alpha = 1{,}0$) entrega $\ell_{\text{VCD}} = [3{,}4,\; 2{,}7]$, **alargando** a margem do erro de $0{,}4$ para $0{,}7$.'
+      audit_points:
+        - 'Em (a), refutou imunidade à injeção visual (texto legível entra no fluxo residual) e ao PGD (atacante aplica STE / otimização em $z_e$).'
+        - 'Em (b), distinguiu o vazamento do alvo $i+1$ em $\mathcal{L}_{\text{LM}}$ do ocultamento via `[MASK]` no Show-o.'
+        - 'Em (c), construiu contraexemplo numérico mostrando que a VCD não reverte (e pode agravar) erros quando o codificador carece de sinal composicional em $I$.'
+      common_pitfall: 'Achar que a quantização discreta bloqueia ataques por gradiente (esquecendo o STE) ou tratar a VCD como remédio universal contra limitações de representação do codificador visual.'
+      sanity_check: 'No contraexemplo de (c), em $\alpha = 1{,}0$ temos $2(2{,}2) - 1{,}0 = 3{,}4$ contra $2(1{,}8) - 0{,}9 = 2{,}7$, confirmando margem crescente a favor de $w_{\text{hal}}$.'
+      insight: 'Segurança, objetividade de máscara e composição visual obedecem a causas estruturais distintas: quantização não isola privilégios, e contraste na decodificação não cria informação ausente nos *embeddings* visuais.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_10'
+
+  - type: exercise
+    id: pratica-parte-05-ex-11
+    number: 11
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap15
+      - cap16
+      - cap17
+      - cap18
+    title: 'Orçamento ponta a ponta em vídeo na H100: FastV, W4A16 e VCD simultâneos'
+    prompt:
+      - type: paragraph
+        text: 'Uma única GPU H100 (`80 GiB` VRAM, banda HBM `3,35 TB/s`, reservando `10,0 GiB` para ativações e *runtime*) serve o *Prisma-8B* ([Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b)) sobre clipes de vigilância de $D = 60\text{ s}$ a $1\text{ FPS}$ ($T_f = 60$, fusão `Conv 3D` $P_t = 2 \Rightarrow G_t = 30$ pares, cada par produzindo $256$ *tokens* $\Rightarrow N_{\text{vid}} = 7\,680$, [Capítulo 15](cap15#cap15-eq-compressao-video)) com $T_{\text{txt}} = 256$ ($T_0 = 7\,936$, $128\text{ KiB/token}$ de *KV cache*):'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Em **BF16 puro** (pesos totais $15{,}7909\text{ GiB}$, pesos do LLM lidos no *decode* $14{,}9575\text{ GiB}$), sem *FastV* e sem VCD, calcule o *KV cache* por clipe em `GiB`, a concorrência máxima $B_{\max}^{\text{base}}$ que cabe na H100 e o TPOT em $B = 32$ e em $B_{\max}^{\text{base}}$.'
+          - title: '(b)'
+            text: 'Ative simultaneamente **quantização assimétrica** (LLM W4A16 $g = 128$: $3{,}9731\text{ GiB}$; ViT + *PatchMerger* BF16: $0{,}8334\text{ GiB}$, total $4{,}8065\text{ GiB}$), **poda *FastV* ($K = 2, R = 25\%$)** e **VCD ativa** ($2\times$ *KV cache* por requisição, [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento)). Calcule: **(i)** o *KV cache* por requisição (somando os ramos $I$ e $I''$) em `GiB`; **(ii)** a nova concorrência máxima $B_{\max}^{\text{otim}}$; **(iii)** o **TPOT (em `ms`, duas casas decimais) em $B = 32$ requisições simultâneas**. **Informe esse TPOT no verificador.**'
+          - title: '(c)'
+            text: 'Compare a vazão agregada de geração (*throughput* $= 1\,000\,B / \text{TPOT}$, em *tokens/s*) em $B = 32$ entre (a) e (b), explicando por que a composição W4A16 + *FastV* absorve integralmente a penalidade $2\times$ da VCD.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro o comprimento médio por camada sob *FastV* ($K = 2, R = 25\%$) mantendo $256$ *tokens* textuais, converta em `GiB/req` e só então multiplique por $2$ para os dois ramos da VCD.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Combine as [Equações (15.2)](cap15#cap15-eq-compressao-video), [(16.1)](cap16#cap16-eq-ttft-tpot), [(16.2)](cap16#cap16-eq-fastv-economia), a [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b) e a [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quais módulos do *Prisma-8B* são efetivamente lidos da HBM a cada passo do *decode*, e qual fator converte `GiB` binário em `GB` decimal antes de dividir por `3,35 TB/s`?'
+    numeric_check:
+      expected: 7.62
+      tol_abs: 0.05
+      unit: 'ms'
+      placeholder: 'Ex.: 9,40'
+      traps:
+        - value: 4.45
+          tol_abs: 0.05
+          feedback: 'Você esqueceu o fator $2\times$ de *KV cache* da VCD (calculou apenas $1$ ramo de $9{,}91\text{ GiB}$).'
+        - value: 7.1
+          tol_abs: 0.05
+          feedback: 'Você dividiu `GiB` binário diretamente por `3,35 TB/s` decimal sem multiplicar por $1{,}07374$.'
+        - value: 7.89
+          tol_abs: 0.05
+          feedback: 'Você incluiu os $0{,}8334\text{ GiB}$ de ViT e *PatchMerger* na leitura do *decode*; esses módulos não são lidos na geração.'
+        - value: 11.14
+          tol_abs: 0.05
+          feedback: 'Você manteve os pesos do LLM em BF16 ($14{,}96\text{ GiB}$) em vez de W4A16 ($3{,}97\text{ GiB}$).'
+        - value: 21.15
+          tol_abs: 0.05
+          feedback: 'Você aplicou o fator $2\times$ da VCD sobre o *KV cache* denso sem poda *FastV* ($62\text{ GiB}$).'
+    solution:
+      strategy: 'Fechar separadamente os orçamentos de VRAM (incluindo ViT/conector e reserva) e de largura de banda HBM no *decode* (somente pesos LLM + *KV cache*) nos regimes base e composto.'
+      steps:
+        - type: paragraph
+          text: '**(a) Regime BF16 base ($T_0 = 7\,936$):** cada clipe consome $7\,936 / 8\,192 = \mathbf{0{,}96875\text{ GiB}}$ de *KV cache*. Na folga de $80 - 10 - 15{,}7909 = 54{,}2091\text{ GiB}$, cabem $B_{\max}^{\text{base}} = \lfloor 54{,}2091 / 0{,}96875 \rfloor = \mathbf{55}$ clipes. Em $B = 32$, o *KV cache* soma $31{,}00\text{ GiB}$ e $\text{TPOT}_{32}^{\text{base}} = (14{,}9575 + 31{,}00) \cdot 1{,}07374 / 3{,}35 = \mathbf{14{,}73\text{ ms}}$; em $B = 55$, o *KV cache* atinge $53{,}28\text{ GiB}$ e $\text{TPOT}_{55}^{\text{base}} = \mathbf{21{,}87\text{ ms}}$.'
+        - type: paragraph
+          text: '**(b) Regime composto (W4A16 + *FastV* $K = 2, R = 25\%$ + VCD $2\times$):** retendo $N_v^{\text{ret}} = 1\,920$ *tokens* visuais mais $256$ textuais, temos $T_1 = 2\,176$ e comprimento médio por camada $\bar{T} = (2 \cdot 7\,936 + 30 \cdot 2\,176)/32 = 2\,536$ *tokens* ($0{,}30957\text{ GiB}$ por ramo). Com os dois ramos $I$ e $I''$ da VCD, cada requisição ocupa $2 \cdot 0{,}30957 = \mathbf{0{,}6191\text{ GiB}}$. Na folga de VRAM ($80 - 10 - 4{,}8065 = 65{,}1935\text{ GiB}$), a concorrência máxima quase dobra para $B_{\max}^{\text{otim}} = \lfloor 65{,}1935 / 0{,}61914 \rfloor = \mathbf{105}$. Em $B = 32$, o *KV cache* soma $32 \cdot 0{,}61914 = 19{,}8125\text{ GiB}$:'
+        - type: formula
+          latex: |
+            \text{TPOT}_{32}^{\text{otim}}
+            = \frac{(3{,}9731 + 19{,}8125) \cdot 1{,}073741824}{3{,}35}
+            = \frac{25{,}5396\text{ GB}}{3{,}35\text{ GB/ms}}
+            = \mathbf{7{,}62\text{ ms}}
+        - type: paragraph
+          text: '**(c) Vazão agregada em $B = 32$:** no regime base BF16 sem VCD, a vazão vale $32\,000 / 14{,}73 = \mathbf{2\,172{,}4\text{ tokens/s}}$. No regime composto com VCD ativa, ela salta para $32\,000 / 7{,}6238 = \mathbf{4\,197{,}4\text{ tokens/s}}$ (**$1{,}93\times$ maior**). O corte de $68{,}0\%$ no *KV cache* pelo *FastV* mais que compensa o fator $2\times$ da VCD ($2 \times 0{,}320 = 0{,}639 < 1$), enquanto W4A16 encolhe a parcela de pesos em $3{,}76\times$.'
+      audit_points:
+        - 'Obteve em (a) $0{,}96875\text{ GiB/clipe}$, $B_{\max}^{\text{base}} = 55$, $\text{TPOT}_{32} = 14{,}73\text{ ms}$ e $\text{TPOT}_{55} = 21{,}87\text{ ms}$.'
+        - 'Calculou em (b) $\bar{T} = 2\,536$, $0{,}6191\text{ GiB/req}$ ($2\times$ VCD), $B_{\max}^{\text{otim}} = 105$ e $\text{TPOT}_{32} = 7{,}62\text{ ms}$ excluindo ViT/conector do *decode*.'
+        - 'Demonstrou salto de vazão $2\,172{,}4 \to 4\,197{,}4\text{ tokens/s}$ ($1{,}93\times$) mesmo com VCD ligada.'
+      common_pitfall: 'Incluir os $0{,}8334\text{ GiB}$ de ViT + conector no tráfego de *decode* ($7{,}89\text{ ms}$), esquecer a conversão `GiB → GB` ($7{,}10\text{ ms}$) ou omitir o fator $2\times$ da VCD ($4{,}45\text{ ms}$).'
+      sanity_check: 'Em $B = 32$, a VRAM ocupada no regime composto soma $4{,}81 + 19{,}81 + 10{,}00 = 34{,}62\text{ GiB} \ll 80\text{ GiB}$, confirmando ampla folga na H100.'
+      insight: 'A compressão ortogonal de pesos (W4A16) e de *KV cache* (*FastV*) libera margem de memória e banda suficiente para habilitar decodificação antialucinação em vídeo longo com ganho líquido de quase $2\times$ em vazão.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_11'
+
+  - type: heading
+    id: pratica-parte-05-auditoria-projeto-integrador
+    level: 2
+    text: 'Auditoria, provas e projeto integrador'
+
+  - type: exercise
+    id: pratica-parte-05-ex-12
+    number: 12
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap16
+      - cap17
+      - cap18
+      - cap19
+    title: 'Auditoria arquitetural de um assistente multimodal de engenharia em produção'
+    prompt:
+      - type: paragraph
+        text: 'Uma especificação industrial propõe quatro decisões de engenharia para implantar um assistente baseado no *Prisma-8B* que lê contratos 4K, responde a $8$ turnos sobre o mesmo documento, aprova ordens financeiras e gera diagramas técnicos. Audite quantitativamente cada decisão, identifique eventuais falhas e proponha uma especificação corrigida e coerente:'
+      - type: list
+        style: bullet
+        items:
+          - title: 'Decisão A (aceleração de prefill 4K)'
+            text: 'Em imagens 4K nativas ($N_v = 16\,384 \to N_v'' = 4\,096$, $T_{\text{txt}} = 256$, $\eta_{\text{mask}} = 1$, $C_{\text{enc}} = 47{,}18\text{ TFLOPs}$, $C_{\text{LLM}} = 70{,}68\text{ TFLOPs}$), aplica *FastV* em $K = 1, R = 15\%$ deixando o ViT intacto, projetando reduzir o TTFT ponta a ponta em $80\%$ sem impacto na leitura de tabelas numéricas.'
+          - title: 'Decisão B (cache multiturno e quantização)'
+            text: 'Para atender $8$ turnos sobre cada manual, adota atenção bidirecional conjunta `[imagem + pergunta]` (*Prefix-LM* estilo PaliGemma [@beyer2024paligemma]) sobre *PagedAttention* com *prefix caching* visual e quantiza ViT, *PatchMerger* e LLM uniformemente em *All-INT4* ($g = 128$) para baixar o TPOT.'
+          - title: 'Decisão C (avaliação e segurança do agente)'
+            text: 'Aprova o modelo em *staging* reportando apenas Revocação no POPE ($96\%$) e acurácia bruta no MMMU ($64\%$). Para bloquear injeção visual de *prompt* em rodapés de PDF, ativa VCD ($\alpha = 1{,}0, \beta_{\text{plaus}} = 0{,}1$) deixando o agente conectado diretamente à API de aprovação financeira.'
+          - title: 'Decisão D (extensão para geração de diagramas)'
+            text: 'Substitui o ViT contínuo por um VQ-VAE único ($f = 16, K_{\text{cb}} = 8\,192$) treinado com atenção bidirecional nos *tokens* visuais sob perda autorregressiva $\mathcal{L}_{\text{LM}}$, removendo o termo de compromisso $\beta_{\text{vq}}$ para simplificar o otimizador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite cada decisão no seu eixo físico: (A) teto de Amdahl e retenção de massa de atenção em $K = 1$; (B) compatibilidade da máscara com *prefix caching* e papel do ViT no *decode*; (C) suficiência das métricas e ação da VCD sobre texto impresso; (D) acoplamento máscara–perda, estabilidade de norma no VQ-VAE e taxa `bpp` em OCR.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Reúna a [Proposição 16.1](cap16#cap16-prop-limites-fastv), a [Proposição 17.1](cap17#cap17-prop-invariancia-mascara), a [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b), a [Tabela 18.1](cap18#cap18-tab-benchmarks), a [Equação (19.1)](cap19#cap19-eq-vqvae) e a [Tabela 19.1](cap19#cap19-tab-arquiteturas-unificadas).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (A), confronte a meta de $80\%$ com o teto $1 - \alpha_{\text{enc}}$ e com a queda real $\Delta_{\text{VLM}}$; em (C), construa uma matriz de confusão balanceada com Revocação $= 96\%$ variando os falsos positivos $\text{FP}$ e verifique o que ocorre com Precisão e $\text{Yes\%}$.'
+    solution:
+      strategy: 'Refutar cada falha com contas exatas das quatro seções da Parte V e substituir o desenho por uma arquitetura coerente ponta a ponta.'
+      steps:
+        - type: paragraph
+          text: '**Auditoria da Decisão A:** em 4K nativo, $C_{\text{VLM}} = 47{,}182 + 70{,}678 = 117{,}86\text{ TFLOPs}$, logo $\alpha_{\text{enc}} = \mathbf{40{,}03\%}$. Pela [Proposição 16.1](cap16#cap16-prop-limites-fastv), o teto absoluto de Amdahl sem acelerar o ViT é $1 - 40{,}03\% = 59{,}97\% < 80\%$: mesmo cortando $79{,}67\%$ dos FLOPs do LLM ($T_1 = 615 + 256 = 871$), o TTFT total cai apenas $(1 - 0{,}4003)\cdot 79{,}67\% = \mathbf{47{,}77\%}$. Além disso, podar já em $K = 1$ com $R = 15\%$ ($N_v^{\text{ret}} = \lceil 0{,}15 \cdot 4\,096 \rceil = 615$) retém apenas $(615 / 4\,096)^{0{,}50} \approx \mathbf{38{,}75\%}$ da massa de atenção visual, apagando dígitos miúdos de tabelas. **Correção:** usar *FastV* moderado ($K = 2, R = 50\%$) apenas fora de tarefas OCR estritas, ou combinar recortes *AnyRes* sob demanda com nós *Encode* dedicados.'
+        - type: paragraph
+          text: '**Auditoria da Decisão B:** sob *Prefix-LM* bidirecional conjunto `[imagem + pergunta]`, cada nova pergunta altera todos os estados visuais desde a camada $1$ ([Proposição 17.1](cap17#cap17-prop-invariancia-mascara)), derrubando o acerto do *prefix caching* visual para **$0\%$** nos $7$ turnos seguintes. Ademais, *All-INT4* economiza apenas $0{,}612\text{ GiB}$ sobre W4A16 assimétrica, entrega **$0\text{ ms}$ de ganho no TPOT** e degrada OCR denso sob *outliers* espaciais ([Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b)). **Correção:** máscara causal estrita (ou híbrida estritamente visual) na ordem `[sistema, <imagem>, pergunta]` + quantização assimétrica (LLM W4A16 $g = 128$, ViT e *PatchMerger* em BF16).'
+        - type: paragraph
+          text: '**Auditoria da Decisão C:** em $N = 1\,000$ balanceado no POPE, Revocação $= 96\%$ ($\text{VP} = 480, \text{FN} = 20$) é compatível com $\text{FP} = 440$, onde Precisão $= \mathbf{52{,}17\%}$, $\text{Yes\%} = \mathbf{92{,}0\%}$ e Acurácia $= \mathbf{54{,}0\%}$ (colapso afirmativo). No MMMU, $64\%$ bruto sem *baseline* cego $\Delta_{\text{vis}}$ não prova percepção visual. Por fim, a VCD amplifica texto impresso nos pixels (que some em $I''$), podendo **reforçar** uma injeção visual de *prompt* em vez de bloqueá-la. **Correção:** exigir Precisão, $F_1$, $\text{Yes\%}$, DocVQA (ANLS), HallusionBench e $\Delta_{\text{vis}}$; isolar o VLM em plano de dados (extrator JSON validado por esquema), exigindo aprovação humana ou regras determinísticas fora do modelo.'
+        - type: paragraph
+          text: '**Auditoria da Decisão D:** três falhas simultâneas. (1) Atenção bidirecional visual sob perda $\mathcal{L}_{\text{LM}}$ de próximo *token* expõe o alvo $i + 1$ e degenera o treino ([Tabela 19.1](cap19#cap19-tab-arquiteturas-unificadas)). (2) Remover $\beta_{\text{vq}}$ deixa $\|z_e\|_2$ divergir dentro das células de Voronoi, invalidando o STE ([Equação (19.1)](cap19#cap19-eq-vqvae)). (3) Comprimir contratos 4K a $0{,}0508\text{ bpp}$ destrói OCR fino. **Correção:** arquitetura híbrida estilo Transfusion [@zhou2024transfusion] (ou ramo dedicado de compreensão SigLIP + *PatchMerger* acoplado a *Flow Matching* contínuo bidirecional com $\mathcal{L}_{\text{LM}} + \lambda\mathcal{L}_{\text{FM}}$).'
+      audit_points:
+        - 'Na Decisão A, quantificou $\alpha_{\text{enc}} = 40{,}03\%$, queda real de $47{,}77\%$ (abaixo de $80\%$) e queda de massa de atenção para $38{,}75\%$ em $K = 1$.'
+        - 'Na Decisão B, apontou invalidação total do cache ($0\%$) pelo *Prefix-LM* conjunto e ganho nulo no TPOT ($0\text{ ms}$, $0{,}612\text{ GiB}$) do *All-INT4*.'
+        - 'Na Decisão C, exibiu colapso *Yes-bias* compatível com Revocação $96\%$, exigiu $\Delta_{\text{vis}}$ e explicou por que a VCD não bloqueia injeção visual.'
+        - 'Na Decisão D, apontou vazamento do alvo em $\mathcal{L}_{\text{LM}}$, divergência de $\|z_e\|_2$ sem $\beta_{\text{vq}}$ e perda de OCR em $0{,}0508\text{ bpp}$, propondo desenho híbrido.'
+      common_pitfall: 'Tratar as quatro decisões de forma qualitativa sem quantificar o teto de Amdahl, os $0{,}612\text{ GiB}$ marginais ou o contraexemplo numérico do POPE.'
+      sanity_check: 'A especificação corrigida fecha todos os requisitos em conjunto: preserva *prefix caching* nos $8$ turnos, protege OCR em BF16, separa plano de dados de aprovação financeira e evita vazamento de alvo na geração.'
+      insight: 'Em sistemas multimodais de produção, falhas de inferência, cache, segurança e geração interagem em série; corrigir apenas um subsistema deixa gargalos ou vulnerabilidades críticas intactos.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_12'
+
+  - type: exercise
+    id: pratica-parte-05-ex-13
+    number: 13
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap16
+      - cap18
+      - cap19
+    title: 'Três demonstrações estruturais: ToMe proporcional, fronteira da VCD e erro de Euler'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre os três resultados estruturais abaixo e avalie os casos numéricos indicados:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a) Invariância exata da atenção proporcional no ToMe'
+            text: 'Prove que, se $m$ *tokens* idênticos $(\mathbf{x}, \mathbf{k}, \mathbf{v})$ de massa $1$ são fundidos em um único *token* de massa $m$ pela [Equação (16.4)](cap16#cap16-eq-tome-merge), a saída de autoatenção $\mathbf{o}_i = \sum_j A_{ij}\mathbf{v}_j$ para **qualquer** consulta $\mathbf{q}_i$ permanece algebricamente idêntica antes e depois da fusão ao somar $+\log m$ ao *logit* do *token* fundido. Em seguida, para $m$ *patches* fundidos e $n$ outros *tokens* unitários com o mesmo *logit* bruto $\ell$, derive a diferença exata $p_{\text{com}} - p_{\text{sem}}$ e avalie-a para $m = 8, n = 8$.'
+          - title: '(b) Condição necessária e suficiente de reversão na VCD'
+            text: 'No modelo aditivo da [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento), $\ell_\theta(w \mid I) = u(w) + s(w)$ e $\ell_\theta(w \mid I'') = u(w) + \eta\,s(w)$ ($0 \le \eta < 1$), defina $\Delta u = u(w_{\text{hal}}) - u(w_{\text{real}}) > 0$ e $\Delta s = s(w_{\text{real}}) - s(w_{\text{hal}})$. Prove que: **(i)** existe $\alpha^\star > 0$ finito que reverte a alucinação ($\ell_{\text{VCD}}(w_{\text{real}}) \ge \ell_{\text{VCD}}(w_{\text{hal}})$) se e somente se $\Delta s > 0$; **(ii)** quando $0 < \Delta s < \Delta u$, vale exatamente $\alpha^\star = \frac{\Delta u - \Delta s}{(1 - \eta)\Delta s}$ (avalie para $\Delta u = 2{,}0,\; \Delta s = 0{,}8,\; \eta = 0{,}2$); **(iii)** supondo $w_{\text{hal}}$ líder em $I$, derive o teto exato sobre $\Delta u - \Delta s$ para que $w_{\text{real}}$ sobreviva ao filtro $\mathcal{V}_{\text{head}}$ de limiar $\beta_{\text{plaus}}$ (avalie para $\beta_{\text{plaus}} = 0{,}10$).'
+          - title: '(c) Erro de Euler em Flow Matching sob desvio constante versus curvatura'
+            text: 'Para a trajetória retilínea $x_t = (1 - t)x_0 + t x_1$ ([Equação (19.3)](cap19#cap19-eq-flow-matching)), prove que se o campo aprendido satisfaz $\|v_\theta(x_t, t, c) - (x_1 - x_0)\|_2 \le \varepsilon$ ao longo dos $S$ passos uniformes de Euler ($\Delta t = 1/S$, $\hat{x}_0 = x_0$), então $\|\hat{x}_1 - x_1\|_2 \le \varepsilon$ independentemente de $S$ (checando o caso de erro constante $\mathbf{e} = [0{,}3,\; -0{,}4]^\top$). Explique então por que na geração real com *Flow Matching* ($v^\star(x_t, t) = \mathbb{E}[x_1 - x_0 \mid x_t]$) $S = 1$ falha e $S \in [10, 50]$ é necessário.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), agrupe as $m$ parcelas idênticas no numerador e denominador da *softmax*; em (b), escreva a diferença $\ell_{\text{VCD}}(w_{\text{real}}) - \ell_{\text{VCD}}(w_{\text{hal}})$ em termos de $\Delta u$ e $\Delta s$; em (c), some a recorrência $\hat{x}_{k+1} - \hat{x}_k$ de $k = 0$ até $S - 1$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Apoie-se na [Equação (16.4)](cap16#cap16-eq-tome-merge), na [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento), na [Equação (18.3)](cap18#cap18-eq-vcd-plausibilidade) e na [Equação (19.3)](cap19#cap19-eq-flow-matching).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (b.iii), expresse a razão $p(w_{\text{real}} \mid I) / p(w_{\text{hal}} \mid I)$ pela diferença dos *logits* originais antes de tomar o logaritmo; em (c), examine se a média condicional $\mathbb{E}[x_1 - x_0 \mid x_t]$ permanece constante quando trajetórias de pares distintos $(x_0, x_1)$ se cruzam.'
+    solution:
+      strategy: 'Explorar a propriedade $\exp(\ell + \log m) = m\exp(\ell)$ no *ToMe*, a linearidade em $\alpha$ na VCD e a soma telescópica do método de Euler no *Flow Matching*.'
+      steps:
+        - type: paragraph
+          text: '**(a) Invariância do *ToMe*:** seja $\ell_0 = \mathbf{q}_i^\top\mathbf{k} / \sqrt{d_k}$ o *logit* comum dos $m$ *tokens* idênticos e $S_{\text{rest}} = \sum_{j > m} e^{\ell_j}$ o denominador dos demais. Antes da fusão, $Z_{\text{orig}} = m e^{\ell_0} + S_{\text{rest}}$ e $\mathbf{o}_i^{\text{orig}} = \frac{m e^{\ell_0}\mathbf{v} + \sum_{j > m} e^{\ell_j}\mathbf{v}_j}{m e^{\ell_0} + S_{\text{rest}}}$. Após fundir os $m$ *tokens* em $1$ vetor $(\mathbf{k}, \mathbf{v})$ de massa $m$ e somar $+\log m$, temos $\exp(\ell_0 + \log m) = m e^{\ell_0}$, reproduzindo identicamente $Z_{\text{prop}} = Z_{\text{orig}}$ e $\mathbf{o}_i^{\text{prop}} = \mathbf{o}_i^{\text{orig}}$ para toda $\mathbf{q}_i$. Para *logits* iguais $\ell$ em $m$ fundidos e $n$ unitários:'
+        - type: formula
+          latex: |
+            p_{\text{com}} - p_{\text{sem}}
+            = \frac{m}{m + n} - \frac{1}{1 + n}
+            = \frac{(m - 1)n}{(m + n)(1 + n)}
+            \;\xrightarrow{m=8,\, n=8}\;
+            \frac{1}{2} - \frac{1}{9}
+            = \frac{7}{18}
+            \approx \mathbf{38{,}89\text{ p.p.}}
+        - type: paragraph
+          text: '**(b) Fronteira exata da VCD:** pela [Proposição 18.1](cap18#cap18-prop-vcd-cancelamento), $\ell_{\text{VCD}}(w_{\text{real}}) - \ell_{\text{VCD}}(w_{\text{hal}}) = -\Delta u + [1 + \alpha(1 - \eta)]\Delta s$. **(i)** Como $1 - \eta > 0$ e $\Delta u > 0$, a expressão cresce com $\alpha$ (cruzando zero para algum $\alpha > 0$) se e somente se $\Delta s > 0$; se $\Delta s \le 0$, aumentar $\alpha$ mantém ou piora a derrota de $w_{\text{real}}$. **(ii)** Quando $0 < \Delta s < \Delta u$, igualar a zero dá $\alpha(1 - \eta)\Delta s = \Delta u - \Delta s \iff \alpha^\star = \frac{\Delta u - \Delta s}{(1 - \eta)\Delta s}$. Para $\Delta u = 2{,}0,\; \Delta s = 0{,}8,\; \eta = 0{,}2$, resulta $\alpha^\star = 1{,}2 / (0{,}8 \cdot 0{,}8) = \mathbf{1{,}875}$. **(iii)** Como $w_{\text{hal}}$ lidera em $I$, $w_{\text{real}} \in \mathcal{V}_{\text{head}} \iff \exp(\ell(w_{\text{real}} \mid I) - \ell(w_{\text{hal}} \mid I)) = \exp(-(\Delta u - \Delta s)) \ge \beta_{\text{plaus}}$, isto é:'
+        - type: formula
+          latex: |
+            \Delta u - \Delta s \;\le\; \ln\!\left(\frac{1}{\beta_{\text{plaus}}}\right)
+            \;\xrightarrow{\beta_{\text{plaus}} = 0{,}10}\;
+            \Delta u - \Delta s \;\le\; \ln 10 \approx \mathbf{2{,}3026\text{ nats}}
+        - type: paragraph
+          text: '**(c) Cota de Euler no *Flow Matching*:** escrevendo $\mathbf{e}_k = v_\theta(\hat{x}_{t_k}, t_k, c) - (x_1 - x_0)$ com $\|\mathbf{e}_k\|_2 \le \varepsilon$ e somando $\hat{x}_{k+1} = \hat{x}_k + \frac{1}{S}[(x_1 - x_0) + \mathbf{e}_k]$ de $k = 0$ a $S - 1$, a soma telescópica fornece $\hat{x}_1 = x_0 + (x_1 - x_0) + \frac{1}{S}\sum_{k=0}^{S-1}\mathbf{e}_k = x_1 + \frac{1}{S}\sum_{k=0}^{S-1}\mathbf{e}_k$. Pela desigualdade triangular, $\|\hat{x}_1 - x_1\|_2 \le \frac{1}{S}\sum_{k=0}^{S-1}\|\mathbf{e}_k\|_2 \le \varepsilon$ (para erro constante $\mathbf{e} = [0{,}3,\; -0{,}4]^\top$, resulta $\hat{x}_1 - x_1 = \mathbf{e}$ e norma exata $0{,}5$ para $S = 1, 10$ ou $50$). Na prática, porém, trajetórias individuais de pares distintos $(x_0, x_1)$ cruzam-se no espaço latente; a velocidade ótima marginal $v^\star(x_t, t) = \mathbb{E}[x_1 - x_0 \mid x_t]$ é **curva** e dependente de $(x_t, t)$. Um único passo $\Delta t = 1$ extrapola a tangente inicial $v^\star(x_0, 0)$ (que aponta apenas para a média global dos dados), gerando erro de discretização $O(\Delta t)$ que só cai com $S \in [10, 50]$ passos.'
+      audit_points:
+        - 'Em (a), provou $\mathbf{o}_i^{\text{prop}} = \mathbf{o}_i^{\text{orig}}$ para qualquer $\mathbf{q}_i$ via $e^{\ell_0 + \log m} = m e^{\ell_0}$ e obteve $7/18 \approx 38{,}89\text{ p.p.}$ em $m = n = 8$.'
+        - 'Em (b), provou a condição $\Delta s > 0$, obteve $\alpha^\star = 1{,}875$ e derivou o teto $\Delta u - \Delta s \le \ln(1/\beta_{\text{plaus}}) \approx 2{,}3026$.'
+        - 'Em (c), aplicou soma telescópica + desigualdade triangular provando $\|\hat{x}_1 - x_1\|_2 \le \varepsilon$ e distinguiu a linha individual da curvatura da esperança condicional $v^\star(x_t, t)$.'
+      common_pitfall: 'Em (b), esquecer que $\mathcal{V}_{\text{head}}$ impõe um limite duro $\ln(1/\beta_{\text{plaus}})$ acima do qual $w_{\text{real}}$ é cortado antes mesmo do contraste; em (c), achar que *Flow Matching* exige $1$ passo na prática por usar interpolação linear por par.'
+      sanity_check: 'Em (b), $\Delta u - \Delta s = 1{,}2 < 2{,}3026$ garante sobrevivência de $w_{\text{real}}$ em $\mathcal{V}_{\text{head}}$; em (a), quando $m = 1$, $(m-1)n/((m+n)(1+n)) = 0$.'
+      insight: 'Essas três provas fixam os limites teóricos da Parte V: $+\log s$ torna a fusão *ToMe* exata em regiões homogêneas, $\Delta s > 0$ e $\ln(1/\beta_{\text{plaus}})$ delimitam o alcance da VCD, e a curvatura da velocidade marginal explica o papel de $S$ na síntese contínua.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_13'
+
+  - type: exercise
+    id: pratica-parte-05-ex-14
+    number: 14
+    archetype: synthesis
+    difficulty: 5
+    paper_time_min: 28
+    source_chapters:
+      - cap04
+      - cap07
+      - cap10
+      - cap13
+      - cap15
+      - cap16
+      - cap17
+      - cap18
+      - cap19
+    title: 'Projeto integrador da Parte V: Prisma-8B Unificado em 2× H100'
+    prompt:
+      - type: paragraph
+        text: 'Projete e audite integralmente uma estação de produção em **$2\times$ H100** (`80 GiB` cada, `989 TFLOP/s` BF16, `3,35 TB/s` HBM3) servindo o ***Prisma-8B* Unificado** ($L = 32, d = 4\,096, 128\text{ KiB/token}$ de *KV cache*, [Tabela 10.1](cap10#cap10-tab-prisma8b-constantes) e [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b)) em arquitetura EPD desacoplada (GPU 1: *Encode + Prefill*; GPU 2: *Decode* dedicado com `10,0 GiB` reservados). O sistema inspeciona plantas arquitetônicas recortadas em $16$ *tiles* *AnyRes* $336 \times 336$ ($N_{v,\text{tile}} = 576 \to 144$ *tokens* cada pós-*PatchMerger*, total $N_v'' = 2\,304$), responde a $M = 5$ perguntas ($T_q = 64$ cada) por planta e gera anotações visuais `512×512` no meio da resposta:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a) Orçamento de prefill (GPU 1): prefix caching multiturno vs. FastV em plantas inéditas'
+            text: 'Sob máscara causal ($\eta_{\text{mask}} = 1/2$, $B_{\text{blk}} = 16$), calcule $C_{\text{ViT}}$, $C_{\text{proj}}$, $C_{\text{LLM}}^{\text{frio}}$ ($T_0 = 2\,368$), o TTFT frio versus o TTFT de um turno quente ($T_{\text{novo}} = 64$) a `989 TFLOP/s`, e a economia percentual acumulada nos $5$ turnos. Em seguida, para uma planta inédita em turno único (sem reuso de cache), calcule a queda no LLM, a fração $\alpha_{\text{enc}}$, a redução ponta a ponta via Amdahl ([Equação (16.3)](cap16#cap16-eq-cotas-fastv)) e o TTFT sob *FastV* ($K = 2, R = 50\%$).'
+          - title: '(b) Quantização assimétrica e compartilhamento CoW no nó Decode (GPU 2)'
+            text: 'No nó *Decode* dedicado (GPU 2, sem carregar ViT nem projetor), adote LLM W4A16 ($g = 128$, $3{,}9731\text{ GiB}$) atendendo $B_{\text{dec}} = 32$ usuários distribuídos sobre $8$ plantas ativas ($4$ usuários por planta, $N_v'' = 2\,304$ compartilhados por CoW — *Copy-on-Write* — mais $T_{\text{txt}} = 256$ privados por usuário). Compare o *KV cache* total sem versus com CoW, calcule a folga de VRAM restante na GPU 2 e o piso de TPOT na H100 (`3,35 TB/s`).'
+          - title: '(c) Cascata antialucinação, avaliação cega e defesa contra injeção visual'
+            text: 'Especifique uma cascata de fidelidade que evite pagar $2\times$ *KV cache* da VCD em todas as requisições (combinando mDPO do [Capítulo 13](cap13#cap13-eq-mdpo-total) e VCD seletiva), defina o painel mínimo de liberação (POPE *Adversarial*, DocVQA ANLS, HallusionBench e $\Delta_{\text{vis}}$) e calcule $\Delta_{\text{vis}}$ para um candidato com $\operatorname{Acc}(I) = 84\%$ e $\operatorname{Acc}(\varnothing) = 32\%$. Descreva duas barreiras arquiteturais contra injeção visual de *prompt* inserida em legendas da planta e traduza o raio adversarial $\epsilon = 8/255$ em níveis de intensidade `0..255`.'
+          - title: '(d) Extensão gerativa híbrida estilo Transfusion com M-RoPE 3D'
+            text: 'Para sintetizar uma anotação visual `512×512` (latente VAE $32 \times 32$, *patch* DiT $p = 2 \Rightarrow N_q = 256$ *patches* contínuos) logo após uma entrada cujas coordenadas M-RoPE 3D encerram em $m_{\max} = 160$: **(i)** atribua as coordenadas $(t, y, x)$ aos $256$ *patches* ($16 \times 16$) e ao primeiro *token* textual após `<EOI>` ([Teorema 15.1](cap15#cap15-thm-mrope-3d)); **(ii)** calcule o *KV cache* final dos $256$ *patches* limpos em `MiB` e compare o volume de pesos lidos no nó *Decode* W4A16 durante $S = 20$ passos de Euler com prefixo congelado versus $1\,024$ passos causais de um VQ-VAE discreto ($f = 16$); **(iii)** justifique por que o acoplamento híbrido (SigLIP + *PatchMerger* para leitura + *Flow Matching* para síntese) resolve o dilema semântica vs. reconstrução sem quebrar o *prefix caching* da planta.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Resolva os quatro subsistemas na ordem: (a) FLOPs de *Encode*, turno frio, turno quente e *FastV*; (b) *KV cache* CoW e banda HBM em GPU 2; (c) cascata mDPO/VCD, $\Delta_{\text{vis}}$ e isolamento de privilégios; (d) indexação M-RoPE 3D pós-$m_{\max} = 160$ e comparação Euler vs. VQ-VAE.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Integre as [Equações (10.1)](cap10#cap10-eq-flops-vlm), [(16.1)](cap16#cap16-eq-ttft-tpot), [(16.3)](cap16#cap16-eq-cotas-fastv), [(17.2)](cap17#cap17-eq-paginacao-prefixo), [(18.4)](cap18#cap18-eq-ganho-visual), [(19.4)](cap19#cap19-eq-transfusion), o [Teorema 15.1](cap15#cap15-thm-mrope-3d) e a [Tabela 17.1](cap17#cap17-tab-quantizacao-prisma8b).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (a), cheque a divisibilidade de $N_v''$ por $B_{\text{blk}} = 16$ para determinar quantas páginas visuais acertam nos turnos quentes; em (d), lembre que no M-RoPE 3D o avanço de índice após um bloco visual $G_h \times G_w$ é governado por $\max(G_h, G_w)$, e não pelo produto $G_h G_w$.'
+    solution:
+      strategy: 'Fechar todas as contas acopladas de FLOPs, paginação CoW, largura de banda HBM, fidelidade visual/segurança e geração híbrida *Flow Matching* com M-RoPE 3D no *Prisma-8B* em $2\times$ H100.'
+      steps:
+        - type: paragraph
+          text: '**(a) GPU 1 (*Encode + Prefill*):** para $16$ recortes de $576$ *patches*, temos $C_{\text{ViT}} = 16 \cdot 0{,}5156 = \mathbf{8{,}250\text{ TFLOPs}}$ e $C_{\text{proj}} = 2 \cdot 35{,}65\text{ M} \cdot 2\,304 = \mathbf{0{,}164\text{ TFLOPs}}$ ($C_{\text{enc}} = 8{,}414\text{ T}$). Com $\eta_{\text{mask}} = 1/2$ em $T_0 = 2\,368$, $C_{\text{LLM}}^{\text{frio}} = \mathbf{34{,}524\text{ TFLOPs}}$, logo $C_{\text{VLM}}^{\text{frio}} = \mathbf{42{,}938\text{ TFLOPs}}$ e $\text{TTFT}_{\text{frio}} = \mathbf{43{,}42\text{ ms}}$. Como $2\,304 = 144 \times 16$ páginas cheias acertam integralmente, cada turno quente ($64$ *tokens* novos) custa $C_{\text{LLM}}^{\text{quente}} = \mathbf{0{,}972\text{ TFLOPs}}$ ($\text{TTFT}_{\text{quente}} = \mathbf{0{,}98\text{ ms}}$, aceleração de $44{,}2\times$). Nos $5$ turnos, o total cai de $214{,}69$ para $\mathbf{46{,}83\text{ TFLOPs}}$ (**$-78{,}19\%$**).'
+        - type: paragraph
+          text: 'Em plantas inéditas sem cache, *FastV* ($K = 2, R = 50\% \Rightarrow T_1 = 1\,216$) reduz $C_{\text{LLM}}$ de $34{,}524$ para $\mathbf{18{,}434\text{ TFLOPs}}$ ($-46{,}61\%$). Com $\alpha_{\text{enc}} = 8{,}414 / 42{,}938 = \mathbf{19{,}60\%}$, a [Equação (16.3)](cap16#cap16-eq-cotas-fastv) fornece queda ponta a ponta de $(1 - 0{,}1960)\cdot 46{,}61\% = \mathbf{37{,}47\%}$ ($\text{TTFT}_{\text{FastV}} = \mathbf{27{,}15\text{ ms}}$).'
+        - type: paragraph
+          text: '**(b) GPU 2 (*Decode* dedicado em W4A16 + CoW):** sem CoW, $32$ usuários consomem $32(2\,304 + 256) / 8\,192 = \mathbf{10{,}00\text{ GiB}}$ de *KV cache*. Com CoW sobre $8$ plantas compartilhadas, o *KV cache* cai para $(8 \cdot 2\,304 + 32 \cdot 256)/8\,192 = \mathbf{3{,}25\text{ GiB}}$ (**$-67{,}50\%$**). Como GPU 2 carrega apenas o LLM W4A16 ($3{,}9731\text{ GiB}$), sobram $80 - 10 - 3{,}9731 - 3{,}25 = \mathbf{62{,}78\text{ GiB}}$ livres na H100, e o piso de TPOT atinge:'
+        - type: formula
+          latex: |
+            \text{TPOT}_{\text{GPU2}} = \frac{(3{,}9731 + 3{,}25) \cdot 1{,}073741824}{3{,}35} = \mathbf{2{,}32\text{ ms}}
+        - type: paragraph
+          text: '**(c) Fidelidade visual, avaliação e segurança:** adota-se **mDPO** no pós-treinamento como linha de base $1\times$ em produção e aciona-se **VCD seletiva** (com semente $I''$ determinística por SHA-256) somente quando a entropia ou a margem entre os dois melhores *logits* cair abaixo de um limiar em campos críticos (cotas, normas). O painel de liberação exige POPE *Adversarial* (Precisão, $F_1$ e $\text{Yes\%} \approx 50\%$), DocVQA (ANLS), HallusionBench (par consistente) e $\Delta_{\text{vis}}$, que no teste vale $84\% - 32\% = \mathbf{+52\text{ p.p.}}$. Contra injeção visual de *prompt* em legendas, aplicam-se duas barreiras: (1) extração restrita a esquema JSON tipado com coordenadas verificáveis (sem executar ferramentas privilegiadas a partir de texto livre); (2) confirmação fora do VLM para ações sensíveis, complementada por treinamento adversarial contra perturbações $\ell_\infty$ de raio $\epsilon = 8/255 \approx 0{,}0314$ (isto é, até **$8$ níveis inteiros** por canal na escala `0..255`).'
+        - type: paragraph
+          text: '**(d) Geração híbrida Transfusion + M-RoPE 3D:** **(i)** após $m_{\max} = 160$, a imagem gerada ($16 \times 16$) ocupa $t = 161$ e $y, x \in \{161, \dots, 176\}$; como o avanço máximo é $16$, o primeiro *token* textual após `<EOI>` retoma $(177, 177, 177)$ (redução exata ao RoPE 1D pelo [Teorema 15.1](cap15#cap15-thm-mrope-3d)). **(ii)** Os $256$ *patches* limpos ocupam $256 \cdot 128\text{ KiB} / 1\,024 = \mathbf{32{,}0\text{ MiB}}$ de *KV cache*. Mantendo o prefixo congelado, $S = 20$ passos de Euler leem $20 \times 3{,}9731 = \mathbf{79{,}46\text{ GiB}}$ de pesos W4A16, contra $1\,024 \times 3{,}9731 = \mathbf{4\,068{,}45\text{ GiB}}$ nos $1\,024$ passos causais de um VQ-VAE ($f = 16$) — **$51{,}2\times$ menos tráfego de pesos**. **(iii)** Manter SigLIP + *PatchMerger* (em BF16) no ramo de leitura garante OCR de alta resolução e preserva intactas as $144$ páginas de *prefix caching* causal da planta, enquanto o ramo contínuo de *Flow Matching* sintetiza diagramas com atenção bidirecional interna em $20$ passos sem exigir tokenização discreta destrutiva.'
+      audit_points:
+        - 'Em (a), fechou $C_{\text{VLM}}^{\text{frio}} = 42{,}94\text{ T}$ ($43{,}42\text{ ms}$), turno quente $0{,}98\text{ ms}$ ($-78{,}19\%$ em $5$ turnos) e *FastV* $27{,}15\text{ ms}$ ($-37{,}47\%$ com $\alpha_{\text{enc}} = 19{,}60\%$).'
+        - 'Em (b), obteve *KV cache* $10{,}00 \to 3{,}25\text{ GiB}$ ($-67{,}5\%$), folga $62{,}78\text{ GiB}$ e $\text{TPOT} = 2{,}32\text{ ms}$ no nó *Decode* sem ViT.'
+        - 'Em (c), combinou mDPO ($1\times$) + VCD seletiva, obteve $\Delta_{\text{vis}} = +52\text{ p.p.}$, traduziu $\epsilon = 8/255$ em $8$ níveis `0..255` e especificou duas barreiras de isolamento.'
+        - 'Em (d), atribuiu M-RoPE 3D sem colisão retomando em $(177, 177, 177)$, calculou $32{,}0\text{ MiB}$ de *KV cache* e $79{,}46$ vs. $4\,068{,}45\text{ GiB}$ ($51{,}2\times$), justificando o desenho híbrido.'
+      common_pitfall: 'Carregar ViT no nó *Decode* EPD, esquecer o teto de Amdahl ($\alpha_{\text{enc}} = 19{,}60\%$) no *FastV*, ou avançar o índice pós-`<EOI>` em $+256$ em vez de $+16$ no M-RoPE 3D.'
+      sanity_check: 'Todos os orçamentos fecham com folga nas duas H100: TTFT quente abaixo de $1\text{ ms}$, TPOT de $2{,}32\text{ ms}$ para $32$ usuários simultâneos, $> 62\text{ GiB}$ livres na GPU 2 e $32{,}0\text{ MiB}$ de *KV cache* por anotação gerada.'
+      insight: 'O projeto fecha o arco do volume: EPD, *prefix caching*, *FastV*, W4A16 assimétrica, mDPO/VCD, avaliação cega e geração híbrida *Flow Matching* compõem um único sistema coerente onde cada técnica ataca um gargalo físico distinto.'
+      verified_by: 'verification/pratica_parte_05_verify.py::verify_ex_14'

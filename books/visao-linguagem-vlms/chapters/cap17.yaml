@@ -1,0 +1,688 @@
+id: cap17
+kind: chapter
+number: "17"
+title: 'Sistemas de *Serving* Multimodal, Cache de Prefixos Visuais e Quantização Assimétrica'
+summary: 'Serving desacoplado Encode–Prefill–Decode com chunked prefill, cache de prefixos visuais em PagedAttention sob máscara causal versus bidirecional e quantização assimétrica (LLM INT4 com ViT e projetor em BF16) no Prisma-8B.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Em um assistente de documentos, um analista envia um relatório de dez páginas e faz seis perguntas seguidas sobre o mesmo arquivo. Reexecutar o codificador visual e o *prefill* a cada turno desperdiça mais de $80\%$ da GPU em recomputação idêntica.'
+
+  - type: paragraph
+    text: 'Comprimir todos os pesos da rede para $4$ bits para aliviar a memória gera outro paradoxo: a leitura de texto miúdo desaba enquanto a economia real mal supera a de comprimir apenas o *backbone* linguístico. Como alinhar arquitetura de servidor e precisão numérica a essa assimetria?'
+
+  - type: chapter_contract
+    context: 'Estendemos a física do [Capítulo 16](cap16) para servidores multiusuário, integrando *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)), máscara híbrida ([Capítulo 07](cap07#cap07-eq-mascara-hibrida)), FLOPs ([Capítulo 10](cap10#cap10-eq-flops-vlm)) e carga heterogênea ([Capítulo 11](cap11#cap11-eq-eficiencia-passo)).'
+    prerequisites:
+      - '*Prefill* visual, TTFT e *KV cache* no *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs) e [Capítulo 16](cap16)).'
+      - 'Máscara híbrida ([Capítulo 07](cap07#cap07-eq-mascara-hibrida)) e FLOPs multimodais ([Capítulo 10](cap10#cap10-eq-flops-vlm)).'
+      - 'Desequilíbrio de carga ([Capítulo 11](cap11#cap11-eq-eficiencia-passo)) e paginação básica de *KV cache*.'
+    objectives:
+      - 'Projetar *serving* desacoplado *Encode–Prefill–Decode* com *chunked prefill* em tráfego misto.'
+      - 'Formular *prefix caching* visual em *PagedAttention*, taxa de acerto, fragmentação e efeito da máscara.'
+      - 'Dimensionar a quantização assimétrica no *Prisma-8B* frente a *outliers* espaciais no ViT e no projetor.'
+      - 'Implementar em PyTorch `VisualPrefixCache` e `quantize_dequantize_group` sob *outliers*.'
+    key_terms:
+      - term: 'Desacoplamento EPD'
+        role: 'Separação dos estágios de codificação visual, *prefill* e *decode*.'
+      - term: '*Prefix caching* visual'
+        role: 'Reuso de páginas de *KV cache* indexadas por resumo criptográfico da imagem.'
+      - term: 'Fragmentação interna'
+        role: 'Fração de vagas ociosas na última página alocada de tamanho $B_{\text{blk}}$.'
+      - term: 'Quantização assimétrica'
+        role: 'Compressão INT4 no LLM mantendo ViT e projetor em BF16.'
+
+  - type: heading
+    id: cap17-serving-epd
+    level: 2
+    text: 'Serving desacoplado Encode–Prefill–Decode'
+
+  - type: paragraph
+    text: 'Em produção, um servidor atende cargas mistas: sessões curtas de texto puro dividem o *cluster* com rajadas de arquivos **PDF** (*Portable Document Format*, formato portátil de documento) convertidos em dezenas de recortes *AnyRes*. Requisições novas buscam baixo TTFT ([Capítulo 16](cap16)), enquanto respostas em andamento exigem **TPOT** (*Time Per Output Token*, tempo por *token* gerado) estável.'
+
+  - type: paragraph
+    text: 'Em um servidor monolítico, um surto de imagens em alta resolução ocupa toda a GPU no ViT e no *prefill*, impondo bloqueio de fila (*head-of-line blocking*) sobre usuários em *decode* de texto puro. Esse gargalo ecoa a queda de eficiência da [Equação (11.2)](cap11#cap11-eq-eficiencia-passo), mas agora na latência de cauda.'
+
+  - type: paragraph
+    text: 'A solução é a arquitetura **EPD** (*Encode–Prefill–Decode*, codificação, pré-preenchimento e decodificação) desacoplada com *chunked prefill* e *batching* contínuo [@kwon2023efficient]. Reutilizaremos quatro submetas no capítulo: **(1) isolar estágios de *serving* (EPD e *chunking*)**, **(2) paginar e reutilizar prefixos visuais**, **(3) dimensionar quantização assimétrica e *outliers*** e **(4) auditar memória, latência e invariantes**.'
+
+  - type: formula
+    id: cap17-eq-epd-latencia
+    label: "(17.1)"
+    latex: |
+      \begin{aligned}
+        \text{TPOT}_{\text{mono}} &= t_{\text{dec}}(B_{\text{dec}}) + t_{\text{ViT}}(N_v) + t_{\text{prefill}}(N_v' + T_{\text{txt}}), \\
+        \text{TPOT}_{\text{EPD}} &\approx t_{\text{iter}}\!\bigl(C_{\text{chunk}} + B_{\text{dec}}\bigr),
+        \qquad
+        V_{\text{enc}\to\text{pref}} = N_v' \cdot d \cdot b
+      \end{aligned}
+    intuition: 'Retirar o ViT da fila de *decode* e fatiar o *prefill* em fatias de $C_{\text{chunk}}$ *tokens* limita o atraso em cada passo de geração.'
+    annotations:
+      - symbol: 'B_{\text{dec}}, C_{\text{chunk}}'
+        meaning: 'Sequências ativas em *decode* e orçamento de *tokens* de *prefill* admitidos por iteração.'
+      - symbol: 'V_{\text{enc}\to\text{pref}}'
+        meaning: 'Volume pós-conector enviado do nó *Encode* ao nó *Prefill* ($b = 2\text{ B}$ em BF16).'
+
+  - type: paragraph
+    text: 'Testando a [Equação (17.1)](#cap17-eq-epd-latencia): com $N_v = 0$, volta o *chunked prefill* textual. Para $N_v'' = 1\,008$ no *Prisma-8B* ($d = 4\,096, b = 2\text{ B}$), o volume transferido é $V_{\text{enc}\to\text{pref}} = 8\,257\,536\text{ B} = 7{,}875\text{ MiB}$, cruzando um enlace **RDMA** (*Remote Direct Memory Access*, acesso direto remoto à memória) de $50\text{ GB/s}$ em menos de $0{,}16\text{ ms}$.'
+
+  - type: paragraph
+    text: 'Como o ViT ocupa menos de $0{,}85\text{ GiB}$ de **VRAM** (*Video Random Access Memory*, memória de vídeo da GPU) em BF16, poucas réplicas *Encode* absorvem rajadas visuais sem roubar memória de *KV cache* dos nós *Decode*. No *chunked prefill* com $C_{\text{chunk}} = 256$ sobre *kernels* conscientes de memória [@dao2022flashattention], um pedido de $1\,050$ *tokens* entra em $\lceil 1\,050 / 256 \rceil = 5$ iterações intercaladas ao *decode*, mantendo o TPOT estável.'
+
+  - type: heading
+    id: cap17-prefix-caching-visual
+    level: 2
+    text: 'Cache de prefixos visuais em PagedAttention'
+
+  - type: paragraph
+    text: 'O EPD isola usuários distintos, mas não evita recomputar o mesmo documento em seis turnos seguidos. Em *PagedAttention* [@kwon2023efficient], o *KV cache* divide-se em páginas físicas fixas de $B_{\text{blk}}$ *tokens* (em geral $B_{\text{blk}} = 16$), compartilhadas via **CoW** (*Copy-on-Write*, cópia sob escrita).'
+
+  - type: paragraph
+    text: 'Para estender esse cache à visão, o servidor aplica um resumo **SHA-256** (*Secure Hash Algorithm 256-bit*, algoritmo criptográfico de resumo de $256$ bits) aos bytes da imagem (ou de cada recorte *AnyRes*). Cada página completa $k$ recebe a chave encadeada $h_k = H(h_{k-1},\; \text{bloco}_k)$: se uma nova consulta repetir o prefixo, o escalonador vincula as páginas físicas em $O(1)$ sem rodar o ViT nem o *prefill* visual.'
+
+  - type: formula
+    id: cap17-eq-paginacao-prefixo
+    label: "(17.2)"
+    latex: |
+      \begin{aligned}
+        n_{\text{full}} &= \left\lfloor \frac{P}{B_{\text{blk}}} \right\rfloor,
+        \qquad
+        n_{\text{blk}} = \left\lceil \frac{T}{B_{\text{blk}}} \right\rceil,
+        \qquad
+        f_{\text{int}} = \frac{n_{\text{blk}} B_{\text{blk}} - T}{n_{\text{blk}} B_{\text{blk}}}, \\
+        C_{\text{LLM}}^{\text{quente}}(T_{\text{novo}}, P_{\text{hit}})
+        &= 2 N_{\text{LLM}}^{\text{mat}} T_{\text{novo}}
+         + 4 L d \left(T_{\text{novo}} P_{\text{hit}} + \tfrac{1}{2} T_{\text{novo}}^2\right)
+      \end{aligned}
+    intuition: 'Apenas páginas completas entram no cache compartilhado, restringindo o *prefill* quente aos *tokens* novos $T_{\text{novo}}$ e limitando o desperdício a menos de uma página.'
+    annotations:
+      - symbol: 'P_{\text{hit}} = n_{\text{full}} B_{\text{blk}}'
+        meaning: '*Tokens* do prefixo comum $P$ efetivamente reutilizados em blocos cheios.'
+      - symbol: 'f_{\text{int}}, T_{\text{novo}}'
+        meaning: 'Fragmentação interna na última página e *tokens* não cacheados ($T_{\text{novo}} = T - P_{\text{hit}}$).'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (17.2)](#cap17-eq-paginacao-prefixo) para $B_{\text{blk}} = 16$: um prefixo de $P = 1\,008$ fecha $63$ páginas exatas sem cauda desalinhada, enquanto $T = 1\,009$ abre a 64.ª página com $15$ vagas livres ($f_{\text{int}} = 1{,}46\%$). Observe no gráfico abaixo como os FLOPs acumulados no *Prisma-8B* divergem rapidamente ao longo de $6$ consultas ($N_v'' = 1\,008$, $T_q = 42$) quando o cache visual evita reexecutar ViT e *prefill*.'
+
+  - type: chart
+    id: cap17-chart-prefix-cache-flops
+    title: 'FLOPs acumulados de prefill em 6 turnos no Prisma-8B (N_v'' = 1008, T_q = 42)'
+    kind: line
+    y_scale: linear
+    x_label: 'Turno sobre o mesmo documento'
+    y_label: 'FLOPs acumulados (Encode + Prefill)'
+    y_unit: 'TFLOPs'
+    y_min: 0
+    y_max: 125
+    labels:
+      - 'Turno 1'
+      - 'Turno 2'
+      - 'Turno 3'
+      - 'Turno 4'
+      - 'Turno 5'
+      - 'Turno 6'
+    series:
+      - name: 'Sem prefix caching'
+        style: dashed
+        values: [18.63, 37.25, 55.88, 74.51, 93.13, 111.76]
+      - name: 'Com prefix caching visual'
+        style: solid
+        values: [18.63, 19.24, 19.84, 20.45, 21.06, 21.67]
+    annotations:
+      - axis: x
+        at: 'Turno 2'
+        label: 'Cache quente (-80,6% em 6 turnos)'
+    caption: 'Crescimento linear sem cache ($111{,}76\text{ TFLOPs}$) contra platô quase plano com *prefix caching* visual ($21{,}67\text{ TFLOPs}$), sob máscara causal no *Prisma-8B*.'
+    alt: 'Gráfico de linhas comparando FLOPs acumulados de prefill ao longo de 6 turnos sobre um documento de 1008 tokens visuais no Prisma-8B: a curva tracejada sem cache cresce linearmente de 18,63 a 111,76 TFLOPs, enquanto a curva sólida com prefix caching visual permanece quase horizontal de 18,63 a 21,67 TFLOPs, economizando 80,6%.'
+    source: 'Calculado com a [Equação (10.1)](cap10#cap10-eq-flops-vlm) e a [Equação (17.2)](#cap17-eq-paginacao-prefixo), validado em `verification/cap17_verify.py`.'
+
+  - type: paragraph
+    text: 'O gráfico confirma o ganho de $80{,}6\%$ após o turno frio, mas esse platô depende diretamente da máscara de atenção no LLM ([Capítulo 07](cap07#cap07-eq-mascara-hibrida)). A proposição abaixo caracteriza quando o *KV cache* visual sobrevive à troca da pergunta.'
+
+  - type: callout
+    variant: proposition
+    id: cap17-prop-invariancia-mascara
+    title: 'Invariância do prefixo visual sob máscara causal versus quebra sob atenção bidirecional conjunta'
+    blocks:
+      - type: paragraph
+        text: 'Para uma sequência $[\mathbf{E}_{\text{sys}};\; \mathbf{Z}_{\text{vis}};\; \mathbf{E}_{q}]$ com bloco visual $\mathcal{V}$ antes da pergunta variável $q$ em $L$ camadas:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Máscara causal estrita ($j \le i$):** para toda camada $\ell$ e todo $i \in \mathcal{V}$, $\mathbf{K}_i^{(\ell)}$ e $\mathbf{V}_i^{(\ell)}$ independem de $q$, garantindo reuso integral do prefixo visual.'
+          - text: '**Máscara híbrida visual ([Equação (7.3)](cap07#cap07-eq-mascara-hibrida)):** como a bidirecionalidade restringe-se a $\mathcal{V} \times \mathcal{V}$, o bloco visual inteiro permanece invariante a $q$; perde-se apenas o reuso de subprefixos parciais *dentro* da imagem.'
+          - text: '**Bidirecionalidade conjunta `[imagem + pergunta]` (*Prefix-LM* [@beyer2024paligemma]):** cada $i \in \mathcal{V}$ atende a $q$ desde a camada $1$, tornando $\mathbf{K}_i^{(\ell)}(I, q_1) \ne \mathbf{K}_i^{(\ell)}(I, q_2)$ e invalidando o cache visual.'
+    proof:
+      idea: 'Inspecionamos por indução em $\ell$ se os índices de $q$ entram na vizinhança $\mathcal{N}(i) = \{j \mid M_{i,j} = 0\}$ de cada posição visual $i \in \mathcal{V}$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1) e (2):** Na camada $\ell = 1$, $\mathbf{H}^{(0)}_{\mathcal{V}}$ não depende de $q$ e $\mathcal{N}(i) \subseteq \{0,\dots,s+N_v''-1\}$ exclui $\mathcal{Q}$. Por indução em $\ell$, $\mathbf{K}_{\mathcal{V}}^{(\ell)}$ e $\mathbf{V}_{\mathcal{V}}^{(\ell)}$ são invariantes a $q$.'
+        - type: paragraph
+          text: '**(3):** Sob atenção bidirecional em $\mathcal{V} \cup \mathcal{Q}$, temos $\mathcal{Q} \subseteq \mathcal{N}(i)$ com pesos *softmax* positivos; trocar $q_1$ por $q_2$ altera $\mathbf{H}^{(1)}_{\mathcal{V}}$ e invalida $\mathbf{K}_{\mathcal{V}}^{(\ell)}, \mathbf{V}_{\mathcal{V}}^{(\ell)}$ nas camadas seguintes.'
+
+  - type: paragraph
+    text: 'Por isso sistemas voltados a diálogo multiturno como LLaVA [@liu2023llava] e Qwen2-VL [@wang2024qwen2vl] preservam máscara causal estrita no LLM. Teste esse invariante em uma escolha de *template*.'
+
+  - type: checkpoint
+    id: cap17-chk-mascara-cache
+    title: 'Ordem do prompt e invalidação do cache visual'
+    prompt: 'Com *Prisma-8B* sob máscara causal estrita e *prefix caching* ativo, um engenheiro monta o *template* na ordem `[sistema, pergunta_usuario, <imagem>]`. Qual será a taxa de acerto visual em seis perguntas distintas sobre o mesmo PDF? Justifique em duas frases.'
+    answer:
+      - type: paragraph
+        text: 'Será $0\%$ nos blocos visuais (só o prefixo de sistema fixo acerta). Como a pergunta variável precede a imagem, o encadeamento de *hashes* e a atenção causal dos *tokens* visuais passam a depender de cada pergunta, invalidando todo o *KV cache* visual. Critério: acertou se respondeu $0\%$ ligando a falha à pergunta antes da imagem.'
+
+  - type: heading
+    id: cap17-quantizacao-assimetrica
+    level: 2
+    text: 'Quantização assimétrica: ViT, projetor e LLM'
+
+  - type: paragraph
+    text: 'Com o *prefix caching* reduzindo o turno quente para $42$ *tokens*, o gargalo migra para a largura de banda de pesos na HBM: em uma H100 ($3{,}35\text{ TB/s}$), ler os $14{,}96\text{ GiB}$ de pesos BF16 do LLM leva $4{,}8\text{ ms}$, quatro vezes o tempo de cálculo. O mesmo limite de banda governa cada passo do *decode*.'
+
+  - type: paragraph
+    text: 'Para aliviar esse gargalo, comprimimos pesos de **FP16** (*16-bit Floating Point*, ponto flutuante de $16$ bits) ou BF16 para **INT8** (*8-bit Integer*, inteiro de $8$ bits) em **W8A8** (*8-bit Weights, 8-bit Activations*, pesos e ativações em $8$ bits), ou para **INT4** (*4-bit Integer*, inteiro de $4$ bits) em **W4A16** (*4-bit Weights, 16-bit Activations*, pesos em $4$ bits e ativações em $16$ bits).'
+
+  - type: paragraph
+    text: 'No *Prisma-8B* ([Capítulo 10](cap10#cap10-tab-prisma8b-constantes)), porém, os $8{,}478\text{ B}$ de pesos concentram-se fortemente no LLM: o ViT estilo SigLIP [@zhai2023siglip] tem $411{,}75\text{ M}$ ($4{,}86\%$), o *PatchMerger* $2\times 2$ [@wang2024qwen2vl] tem $35{,}65\text{ M}$ ($0{,}42\%$) e o LLM soma $8{,}030\text{ B}$ ($94{,}72\%$). A sensibilidade é oposta: *outliers* espaciais de alta norma no ViT ([Capítulo 03](cap03) [@darcet2023registers]) e o funil estreito do projetor amplificam erros de quantização e derrubam OCR denso [@mathew2020docvqa].'
+
+  - type: formula
+    id: cap17-eq-quant-afim-grupo
+    label: "(17.3)"
+    latex: |
+      \begin{aligned}
+        s &= \frac{w_{\max} - w_{\min}}{2^k - 1},
+        \qquad
+        q = \operatorname{clip}\!\left(\operatorname{round}\!\left(\frac{w - w_{\min}}{s}\right),\, 0,\, 2^k - 1\right),
+        \qquad
+        \hat{w} = q s + w_{\min}, \\
+        b_{\text{eff}}(k, g) &= \frac{k + 32 / g}{8}\;\text{B/peso},
+        \qquad
+        M_{\text{pesos}} = N_{\text{ViT}} b_{\text{ViT}} + N_{\text{proj}} b_{\text{proj}} + N_{\text{LLM}} b_{\text{LLM}}
+      \end{aligned}
+    intuition: 'Quantizar em grupos de $g$ pesos limita o raio de um *outlier* a $g$ entradas pagando apenas $32/g$ bits de escala e deslocamento FP16.'
+    annotations:
+      - symbol: 'g, b_{\text{eff}}(4, 128)'
+        meaning: 'Tamanho do grupo ($g = 128$ dá $4{,}25\text{ bits/peso} = 0{,}53125\text{ B/peso}$).'
+      - symbol: 'b_{\text{ViT}}, b_{\text{proj}}, b_{\text{LLM}}'
+        meaning: 'Bytes efetivos atribuídos de forma independente a cada módulo.'
+
+  - type: paragraph
+    text: 'Se $g \to \infty$, o custo de metadados zera ($0{,}50\text{ B/peso}$), mas um único peso extremo degrada toda a linha. Compare na [Tabela 17.1](#cap17-tab-quantizacao-prisma8b) quatro configurações no *Prisma-8B*, atentando à leitura de pesos por *token* no *decode*.'
+
+  - type: table
+    id: cap17-tab-quantizacao-prisma8b
+    variant: comparison
+    row_headers: true
+    caption: 'Memória de pesos, redução de VRAM, leitura por passo de *decode* e risco em OCR/*grounding* no *Prisma-8B*.'
+    columns:
+      - 'Configuração de precisão'
+      - 'VRAM pesos'
+      - 'Economia VRAM'
+      - 'Leitura *decode* / *token*'
+      - 'Risco em OCR / *grounding*'
+    align: [left, right, right, right, left]
+    rows:
+      - - '**BF16 puro** ($2{,}00\text{ B}$)'
+        - '$15{,}79\text{ GiB}$'
+        - '$0{,}0\%$'
+        - '$14{,}96\text{ GiB}$'
+        - 'Referência sem perda'
+      - - '**W8A8 uniforme** ($1{,}00\text{ B}$)'
+        - '$7{,}90\text{ GiB}$'
+        - '$-50{,}0\%$'
+        - '$7{,}48\text{ GiB}$'
+        - 'Baixo no LLM; sensível no ViT'
+      - - '**Assimétrica: LLM W4A16 ($g=128$) + ViT/Proj BF16**'
+        - '$4{,}81\text{ GiB}$'
+        - '$-69{,}6\%$'
+        - '$3{,}97\text{ GiB}$'
+        - 'Muito baixo (visão e conector intactos)'
+      - - '**All-INT4 uniforme ($g=128$)**'
+        - '$4{,}19\text{ GiB}$'
+        - '$-73{,}4\%$'
+        - '$3{,}97\text{ GiB}$'
+        - 'Alto: degradação severa em texto miúdo'
+    source: 'Constantes do [Capítulo 10](cap10#cap10-tab-prisma8b-constantes); verificado em `verification/cap17_verify.py`.'
+
+  - type: paragraph
+    text: 'Manter ViT e *PatchMerger* em BF16 custa apenas $0{,}61\text{ GiB}$ extras sobre *All-INT4*, capturando $94{,}7\%$ da economia máxima de VRAM no *Prisma-8B* ($99{,}4\%$ no *Prisma-72B*) e **$100\%$ da redução de banda no *decode***.'
+
+  - type: callout
+    variant: pitfall
+    id: cap17-pitfall-all-int4
+    title: 'Armadilha: quantizar ViT e conector para INT4 buscando acelerar decode'
+    blocks:
+      - type: paragraph
+        text: 'Quantizar ViT e *PatchMerger* economiza apenas $626{,}6\text{ MiB}$ no *Prisma-8B* enquanto degrada OCR denso sob *outliers* espaciais. Como esses módulos nunca são lidos durante o *decode* autorregressivo, o ganho sobre o TPOT é exatamente zero.'
+
+  - type: paragraph
+    text: 'Em vocabulários amplos, equipes também mantêm `tok_embed` e `lm_head` em BF16, aplicando W4A16 só às matrizes dos blocos ($6{,}979\text{ B}$). Verifique sua intuição sobre a banda de *decode* no *checkpoint* a seguir.'
+
+  - type: checkpoint
+    id: cap17-chk-banda-decode
+    title: 'Efeito do ViT quantizado sobre o TPOT'
+    prompt: 'Após concluir o *prefill* de uma imagem, o servidor gera $200$ *tokens* em *decode* limitado por banda de memória. Trocar ViT e *PatchMerger* de BF16 para INT4 reduz o TPOT em quantos milissegundos? Justifique.'
+    answer:
+      - type: paragraph
+        text: 'Em exatamente $0\text{ ms}$ ($0\%$). Durante o *decode*, a imagem já reside no *KV cache* do LLM; cada passo lê somente pesos do LLM e páginas de *KV cache*, sem acessar ViT ou conector. Critério: acertou se respondeu $0\text{ ms}$ explicando que ViT e conector só executam na codificação inicial.'
+
+  - type: heading
+    id: cap17-exemplo-codigo
+    level: 2
+    text: 'Orçamento completo e implementação em PyTorch'
+
+  - type: paragraph
+    text: 'Fechamos agora o gancho de abertura no [Exemplo 17.1](#cap17-we-serving-quant), quantificando juntos o cache paginado em seis turnos e a memória de pesos sob quantização assimétrica.'
+
+  - type: worked_example
+    id: cap17-we-serving-quant
+    kind: worked_example
+    title: 'Exemplo 17.1: Cache em 6 turnos e VRAM assimétrica no Prisma-8B'
+    setup: 'Um documento de $7$ recortes *AnyRes* ($N_{v,\text{tile}} = 576 \to 144$ *tokens* cada, $N_v'' = 1\,008$) recebe $M = 6$ perguntas independentes ($T_q = 42$) sob máscara causal e *PagedAttention* ($B_{\text{blk}} = 16$) em GPU de $500\text{ TFLOP/s}$. Calculamos taxa de acerto, fragmentação, FLOPs/TTFT e VRAM de pesos no *Prisma-8B*.'
+    verified_by: 'verification/cap17_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Paginação, fragmentação e taxa de acerto'
+        subgoal: 'Paginar e reutilizar prefixos visuais'
+        text: 'Cada turno soma $T = 1\,050$ *tokens*. Como $1\,008 = 63 \cdot 16$, o prefixo visual fecha $63$ páginas sem resto; a sequência completa usa $n_{\text{blk}} = \lceil 1\,050 / 16 \rceil = 66$ páginas ($1\,056$ vagas), com $6$ vagas ociosas ($f_{\text{int}} = 0{,}57\%$). Nos turnos $2$ a $6$, todos os $1\,008$ *tokens* visuais acertam:'
+        formula: |
+          \text{Hit rate} = \frac{5 \times 1\,008}{6 \times 1\,050} = \frac{5\,040}{6\,300} = 80{,}00\%
+      - label: 'Passo 2 — Economia de FLOPs e TTFT'
+        subgoal: 'Isolar estágios de serving (EPD e chunking)'
+        text: 'Pela [Equação (10.1)](cap10#cap10-eq-flops-vlm) ($\eta_{\text{mask}} = \tfrac{1}{2}$), o turno frio custa $C_{\text{enc}} = 3{,}681\text{ TFLOPs}$ mais $C_{\text{LLM}}^{\text{frio}} = 14{,}946\text{ TFLOPs} = 18{,}627\text{ TFLOPs}$ ($\text{TTFT} = 37{,}25\text{ ms}$). Pela [Equação (17.2)](#cap17-eq-paginacao-prefixo), cada turno quente calcula $42$ *tokens* em $0{,}609\text{ TFLOPs}$ ($1{,}22\text{ ms}$, aceleração $30{,}6\times$ em cálculo):'
+        formula: |
+          C_{6}^{\text{sem}} = 111{,}76\text{ TFLOPs},
+          \qquad
+          C_{6}^{\text{cache}} = 18{,}627 + 5 \times 0{,}609 = 21{,}67\text{ TFLOPs}
+          \;\;(-80{,}61\%)
+      - label: 'Passo 3 — VRAM de pesos com INT4 por grupo ($g = 128$)'
+        subgoal: 'Dimensionar quantização assimétrica e outliers'
+        text: 'Pela [Equação (17.3)](#cap17-eq-quant-afim-grupo), $b_{\text{eff}}(4, 128) = 0{,}53125\text{ B/peso}$. Em BF16 temos $15{,}79\text{ GiB}$ ($0{,}77$ ViT $+ 0{,}07$ conector $+ 14{,}96$ LLM). Em W4A16 assimétrico, o LLM desce para $3{,}97\text{ GiB}$:'
+        formula: |
+          M_{\text{assim}} = 0{,}767 + 0{,}066 + 3{,}973 = 4{,}81\text{ GiB} \;(-69{,}56\%),
+          \qquad
+          M_{\text{All-INT4}} = 4{,}19\text{ GiB} \;(-73{,}44\%)
+      - label: 'Passo 4 — Custo marginal e aceleração no decode'
+        subgoal: 'Auditar memória, latência e invariantes'
+        faded: true
+        prompt: 'Calcule o custo extra em GiB para proteger ViT + conector em BF16, a fração da economia máxima de VRAM capturada e o fator de redução na banda de pesos do *decode*.'
+        text: 'Custo extra: $4{,}806 - 4{,}194 = 0{,}612\text{ GiB}$ ($626{,}6\text{ MiB}$). Fração capturada: $10{,}984 / 11{,}596 = 94{,}72\%$. Banda de *decode*: $14{,}96 / 3{,}97 = 3{,}76\times$ menos bytes lidos por *token*.'
+    takeaway: 'O cache visual corta $80{,}6\%$ dos FLOPs de *prefill* em $6$ turnos e a quantização assimétrica reduz a leitura de pesos do *decode* em $3{,}76\times$ protegendo a visão por apenas $0{,}61\text{ GiB}$.'
+
+  - type: paragraph
+    text: 'O código executável abaixo valida ambos os mecanismos em PyTorch: `VisualPrefixCache` simula o encadeamento SHA-256 em blocos de $16$ *tokens*, e `quantize_dequantize_group` mede o erro relativo MSE de uma camada suave do LLM versus uma camada do projetor exposta a um *outlier* de ativação $25\times$ compensado no peso.'
+
+  - type: codewalk
+    id: cap17-code-cache-quant
+    title: 'Cache de prefixo visual paginado e sensibilidade a outliers na quantização por grupo'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import hashlib, math, torch
+
+      class VisualPrefixCache:
+          def __init__(self, block_size: int = 16) -> None:
+              self.block_size = block_size
+              self.table: dict[str, int] = {}
+              self.hits = self.misses = self.wasted_slots = 0
+
+          def _hash_image(self, img: torch.Tensor) -> str:
+              return hashlib.sha256(img.contiguous().numpy().tobytes()).hexdigest()
+
+          def query(self, img: torch.Tensor, n_vis: int, text_ids: list[int]) -> tuple[int, int]:
+              img_sig = self._hash_image(img)
+              seq = [f"{img_sig}:{i}" for i in range(n_vis)] + [f"t:{t}" for t in text_ids]
+              n_full = len(seq) // self.block_size
+              n_blk = math.ceil(len(seq) / self.block_size)
+              self.wasted_slots += n_blk * self.block_size - len(seq)
+              prev_h, hit_toks = "ROOT", 0
+              for b in range(n_full):
+                  chunk = "|".join(seq[b * self.block_size : (b + 1) * self.block_size])
+                  h = hashlib.sha256(f"{prev_h}|{chunk}".encode()).hexdigest()
+                  if h in self.table:
+                      hit_toks += self.block_size
+                  else:
+                      self.table[h] = len(self.table)
+                  prev_h = h
+              miss_toks = len(seq) - hit_toks
+              self.hits += hit_toks
+              self.misses += miss_toks
+              return hit_toks, miss_toks
+
+      def quantize_dequantize_group(w: torch.Tensor, bits: int = 4, group_size: int = 128) -> torch.Tensor:
+          shape = w.shape
+          wg = w.reshape(-1, group_size)
+          w_min = wg.amin(dim=-1, keepdim=True)
+          w_max = wg.amax(dim=-1, keepdim=True)
+          qmax = (1 << bits) - 1
+          scale = (w_max - w_min).clamp(min=1e-8) / qmax
+          q = torch.round((wg - w_min) / scale).clamp(0, qmax)
+          return (q * scale + w_min).reshape(shape)
+
+      def rel_mse(ref: torch.Tensor, approx: torch.Tensor) -> float:
+          return float(((ref - approx) ** 2).mean() / (ref ** 2).mean())
+
+      torch.manual_seed(17)
+      cache = VisualPrefixCache(block_size=16)
+      doc_img = torch.randn(3, 32, 32)
+      for turn in range(6):
+          q_ids = [1000 * turn + j for j in range(42)]
+          cache.query(doc_img, n_vis=1008, text_ids=q_ids)
+      hit_rate = cache.hits / (cache.hits + cache.misses)
+      frag = cache.wasted_slots / (6 * math.ceil(1050 / 16) * 16)
+      assert math.isclose(hit_rate, 0.80, abs_tol=1e-9)
+      assert math.isclose(frag, 6 / 1056, abs_tol=1e-9)
+
+      x_llm, w_llm = torch.randn(32, 128), torch.randn(64, 128)
+      x_proj, w_proj = x_llm.clone(), w_llm.clone()
+      x_proj[:, 0] *= 25.0
+      w_proj[:, 0] /= 25.0
+      err_llm = rel_mse(x_llm @ w_llm.T, x_llm @ quantize_dequantize_group(w_llm).T)
+      err_proj = rel_mse(x_proj @ w_proj.T, x_proj @ quantize_dequantize_group(w_proj).T)
+      err_bf16 = rel_mse(x_proj @ w_proj.T, x_proj @ w_proj.to(torch.bfloat16).float().T)
+      assert err_proj > 5.0 * err_llm and err_bf16 < 1e-4
+      print(f"hit_rate={hit_rate:.2%}, frag={frag:.2%}, err_llm={err_llm:.4f}, err_proj={err_proj:.4f}, err_bf16={err_bf16:.2e}")
+    annotations:
+      - lines: "10-18"
+        note: '**Paginar e reutilizar prefixos visuais:** gera SHA-256 da imagem e acumula vagas ociosas na última página.'
+        shape: '(3, 32, 32) -> seq[1050]'
+        eq_ref: '#cap17-eq-paginacao-prefixo'
+      - lines: "19-31"
+        note: '**Encadeamento de páginas cheias:** cada bloco de $16$ *tokens* incorpora `prev_h`, exigindo prefixo idêntico para acertar.'
+        shape: 'n_full = 65 -> 63 hits visuais'
+        eq_ref: '#cap17-eq-paginacao-prefixo'
+      - lines: "33-41"
+        note: '**Quantização afim por grupo:** calcula $s$ e $w_{\min}$ em grupos de $128$ pesos e devolve o tensor no *shape* original.'
+        shape: '(64, 128) -> (-1, 128) -> (64, 128)'
+        eq_ref: '#cap17-eq-quant-afim-grupo'
+      - lines: "57-64"
+        note: '**Sensibilidade a *outliers*:** o canal $25\times$ no projetor eleva o erro relativo de $0{,}0107$ para $0{,}0642$ ($6{,}0\times$ pior), enquanto BF16 fica em $3{,}06 \times 10^{-6}$.'
+        shape: '(32, 128) @ (128, 64) -> (32, 64)'
+        eq_ref: '#cap17-eq-quant-afim-grupo'
+
+  - type: paragraph
+    text: 'No projetor, os $127$ pesos comuns ditam o passo $s$, mas o erro no canal $0$ multiplica-se por $25^2$ na saída; o expoente dinâmico do BF16 absorve essa escala com erro quatro ordens de grandeza menor. Sob alta concorrência sem reuso de imagens, o *KV cache* ainda pode exigir quantização dedicada (FP8) e poda de *tokens* ([Capítulo 16](cap16)).'
+
+  - type: heading
+    id: cap17-exercicios
+    level: 2
+    text: 'Exercícios de papel e lápis'
+
+  - type: exercise
+    id: cap17-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters: [cap17]
+    title: 'Desalinhamento de página e acerto em PagedAttention'
+    prompt:
+      - type: paragraph
+        text: 'Um servidor *PagedAttention* ($B_{\text{blk}} = 16$, máscara causal) atende $M = 5$ perguntas distintas sobre uma imagem de $N_v'' = 780$ *tokens* (sem *padding* após a imagem), cada uma seguida por $T_q = 36$ *tokens* de texto. Calcule a taxa global de acerto de *tokens* (em $\%$, duas casas decimais) nas $5$ consultas.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Verifique o resto de $780 \div 16$: a página que mistura resto visual e pergunta muda a cada turno.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $n_{\text{full}} = \lfloor N_v''/B_{\text{blk}} \rfloor$ da [Equação (17.2)](#cap17-eq-paginacao-prefixo) com turno $1$ frio.'
+    numeric_check:
+      expected: 75.29
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 62,50'
+      traps:
+        - value: 76.47
+          tol_abs: 0.05
+          feedback: 'Contou todos os $780$ *tokens* visuais, ignorando os $12$ *tokens* na página mista.'
+        - value: 94.12
+          tol_abs: 0.05
+          feedback: 'Contou acertos também no turno $1$ frio (ou avaliou só um turno quente).'
+        - value: 24.71
+          tol_abs: 0.05
+          feedback: 'Calculou a taxa de *miss* em vez da taxa de acerto.'
+        - value: 78.77
+          tol_abs: 0.05
+          feedback: 'Omitiu os $36$ *tokens* da pergunta no denominador.'
+    solution:
+      strategy: 'Contar páginas visuais cheias via $\lfloor N_v''/16 \rfloor$ e dividir os acertos dos turnos $2$ a $5$ pelo total de entrada.'
+      steps:
+        - type: paragraph
+          text: '**1. Paginação.** Como $780 = 48 \cdot 16 + 12$, apenas $n_{\text{full}} = 48$ blocos ($768$ *tokens*) são puramente visuais; os $12$ restantes dividem a página $49$ com a pergunta variável e sofrem *miss*.'
+        - type: paragraph
+          text: '**2. Taxa global.** Cada turno tem $T = 780 + 36 = 816$ *tokens* ($4\,080$ em $5$ turnos). Com turno $1$ frio e $4$ turnos quentes, somamos $4 \times 768 = 3\,072$ acertos:'
+        - type: formula
+          latex: |
+            \text{Hit rate} = \frac{3\,072}{4\,080} = \frac{64}{85} \approx 75{,}29\%
+      audit_points:
+        - 'Excluiu os $12$ *tokens* da página mista dos acertos em turnos quentes.'
+        - 'Manteve o turno $1$ frio ($0$ acertos) e somou $T = 816$ no denominador.'
+      common_pitfall: 'Supor acerto *token* a *token* ($780$) em vez de granularidade de página cheia ($768$).'
+      sanity_check: 'Para $M \to \infty$, o limite assintótico é $768/816 = 94{,}12\% > 75{,}29\%$.'
+      insight: 'Quatro *tokens* separadores fixos após a imagem alinhariam a fronteira em $49$ páginas exatas.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap17-ex-02
+    number: 2
+    level: application
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    source_chapters: [cap00, cap06, cap10, cap17]
+    title: 'VRAM em W4A16 ($g=64$) protegendo embeddings e visão'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B* ([Capítulo 06](cap06#cap06-we-orcamento-prisma8b) e [Capítulo 10](cap10#cap10-tab-prisma8b-constantes)), aplica-se W4A16 afim ($g = 64$, escala e zero em FP16) **apenas** às matrizes dos blocos do LLM ($N_{\text{LLM}}^{\text{mat}} = 6\,979\,321\,856$). ViT ($411\,747\,840$), *PatchMerger* ($35\,651\,584$) e pesos não matriciais do LLM (`tok_embed`, `lm_head`, normas: $1\,050\,939\,392$) ficam em BF16. Calcule a VRAM total de pesos em **GiB** (duas casas decimais).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe os pesos em dois grupos: $N_{\text{LLM}}^{\text{mat}}$ em INT4 e os demais em BF16.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $b_{\text{eff}}(4, 64)$ da [Equação (17.3)](#cap17-eq-quant-afim-grupo) e divida bytes por $2^{30}$.'
+    numeric_check:
+      expected: 6.45
+      tol_abs: 0.03
+      unit: 'GiB'
+      placeholder: 'Ex.: 5,20'
+      traps:
+        - value: 5.04
+          tol_abs: 0.03
+          feedback: 'Quantizou todos os $8{,}030\text{ B}$ do LLM, esquecendo `tok_embed` e `lm_head` em BF16.'
+        - value: 6.04
+          tol_abs: 0.03
+          feedback: 'Usou $0{,}50\text{ B/peso}$ omitindo os $32$ bits de metadados por grupo de $g = 64$.'
+        - value: 6.92
+          tol_abs: 0.03
+          feedback: 'Dividiu por $10^9$ (GB) em vez de $2^{30}$ (GiB).'
+        - value: 5.85
+          tol_abs: 0.03
+          feedback: 'Quantizou ViT e *PatchMerger* em vez de protegê-los em BF16.'
+    solution:
+      strategy: 'Avaliar $b_{\text{eff}}(4, 64)$, somar os bytes da fração INT4 com a fração BF16 protegida e converter para GiB.'
+      steps:
+        - type: paragraph
+          text: '**1. Custo efetivo por peso em $g = 64$.** Pela [Equação (17.3)](#cap17-eq-quant-afim-grupo), somamos os $4$ bits do inteiro aos $32/64 = 0{,}5$ bit de escala e deslocamento FP16, obtendo $b_{\text{eff}}(4, 64) = 4{,}5 / 8 = 0{,}5625\text{ B/peso}$.'
+        - type: paragraph
+          text: '**2. Soma das duas parcelas em GiB.** As matrizes do LLM ocupam $6\,979\,321\,856 \times 0{,}5625 / 2^{30} = 3{,}65625\text{ GiB}$. Os $1\,498\,338\,816$ pesos protegidos (ViT, *PatchMerger*, `tok_embed`, `lm_head` e normas) consomem $2{,}79087\text{ GiB}$ em BF16:'
+        - type: formula
+          latex: |
+            M_{\text{pesos}} = 3{,}65625 + 2{,}79087 = 6{,}44712\text{ GiB} \approx 6{,}45\text{ GiB}
+      audit_points:
+        - 'Obteve $b_{\text{eff}}(4, 64) = 0{,}5625\text{ B/peso}$ com metadados FP16.'
+        - 'Separou $N_{\text{LLM}}^{\text{mat}}$ dos $1{,}051\text{ B}$ não matriciais e dividiu por $2^{30}$.'
+      common_pitfall: 'Tratar os $8{,}03\text{ B}$ do LLM como matrizes homogêneas sem separar vocabulário e cabeça de saída.'
+      sanity_check: 'Fica entre W4A16 integral ($4{,}81\text{ GiB}$) e W8A8 uniforme ($7{,}90\text{ GiB}$).'
+      insight: 'Com $|V| = 128\,256$, proteger `tok_embed` e `lm_head` custa quase o triplo de proteger ViT e conector.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap17-ex-03
+    number: 3
+    level: interleaved
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters: [cap07, cap17]
+    title: 'Avaliação de tese: bidirecionalidade visual impede cache?'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a afirmação: “Qualquer VLM com atenção bidirecional sobre *tokens* visuais no LLM — tanto na máscara híbrida visual ([Capítulo 07](cap07#cap07-eq-mascara-hibrida)) quanto no *Prefix-LM* conjunto do PaliGemma [@beyer2024paligemma] — é incompatível com *prefix caching* visual entre perguntas distintas.” Classifique e justifique via $\mathcal{N}(i)$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe os dois regimes checando se $q$ entra em $\mathcal{N}(i)$ para $i \in \mathcal{V}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare [(7.3)](cap07#cap07-eq-mascara-hibrida) e [Proposição 17.1](#cap17-prop-invariancia-mascara) na ordem `[sistema, imagem, pergunta]`.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em qual regime mudar $q$ altera os escores de $i \in \mathcal{V}$?'
+    solution:
+      verdict: 'Falso (vale para o *Prefix-LM* conjunto `[imagem + pergunta]`, mas falha para a máscara híbrida estritamente visual).'
+      strategy: 'Distinguir a vizinhança $\mathcal{N}(i)$ de $i \in \mathcal{V}$ nos dois escopos de bidirecionalidade.'
+      steps:
+        - type: paragraph
+          text: '**1. Máscara híbrida visual ([Equação (7.3)](cap07#cap07-eq-mascara-hibrida)).** Com `[sistema, imagem, pergunta]`, cada $i \in \mathcal{V}$ enxerga apenas $\mathcal{N}(i) = \{0,\dots,s-1\} \cup \mathcal{V}$, excluindo $q$. Logo $\mathbf{K}_{\mathcal{V}}^{(\ell)}, \mathbf{V}_{\mathcal{V}}^{(\ell)}$ são $100\%$ reutilizáveis entre perguntas; perde-se apenas o reuso de subprefixos parciais *dentro* da imagem.'
+        - type: paragraph
+          text: '**2. *Prefix-LM* conjunto [@beyer2024paligemma].** Aqui $\mathcal{Q} \subseteq \mathcal{N}(i)$ já na camada $1$: trocar $q_1 \to q_2$ altera todos os estados em $\mathcal{V}$ e invalida o cache visual.'
+      audit_points:
+        - 'Separou máscara híbrida estritamente visual de *Prefix-LM* conjunto `[imagem + pergunta]`.'
+        - 'Mostrou que $\mathcal{Q} \cap \mathcal{N}(i) = \emptyset$ preserva o cache da imagem inteira na híbrida visual.'
+        - 'Identificou a perda de reuso parcial interno na híbrida e a invalidação total no *Prefix-LM* conjunto.'
+      common_pitfall: 'Confundir atenção bidirecional confinada a $\mathcal{V}$ com atenção bidirecional sobre o *prompt* inteiro.'
+      sanity_check: 'Para $T_q = 0$, os dois regimes coincidem; a quebra só surge quando $q$ varia com $I$ fixo.'
+      insight: 'O fator decisivo para o cache não é a interação entre *patches*, mas o vazamento da pergunta variável de volta para $\mathcal{V}$.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap17-ex-04
+    number: 4
+    level: diagnosis
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 15
+    source_chapters: [cap10, cap11, cap17]
+    title: 'Auditoria de uma arquitetura defeituosa de serving'
+    prompt:
+      - type: paragraph
+        text: 'Uma proposta para servir o *Prisma-8B* em $4$ GPUs sob tráfego misto ($80\%$ texto curto, $20\%$ OCR de $N_v'' = 2\,016$ *tokens* em $6$ turnos) adota: **(1)** laço monolítico sem *chunked prefill*; **(2)** cache de prefixos com *template* `[sistema, pergunta, <imagem>]`; **(3)** *All-INT4* ($g = 128$) em ViT, conector e LLM para acelerar *decode*. Diagnostique quantitativamente as três falhas e corrija o desenho.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Audite isolamento de TPOT, invariância de prefixo e sensibilidade visual.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique [(17.1)](#cap17-eq-epd-latencia), [(11.2)](cap11#cap11-eq-eficiencia-passo) e a [Tabela 17.1](#cap17-tab-quantizacao-prisma8b).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (3), quantos GiB e quantos milissegundos de *decode* o ViT em INT4 poupa?'
+    solution:
+      strategy: 'Expor bloqueio de TPOT, acerto visual nulo e degradação de OCR sem ganho no *decode*, propondo a correção EPD + ordem canônica + W4A16 assimétrica.'
+      steps:
+        - type: paragraph
+          text: '**Falha 1 (monolítico):** $2\,016$ *tokens* ($14$ recortes *AnyRes*) custam $7{,}36\text{ TFLOPs}$ de codificação mais $29{,}21\text{ TFLOPs}$ de *prefill* ($\approx 36{,}57\text{ TFLOPs}$, ou $73\text{ ms}$ a $500\text{ TFLOP/s}$), bloqueando o TPOT do texto puro (análoga à perda da [Equação (11.2)](cap11#cap11-eq-eficiencia-passo)). **Correção:** EPD + *chunked prefill* ($C_{\text{chunk}} = 256$–$512$).'
+        - type: paragraph
+          text: '**Falha 2 (*template* invertido):** a pergunta variável antes de `<imagem>` zera o acerto visual ($0\%$) nos $5$ turnos seguintes. **Correção:** usar `[sistema, <imagem>, pergunta]`.'
+        - type: paragraph
+          text: '**Falha 3 (*All-INT4*):** economiza só $0{,}61\text{ GiB}$, entrega **$0\text{ ms}$ no *decode*** (onde ViT e conector não são lidos) e degrada OCR denso. **Correção:** LLM W4A16 ($g=128$) + ViT e *PatchMerger* em BF16.'
+      audit_points:
+        - 'Quantificou o surto de *prefill* ($\approx 36{,}6\text{ TFLOPs}$) e o bloqueio de TPOT.'
+        - 'Identificou acerto visual de $0\%$ pelo *template* invertido.'
+        - 'Mostrou economia marginal de $0{,}61\text{ GiB}$ e ganho nulo no *decode* do *All-INT4*.'
+      common_pitfall: 'Tratar a ordem do *template* como detalhe estético ou supor que quantizar o ViT acelera *decode*.'
+      sanity_check: 'Como $2\,016 = 126 \times 16$, inverter o *template* recupera $100\%$ das $126$ páginas visuais nos turnos $2$ a $6$.'
+      insight: 'Ordem de *template*, fatiamento de *prefill* e precisão assimétrica atuam em série: errar um elo anula o ganho dos outros.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap17-ex-05
+    number: 5
+    level: engineering
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters: [cap00, cap06, cap10, cap17]
+    title: 'Orçamento ponta a ponta: CoW visual, banda e grupo'
+    prompt:
+      - type: paragraph
+        text: 'Uma H100 ($80\text{ GiB}$, $3{,}35\text{ TB/s}$) serve *Prisma-8B* para $16$ sessões dividindo $4$ relatórios fixos ($N_v'' = 1\,008$ cada; $4$ sessões/relatório) com $T_{\text{txt}} = 240$ *tokens* ativos por sessão ($B_{\text{blk}} = 16$, KV $128\text{ KiB/token}$).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Compare a memória de *KV cache* (GiB) sem versus com compartilhamento CoW das páginas visuais.'
+          - title: '(b)'
+            text: 'Estime o TPOT limitado por banda em $B_{\text{dec}} = 16$ para BF16 sem CoW versus W4A16 ($g = 128$, $3{,}973\text{ GiB}$) com CoW.'
+          - title: '(c)'
+            text: 'Quantos MiB economiza subir $g = 128 \to 4\,096$ no LLM? Explique o risco e como compor com poda do [Capítulo 16](cap16) em relatórios inéditos.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), o CoW guarda $4$ cópias visuais e $16$ diálogos.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Divida o tráfego por $3{,}35 \times 10^{12}\text{ B/s}$ em (b) e aplique [(17.3)](#cap17-eq-quant-afim-grupo) em (c).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Contraste os MiB salvos em $g = 4\,096$ com a amplificação de $32\times$ do raio de *outliers*.'
+    solution:
+      strategy: 'Somar páginas compartilhadas e exclusivas no KV, dividir o tráfego de pesos mais KV pela banda HBM3 e contrastar $g = 4\,096$ com precisão.'
+      steps:
+        - type: paragraph
+          text: '**(a) CoW no *KV cache*.** Sem CoW: $16 \times 1\,248 = 19\,968$ *tokens* $= 2{,}4375\text{ GiB}$. Com CoW: $4 \times 1\,008 + 16 \times 240 = 7\,872$ *tokens* $= 0{,}9609\text{ GiB}$ (economia de $60{,}58\%$).'
+        - type: paragraph
+          text: '**(b) Banda no *decode*.** Sem ler ViT/conector, BF16 sem CoW lê $14{,}9575 + 2{,}4375 = 17{,}3950\text{ GiB}$ ($18{,}678\text{ GB} \Rightarrow \text{TPOT} = 5{,}58\text{ ms}$). W4A16 com CoW lê $3{,}9731 + 0{,}9609 = 4{,}9340\text{ GiB}$ ($5{,}298\text{ GB} \Rightarrow \text{TPOT} = 1{,}58\text{ ms}$, $3{,}53\times$ mais rápido).'
+        - type: paragraph
+          text: '**(c) Grupo $g = 4\,096$ e poda.** Reduz apenas $0{,}226\text{ GiB}$ ($231{,}8\text{ MiB}$, $< 0{,}3\%$ da H100), ampliando $32\times$ o impacto de *outliers*. Para documentos inéditos em pico, combina-se EPD + *chunking* com poda do [Capítulo 16](cap16) (limitando reuso de cache a consultas sob a mesma política de poda).'
+      audit_points:
+        - 'Obteve $2{,}44\text{ GiB} \to 0{,}96\text{ GiB}$ ($-60{,}6\%$) no *KV cache*.'
+        - 'Excluiu ViT/conector do *decode* e calculou $5{,}58\text{ ms} \to 1{,}58\text{ ms}$ ($3{,}53\times$).'
+        - 'Calculou $\approx 232\text{ MiB}$ para $g = 4\,096$ e justificou a compatibilidade com poda.'
+      common_pitfall: 'Incluir pesos do ViT no tráfego de *decode* ou misturar GiB binário com TB/s decimal sem converter por $1{,}0737$.'
+      sanity_check: 'O cenário otimizado usa $4{,}81 + 0{,}96 = 5{,}77\text{ GiB}$, deixando $> 70\text{ GiB}$ livres na H100.'
+      insight: 'CoW no *KV cache* e W4A16 no LLM cortam em paralelo as duas metades do tráfego de memória do *decode*.'
+      verified_by: 'verification/cap17_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com EPD, *prefix caching* visual e quantização assimétrica, o servidor entrega latência previsível mantendo intacta a geometria do ViT. Ainda assim, velocidade e precisão numérica não impedem que o VLM descreva objetos ausentes guiado pelo *prior* linguístico — tema de alucinação, avaliação e segurança no [Capítulo 18](cap18).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: kwon2023efficient
+        context: 'Introduz *PagedAttention*, paginação de *KV cache* e compartilhamento *Copy-on-Write* de prefixos.'
+      - cite: beyer2024paligemma
+        context: 'Exemplifica o *Prefix-LM* bidirecional conjunto sobre `[imagem + pergunta]`, contrastado na [Proposição 17.1](#cap17-prop-invariancia-mascara).'
+      - cite: wang2024qwen2vl
+        context: 'Especifica *PatchMerger* $2\times 2$ e máscara causal no LLM adotados no *Prisma-8B*.'
+      - cite: liu2023llava
+        context: 'Consolida VLMs modulares causais compatíveis com *prefix caching* em diálogo multiturno.'
+      - cite: zhai2023siglip
+        context: 'Define o codificador visual SigLIP-SO400M base da análise de quantização assimétrica.'
+      - cite: darcet2023registers
+        context: 'Documenta *outliers* espaciais de alta norma em ViTs que sensibilizam a quantização visual.'
+      - cite: mathew2020docvqa
+        context: 'Benchmark de OCR denso sensível a ruído numérico no ViT e no conector.'
+      - cite: dao2022flashattention
+        context: 'Kernels conscientes de HBM/SRAM que sustentam *chunked prefill* sem materializar matrizes $O(T^2)$.'

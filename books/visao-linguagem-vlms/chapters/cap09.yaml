@@ -1,0 +1,776 @@
+id: cap09
+kind: chapter
+number: "09"
+title: 'Receitas em Estágios, Descongelamento Progressivo e Leis de Escala Multimodais'
+summary: 'A receita multimodal em três estágios, análise formal do choque de gradiente e do esquecimento catastrófico textual, leis de escala entre ViT, resolução e LLM, orçamento AdamW no Prisma-8B e agendador executável no Prisma-Nano.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Ligue um codificador visual SigLIP pré-treinado a um modelo de linguagem de oito bilhões de parâmetros por meio de um projetor recém-inicializado com pesos aleatórios, descongele toda a rede no primeiro passo e aplique a mesma taxa de aprendizado a todos os módulos. Em poucos minutos, a perda sobre legendas curtas cai, mas o reconhecimento fino de detalhes desmorona e o raciocínio textual degrada-se visivelmente. Gradientes desalinhados atravessam o projetor em sentido reverso e corrompem representações construídas sobre bilhões de imagens [@liu2023llava; @laurencon2024idefics2; @li2024llavaonevision].'
+
+  - type: chapter_contract
+    context: 'Conecta a montagem modular do *Prisma-VLM* ([Capítulo 07](cap07)) e a mistura de dados multimodais ([Capítulo 08](cap08)) à física de otimização que precede a contabilidade de FLOPs ([Capítulo 10](cap10)).'
+    prerequisites:
+      - 'Especificação do *Prisma-Nano* e do *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)) e resolução dinâmica ([Capítulo 02](cap02#cap02-tab-estrategias-res)).'
+      - 'Conectores multimodais ([Capítulo 06](cap06#cap06-tab-conectores)) e parâmetros por componente ([Capítulo 07](cap07#cap07-eq-params-prisma)).'
+      - 'Curadoria de pares, documentos intercalados e texto puro ([Capítulo 08](cap08)), além de otimização em precisão mista.'
+    objectives:
+      - 'Estruturar a receita moderna em três estágios e dimensionar memória de estados do otimizador em precisão mista.'
+      - 'Derivar o choque inicial de gradiente no codificador visual e o limiar de *replay* textual contra esquecimento catastrófico.'
+      - 'Comparar o retorno marginal de escalar codificador visual, resolução $N_v''$ e *backbone* LLM conforme o regime de tarefa.'
+      - 'Implementar e auditar um agendador multiestágio com grupos diferenciados no *Prisma-Nano* em PyTorch.'
+    key_terms:
+      - term: 'Receita em três estágios'
+        role: 'Sequência *warmup* do conector, pré-treinamento contínuo em alta resolução e ajuste fino de instruções.'
+      - term: 'Taxas diferenciadas'
+        role: 'Escala $\eta_{\text{ViT}} \ll \eta_{\text{LLM}} \le \eta_{\text{proj}}$ protegendo pesos pré-treinados.'
+      - term: 'Esquecimento catastrófico'
+        role: 'Perda de raciocínio e código no LLM quando o treino multimodal carece de *replay* textual.'
+      - term: 'Memória de estados AdamW'
+        role: 'Orçamento de $16\,\Psi_{\text{tr}} + 2\,\Psi_{\text{cong}}$ bytes em `BF16` com cópia mestra `FP32`.'
+
+  - type: heading
+    id: cap09-receita-tres-estagios
+    level: 2
+    text: 'A receita moderna em três estágios'
+
+  - type: paragraph
+    text: 'Acoplar um ViT pré-treinado a um LLM pré-treinado cria um sistema com três componentes em estados de maturação assimétricos. ViT e LLM já possuem geometrias refinadas, enquanto o conector nasce sem significado semântico. Para organizar toda a engenharia de treino, reutilizaremos três submetas fixas: **(1) alocar parâmetros por estágio**, **(2) calibrar taxas e agenda cosseno** e **(3) auditar gradiente e retorno de escala**.'
+
+  - type: paragraph
+    text: 'Modelos contemporâneos como LLaVA-1.5 [@liu2023llava15], PaliGemma [@beyer2024paligemma], Qwen2-VL [@wang2024qwen2vl] e LLaVA-OneVision [@li2024llavaonevision] convergiram para um cronograma em três estágios. Cada fase altera quais módulos recebem atualização do otimizador **AdamW** (*Adaptive Moment Estimation with Decoupled Weight Decay*, estimativa adaptativa de momentos com decaimento de peso desacoplado), quais dados dominam o lote e qual resolução alimenta o ViT.'
+
+  - type: table
+    id: cap09-tab-estagios
+    variant: comparison
+    row_headers: true
+    caption: 'Receita moderna de treinamento multimodal em três estágios com descongelamento progressivo e taxas diferenciadas.'
+    columns:
+      - 'Estágio'
+      - 'Módulos treináveis'
+      - 'Taxas típicas ($\eta$)'
+      - 'Dados e resolução'
+      - 'Objetivo central'
+    align: [left, left, left, left, left]
+    rows:
+      - - '**1. Alinhamento (*Warmup*)**'
+        - 'Apenas conector (ViT e LLM congelados)'
+        - '$\eta_{\text{proj}} \sim 10^{-3}$'
+        - 'Legendas alinhadas em resolução base'
+        - 'Eliminar choque inicial e alinhar $\mathbf{Z}_{\text{vis}}$ ao LLM'
+      - - '**2. *Mid-training* contínuo**'
+        - 'Conector + LLM + ViT (progressivo ou conjunto)'
+        - '$\eta_{\text{ViT}} \approx 0{,}1\text{–}0{,}2\,\eta_{\text{LLM}}$ ($\eta_{\text{LLM}} \sim 1\text{–}5\times 10^{-5}$)'
+        - '*AnyRes*/nativa, OCR, documentos intercalados e texto puro'
+        - 'Expandir percepção fina e raciocínio multimodal'
+      - - '**3. Ajuste fino (SFT)**'
+        - 'Conector + LLM (+ ViT com $\eta$ baixa)'
+        - '$\eta_{\text{LLM}} \sim 1\text{–}2\times 10^{-5}$, $\eta_{\text{ViT}} \sim 10^{-6}$'
+        - 'Diálogos multiturno, VQA, OCR e $10\%\text{–}20\%$ de texto puro'
+        - 'Consolidar seguimento de instruções sem perda textual'
+    source: 'Síntese de LLaVA-1.5 [@liu2023llava15], PaliGemma [@beyer2024paligemma], Qwen2-VL [@wang2024qwen2vl] e LLaVA-OneVision [@li2024llavaonevision].'
+
+  - type: paragraph
+    text: 'No **Estágio 1**, congelar ViT e LLM garante que nenhum gradiente ruidoso alcance os pesos pré-treinados enquanto o conector aprende a projetar os *patches* no subespaço do fluxo residual com taxa alta ($\eta_{\text{proj}} \sim 10^{-3}$). No **Estágio 2** (*mid-training*), entramos em alta resolução (*AnyRes* ou resolução nativa, [Capítulo 02](cap02#cap02-tab-estrategias-res)) com documentos intercalados e OCR denso ([Capítulo 08](cap08)), descongelando LLM e ViT com taxas diferenciadas.'
+
+  - type: paragraph
+    text: 'No **Estágio 3**, aplicamos **SFT** (*Supervised Fine-Tuning*, ajuste fino supervisionado) multimodal sobre instruções, **VQA** (*Visual Question Answering*, resposta a perguntas visuais) e mistura controlada de texto puro, ponte direta para o [Capítulo 12](cap12). Em cada estágio com $S_w$ passos de aquecimento linear e $S$ passos totais, cada grupo de parâmetros $g \in \{\text{ViT}, \text{proj}, \text{LLM}\}$ segue uma agenda cosseno escalonada.'
+
+  - type: formula
+    id: cap09-eq-lr-cosine
+    label: "(9.1)"
+    latex: |
+      \eta_g(s) =
+      \begin{cases}
+        \eta_{g,\max}\,\dfrac{s}{S_w}, & 0 \le s < S_w, \\[8pt]
+        \eta_{g,\min} + \dfrac{\eta_{g,\max} - \eta_{g,\min}}{2}
+        \left(1 + \cos\!\left(\pi\,\dfrac{s - S_w}{S - S_w}\right)\right), & S_w \le s \le S,
+      \end{cases}
+      \qquad
+      \eta_{\text{ViT},\max} = \rho_v\,\eta_{\text{LLM},\max}
+    intuition: 'Todos os grupos compartilham a mesma curva temporal suave, mas o fator $\rho_v \in [0{,}1;\,0{,}2]$ mantém os passos do ViT uma ordem de grandeza abaixo dos do LLM.'
+    annotations:
+      - symbol: 'S_w, S'
+        meaning: 'Passos de aquecimento linear (*warmup*) e total de passos do estágio corrente.'
+      - symbol: '\rho_v'
+        meaning: 'Razão diferenciada entre o pico visual e o pico do LLM (tipicamente $0{,}10$ a $0{,}20$).'
+      - symbol: '\eta_{g,\min}'
+        meaning: 'Piso da taxa ao fim do estágio (frequentemente $0{,}1\,\eta_{g,\max}$).'
+
+  - type: paragraph
+    text: 'Verifiquemos três pontos da [Equação (9.1)](#cap09-eq-lr-cosine): em $s = S_w$, a curva atinge $\eta_{g,\max}$; na metade do decaimento, $s = (S_w + S)/2$, vale $\eta_g = (\eta_{g,\max} + \eta_{g,\min})/2$; em $s = S$, pousa em $\eta_{g,\min}$. No gráfico logarítmico abaixo, observe como as três curvas mantêm distância vertical constante ao longo de todo o Estágio 2.'
+
+  - type: chart
+    id: cap09-chart-agenda-cosseno
+    title: 'Agenda cosseno diferenciada no Estágio 2 do Prisma-8B (escala log)'
+    kind: line
+    y_scale: log
+    x_label: 'Passo de treinamento no Estágio 2 (s)'
+    y_label: 'Taxa de aprendizado (× 10⁻⁶, log)'
+    y_min: 0.2
+    y_max: 600
+    labels:
+      - '100'
+      - '500'
+      - '2500'
+      - '5500'
+      - '8500'
+      - '10500'
+    series:
+      - name: 'Projetor (pico 100×10⁻⁶)'
+        values: [20.0, 100.0, 91.41, 55.0, 18.59, 10.0]
+        style: solid
+      - name: 'LLM (pico 20×10⁻⁶)'
+        values: [4.0, 20.0, 18.28, 11.0, 3.72, 2.0]
+        style: dashed
+      - name: 'ViT (pico 3×10⁻⁶, ρ_v = 0,15)'
+        values: [0.6, 3.0, 2.74, 1.65, 0.56, 0.3]
+        style: dotted
+    annotations:
+      - axis: x
+        at: '500'
+        label: 'Pico warmup'
+      - axis: x
+        at: '5500'
+        label: 'Meio (55%)'
+    caption: 'Taxas diferenciadas pela [Equação (9.1)](#cap09-eq-lr-cosine) com $S_w = 500$, $S = 10\,500$ e piso $0{,}1\,\eta_{g,\max}$: em escala logarítmica, o escalonamento $\rho_v = 0{,}15$ preserva razões idênticas em cada passo.'
+    alt: 'Gráfico de linhas em escala logarítmica das taxas de aprendizado do Projetor (20 a 100 até 10), LLM (4 a 20 até 2) e ViT (0,6 a 3 até 0,3, em unidades de 10^-6) ao longo de 10500 passos com pico no passo 500 e metade do decaimento no passo 5500.'
+    source: 'Calculado pela [Equação (9.1)](#cap09-eq-lr-cosine) e verificado em `verification/cap09_verify.py`.'
+
+  - type: paragraph
+    text: 'O paralelismo em escala logarítmica mostra que o projetor continua ajustando cinco vezes mais rápido que o LLM e $33{,}3\times$ mais rápido que o ViT mesmo durante o resfriamento final. Além de proteger os pesos, congelar módulos também transforma o orçamento de HBM.'
+
+  - type: paragraph
+    text: 'Em precisão mista `BF16` com cópia mestra `FP32` no AdamW, cada parâmetro treinável exige $2\text{ B}$ (peso `BF16`) $+ 2\text{ B}$ (gradiente `BF16`) $+ 4\text{ B}$ (cópia mestra `FP32`) $+ 8\text{ B}$ (momentos $m, v$ em `FP32`), somando $16\text{ B}$. Parâmetros congelados mantêm só $2\text{ B}$ em `BF16`.'
+
+  - type: formula
+    id: cap09-eq-memoria-adamw
+    label: "(9.2)"
+    latex: |
+      M_{\text{otim}}(\Psi_{\text{tr}}, \Psi_{\text{cong}})
+      = 16\,\Psi_{\text{tr}} + 2\,\Psi_{\text{cong}} \quad (\text{bytes})
+    intuition: 'Cada parâmetro descongelado custa oito vezes mais memória de estado do que um parâmetro congelado em precisão mista com AdamW.'
+    annotations:
+      - symbol: '\Psi_{\text{tr}}'
+        meaning: 'Número de parâmetros com `requires_grad = True` incluídos no otimizador.'
+      - symbol: '\Psi_{\text{cong}}'
+        meaning: 'Número de parâmetros congelados mantidos somente como pesos `BF16`.'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (9.2)](#cap09-eq-memoria-adamw), congelar toda a rede ($\Psi_{\text{tr}} = 0$) reduz o custo para $2\,\Psi$ bytes (regime de inferência); descongelar tudo ($\Psi_{\text{cong}} = 0$) multiplica a conta para $16\,\Psi$ bytes, um salto de $8\times$ antes mesmo de alocar ativações.'
+
+  - type: heading
+    id: cap09-gradiente-esquecimento
+    level: 2
+    text: 'Choque de gradiente e esquecimento textual'
+
+  - type: paragraph
+    text: 'Podemos agora explicar com precisão algébrica o desastre descrito na abertura. Seja $\mathbf{h}_v = f_{\text{ViT}}(\mathbf{I})$ a representação produzida pelo ViT pré-treinado, $\mathbf{z} = P_\phi(\mathbf{h}_v)$ a saída do conector recém-inicializado e $\mathbf{u} = \partial \mathcal{L}_{\text{VLM}} / \partial \mathbf{z} \in \mathbb{R}^d$ o gradiente que regressa do LLM na [Equação (7.2)](cap07#cap07-eq-perda-mascarada). A proposição a seguir caracteriza o sinal que atinge o ViT no passo zero.'
+
+  - type: callout
+    variant: proposition
+    id: cap09-prop-choque-gradiente
+    title: 'Ruído direcional e variância do gradiente sob projetor aleatório'
+    blocks:
+      - type: paragraph
+        text: 'Considere um projetor linear $\mathbf{z} = \mathbf{W}\mathbf{h}_v$ ($\mathbf{W} \in \mathbb{R}^{d \times d_{\text{in}}}$) com entradas aleatórias i.i.d. de média zero e variância $\sigma_w^2$, independentes do gradiente $\mathbf{u} = \partial \mathcal{L} / \partial \mathbf{z}$. Então o gradiente $\mathbf{g}_{\mathbf{h}} = \mathbf{W}^\top \mathbf{u}$ que retorna ao ViT satisfaz:'
+      - type: formula
+        id: cap09-eq-choque-gradiente
+        label: "(9.3)"
+        latex: |
+          \mathbb{E}\!\left[\mathbf{g}_{\mathbf{h}} \mid \mathbf{u}\right] = \mathbf{0},
+          \qquad
+          \mathbb{E}\!\left[\|\mathbf{g}_{\mathbf{h}}\|_2^2 \mid \mathbf{u}\right]
+          = d_{\text{in}}\,\sigma_w^2\,\|\mathbf{u}\|_2^2.
+        intuition: 'Um projetor não treinado devolve ao ViT um vetor de esperança nula cuja energia cresce com a perda inicial $\|\mathbf{u}\|_2^2$, injetando perturbações aleatórias nas camadas visuais.'
+        annotations:
+          - symbol: '\mathbf{u} = \partial\mathcal{L}/\partial\mathbf{z}'
+            meaning: 'Gradiente da entropia cruzada em relação aos *tokens* visuais projetados.'
+          - symbol: 'd_{\text{in}}\,\sigma_w^2'
+            meaning: 'Fator de ganho espectral médio da matriz aleatória $\mathbf{W}^\top$.'
+    proof:
+      idea: 'Escrevemos cada coordenada $g_j = \sum_{i=1}^{d} W_{ij} u_i$ e aplicamos linearidade da esperança e independência entre colunas e linhas de $\mathbf{W}$ para anular os termos cruzados.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Esperança nula.** Como $\mathbb{E}[W_{ij}] = 0$ e $\mathbf{W}$ independe de $\mathbf{u}$, vale $\mathbb{E}[g_j \mid \mathbf{u}] = \sum_{i=1}^{d}\mathbb{E}[W_{ij}]\,u_i = 0$ para todo $j \in \{1, \dots, d_{\text{in}}\}$.'
+        - type: paragraph
+          text: '**Passo 2 — Norma quadrática esperada.** Expandindo $g_j^2 = \sum_i W_{ij}^2 u_i^2 + \sum_{i \neq k} W_{ij} W_{kj} u_i u_k$, os termos cruzados têm esperança zero por independência, resultando em $\mathbb{E}[g_j^2 \mid \mathbf{u}] = \sigma_w^2 \sum_i u_i^2 = \sigma_w^2 \|\mathbf{u}\|_2^2$.'
+        - type: paragraph
+          text: '**Passo 3 — Soma nas $d_{\text{in}}$ coordenadas.** Somando sobre $j = 1, \dots, d_{\text{in}}$ obtemos $\mathbb{E}[\|\mathbf{g}_{\mathbf{h}}\|_2^2 \mid \mathbf{u}] = d_{\text{in}}\,\sigma_w^2\,\|\mathbf{u}\|_2^2$.'
+
+  - type: paragraph
+    text: 'A [Equação (9.3)](#cap09-eq-choque-gradiente) fica ainda mais severa sob o AdamW. Como o otimizador divide cada coordenada pela raiz do segundo momento $\sqrt{\hat{v}_t} + \epsilon$, o tamanho do passo de atualização independe da norma global e aproxima-se de $|\Delta \theta_{v,k}| \approx \eta_{\text{ViT}}$ em direções sem alinhamento semântico. Congelar o ViT no Estágio 1 zera $\Delta \theta_v$ enquanto $\mathbf{W}$ se alinha ao LLM e reduz $\|\mathbf{u}\|_2$ antes da entrada no Estágio 2.'
+
+  - type: paragraph
+    text: 'Vencido o choque visual inicial, surge o segundo risco do descongelamento no Estágio 2 e no Estágio 3: o **esquecimento catastrófico textual**. Treinar o LLM apenas com legendas curtas e perguntas visuais desloca seus pesos para longe de raciocínio longo, código e conhecimento avaliado em benchmarks como **MMLU** (*Massive Multitask Language Understanding*, avaliação massiva multitarefa de compreensão linguística) [@laurencon2024idefics2; @tong2024cambrian].'
+
+  - type: paragraph
+    text: 'Para quantificar quanto texto puro incluir nos minilotes multimodais (*replay* textual), decomponha o gradiente médio aplicado ao LLM como combinação convexa entre a parcela multimodal $\mathbf{g}_{\text{mm}}$ (peso $1 - p_{\text{txt}}$) e a parcela textual pura $\mathbf{g}_{\text{txt}}$ (peso $p_{\text{txt}}$).'
+
+  - type: formula
+    id: cap09-eq-gradiente-misto
+    label: "(9.4)"
+    latex: |
+      \Delta \mathcal{L}_{\text{txt}}
+      \approx -\eta_{\text{LLM}}
+      \Bigl[\,p_{\text{txt}}\|\mathbf{g}_{\text{txt}}\|_2^2
+      + (1 - p_{\text{txt}})\langle \mathbf{g}_{\text{txt}}, \mathbf{g}_{\text{mm}} \rangle\,\Bigr],
+      \qquad
+      p_{\text{txt}}^* = \frac{-c\,r}{1 - c\,r} \quad (c < 0)
+    intuition: 'Quando o gradiente multimodal entra em conflito angular ($c < 0$) com o gradiente textual, uma fração mínima $p_{\text{txt}}^*$ de texto puro impede que a perda linguística aumente.'
+    annotations:
+      - symbol: 'c = \cos(\mathbf{g}_{\text{txt}}, \mathbf{g}_{\text{mm}})'
+        meaning: 'Cosseno entre os gradientes textual e multimodal no LLM.'
+      - symbol: 'r = \|\mathbf{g}_{\text{mm}}\|_2 / \|\mathbf{g}_{\text{txt}}\|_2'
+        meaning: 'Razão entre as normas dos gradientes multimodal e textual.'
+      - symbol: 'p_{\text{txt}}^*'
+        meaning: 'Fração mínima de *replay* textual para garantir $\Delta \mathcal{L}_{\text{txt}} \le 0$ em primeira ordem.'
+
+  - type: paragraph
+    text: 'Testemos a [Equação (9.4)](#cap09-eq-gradiente-misto). Se os gradientes cooperam ($c \ge 0$), basta $p_{\text{txt}}^* = 0$. Sob conflito moderado ($r = 1$ e $c \in [-0{,}25;\,-0{,}15]$), o limiar cai exatamente em $p_{\text{txt}}^* \in [13{,}0\%;\,20{,}0\%]$, faixa empírica de $10\%\text{–}20\%$ reportada no Idefics2 [@laurencon2024idefics2] e no Cambrian-1 [@tong2024cambrian] para preservar MMLU e código.'
+
+  - type: callout
+    variant: pitfall
+    id: cap09-pitfall-descongelamento-extremos
+    title: 'Os dois extremos perigosos: descongelar cedo demais ou nunca descongelar'
+    blocks:
+      - type: paragraph
+        text: 'Descongelar o ViT no passo zero com a taxa do projetor corrompe filtros de alta frequência construídos em bilhões de pares. O extremo oposto, manter o ViT congelado em todos os estágios, também impõe um teto baixo: codificadores contrastivos pré-treinados em baixa resolução não adaptam seus mapas espaciais para OCR denso, gráficos e *AnyRes* [@laurencon2024idefics2; @tong2024cambrian; @wang2024qwen2vl].'
+
+  - type: paragraph
+    text: 'Verifique rapidamente como o conflito angular determina o orçamento mínimo de texto puro no lote.'
+
+  - type: checkpoint
+    id: cap09-chk-esquecimento-ptxt
+    title: 'Limiar de *replay* textual sob conflito angular'
+    prompt: 'Suponha que no Estágio 2 tenhamos $\|\mathbf{g}_{\text{mm}}\|_2 = \|\mathbf{g}_{\text{txt}}\|_2$ e cosseno $c = -0{,}20$. Qual fração mínima $p_{\text{txt}}^*$ (em `%`) impede o crescimento de primeira ordem da perda textual segundo a [Equação (9.4)](#cap09-eq-gradiente-misto)?'
+    answer:
+      - type: paragraph
+        text: 'Com $r = 1$ e $c = -0{,}20$, obtemos $p_{\text{txt}}^* = 0{,}20 / (1 + 0{,}20) = 1/6 \approx \mathbf{16{,}67\%}$. Critério: acertou se substituiu $c\,r = -0{,}20$ na fração $-c\,r / (1 - c\,r)$ e chegou a $16{,}67\%$ (e não $20\%$, que omite o denominador $1 - c\,r$).'
+
+  - type: heading
+    id: cap09-leis-escala-multimodais
+    level: 2
+    text: 'Leis de escala multimodais e alocação'
+
+  - type: paragraph
+    text: 'Definida a receita de estabilidade, surge a decisão de orçamento: dado um teto fixo de computação e HBM, onde investir parâmetros e FLOPs? Em VLMs modulares, existem três alavancas ortogonais cujo retorno marginal depende radicalmente da família de tarefas [@chen2023internvl; @tong2024cambrian; @wang2024qwen2vl]:'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Escalar o codificador visual ($\Psi_{\text{ViT}}$)'
+        text: 'Passar de $0{,}3\text{ B}$ para $0{,}4\text{ B}$ (SigLIP-SO400M [@zhai2023siglip]) ou até $6\text{ B}$ (InternViT-6B [@chen2023internvl]) enriquece a discriminação semântica e visual fina sem aumentar o *KV cache* do LLM, mas eleva o custo do codificador antes do conector e retorna pouco em raciocínio puro.'
+      - title: 'Escalar a resolução e os *tokens* visuais ($N_v''$)'
+        text: 'Sair de grade fixa ($336\times 336$) para *AnyRes* ou resolução nativa ([Capítulo 02](cap02#cap02-tab-estrategias-res)) gera os maiores saltos em OCR, tabelas e documentos densos [@laurencon2024idefics2; @wang2024qwen2vl]. O preço é severo no LLM: quadruplicar $N_v''$ quadruplica o *KV cache* e multiplica em $16\times$ os pares de atenção visual.'
+      - title: 'Escalar o *backbone* LLM ($\Psi_{\text{LLM}}$)'
+        text: 'Crescer de $3\text{ B} \to 8\text{ B} \to 72\text{ B}$ [@tong2024cambrian; @wang2024qwen2vl] domina benchmarks de raciocínio multidisciplinar, álgebra visual e síntese de múltiplos passos, mas falha em recuperar dígitos ou linhas já borrados por baixa resolução na entrada.'
+
+  - type: paragraph
+    text: 'A [Tabela 9.2](#cap09-tab-alavancas-escala) contrasta as três alavancas sob custo de sistema e retorno por categoria de problema.'
+
+  - type: table
+    id: cap09-tab-alavancas-escala
+    variant: comparison
+    row_headers: true
+    caption: 'Retorno marginal e custo de sistema das três alavancas de escala em VLMs modulares.'
+    columns:
+      - 'Alavanca de escala'
+      - 'Faixa típica'
+      - 'Impacto no *KV cache*'
+      - 'OCR e percepção fina'
+      - 'Raciocínio complexo'
+    align: [left, left, left, left, left]
+    rows:
+      - - '**Codificador visual ($\Psi_{\text{ViT}}$)**'
+        - '$0{,}3\text{ B} \to 0{,}4\text{ B} \to 6\text{ B}$ [@chen2023internvl]'
+        - 'Nenhum ($N_v''$ fixo)'
+        - 'Alto (até saturar resolução)'
+        - 'Baixo a moderado'
+      - - '**Resolução / *tokens* ($N_v''$)**'
+        - '$144 \to 576 \to 2\,048$ [@wang2024qwen2vl]'
+        - 'Linear em $N_v''$ (atenção em $(N_v'')^2$)'
+        - 'Crítico (ganho dominante)'
+        - 'Moderado (só se houver leitura)'
+      - - '***Backbone* LLM ($\Psi_{\text{LLM}}$)**'
+        - '$3\text{ B} \to 8\text{ B} \to 72\text{ B}$ [@tong2024cambrian]'
+        - 'Cresce com $L, n_{\text{kv}}, d_k$'
+        - 'Baixo sob baixa resolução'
+        - 'Crítico (ganho dominante)'
+
+  - type: paragraph
+    text: 'A regra de ouro que emerge da [Tabela 9.2](#cap09-tab-alavancas-escala) é sequencial: primeiro garanta resolução suficiente ($N_v''$) e um ViT bem treinado e descongelado no Estágio 2 para tornar a evidência visual legível; só depois investir no salto de $8\text{ B} \to 72\text{ B}$ no LLM converte legibilidade em raciocínio correto. Aplique esse critério no diagnóstico abaixo.'
+
+  - type: checkpoint
+    id: cap09-chk-alocacao-escala
+    title: 'Onde investir orçamento sob falha de leitura fina'
+    prompt: 'Um VLM $8\text{ B}$ em grade fixa $336\times 336$ resolve bem contas de notas fiscais quando os valores chegam em texto puro, mas troca dígitos decimais em notas escaneadas. Com orçamento fixo, vale mais migrar o LLM para $72\text{ B}$ ou adotar *AnyRes* / resolução nativa com descongelamento do ViT? Justifique.'
+    answer:
+      - type: paragraph
+        text: 'Vale mais adotar *AnyRes* ou resolução nativa com descongelamento do ViT no Estágio 2. Como o LLM $8\text{ B}$ já resolve a matemática no texto puro, o gargalo é perceptual (dígitos destruídos em $336\times 336$), e um LLM $72\text{ B}$ não consegue reconstruir pixels apagados na entrada. Critério: acertou se diagnosticou gargalo perceptual e justificou por que escalar o LLM não recupera informação perdida.'
+
+  - type: heading
+    id: cap09-orcamento-e-agendador
+    level: 2
+    text: 'Orçamento AdamW e agendador executável'
+
+  - type: paragraph
+    text: 'Apliquemos as três submetas unificadas ao dimensionamento completo do *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)) na transição do Estágio 1 para o Estágio 2.'
+
+  - type: worked_example
+    id: cap09-we-adamw-agenda
+    kind: worked_example
+    title: 'Exemplo 9.1: Memória AdamW e agenda cosseno no *Prisma-8B*'
+    setup: 'Considere o *Prisma-8B* com $\Psi_{\text{ViT}} = 0{,}4\text{ B}$ ($400\,000\,000$), conector *PatchMerger* $2\times 2$ com matrizes $\Psi_{\text{proj}} = 4 d_v d + d^2 = 35\,651\,584 \approx 35{,}65\text{ M}$ (os $10\,496$ escalares de vieses e normalização da [Tabela 6.1](cap06#cap06-tab-conectores) alteram a HBM em $< 0{,}2\text{ MiB}$) e $\Psi_{\text{LLM}} = 8{,}0\text{ B}$ ($\Psi_{\text{tot}} = 8\,435\,651\,584$; esse orçamento nominal de $8{,}436\text{ B}$ e $125{,}70\text{ GiB}$ fica a $0{,}5\%$ da contagem exata de $8{,}478\text{ B}$ e $126{,}33\text{ GiB}$ do Apêndice B) em `BF16` + cópia mestra `FP32`. **(a)** Compare a memória AdamW no Estágio 1 (só projetor) versus Estágio 2 (tudo descongelado). **(b)** Calcule a agenda cosseno diferenciada para $S_w = 500$, $S = 10\,500$, $\eta_{\text{LLM},\max} = 2{,}0 \times 10^{-5}$, $\eta_{\text{proj},\max} = 1{,}0 \times 10^{-4}$, $\rho_v = 0{,}15$ e piso $0{,}1\,\eta_{g,\max}$ em $s = 250$ e $s = 5\,500$.'
+    verified_by: 'verification/cap09_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Memória no Estágio 1 (conector apenas)'
+        subgoal: '1. Alocar parâmetros por estágio'
+        text: 'No Estágio 1, temos $\Psi_{\text{tr}} = 35\,651\,584$ e $\Psi_{\text{cong}} = 8\,400\,000\,000$. Aplicando a [Equação (9.2)](#cap09-eq-memoria-adamw) em unidades binárias ($1\text{ GiB} = 2^{30}\text{ B}$):'
+        formula: |
+          \begin{aligned}
+            M_{\text{Est1}}
+            &= 16(35\,651\,584) + 2(8\,400\,000\,000) \\
+            &= 570\,425\,344 + 16\,800\,000\,000 = 17\,370\,425\,344\text{ B}
+            \approx 0{,}53 + 15{,}65 = \mathbf{16{,}18\text{ GiB}}.
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'Os estados AdamW do projetor ocupam exatos $544\text{ MiB}$ ($0{,}53125\text{ GiB}$), cabendo com folga em uma única placa gráfica de $80\text{ GiB}$.'
+      - label: 'Passo 2 — Memória no Estágio 2 (descongelamento total)'
+        subgoal: '1. Alocar parâmetros por estágio'
+        text: 'Descongelando ViT, projetor e LLM ($\Psi_{\text{tr}} = 8\,435\,651\,584$, $\Psi_{\text{cong}} = 0$), cada módulo multiplica-se por $16\text{ B}$: ViT sobe para $5{,}96\text{ GiB}$, projetor permanece em $0{,}53\text{ GiB}$ e LLM salta para $119{,}21\text{ GiB}$, totalizando $134\,970\,425\,344\text{ B} \approx \mathbf{125{,}70\text{ GiB}}$ ($7{,}77\times$ o Estágio 1). Como ultrapassa $80\text{ GiB}$ antes das ativações, o Estágio 2 exige particionamento distribuído ([Capítulo 11](cap11)).'
+      - label: 'Passo 3 — Agenda cosseno diferenciada em $s = 250$ e $s = 5\,500$'
+        subgoal: '2. Calibrar taxas e agenda cosseno'
+        faded: true
+        prompt: 'Calcule $\eta_{\text{ViT},\max}$ e avalie $(\eta_{\text{ViT}}, \eta_{\text{LLM}}, \eta_{\text{proj}})$ em $s = 250$ (metade do *warmup*) e em $s = 5\,500$ (metade do decaimento cosseno).'
+        text: 'Temos $\eta_{\text{ViT},\max} = 0{,}15 \times 2{,}0 \times 10^{-5} = 3{,}0 \times 10^{-6}$. Em $s = 250$, o fator linear vale $250/500 = 0{,}5$, dando $(1{,}5 \times 10^{-6};\; 1{,}0 \times 10^{-5};\; 5{,}0 \times 10^{-5})$. Em $s = 5\,500$, $(s - S_w)/(S - S_w) = 0{,}5$ zera o cosseno e o fator vale $(1 + 0{,}1)/2 = 0{,}55$, resultando em **$(1{,}65 \times 10^{-6};\; 1{,}10 \times 10^{-5};\; 5{,}50 \times 10^{-5})$**.'
+    takeaway: 'O Estágio 1 consome $16{,}18\text{ GiB}$ ($7{,}77\times$ menos que os $125{,}70\text{ GiB}$ do Estágio 2) enquanto protege o ViT até a abertura da agenda diferenciada.'
+
+  - type: paragraph
+    text: 'Testemos agora a [Proposição 9.1](#cap09-prop-choque-gradiente) e a agenda da [Equação (9.1)](#cap09-eq-lr-cosine) em execução real no *Prisma-Nano*. O código abaixo configura grupos distintos (`connector`, `vit`, `llm`) e mede a norma de gradiente e o deslocamento de pesos no ViT sob descongelamento ingênuo no passo zero versus a receita em dois estágios.'
+
+  - type: codewalk
+    id: cap09-code-agendador-estagios
+    title: 'Agendador multiestágio e choque de gradiente no *Prisma-Nano*'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import copy, math, torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      class PatchMerger2x2(nn.Module):
+          def __init__(self, d_v: int = 96, d: int = 128) -> None:
+              super().__init__()
+              self.mlp = nn.Sequential(nn.Linear(4 * d_v, d), nn.GELU(), nn.Linear(d, d))
+          def forward(self, z: torch.Tensor, g: int = 4) -> torch.Tensor:
+              b, _, dv = z.shape
+              x = z.view(b, g // 2, 2, g // 2, 2, dv).permute(0, 1, 3, 2, 4, 5)
+              return self.mlp(x.reshape(b, (g // 2) ** 2, 4 * dv))
+
+      class PrismaNanoStaged(nn.Module):
+          def __init__(self, vocab: int = 512, d_v: int = 96, d: int = 128) -> None:
+              super().__init__()
+              self.vit = nn.ModuleDict({
+                  "patch": nn.Conv2d(3, d_v, kernel_size=16, stride=16),
+                  "enc": nn.TransformerEncoderLayer(d_v, 4, 384, activation="gelu", batch_first=True, norm_first=True),
+                  "ln": nn.LayerNorm(d_v),
+              })
+              self.connector = PatchMerger2x2(d_v, d)
+              self.llm = nn.ModuleDict({
+                  "emb": nn.Embedding(vocab, d),
+                  "dec": nn.TransformerEncoderLayer(d, 4, 384, activation="gelu", batch_first=True, norm_first=True),
+                  "head": nn.Linear(d, vocab, bias=False),
+              })
+              self.llm["head"].weight = self.llm["emb"].weight
+              nn.init.normal_(self.llm["emb"].weight, std=0.02)
+          def forward(self, imgs: torch.Tensor, txt: torch.Tensor) -> torch.Tensor:
+              z = self.vit["patch"](imgs).flatten(2).transpose(1, 2)
+              z_vis = self.connector(self.vit["ln"](self.vit["enc"](z)))
+              h = torch.cat([z_vis, self.llm["emb"](txt)], dim=1)
+              m = torch.triu(torch.full((h.size(1), h.size(1)), float("-inf")), diagonal=1)
+              m[:4, :4] = 0.0
+              return self.llm["head"](self.llm["dec"](h, src_mask=m))
+
+      def configure_stage(model: PrismaNanoStaged, stage: int, lr_llm: float = 2e-4, warmup: int = 5, total: int = 25):
+          unfreeze = stage >= 2
+          for mod in (model.vit, model.llm):
+              for p in mod.parameters():
+                  p.requires_grad_(unfreeze)
+          for p in model.connector.parameters():
+              p.requires_grad_(True)
+          groups = [{"name": "connector", "params": list(model.connector.parameters()),
+                     "lr": 2e-3 if stage == 1 else 5.0 * lr_llm}]
+          if unfreeze:
+              groups += [{"name": "vit", "params": list(model.vit.parameters()), "lr": 0.15 * lr_llm},
+                         {"name": "llm", "params": list(model.llm.parameters()), "lr": lr_llm}]
+          opt = torch.optim.AdamW(groups, weight_decay=0.01)
+          sched = torch.optim.lr_scheduler.LambdaLR(
+              opt, lambda s: (s + 1) / warmup if s < warmup else 0.1 + 0.45 * (1.0 + math.cos(math.pi * min(1.0, (s - warmup) / max(1, total - warmup))))
+          )
+          return opt, sched
+
+      def vit_grad_norm(m: PrismaNanoStaged) -> float:
+          gs = [p.grad.detach() for p in m.vit.parameters() if p.grad is not None]
+          return 0.0 if not gs else float(torch.sqrt(sum((g * g).sum() for g in gs)).item())
+
+      torch.manual_seed(9)
+      base = PrismaNanoStaged()
+      imgs, txt = torch.randn(4, 3, 64, 64), torch.randint(0, 512, (4, 8))
+      labels = torch.full((4, 12), -100, dtype=torch.long); labels[:, -4:] = txt[:, -4:]
+      loss_fn = lambda m: F.cross_entropy(m(imgs, txt)[:, :-1].reshape(-1, 512), labels[:, 1:].reshape(-1), ignore_index=-100)
+      naive = copy.deepcopy(base)
+      opt_n = torch.optim.AdamW(naive.parameters(), lr=2e-3)
+      loss_fn(naive).backward(); g_naive = vit_grad_norm(naive)
+      w0 = torch.cat([p.detach().flatten() for p in naive.vit.parameters()]); opt_n.step()
+      drift_n = float((torch.cat([p.detach().flatten() for p in naive.vit.parameters()]) - w0).norm())
+      staged = copy.deepcopy(base)
+      opt1, sch1 = configure_stage(staged, stage=1, warmup=4, total=30)
+      for _ in range(30):
+          opt1.zero_grad(); loss_fn(staged).backward(); g_s1 = vit_grad_norm(staged); opt1.step(); sch1.step()
+      opt2, sch2 = configure_stage(staged, stage=2, lr_llm=2e-4, warmup=5, total=25)
+      opt2.zero_grad(); loss_fn(staged).backward(); g_s2 = vit_grad_norm(staged)
+      w0_s2 = torch.cat([p.detach().flatten() for p in staged.vit.parameters()]); opt2.step(); sch2.step()
+      drift_s2 = float((torch.cat([p.detach().flatten() for p in staged.vit.parameters()]) - w0_s2).norm())
+      assert g_s1 == 0.0 and g_naive > 3.0 * g_s2 and drift_n > 300.0 * drift_s2
+      print(f"ViT ||g||: naive={g_naive:.4f} | s1={g_s1:.4f} | s2={g_s2:.4f} | drift={drift_n/drift_s2:.1f}x")
+    annotations:
+      - lines: "39-50"
+        note: '**1. Alocar parâmetros por estágio:** congela `vit` e `llm` no Estágio 1 e cria grupos diferenciados (`0.15 * lr_llm`, `lr_llm`, `5 * lr_llm`) no Estágio 2.'
+        shape: '1 grupo (Est. 1) -> 3 grupos (Est. 2)'
+        eq_ref: '#cap09-eq-memoria-adamw'
+      - lines: "51-55"
+        note: '**2. Calibrar taxas e agenda cosseno:** instancia `AdamW` e `LambdaLR` com aquecimento linear e piso $0{,}1\,\eta_{g,\max}$.'
+        shape: 'fator em [0,1; 1,0]'
+        eq_ref: '#cap09-eq-lr-cosine'
+      - lines: "66-79"
+        note: '**3. Auditar gradiente e retorno de escala:** confronta passo zero ingênuo (`||g||=0.5397`) com Estágio 1 (`0.0000`) e abertura do Estágio 2 (`0.1580`).'
+        shape: 'drift 333,4× menor'
+        eq_ref: '#cap09-eq-choque-gradiente'
+
+  - type: paragraph
+    text: 'Na execução, o descongelamento ingênuo no passo zero impõe $\|\mathbf{g}_{\text{ViT}}\|_2 = 0{,}5397$ e um deslocamento de pesos $\|\Delta \theta_{\text{ViT}}\|_2 = 0{,}8618$. Na receita em estágios, o Estágio 1 mantém o ViT intacto (`0.0000`) enquanto reduz a perda de `6.2443` para `5.9228`; ao abrir o Estágio 2, o gradiente cai $3{,}4\times$ (`0.1580`) e o deslocamento inicial cai **$333{,}4\times$** (`0.00258`).'
+
+  - type: paragraph
+    text: 'Receitas em estágios e taxas diferenciadas estabilizam a otimização, mas não eliminam o custo físico de processar milhares de *tokens* visuais em alta resolução nem o desequilíbrio entre amostras curtas e longas no *cluster*, tema dos dois capítulos seguintes.'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap09-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap09-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    source_chapters:
+      - cap09
+    title: 'Agenda cosseno diferenciada para o ViT no Estágio 2'
+    prompt:
+      - type: paragraph
+        text: 'Um Estágio 2 usa $S_w = 500$, $S = 12\,500$, $\eta_{\text{LLM},\max} = 4{,}0 \times 10^{-5}$, $\rho_v = 0{,}10$ e piso $0{,}1\,\eta_{g,\max}$. **(a)** Ache $\eta_{\text{ViT},\max}$ e $\eta_{\text{ViT},\min}$. **(b)** Calcule $\eta_{\text{ViT}}(4\,500)$ em unidades de $10^{-6}$ no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $u = (s - S_w)/(S - S_w)$ na fase cosseno.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (9.1)](#cap09-eq-lr-cosine) com $\cos(\pi/3) = 1/2$.'
+    numeric_check:
+      expected: 3.10
+      tol_abs: 0.03
+      unit: '× 10⁻⁶'
+      placeholder: 'Ex.: 2,40'
+      traps:
+        - value: 31.00
+          tol_abs: 0.05
+          feedback: 'Esqueceu o fator $\rho_v = 0{,}10$ (calculou $\eta_{\text{LLM}}$).'
+        - value: 2.80
+          tol_abs: 0.05
+          feedback: 'Usou decaimento linear em vez de cosseno.'
+        - value: 3.00
+          tol_abs: 0.03
+          feedback: 'Usou piso zero em vez de $0{,}1\,\eta_{\text{ViT},\max}$.'
+        - value: 1.30
+          tol_abs: 0.05
+          feedback: 'Usou $2\pi u$ no cosseno em vez de $\pi u$.'
+    solution:
+      strategy: 'Escalonar pico e piso do ViT por $\rho_v$ e avaliar a [Equação (9.1)](#cap09-eq-lr-cosine) em $u = 1/3$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Multiplicando o pico do modelo de linguagem pela razão visual diferenciada $\rho_v = 0{,}10$, encontramos o teto do codificador visual em $\eta_{\text{ViT},\max} = 4{,}0 \times 10^{-6}$ e o piso final de dez por cento em $\eta_{\text{ViT},\min} = 0{,}4 \times 10^{-6}$.'
+        - type: paragraph
+          text: '**(b)** Como o passo $s = 4\,500$ ultrapassa o aquecimento inicial de $500$ iterações, a fração percorrida no decaimento cosseno vale $u = 4\,000 / 12\,000 = 1/3$. Substituindo $\cos(\pi/3) = 0{,}5$ na curva suave, a taxa visual resulta em $(0{,}4 + 1{,}8 \times 1{,}5)\times 10^{-6} = \mathbf{3{,}10 \times 10^{-6}}$.'
+      audit_points:
+        - 'Obteve $\eta_{\text{ViT},\max} = 4{,}0 \times 10^{-6}$ e piso $0{,}4 \times 10^{-6}$.'
+        - 'Subtraiu $S_w$ no numerador e denominador ($u = 1/3$).'
+        - 'Avaliou $\cos(\pi/3) = 0{,}5$ chegando a $3{,}10 \times 10^{-6}$.'
+      common_pitfall: 'Usar $s/S$ sem descontar $S_w$ ou interpolar linearmente.'
+      sanity_check: 'Em $u = 1/3$, o cosseno fica acima da reta ($2{,}80$) e abaixo do pico ($4{,}0$).'
+      verified_by: 'verification/cap09_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap09-ex-02
+    number: 2
+    level: interleaved
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap06
+      - cap07
+      - cap09
+    title: 'Memória AdamW no Estágio 1,5 seletivo e conectores'
+    prompt:
+      - type: paragraph
+        text: 'Num Estágio 1,5 do *Prisma-8B* ($\Psi_{\text{ViT}} = 0{,}4\text{ B}$, *PatchMerger* $2\times 2$ com $35\,651\,584$ e $\Psi_{\text{LLM}} = 8{,}0\text{ B}$, [Capítulo 06](cap06#cap06-tab-conectores) e [Capítulo 07](cap07#cap07-eq-params-prisma)), ViT e metade inferior do LLM ($4{,}0\text{ B}$) ficam congelados, enquanto conector e metade superior ($4{,}0\text{ B}$) treinam em `BF16` + cópia mestra `FP32`. **(a)** Calcule a memória total em `GiB` ($2^{30}\text{ B}$) no verificador. **(b)** Calcule a economia frente a $125{,}70\text{ GiB}$ e os `MiB` extras ao trocar *PatchMerger* por *Perceiver* ($36\,681\,472$, [Tabela 6.1](cap06#cap06-tab-conectores)).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe $\Psi_{\text{tr}}$ de $\Psi_{\text{cong}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (9.2)](#cap09-eq-memoria-adamw) e divida por $2^{30}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Pesos congelados ainda ocupam $2\text{ B}$ cada.'
+    numeric_check:
+      expected: 68.33
+      tol_abs: 0.05
+      unit: 'GiB'
+      placeholder: 'Ex.: 58,40'
+      traps:
+        - value: 60.14
+          tol_abs: 0.05
+          feedback: 'Omitiu $2\,\Psi_{\text{cong}}$ dos parâmetros congelados.'
+        - value: 73.37
+          tol_abs: 0.05
+          feedback: 'Dividiu por $10^9$ (GB) em vez de $2^{30}$ (`GiB`).'
+        - value: 53.30
+          tol_abs: 0.05
+          feedback: 'Usou $12\text{ B}$/parâmetro, omitindo a cópia mestra `FP32`.'
+        - value: 67.80
+          tol_abs: 0.05
+          feedback: 'Esqueceu os $35{,}65\text{ M}$ treináveis do *PatchMerger*.'
+    solution:
+      strategy: 'Somar parâmetros treináveis e congelados, aplicar a [Equação (9.2)](#cap09-eq-memoria-adamw) e converter para unidades binárias.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Na alocação por estágio, somamos a metade superior do decodificador ao conector para obter $\Psi_{\text{tr}} = 4\,035\,651\,584$ parâmetros treináveis, enquanto o codificador visual e a metade inferior somam $\Psi_{\text{cong}} = 4\,400\,000\,000$ parâmetros congelados. Multiplicando os primeiros por dezesseis bytes e os segundos por dois bytes, chegamos a $64\,570\,425\,344 + 8\,800\,000\,000 = 73\,370\,425\,344\text{ B}$, equivalentes a $\mathbf{68{,}33\text{ GiB}}$.'
+        - type: paragraph
+          text: '**(b)** Comparado ao Estágio 2 integral ($125{,}70\text{ GiB}$), o descongelamento parcial economiza $\mathbf{57{,}37\text{ GiB}}$. Substituir o *PatchMerger* pelo *Perceiver* acrescenta $1\,029\,888$ pesos treináveis, elevando os estados do otimizador em apenas $\mathbf{15{,}71\text{ MiB}}$.'
+      audit_points:
+        - 'Obteve $\Psi_{\text{tr}} = 4{,}0357\text{ B}$ e $\Psi_{\text{cong}} = 4{,}4\text{ B}$.'
+        - 'Somou $16\,\Psi_{\text{tr}} + 2\,\Psi_{\text{cong}}$ em `GiB` ($68{,}33\text{ GiB}$).'
+        - 'Calculou economia de $57{,}37\text{ GiB}$ e acréscimo de $15{,}71\text{ MiB}$.'
+      common_pitfall: 'Zerar pesos congelados ou usar base decimal $10^9$.'
+      sanity_check: 'Congelar $4{,}4\text{ B}$ poupa $4{,}4 \times 14\text{ B} = 57{,}37\text{ GiB}$ ($125{,}70 - 57{,}37 = 68{,}33\text{ GiB}$).'
+      insight: 'Descongelamento seletivo ou LoRA ([Capítulo 12](cap12)) viabilizam o ajuste $8\text{ B}$ em placa única.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap09-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap07
+      - cap09
+    title: 'Avaliação de teses: ViT congelado e salto para $72\text{ B}$'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação com justificativa técnica e quantitativa:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Como um ViT SigLIP já viu bilhões de pares, mantê-lo congelado nos Estágios 2 e 3 iguala o OCR em resolução nativa de descongelá-lo com $\eta_{\text{ViT}} \ll \eta_{\text{LLM}}$.”'
+          - title: '(b)'
+            text: '“Em páginas A4 ($300$ **DPI**, *Dots Per Inch*, pontos por polegada: $2\,480 \times 3\,508\text{ px}$) reduzidas a $336 \times 336$ ($P = 14$), trocar o LLM de $8\text{ B}$ por $72\text{ B}$ recupera dígitos de $8\text{ pt}$.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare pré-treino contrastivo com OCR e calcule a altura do dígito $8\text{ pt}$ após o redimensionamento.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Tabela 9.2](#cap09-tab-alavancas-escala) e o fluxo do [Capítulo 07](cap07).'
+    solution:
+      verdict: 'Ambas são falsas: congelar o ViT limita OCR e resolução nativa, e o salto para $72\text{ B}$ não recupera dígitos destruídos na entrada.'
+      strategy: 'Contrastar objetivo contrastivo em (a) e medir a altura residual do dígito em pixels em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** O SigLIP otimiza semântica global em baixa resolução, não glifos densos. Ablações [@laurencon2024idefics2; @tong2024cambrian; @wang2024qwen2vl] confirmam ganhos claros em OCR e *AnyRes* ao descongelar o ViT no Estágio 2 com $\eta_{\text{ViT}} \approx 0{,}1\text{–}0{,}2\,\eta_{\text{LLM}}$.'
+        - type: paragraph
+          text: '**(b) Falsa.** A $300\text{ DPI}$, um dígito $8\text{ pt}$ tem $(8/72)\times 300 \approx 33{,}3\text{ px}$. Reduzir $3\,508 \to 336\text{ px}$ encolhe o dígito para $3{,}19\text{ px}$ ($< 1/4$ de um *patch* $14\times 14$). Pela desigualdade de processamento de dados, nenhum LLM ($8\text{ B}$ ou $72\text{ B}$) recupera sinal apagado antes da entrada.'
+      audit_points:
+        - 'Diferenciou pré-treino contrastivo global de OCR denso.'
+        - 'Calculou $\approx 3{,}2\text{ px}$ por dígito $8\text{ pt}$ em $336\times 336$.'
+        - 'Ligou a perda irreversível à incapacidade do LLM $72\text{ B}$.'
+      common_pitfall: 'Supor que um LLM maior compensa borrões de entrada sem alucinar.'
+      sanity_check: 'Cada *patch* de $14\text{ px}$ cobre $\approx 146\text{ px}$ verticais da folha A4, fundindo quatro linhas de texto.'
+      insight: 'Resolução e ViT definem a fidelidade do sinal; o LLM define o raciocínio sobre esse sinal.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap09-ex-04
+    number: 4
+    level: fading
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap08
+      - cap09
+    title: 'Cadeia de variação: *replay* textual sob conflito de gradientes'
+    prompt:
+      - type: paragraph
+        text: 'Analise no papel o comportamento de $p_{\text{txt}}^*$ sob conflito de gradientes no Estágio 2:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'De $\Delta \mathcal{L}_{\text{txt}} \approx -\eta_{\text{LLM}}\langle \mathbf{g}_{\text{txt}},\, (1 - p_{\text{txt}})\mathbf{g}_{\text{mm}} + p_{\text{txt}}\mathbf{g}_{\text{txt}}\rangle \le 0$, derive $p_{\text{txt}}^*$ da [Equação (9.4)](#cap09-eq-gradiente-misto) em função de $c < 0$ e $r = \|\mathbf{g}_{\text{mm}}\|_2 / \|\mathbf{g}_{\text{txt}}\|_2$.'
+          - title: '(b)'
+            text: 'Avalie $p_{\text{txt}}^*$ para $c = -0{,}20$ com $r = 1{,}0$ versus $r = 3{,}0$.'
+          - title: '(c)'
+            text: 'Qual o custo de fixar $p_{\text{txt}} = 0{,}80$ num orçamento fixo de *tokens*?'
+          - title: '(d)'
+            text: 'Como documentos intercalados ([Capítulo 08](cap08)) e *gradient clipping* mantêm $p_{\text{txt}}^*$ em $10\%\text{–}20\%$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Divida $\Delta \mathcal{L}_{\text{txt}} \le 0$ por $\|\mathbf{g}_{\text{txt}}\|_2^2 > 0$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\langle \mathbf{g}_{\text{txt}}, \mathbf{g}_{\text{mm}}\rangle / \|\mathbf{g}_{\text{txt}}\|_2^2 = c\,r$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual fração do lote resta para visão com $p_{\text{txt}} = 0{,}80$?'
+    solution:
+      strategy: 'Isolar $p_{\text{txt}}$ na condição de não degradação e avaliar a sensibilidade a $r$ e ao custo de oportunidade.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Dividindo por $\|\mathbf{g}_{\text{txt}}\|_2^2$, temos $p_{\text{txt}} + (1 - p_{\text{txt}})c r \ge 0 \iff p_{\text{txt}}(1 - c r) \ge -c r$. Como $1 - c r > 0$ para $c < 0$, resulta $p_{\text{txt}}^* = -c r / (1 - c r)$.'
+        - type: paragraph
+          text: '**(b)** Em $c = -0{,}20$: para $r = 1{,}0$, $p_{\text{txt}}^* = 0{,}20/1{,}20 = \mathbf{16{,}67\%}$; para $r = 3{,}0$, $p_{\text{txt}}^* = 0{,}60/1{,}60 = \mathbf{37{,}50\%}$.'
+        - type: paragraph
+          text: '**(c)** Com $p_{\text{txt}} = 0{,}80$, apenas $20\%$ dos passos treinam visão, quadruplicando o custo de igualar a exposição multimodal de $p_{\text{txt}} = 0{,}20$.'
+        - type: paragraph
+          text: '**(d)** Documentos intercalados curados ([Capítulo 08](cap08)) reduzem $|c|$ ao preservar prosa longa; *gradient clipping* limita picos de $\|\mathbf{g}_{\text{mm}}\|_2$, mantendo $r \approx 1$ e $p_{\text{txt}}^* \in [10\%;\,20\%]$.'
+      audit_points:
+        - 'Justificou $1 - c r > 0$ ao isolar $p_{\text{txt}}^*$.'
+        - 'Calculou $16{,}67\%$ e $37{,}50\%$.'
+        - 'Relacionou $p_{\text{txt}} = 0{,}80$ ao fator $4\times$ e ligou curadoria e *clipping* a $|c|$ e $r$.'
+      common_pitfall: 'Supor crescimento linear em $r$ em vez da forma $-cr/(1-cr)$.'
+      sanity_check: 'Para $r \to \infty$ com $c < 0$, $p_{\text{txt}}^* \to 1^-$; para $c \to 0^-$, $p_{\text{txt}}^* \to 0^+$.'
+      insight: 'Limpar amostras multimodais ruidosas reduz $r$ e economiza *replay* textual.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap09-ex-05
+    number: 5
+    level: engineering
+    archetype: critique
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap07
+      - cap09
+    title: 'Auditoria de transição Estágio 1 → Estágio 2 com dois bugs'
+    prompt:
+      - type: paragraph
+        text: 'O trecho transita o *Prisma-Nano* do Estágio 1 (`global_step = 5000`) para o Estágio 2 (`warmup = 500`, `total = 10500`) sem erro de execução, mas tem **dois bugs silenciosos**. Identifique-os, explique seus sintomas e corrija-os.'
+      - type: codewalk
+        id: cap09-code-bug-transicao
+        title: 'Transição sob auditoria (Estágio 1 → Estágio 2)'
+        language: python
+        executable: false
+        code: |
+          # Fim do Estagio 1: opt_s1 contem apenas model.connector.parameters()
+          global_step = 5000
+          for p in model.parameters():
+              p.requires_grad_(True)
+          for step in range(global_step, global_step + 10_500):
+              lr_vit = cosine_warmup_lr(step, 500, 10_500, lr_max=3e-6, lr_min=3e-7)
+              opt_s1.param_groups[0]["lr"] = lr_vit
+              opt_s1.zero_grad()
+              compute_vlm_loss(model, batch).backward()
+              opt_s1.step()
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Inspecione quais pesos vivem em `opt_s1.param_groups` e o valor inicial de `step`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte com `configure_stage` no [codewalk](#cap09-code-agendador-estagios) e a [Equação (9.1)](#cap09-eq-lr-cosine).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: '`requires_grad_(True)` insere pesos em `opt_s1`? E `step = 5000` passa por $s < 500$?'
+    solution:
+      strategy: 'Auditar o registro de `param_groups` no `AdamW` e o relógio de passos do agendador.'
+      steps:
+        - type: paragraph
+          text: '**Bug 1 (reuso de `opt_s1`):** ativar `requires_grad_(True)` calcula `.grad` para ViT e LLM (gastando memória e FLOPs), mas `opt_s1` só atualiza `connector`, e ainda na taxa `lr_vit` ($3\times 10^{-6}$). ViT e LLM permanecem imóveis. **Correção:** recriar `AdamW` com três grupos diferenciados (`vit`, `connector`, `llm`).'
+        - type: paragraph
+          text: '**Bug 2 (`step` global sem reinício):** passar `step = 5000` pula todo o *warmup* de $500$ passos, arrancando acima de $100\times$ a taxa inicial do *warmup* e saturando no piso antes do fim. **Correção:** passar `stage_step = step - global_step` em $[0,\,10\,500)$.'
+      audit_points:
+        - 'Mostrou que `opt_s1` não atualiza ViT/LLM apesar de acumular `.grad`.'
+        - 'Apontou a troca errada da taxa do conector por `lr_vit`.'
+        - 'Corrigiu o relógio do *warmup* para `stage_step = step - global_step`.'
+      common_pitfall: 'Achar que `requires_grad_(True)` inscreve tensores no otimizador existente.'
+      sanity_check: '`torch.equal` confirma ViT imóvel após `opt_s1.step()`; `cosine_warmup_lr(5000, ...)` vale $1{,}86\times 10^{-6}$ contra $6{,}0\times 10^{-9}$ no passo $1$.'
+      insight: 'Cada mudança de estágio exige reconstruir `AdamW` e reiniciar o relógio do *warmup*.'
+      verified_by: 'verification/cap09_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com a receita em três estágios, a proteção contra choque de gradiente e esquecimento textual e as leis de alocação estabelecidas, resta encarar o gargalo computacional que nasce quando o Estágio 2 libera resoluções altas. No [Capítulo 10](cap10), decompomos exatamente os FLOPs e a memória de ativações entre ViT, conector e LLM sob o crescimento quadrático dos *tokens* visuais.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: liu2023llava
+        context: 'Inaugura o aquecimento do conector com ViT e LLM congelados para evitar choque inicial de gradiente.'
+      - cite: liu2023llava15
+        context: 'Consolida a receita em estágios com projetor MLP de duas camadas e ajuste fino multimodal.'
+      - cite: li2024llavaonevision
+        context: 'Formaliza a receita moderna em três estágios com *mid-training* em alta resolução (*AnyRes*) e transferência multi-imagem.'
+      - cite: wang2024qwen2vl
+        context: 'Demonstra o descongelamento progressivo em resolução nativa e o escalonamento do LLM de $2\text{ B}$ a $72\text{ B}$.'
+      - cite: beyer2024paligemma
+        context: 'Estuda receitas multiestágio com resolução crescente sobre SigLIP e *backbone* de linguagem.'
+      - cite: laurencon2024idefics2
+        context: 'Apresenta ablações controladas sobre descongelamento do ViT, taxas diferenciadas e preservação de desempenho textual.'
+      - cite: tong2024cambrian
+        context: 'Analisa leis de escala centradas em visão comparando codificadores visuais, resolução, LLM e mistura de texto puro.'
+      - cite: chen2023internvl
+        context: 'Demonstra o escalonamento do codificador visual até $6\text{ B}$ (InternViT-6B) alinhado a LLMs.'
+      - cite: zhai2023siglip
+        context: 'Fornece a referência do codificador visual SigLIP-SO400M ($0{,}4\text{ B}$) adotado no *Prisma-8B*.'

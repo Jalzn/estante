@@ -1,0 +1,713 @@
+id: cap08
+kind: chapter
+number: "08"
+title: 'Dados Multimodais em Escala: Pares, Documentos Intercalados, OCR e Síntese'
+summary: 'Taxonomia das quatro fontes de dados multimodais, modelagem quantitativa de funis de curadoria, entropia de diversidade e orçamento visual versus textual, dimensionamento do corpus do Prisma-8B e pipeline executável em PyTorch.'
+status: revisado
+reading_time_min: 12
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'No *benchmark* DataComp [@gadre2023datacomp], jogar fora $70\%$ de um *pool* bruto de $1{,}28$ bilhão de pares imagem-texto coletados da web elevou a acurácia *zero-shot* em vez de degradá-la. Mais amostras brutas produziram um modelo pior. Quando passamos de codificadores contrastivos para um VLM completo, a pergunta aprofunda-se: por que a composição e a limpeza dos dados, muito mais do que a contagem absoluta de legendas *alt-text*, determinam se o sistema interpreta tabelas e gráficos ou alucina respostas plausíveis a partir de texto ruidoso?'
+
+  - type: chapter_contract
+    context: 'Com o *Prisma-Nano* montado ([Capítulo 07](cap07#cap07-code-prisma-nano-vlm)), abrimos a Parte III projetando o corpus de treinamento do [Prisma-8B](cap00#cap00-tab-prisma-specs) sob o filtro contrastivo ([Capítulo 04](cap04#cap04-eq-infonce-clip)) e a perda mascarada ([Capítulo 07](cap07#cap07-eq-perda-mascarada)).'
+    prerequisites:
+      - 'Alinhamento contrastivo e similaridade cosseno ([Capítulo 04](cap04#cap04-eq-infonce-clip) e [Capítulo 05](cap05#cap05-eq-siglip-loss)).'
+      - 'Conectores multimodais e orçamento de *tokens* visuais $N_v''$ ([Capítulo 06](cap06#cap06-tab-conectores)).'
+      - 'Injeção no fluxo residual e perda restrita ao texto ([Capítulo 07](cap07#cap07-eq-perda-mascarada)).'
+    objectives:
+      - 'Classificar as quatro fontes de dados multimodais por razão visual/textual, ganho cognitivo e risco de viés.'
+      - 'Modelar funis de curadoria multiestágio, entropia de diversidade semântica e orçamento de *tokens* $D_{\text{vis}} + D_{\text{txt}}$.'
+      - 'Dimensionar um funil de $100$ milhões de pares e o corpus misto de pré-treinamento para o *Prisma-8B*.'
+      - 'Implementar um *pipeline* executável de filtragem, deduplicação por cosseno e empacotamento intercalado em PyTorch.'
+    key_terms:
+      - term: 'Funil de curadoria'
+        role: 'Sequência de filtros condicionais que descarta ruído geométrico, inseguro, desalinhado ou duplicado.'
+      - term: 'Documentos intercalados'
+        role: 'Páginas web preservando texto longo e múltiplas imagens na ordem original de leitura.'
+      - term: '*Recaptioning* denso'
+        role: 'Reescrita sintética de legendas por VLMs professores para enriquecer atributos e relações espaciais.'
+      - term: 'Fração supervisionada $\rho_{\text{sup}}$'
+        role: 'Parcela dos *tokens* totais que efetivamente recebem gradiente de entropia cruzada no treino.'
+
+  - type: heading
+    id: cap08-quatro-fontes
+    level: 2
+    text: 'Quatro fontes de dados multimodais'
+
+  - type: paragraph
+    text: 'No treinamento de um LLM textual, o corpus varia principalmente em domínio e qualidade de redação. Em um VLM, cada fonte altera a própria geometria do sinal de supervisão: muda quantos *tokens* visuais acompanham cada frase, se há múltiplas imagens em sequência e se o texto exige leitura literal da imagem ou apenas rótulos globais.'
+
+  - type: paragraph
+    text: 'Sistemas abertos contemporâneos como Idefics2 [@laurencon2024idefics2], Cambrian-1 [@tong2024cambrian], Qwen2-VL [@wang2024qwen2vl] e LLaVA-OneVision [@li2024llavaonevision] convergem para quatro grandes famílias de dados, complementadas por texto puro:'
+
+  - type: list
+    style: numbered
+    items:
+      - title: 'Pares imagem–legenda *web* (*alt-text*)'
+        text: 'Coletados em bilhões de páginas a partir do atributo `alt` de **HTML** (*HyperText Markup Language*, linguagem de marcação de hipertexto), fornecem ampla cobertura visual a baixo custo. Como legendas *web* são curtas, ruidosas e cheias de nomes de arquivo ou descrições desconexas, dependem de filtragem por *CLIP-score* [@radford2021clip] e deduplicação semântica [@gadre2023datacomp]. Sozinhas, reforçam o viés *bag-of-words* analisado por Yuksekgonul et al. [@yuksekgonul2022aro].'
+      - title: 'Documentos *web* intercalados imagem–texto'
+        text: 'Em vez de arrancar imagens isoladas de suas páginas, corpora como o OBELICS [@laurencon2023obelics] preservam artigos completos com múltiplas imagens intercaladas a parágrafos longos. Essa estrutura habilita o **ICL** (*In-Context Learning*, aprendizado em contexto) *few-shot* e comparações entre imagens, pilares demonstrados no Flamingo [@alayrac2022flamingo] e confirmados por ablações no Idefics2 [@laurencon2024idefics2].'
+      - title: 'Dados densos de OCR, tabelas, gráficos e telas'
+        text: 'Capturas de tela analisadas em resolução variável como no Pix2Struct [@lee2022pix2struct] e documentos escaneados como o **DocVQA** (*Document Visual Question Answering*, resposta a perguntas visuais em documentos) [@mathew2020docvqa] exigem leitura exata de tipografia pequena, alinhamento de linhas e colunas e extração numérica sem margem para aproximação semântica.'
+      - title: 'Legendas sintéticas densas (*recaptioning*) e texto puro'
+        text: 'VLMs professores reescrevem legendas curtas em descrições ricas de posição, contagem e atributos, elevando a densidade textual por imagem [@li2024llavaonevision; @tong2024cambrian]. Contudo, treinar o *backbone* somente com amostras multimodais degrada raciocínio simbólico e fluência linguística; reservar uma fração explícita de texto puro protege as capacidades originais do LLM [@laurencon2024idefics2].'
+
+  - type: paragraph
+    text: 'A tabela seguinte compara essas quatro categorias em razão visual/textual, ganho principal, riscos de viés ou contaminação e exemplos abertos documentados na literatura.'
+
+  - type: table
+    id: cap08-tab-fontes-dados
+    variant: comparison
+    row_headers: true
+    caption: 'Comparação estrutural das quatro fontes de dados multimodais no pré-treinamento de VLMs.'
+    columns:
+      - 'Categoria de dado'
+      - 'Razão típica $N_v'' / T_{\text{txt}}$'
+      - 'Ganho primário'
+      - 'Risco principal de viés ou contaminação'
+      - 'Exemplos abertos verificados'
+    align:
+      - left
+      - center
+      - left
+      - left
+      - left
+    rows:
+      - - 'Pares imagem–legenda *web*'
+        - '$4$ a $10$'
+        - 'Alinhamento semântico amplo e vocabulário visual de cauda longa'
+        - 'Ruído de *alt-text*, *bag-of-words* e duplicatas de catálogos'
+        - 'DataComp [@gadre2023datacomp]'
+      - - 'Documentos intercalados'
+        - '$0{,}8$ a $2{,}5$'
+        - 'ICL multi-imagem, raciocínio contextual longo e coerência narrativa'
+        - 'Anúncios, *boilerplate* web e imagens decorativas irrelevantes'
+        - 'OBELICS [@laurencon2023obelics]'
+      - - 'OCR, tabelas, gráficos e telas'
+        - '$1{,}5$ a $4{,}0$'
+        - 'Leitura literal de texto miúdo, *layout* 2D e extração estruturada'
+        - 'Baixo *CLIP-score* médio (cortados por filtros globais) e vazamento de *benchmarks*'
+        - 'Pix2Struct [@lee2022pix2struct], DocVQA [@mathew2020docvqa]'
+      - - '*Recaptioning* denso + texto puro'
+        - '$0{,}5$ a $1{,}2$ (e $0$ no texto puro)'
+        - 'Atributos composicionais detalhados e preservação do raciocínio linguístico'
+        - 'Alucinações herdadas do professor e estreitamento estilístico (*model collapse*)'
+        - 'Receitas LLaVA-OneVision [@li2024llavaonevision], Idefics2 [@laurencon2024idefics2]'
+    source: 'Síntese baseada em DataComp [@gadre2023datacomp], OBELICS [@laurencon2023obelics], Pix2Struct [@lee2022pix2struct], DocVQA [@mathew2020docvqa], Idefics2 [@laurencon2024idefics2] e LLaVA-OneVision [@li2024llavaonevision].'
+
+  - type: paragraph
+    text: 'Repare na segunda coluna da tabela: pares *alt-text* carregam até dez *tokens* visuais para cada *token* textual, enquanto documentos intercalados e *recaptioning* aproximam essa razão de $1:1$. Essa assimetria afeta diretamente quantos *tokens* produzem gradiente útil, além de expor o projeto a duas falhas silenciosas de curadoria.'
+
+  - type: callout
+    variant: pitfall
+    id: cap08-pitfall-contaminacao-sintetica
+    title: 'Armadilha: vazamento de *benchmarks* e eco sintético sem âncora real'
+    blocks:
+      - type: paragraph
+        text: 'Rastrear páginas web em escala inevitavelmente captura imagens de conjuntos de avaliação públicos (como DocVQA ou gráficos universitários) com respostas discutidas em fóruns. Sem deduplicação perceptual e semântica contra o conjunto de teste, o ganho medido reflete memorização e não generalização.'
+      - type: paragraph
+        text: 'No extremo oposto, substituir integralmente legendas reais por *recaptioning* de um único modelo professor propaga seus vícios lexicais e alucinações de objetos para bilhões de amostras, reduzindo a diversidade da distribuição geradora.'
+
+  - type: paragraph
+    text: 'Antes de equacionar o funil de filtragem, vale testar o papel estrutural dos documentos intercalados frente aos pares isolados.'
+
+  - type: checkpoint
+    id: cap08-chk-intercalados-vs-pares
+    title: 'Por que pares *alt-text* não bastam para ICL multi-imagem'
+    prompt: 'Suponha um VLM pré-treinado exclusivamente em $500$ milhões de pares imagem–legenda com altíssimo *CLIP-score* médio. Por que ele ainda tende a falhar em uma tarefa *few-shot* com três imagens de exemplo seguidas de uma quarta imagem de consulta, e qual fonte da [Tabela 8.1](#cap08-tab-fontes-dados) corrige essa lacuna?'
+    answer:
+      - type: paragraph
+        text: 'Em pares isolados, o modelo nunca observa múltiplas imagens convivendo na mesma janela nem aprende a transferir um padrão entre uma imagem anterior e uma posterior via autoatenção causal. Documentos *web* intercalados (como o OBELICS [@laurencon2023obelics]) expõem sequências naturais de várias imagens entrelaçadas por texto, ensinando transferência em contexto. Critério: acertou se ligou a falha à ausência de múltiplas imagens por sequência no treino e apontou documentos intercalados.'
+
+  - type: heading
+    id: cap08-modelagem-curadoria-mistura
+    level: 2
+    text: 'Modelagem quantitativa de curadoria e mistura'
+
+  - type: paragraph
+    text: 'Organizamos o dimensionamento quantitativo do corpus em quatro submetas fixas que retornam no exemplo numérico, no código executável e nos exercícios: **(1) calcular retenção efetiva do funil**, **(2) medir diversidade e redundância**, **(3) contabilizar orçamento de *tokens*** e **(4) empacotar e mascarar supervisão**.'
+
+  - type: paragraph
+    text: 'Um *pipeline* real de curadoria de pares imagem–legenda opera como cascata de $K$ filtros sequenciais: resolução mínima e razão de aspecto ($r_{\text{res}}$), idioma e remoção de conteúdo **NSFW** (*Not Safe For Work*, conteúdo impróprio ou explícito) ($r_{\text{seg}}$), limiar de *CLIP-score* ($r_{\text{clip}}$) e deduplicação semântica ($r_{\text{dup}}$). Cada taxa $r_k \in [0, 1]$ é condicionada ao conjunto sobrevivente do estágio anterior.'
+
+  - type: formula
+    id: cap08-eq-retencao-funil
+    label: "(8.1)"
+    latex: |
+      r_{\text{ef}}
+      = \frac{N_{\text{final}}}{N_0}
+      = \prod_{k=1}^{K} r_k
+      = r_{\text{res}} \cdot r_{\text{seg}} \cdot r_{\text{clip}} \cdot r_{\text{dup}}
+    intuition: 'Filtros encadeados multiplicam suas frações condicionais sobreviventes, encolhendo rapidamente o *pool* bruto para o subconjunto limpo.'
+    annotations:
+      - symbol: 'N_0,\; N_{\text{final}}'
+        meaning: 'Contagem inicial de pares brutos e contagem retida ao fim dos $K$ estágios.'
+      - symbol: 'r_k \in [0, 1]'
+        meaning: 'Taxa de retenção **condicional** do estágio $k$ sobre os itens aprovados até $k - 1$.'
+
+  - type: paragraph
+    text: 'Verifiquemos os extremos na [Equação (8.1)](#cap08-eq-retencao-funil): se qualquer estágio retiver $r_k = 0$, o produto zera o corpus inteiro; se todos os filtros forem inativos ($r_k = 1$), $N_{\text{final}} = N_0$. O ponto crítico é a condicionalidade: se alguém medir taxas marginais isoladas no *pool* bruto para dois filtros correlacionados (por exemplo, miniaturas corrompidas que também têm *CLIP-score* baixo), o produto simples subestima $r_{\text{ef}}$ por descontar duas vezes o mesmo descarte.'
+
+  - type: paragraph
+    text: 'Filtrar agressivamente por *CLIP-score* melhora o alinhamento médio, mas pode concentrar o corpus em poucos conceitos fáceis (como retratos e produtos) e esvaziar gráficos ou cenas raras [@gadre2023datacomp; @tong2024cambrian]. Para auditar esse desequilíbrio sobre $C$ domínios ou agrupamentos semânticos com proporções $p_c$ ($\sum_{c=1}^{C} p_c = 1$), medimos a entropia de Shannon normalizada.'
+
+  - type: formula
+    id: cap08-eq-entropia-mistura
+    label: "(8.2)"
+    latex: |
+      H_{\text{norm}}(\mathbf{p})
+      = \frac{H(\mathbf{p})}{\log_2 C}
+      = -\frac{1}{\log_2 C} \sum_{c=1}^{C} p_c \log_2 p_c
+      \in [0, 1]
+    intuition: 'Quantifica quão equilibrada está a cobertura de conceitos ou fontes numa escala adimensional independente do número de categorias $C$.'
+    annotations:
+      - symbol: 'p_c'
+        meaning: 'Fração de amostras ou de *tokens* atribuída à categoria $c$ (adotando $0 \log_2 0 = 0$).'
+      - symbol: '\log_2 C'
+        meaning: 'Entropia máxima possível para $C$ categorias equiprováveis.'
+
+  - type: paragraph
+    text: 'Nos limites da [Equação (8.2)](#cap08-eq-entropia-mistura), uma mistura uniforme ($p_c = 1/C$) atinge $H_{\text{norm}} = 1$, enquanto o colapso em uma única categoria ($p_1 = 1$) leva a $H_{\text{norm}} = 0$. Em projetos práticos, *pipelines* de curadoria aplicam cortes de *CLIP-score* **estratificados por domínio** para manter $H_{\text{norm}}$ elevado sem sacrificar fontes de menor escore médio, como OCR.'
+
+  - type: paragraph
+    text: 'Com o volume limpo de cada fonte definido, contabilizamos os *tokens* efetivamente processados pelo *backbone* LLM. Se a mistura reúne $M$ fontes, onde a fonte $m$ possui $N_m$ amostras com média de $k_m$ imagens (cada uma projetada em $N_{v,m}''$ *tokens* visuais pelo conector) e $T_{\text{txt},m}$ *tokens* textuais, o orçamento divide-se em parcela visual e parcela textual.'
+
+  - type: formula
+    id: cap08-eq-orcamento-tokens
+    label: "(8.3)"
+    latex: |
+      D_{\text{vis}} = \sum_{m=1}^{M} N_m \, k_m \, N_{v,m}',
+      \qquad
+      D_{\text{txt}} = \sum_{m=1}^{M} N_m \, T_{\text{txt},m},
+      \qquad
+      D_{\text{tot}} = D_{\text{vis}} + D_{\text{txt}},
+      \qquad
+      \rho_{\text{sup}} = \frac{D_{\text{txt}}}{D_{\text{tot}}}
+    intuition: 'O custo de FLOPs do LLM escala com $D_{\text{tot}}$, mas a supervisão de entropia cruzada atua somente sobre os $D_{\text{txt}}$ *tokens* textuais.'
+    annotations:
+      - symbol: 'k_m,\; N_{v,m}'''
+        meaning: 'Média de imagens por amostra e número de *tokens* visuais pós-conector na fonte $m$.'
+      - symbol: '\rho_{\text{sup}} \in [0, 1]'
+        meaning: 'Fração global de *tokens* supervisionados sob a perda mascarada da [Equação (7.2)](cap07#cap07-eq-perda-mascarada).'
+
+  - type: paragraph
+    text: 'Testemos os extremos da [Equação (8.3)](#cap08-eq-orcamento-tokens). Em um corpus textual puro ($k_m = 0$), $D_{\text{vis}} = 0$ e $\rho_{\text{sup}} = 100\%$. Em pares imagem–legenda curtos com $k_m = 1$, $N_v'' = 144$ e $T_{\text{txt}} = 16$, temos $\rho_{\text{sup}} = 16 / 160 = 10\%$: noventa por cento dos *tokens* que consomem memória e multiplicações de matriz no LLM não geram termo direto na entropia cruzada. A proposição abaixo relaciona $\rho_{\text{sup}}$ à razão visual/textual $\gamma$ e à reserva de texto puro $\alpha_{\text{txt}}$.'
+
+  - type: callout
+    variant: proposition
+    id: cap08-prop-eficiencia-supervisao
+    title: 'Fração supervisionada sob mistura de dados multimodais e texto puro'
+    blocks:
+      - type: paragraph
+        text: 'Considere um orçamento total $D_{\text{tot}}$ no qual uma fração $\alpha_{\text{txt}} \in [0, 1]$ corresponde a *tokens* de texto puro e a fração complementar $1 - \alpha_{\text{txt}}$ corresponde a amostras multimodais com razão média visual/textual $\gamma = D_{\text{vis}} / D_{\text{txt,mm}} \ge 0$. Então a fração global de *tokens* supervisionados é:'
+      - type: formula
+        id: cap08-eq-prop-supervisao
+        label: "(8.4)"
+        latex: |
+          \rho_{\text{sup}} = \alpha_{\text{txt}} + (1 - \alpha_{\text{txt}})\,\frac{1}{1 + \gamma}
+        intuition: 'Texto puro contribui com $100\%$ de supervisão, enquanto cada *token* do orçamento multimodal contribui apenas com a fração $1 / (1 + \gamma)$.'
+    proof:
+      idea: 'Decompomos $D_{\text{tot}}$ em texto puro ($\alpha_{\text{txt}} D_{\text{tot}}$) e parcela multimodal ($(1 - \alpha_{\text{txt}}) D_{\text{tot}}$), separando nesta última a fração textual via $D_{\text{vis}} = \gamma D_{\text{txt,mm}}$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Parcelas do orçamento.** Escreva $D_{\text{puro}} = \alpha_{\text{txt}} D_{\text{tot}}$ e $D_{\text{mm}} = D_{\text{vis}} + D_{\text{txt,mm}} = (1 - \alpha_{\text{txt}}) D_{\text{tot}}$.'
+        - type: paragraph
+          text: '**Passo 2 — Texto na porção multimodal.** Como $D_{\text{vis}} = \gamma D_{\text{txt,mm}}$, segue $D_{\text{mm}} = (1 + \gamma) D_{\text{txt,mm}}$, donde $D_{\text{txt,mm}} = D_{\text{mm}} / (1 + \gamma) = \frac{1 - \alpha_{\text{txt}}}{1 + \gamma} D_{\text{tot}}$.'
+        - type: paragraph
+          text: '**Passo 3 — Razão global.** Somando $D_{\text{txt}} = D_{\text{puro}} + D_{\text{txt,mm}}$ e dividindo por $D_{\text{tot}}$, obtemos exatamente a [Equação (8.4)](#cap08-eq-prop-supervisao).'
+
+  - type: paragraph
+    text: 'O gráfico abaixo traça a [Equação (8.4)](#cap08-eq-prop-supervisao) ao longo da razão visual/textual $\gamma \in [0{,}5,\, 10]$ para três reservas de texto puro ($\alpha_{\text{txt}} \in \{0\%, 25\%, 50\%\}$). Observe como a curva sem texto puro cai rapidamente abaixo da meta de $50\%$ assim que $\gamma > 1$.'
+
+  - type: chart
+    id: cap08-chart-supervisao-gamma
+    title: 'Fração supervisionada $\rho_{\text{sup}}$ em função da razão visual/textual $\gamma$'
+    kind: line
+    y_scale: linear
+    x_label: 'Razão visual/textual (γ)'
+    y_label: 'Tokens supervisionados'
+    y_unit: '%'
+    y_min: 0
+    y_max: 118
+    labels:
+      - '0,5'
+      - '1'
+      - '2'
+      - '4'
+      - '6'
+      - '8'
+      - '10'
+    series:
+      - name: 'Texto puro 0%'
+        values: [66.67, 50.0, 33.33, 20.0, 14.29, 11.11, 9.09]
+        style: solid
+      - name: 'Texto puro 25%'
+        values: [75.0, 62.5, 50.0, 40.0, 35.71, 33.33, 31.82]
+        style: dashed
+      - name: 'Texto puro 50%'
+        values: [83.33, 75.0, 66.67, 60.0, 57.14, 55.56, 54.55]
+        style: dotted
+    annotations:
+      - axis: x
+        at: '1'
+        label: 'γ = 1 (recaptioning)'
+    caption: 'Dependência exata de $\rho_{\text{sup}}$ segundo a [Proposição 8.1](#cap08-prop-eficiencia-supervisao): sem texto puro, a supervisão cai abaixo do marco de $50\%$ assim que $\gamma > 1$ (atingindo $14{,}3\%$ em pares *alt-text* com $\gamma = 6$), enquanto documentos intercalados e *recaptioning* ($\gamma \approx 1$) elevam o sinal útil sem depender apenas de texto puro.'
+    alt: 'Gráfico de linhas mostrando a porcentagem de tokens supervisionados no eixo vertical (0 a 118 por cento) em função da razão visual/textual gama no eixo horizontal (0,5 a 10) para três níveis de texto puro: 0 por cento (caindo de 66,67 para 9,09 por cento), 25 por cento (caindo de 75 para 31,82 por cento) e 50 por cento (caindo de 83,33 para 54,55 por cento), com marcador vertical em gama igual a 1 indicando recaptioning.'
+    source: 'Cálculo exato pela [Equação (8.4)](#cap08-eq-prop-supervisao), verificado em `verification/cap08_verify.py`.'
+
+  - type: paragraph
+    text: 'As curvas revelam o compromisso de projeto: enriquecer legendas e incluir documentos intercalados (deslocando $\gamma$ de $6$ para $1$–$2$) multiplica a densidade de gradiente visual sem consumir o orçamento multimodal com excesso de texto puro.'
+
+  - type: checkpoint
+    id: cap08-chk-fator-supervisao
+    title: 'Impacto do texto puro em $\rho_{\text{sup}}$'
+    prompt: 'Em uma mistura multimodal de pares curtos com $N_v'' = 144$ e $T_{\text{txt}} = 36$ ($\gamma = 4$), qual é $\rho_{\text{sup}}$ sem texto puro ($\alpha_{\text{txt}} = 0$) e para quanto sobe quando reservamos $\alpha_{\text{txt}} = 25\%$ do orçamento total de *tokens* para texto puro?'
+    answer:
+      - type: paragraph
+        text: 'Pela [Equação (8.4)](#cap08-eq-prop-supervisao), com $\gamma = 4$: sem texto puro, $\rho_{\text{sup}} = 1 / 5 = \mathbf{20\%}$; com $\alpha_{\text{txt}} = 0{,}25$, $\rho_{\text{sup}} = 0{,}25 + 0{,}75 \times 0{,}20 = 0{,}25 + 0{,}15 = \mathbf{40\%}$ (dobro da densidade de supervisão). Critério: acertou se chegou exatamente a $20\%$ e $40\%$.'
+
+  - type: heading
+    id: cap08-dimensionamento-prisma8b
+    level: 2
+    text: 'Dimensionando o corpus do Prisma-8B'
+
+  - type: paragraph
+    text: 'Apliquemos as quatro submetas a um cenário realista de pré-treinamento multimodal do *Prisma-8B* ([Capítulo 00](cap00#cap00-tab-prisma-specs)), combinando um funil de $100$ milhões de pares brutos às demais fontes em resolução padrão ($N_v'' = 144$) e alta resolução para documentos ($N_v'' = 576$).'
+
+  - type: worked_example
+    id: cap08-we-funil-prisma8b
+    kind: worked_example
+    title: 'Exemplo 8.1: Funil de $100$ milhões de pares e orçamento do *Prisma-8B*'
+    setup: 'Parta de $N_0 = 100\text{ milhões}$ de pares imagem–legenda brutos submetidos ao funil condicional $r_{\text{res}} = 0{,}80$, $r_{\text{seg}} = 0{,}75$, $r_{\text{clip}} = 0{,}50$ e $r_{\text{dup}} = 0{,}60$. Em seguida, monte um corpus de pré-treinamento para o *Prisma-8B* combinando: (1) os pares retidos ($k_1 = 1, N_{v,1}'' = 144, T_{\text{txt},1} = 24$); (2) $6{,}0\text{ milhões}$ de documentos intercalados ($k_2 = 3, N_{v,2}'' = 144, T_{\text{txt},2} = 368$); (3) $4{,}0\text{ milhões}$ de páginas de OCR e gráficos ($k_3 = 1, N_{v,3}'' = 576, T_{\text{txt},3} = 224$); (4) $5{,}0\text{ milhões}$ de pares de *recaptioning* denso ($k_4 = 1, N_{v,4}'' = 144, T_{\text{txt},4} = 156$); e (5) $4{,}000\text{ bilhões}$ de *tokens* de texto puro.'
+    verified_by: 'verification/cap08_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Retenção efetiva do funil'
+        subgoal: '1. Calcular retenção efetiva do funil'
+        text: 'Pela [Equação (8.1)](#cap08-eq-retencao-funil), multiplicamos as quatro taxas condicionais: $r_{\text{ef}} = 0{,}80 \times 0{,}75 \times 0{,}50 \times 0{,}60 = 0{,}18$ ($18\%$). Do *pool* de $100$ milhões, descartamos $82\%$ e retemos exatamente $N_1 = 18{,}0\text{ milhões}$ de pares.'
+      - label: 'Passo 2 — *Tokens* visuais e textuais por fonte'
+        subgoal: '3. Contabilizar orçamento de tokens'
+        text: 'Aplicando a [Equação (8.3)](#cap08-eq-orcamento-tokens) em cada fonte (em bilhões de *tokens*):'
+        formula: |
+          \begin{aligned}
+          \text{Pares web:} &\quad D_{\text{vis},1} = 18\text{M}\times 144 = 2{,}592\text{ B}, & D_{\text{txt},1} &= 18\text{M}\times 24 = 0{,}432\text{ B}, \\
+          \text{Intercalados:} &\quad D_{\text{vis},2} = 6\text{M}\times 3\times 144 = 2{,}592\text{ B}, & D_{\text{txt},2} &= 6\text{M}\times 368 = 2{,}208\text{ B}, \\
+          \text{OCR/gráficos:} &\quad D_{\text{vis},3} = 4\text{M}\times 576 = 2{,}304\text{ B}, & D_{\text{txt},3} &= 4\text{M}\times 224 = 0{,}896\text{ B}, \\
+          \text{Recaptioning:} &\quad D_{\text{vis},4} = 5\text{M}\times 144 = 0{,}720\text{ B}, & D_{\text{txt},4} &= 5\text{M}\times 156 = 0{,}780\text{ B}.
+          \end{aligned}
+      - label: 'Passo 3 — Equilíbrio de diversidade entre fontes'
+        subgoal: '2. Medir diversidade e redundância'
+        text: 'Os subtotais por fonte somam $3{,}024\text{ B}$ (pares, $18{,}30\%$), $4{,}800\text{ B}$ (intercalados, $29{,}05\%$), $3{,}200\text{ B}$ (OCR, $19{,}37\%$), $1{,}500\text{ B}$ (*recaptioning*, $9{,}08\%$) e $4{,}000\text{ B}$ (texto puro, $24{,}21\%$). Pela [Equação (8.2)](#cap08-eq-entropia-mistura) com $C = 5$, a entropia normalizada resulta em $H_{\text{norm}} \approx 0{,}962$, indicando mistura balanceada sem domínio hegemônico.'
+      - label: 'Passo 4 — Orçamento total e fração supervisionada'
+        subgoal: '4. Empacotar e mascarar supervisão'
+        faded: true
+        prompt: 'Some $D_{\text{vis}}$, $D_{\text{txt}}$ e $D_{\text{tot}}$ (em bilhões) e calcule $\rho_{\text{sup}}$ com e sem os $4{,}000\text{ B}$ de texto puro.'
+        text: 'Somando as parcelas, $D_{\text{vis}} = 2{,}592 + 2{,}592 + 2{,}304 + 0{,}720 = \mathbf{8{,}208\text{ B}}$ e $D_{\text{txt}} = 0{,}432 + 2{,}208 + 0{,}896 + 0{,}780 + 4{,}000 = \mathbf{8{,}316\text{ B}}$, fechando em $D_{\text{tot}} = \mathbf{16{,}524\text{ B}}$ *tokens* com $\rho_{\text{sup}} = 8{,}316 / 16{,}524 \approx \mathbf{50{,}33\%}$. Sem o corpus de texto puro ($D_{\text{txt,mm}} = 4{,}316\text{ B}$ em $12{,}524\text{ B}$), a supervisão cairia para $\mathbf{34{,}46\%}$.'
+    takeaway: 'Descartar $82\%$ do *pool* bruto e combinar as cinco fontes entrega $16{,}524\text{ B}$ *tokens* com $H_{\text{norm}} = 0{,}962$ e supervisão efetiva de $50{,}33\%$.'
+
+  - type: paragraph
+    text: 'Observe no [Exemplo 8.1](#cap08-we-funil-prisma8b) como $4$ milhões de páginas de OCR em alta resolução ($N_v'' = 576$) consomem quase tantos *tokens* visuais ($2{,}304\text{ B}$) quanto $18$ milhões de pares *web* ($2{,}592\text{ B}$). Contar apenas número de amostras engana; o planejamento de treino precisa sempre fechar na moeda de *tokens*.'
+
+  - type: heading
+    id: cap08-pipeline-executavel
+    level: 2
+    text: 'Pipeline executável de curadoria e empacotamento'
+
+  - type: paragraph
+    text: 'Transformemos agora as quatro submetas em um *pipeline* autocontido de $61$ linhas em PyTorch. O código implementa (a) filtragem por resolução mínima, razão de aspecto e quantil superior de *CLIP-score*, (b) deduplicação gulosa por similaridade cosseno com limiar $\tau_{\text{dup}} = 0{,}92$ preservando o candidato de maior escore e (c) empacotamento de um documento intercalado com máscara `-100` sobre todos os *tokens* visuais.'
+
+  - type: codewalk
+    id: cap08-code-pipeline-curadoria
+    title: 'Curadoria por quantil, deduplicação por cosseno e empacotamento intercalado'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn.functional as F
+
+      def filter_pool(
+          heights: torch.Tensor, widths: torch.Tensor, clip_scores: torch.Tensor,
+          min_side: int = 224, max_ar: float = 3.0, keep_q: float = 0.5,
+      ) -> torch.Tensor:
+          h, w = heights.float(), widths.float()
+          ar = torch.maximum(h / w, w / h)
+          valid = (torch.minimum(h, w) >= min_side) & (ar <= max_ar)
+          idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+          thr = torch.quantile(clip_scores[idx], 1.0 - keep_q)
+          passed = idx[clip_scores[idx] >= thr]
+          return passed[torch.argsort(clip_scores[passed], descending=True)]
+
+      def cosine_dedup(embs: torch.Tensor, order: torch.Tensor, tau_dup: float = 0.92) -> list[int]:
+          e = F.normalize(embs.float(), dim=-1)
+          kept: list[int] = []
+          for idx in order.tolist():
+              if not kept or float((e[kept] @ e[idx]).max().item()) < tau_dup:
+                  kept.append(idx)
+          return kept
+
+      def pack_interleaved_doc(
+          n_images: int, text_chunks: list[list[int]], nv_tok: int = 4,
+          img_id: int = -1, ignore_index: int = -100,
+      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+          assert len(text_chunks) == n_images + 1
+          ids, labels, is_vis = [], [], []
+          for i, chunk in enumerate(text_chunks):
+              ids.extend(chunk)
+              labels.extend(chunk)
+              is_vis.extend([False] * len(chunk))
+              if i < n_images:
+                  ids.extend([img_id] * nv_tok)
+                  labels.extend([ignore_index] * nv_tok)
+                  is_vis.extend([True] * nv_tok)
+          return (
+              torch.tensor(ids, dtype=torch.long),
+              torch.tensor(labels, dtype=torch.long),
+              torch.tensor(is_vis, dtype=torch.bool),
+          )
+
+      torch.manual_seed(8)
+      heights = torch.tensor([512, 384, 128, 400, 600, 512, 300, 256, 800, 448, 320, 480])
+      widths = torch.tensor([512, 384, 128, 1600, 600, 512, 300, 256, 800, 448, 320, 480])
+      scores = torch.tensor([0.36, 0.34, 0.40, 0.39, 0.33, 0.31, 0.29, 0.24, 0.22, 0.19, 0.15, 0.12])
+      embs = F.normalize(torch.randn(12, 16), dim=-1)
+      embs[1] = F.normalize(embs[0] + 0.05 * embs[1], dim=-1)
+      embs[5] = F.normalize(embs[0] + 0.04 * embs[5], dim=-1)
+
+      order = filter_pool(heights, widths, scores, min_side=224, max_ar=3.0, keep_q=0.5)
+      kept = cosine_dedup(embs, order, tau_dup=0.92)
+      ids, labels, is_vis = pack_interleaved_doc(
+          n_images=2, text_chunks=[[11, 22, 33], [44, 55, 66, 77], [88, 99, 100]], nv_tok=4
+      )
+      n_sup = int((labels != -100).sum().item())
+      assert order.tolist() == [0, 1, 4, 5, 6] and kept == [0, 4, 6]
+      assert ids.shape == (18,) and (labels[is_vis] == -100).all() and n_sup == 10
+      print(f"Filtrados={order.tolist()} | Dedup={kept} | T_tot={ids.numel()} | Sup={n_sup} ({n_sup/ids.numel()*100:.2f}%)")
+    annotations:
+      - lines: "5-15"
+        note: '**1. Filtro geométrico e quantil:** elimina lados $< 224\text{ px}$ e razão de aspecto $> 3{,}0$, retendo os $50\%$ melhores *CLIP-scores* ordenados.'
+        shape: '(12,) -> (5,)'
+        eq_ref: '#cap08-eq-retencao-funil'
+      - lines: "17-23"
+        note: '**2. Deduplicação por cosseno:** normaliza *embeddings* na hiperesfera e rejeita candidatos com similaridade $\ge \tau_{\text{dup}} = 0{,}92$ frente aos já aceitos.'
+        shape: '(12, 16) -> 3 itens'
+        eq_ref: 'cap04#cap04-eq-infonce-clip'
+      - lines: "25-43"
+        note: '**4. Empacotamento intercalado:** alterna blocos de texto e $N_v'' = 4$ posições visuais com `labels = -100`.'
+        shape: '2 imagens + 10 texto -> (18,)'
+        eq_ref: 'cap07#cap07-eq-perda-mascarada'
+      - lines: "53-61"
+        note: '**3. Auditoria de saída:** confirma descarte das duas quase-duplicatas (`1` e `5`) e $\rho_{\text{sup}} = 10 / 18 = 55{,}56\%$.'
+        shape: 'ids/labels/is_vis (18,)'
+        eq_ref: '#cap08-eq-orcamento-tokens'
+
+  - type: paragraph
+    text: 'A execução imprime `Filtrados=[0, 1, 4, 5, 6] | Dedup=[0, 4, 6] | T_tot=18 | Sup=10 (55.56%)`. Repare que os candidatos `2` ($128\times 128$) e `3` (razão $4{,}0$) foram rejeitados antes do quantil mesmo tendo os maiores *CLIP-scores* (`0,40` e `0,39`), e as quase-duplicatas `1` e `5` caíram na comparação por cosseno com `0`.'
+
+  - type: paragraph
+    text: 'Em escala de bilhões de imagens, a busca exata $O(N^2)$ de `cosine_dedup` é substituída por índices aproximados de vizinhos mais próximos (como agrupamento *k-means* ou *hashing* sensível à localidade), mantendo exatamente a mesma regra de decisão geométrica. Mesmo um corpus perfeitamente curado, contudo, ainda não diz em que ordem apresentar as fontes nem quais camadas descongelar em cada etapa do treino.'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap08-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap08-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 7
+    title: 'Funil de curadoria de $250$ milhões de pares'
+    prompt:
+      - type: paragraph
+        text: 'Um *pool* de $N_0 = 250\text{ milhões}$ de pares passa por quatro filtros condicionais: resolução/aspecto ($r_{\text{res}} = 0{,}72$), idioma/NSFW ($r_{\text{seg}} = 0{,}80$), *CLIP-score* ($r_{\text{clip}} = 0{,}40$) e deduplicação ($r_{\text{dup}} = 0{,}65$). Calcule: (a) $r_{\text{ef}}$ (em `%`); (b) $N_{\text{final}}$ em milhões (duas casas decimais).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Os filtros atuam em sequência como produto condicional.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use a [Equação (8.1)](#cap08-eq-retencao-funil) com $N_0 = 250$.'
+    numeric_check:
+      expected: 37.44
+      tol_abs: 0.05
+      unit: 'milhões'
+      placeholder: 'Ex.: 48,20'
+      traps:
+        - value: 160.63
+          tol_abs: 0.05
+          feedback: 'Usou a média aritmética das taxas em vez do produto.'
+        - value: 57.60
+          tol_abs: 0.05
+          feedback: 'Omitiu a deduplicação ($r_{\text{dup}} = 0{,}65$).'
+        - value: 56.16
+          tol_abs: 0.05
+          feedback: 'Usou a taxa de descarte $0{,}60$ em vez de $r_{\text{clip}} = 0{,}40$.'
+        - value: 65.00
+          tol_abs: 0.05
+          feedback: 'Multiplicou apenas os dois últimos estágios.'
+    solution:
+      strategy: 'Multiplicar as quatro taxas condicionais pela [Equação (8.1)](#cap08-eq-retencao-funil).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Compondo os quatro estágios sequenciais, a taxa de retenção efetiva resulta em $r_{\text{ef}} = 0{,}72 \times 0{,}80 \times 0{,}40 \times 0{,}65 = 0{,}576 \times 0{,}26 = \mathbf{0{,}14976}$, isto é, $\mathbf{14{,}98\%}$ do *pool* bruto.'
+        - type: paragraph
+          text: '**(b)** Aplicando essa fração aos $250$ milhões iniciais, o conjunto final limpo retém exatamente $N_{\text{final}} = 250 \times 0{,}14976 = \mathbf{37{,}44\text{ milhões}}$ de pares imagem–legenda.'
+      audit_points:
+        - 'Chegou a $r_{\text{ef}} = 0{,}14976$ ($14{,}98\%$).'
+        - 'Obteve $N_{\text{final}} = 37{,}44$ milhões.'
+      common_pitfall: 'Tirar a média das taxas ou confundir retenção com descarte.'
+      sanity_check: 'Um quarto de $57{,}6\%$ dá $14{,}4\%$, próximo de $14{,}98\%$ ($37{,}44\text{ M}$).'
+      verified_by: 'verification/cap08_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap08-ex-02
+    number: 2
+    level: interleaved
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 11
+    source_chapters:
+      - cap02
+      - cap07
+      - cap08
+    title: 'Orçamento *AnyRes* de OCR e fração supervisionada'
+    prompt:
+      - type: paragraph
+        text: 'No *Prisma-8B*, um estágio mistura: (i) $2{,}0\text{ milhões}$ de páginas em grade *AnyRes* $2\times 2 + 1$ ([Capítulo 02](cap02): $5$ *tiles*, cada *tile* com $N_v'' = 144$ pós-*PatchMerger*) mais $T_{\text{txt}} = 180$ *tokens* de OCR; e (ii) $1{,}20\text{ B}$ *tokens* de texto puro. Calcule: (a) $D_{\text{vis}}$, $D_{\text{txt}}$ e $D_{\text{tot}}$ (em bilhões); (b) $\rho_{\text{sup}}$ em `%` (duas casas).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule primeiro $N_v''$ por página considerando todos os $5$ *tiles*.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (8.3)](#cap08-eq-orcamento-tokens) somando OCR e texto puro.'
+    numeric_check:
+      expected: 52.00
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 38,50'
+      traps:
+        - value: 57.52
+          tol_abs: 0.05
+          feedback: 'Contou só $4$ recortes e esqueceu o *tile* global.'
+        - value: 20.00
+          tol_abs: 0.05
+          feedback: 'Omitiu os $1{,}20\text{ B}$ de texto puro.'
+        - value: 48.00
+          tol_abs: 0.05
+          feedback: 'Calculou $D_{\text{vis}} / D_{\text{tot}}$ em vez de $D_{\text{txt}} / D_{\text{tot}}$.'
+        - value: 21.31
+          tol_abs: 0.05
+          feedback: 'Usou $576$ *patches* sem compressão $2\times 2$.'
+    solution:
+      strategy: 'Fechar $D_{\text{vis}}$ e $D_{\text{txt}}$ pela [Equação (8.3)](#cap08-eq-orcamento-tokens) e dividir $D_{\text{txt}}$ por $D_{\text{tot}}$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Cada página em grade *AnyRes* $2\times 2 + 1$ produz $5 \times 144 = 720$ *tokens* visuais pós-conector. Sobre $2{,}0$ milhões de páginas, resultam $D_{\text{vis}} = 2\text{M} \times 720 = \mathbf{1{,}44\text{ B}}$ e $D_{\text{txt,doc}} = 2\text{M} \times 180 = 0{,}36\text{ B}$. Somando o corpus textual puro, $D_{\text{txt}} = 0{,}36 + 1{,}20 = \mathbf{1{,}56\text{ B}}$ e $D_{\text{tot}} = 1{,}44 + 1{,}56 = \mathbf{3{,}00\text{ B}}$ *tokens*.'
+        - type: paragraph
+          text: '**(b)** Pela perda mascarada da [Equação (7.2)](cap07#cap07-eq-perda-mascarada), apenas os $1{,}56\text{ B}$ *tokens* textuais geram gradiente direto, levando a $\rho_{\text{sup}} = 1{,}56 / 3{,}00 \times 100\% = \mathbf{52{,}00\%}$.'
+      audit_points:
+        - 'Usou $5 \times 144 = 720$ *tokens* visuais/página ($D_{\text{vis}} = 1{,}44\text{ B}$).'
+        - 'Obteve $D_{\text{txt}} = 1{,}56\text{ B}$, $D_{\text{tot}} = 3{,}00\text{ B}$ e $\rho_{\text{sup}} = 52{,}00\%$.'
+      common_pitfall: 'Esquecer o *thumbnail* global do *AnyRes* ou inverter numerador visual/textual.'
+      sanity_check: 'Pela [Equação (8.4)](#cap08-eq-prop-supervisao) com $\alpha_{\text{txt}} = 0{,}40$ e $\gamma = 4$: $0{,}40 + 0{,}60 / 5 = 52{,}00\%$.'
+      insight: '*AnyRes* quintuplica $D_{\text{vis}}$; sem texto denso ou reserva textual, $80\%$ do *prefill* não recebe perda.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap08-ex-03
+    number: 3
+    level: diagnosis
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap07
+      - cap08
+    title: 'Auditoria de curadoria com dois defeitos silenciosos'
+    prompt:
+      - type: paragraph
+        text: 'O trecho abaixo filtra um lote misto de pares *web* e páginas OCR (top $50\%$ *CLIP-score*) e deduplica com $\tau_{\text{dup}} = 0{,}92$. Ele roda sem erro, mas tem **dois bugs silenciosos**. Identifique-os, explique o sintoma e corrija-os.'
+      - type: codewalk
+        id: cap08-code-bug-curadoria
+        title: 'Trecho de curadoria sob auditoria'
+        language: python
+        executable: false
+        code: |
+          # scores_all concatena 4 pares web [0.36..0.30] e 4 paginas OCR [0.20..0.14]
+          thr = torch.quantile(scores_all, 0.5)
+          order = torch.nonzero(scores_all >= thr, as_tuple=False).squeeze(-1)
+
+          # embs: vetores brutos do codificador visual (normas L2 variando de 0.8 a 1.5)
+          kept = []
+          for idx in order.tolist():
+              if not kept or float((embs[kept] @ embs[idx]).max().item()) < 0.92:
+                  kept.append(idx)
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Conte quantas páginas OCR sobrevivem a `thr` e teste `embs[kept] @ embs[idx]` com normas $\ne 1$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare com a estratificação da [Equação (8.2)](#cap08-eq-entropia-mistura) e com `cosine_dedup` ([bloco executável](#cap08-code-pipeline-curadoria)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quanto vale o produto interno de cópias de norma $0{,}8$, e de vetores a $45^\circ$ de norma $1{,}5$?'
+    solution:
+      strategy: 'Auditar o quantil global sobre fontes heterogêneas e a ausência de normalização $\ell_2$.'
+      steps:
+        - type: paragraph
+          text: '**Bug 1 (quantil global):** a mediana ($0{,}25$) fica acima de todo o OCR (`0,14`–`0,20`), eliminando $100\%$ das páginas OCR. **Correção:** aplicar `torch.quantile` estratificado por fonte ($2$ *web* $+ 2$ OCR).'
+        - type: paragraph
+          text: '**Bug 2 (sem normalização $\ell_2$):** `embs[kept] @ embs[idx]` escala com $\|\mathbf{u}\|_2\|\mathbf{v}\|_2$. Vetores a $45^\circ$ de norma $1{,}5$ dão $1{,}59 > 0{,}92$ (falso positivo); duplicatas de norma $0{,}8$ dão $0{,}64 < 0{,}92$ (falso negativo). **Correção:** aplicar `F.normalize(embs.float(), dim=-1)`.'
+      audit_points:
+        - 'Mostrou eliminação total do OCR ($0/4$) e propôs quantil estratificado.'
+        - 'Apontou a falta de `F.normalize` com ambos os erros (norma $> 1$ e $< 1$).'
+      common_pitfall: 'Supor que *embeddings* brutos já têm norma unitária ou que um único limiar vale para fotos e OCR.'
+      sanity_check: 'Normalizados, o par a $45^\circ$ cai para $0{,}707$ (mantido) e a cópia de norma $0{,}8$ vai a $1{,}00$ (removida).'
+      insight: 'Estratificação por fonte e normalização $\ell_2$ evitam colapsos silenciosos de cobertura em escala.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap08-ex-04
+    number: 4
+    level: interleaved
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap04
+      - cap08
+    title: 'Avaliação: corte de $95\%$ e *recaptioning* $100\%$ sintético'
+    prompt:
+      - type: paragraph
+        text: 'Julgue cada metade: “Como o *CLIP-score* seleciona pares bem alinhados ([Capítulo 04](cap04#cap04-eq-infonce-clip)), elevar o descarte de $70\%$ para $95\%$ em um *pool* fixo de $1{,}28\text{ B}$ sempre melhora o VLM; além disso, trocar $100\%$ das legendas *web* por *recaptioning* sintético elimina o viés dos dados.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule o número de épocas em orçamento fixo sob $70\%$ versus $95\%$ de descarte.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Relacione o corte extremo ao limite *bag-of-words* do CLIP ([Capítulo 04](cap04)) e à [Equação (8.2)](#cap08-eq-entropia-mistura).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O modelo professor que escreve legendas sintéticas está livre de vieses e alucinações?'
+    solution:
+      verdict: 'Falsa nas duas metades: descarte excessivo em *pool* fixo induz repetição e perda de diversidade, e *recaptioning* $100\%$ sintético amplifica os vieses do professor.'
+      strategy: 'Confrontar repetição/cobertura sob orçamento fixo e propagação de viés do modelo professor.'
+      steps:
+        - type: paragraph
+          text: '**Primeira metade (falsa):** para ver $1{,}28\text{ B}$ amostras no *pool* DataComp [@gadre2023datacomp], descartar $70\%$ retém $384\text{ M}$ pares ($\approx 3{,}33$ épocas), mas descartar $95\%$ deixa $64\text{ M}$, exigindo **$20$ épocas** ($6\times$ mais repetição) e cortando cauda longa, OCR e relações que o CLIP pontua mal [@yuksekgonul2022aro].'
+        - type: paragraph
+          text: '**Segunda metade (falsa):** *recaptioning* integral herda alucinações, vocabulário rígido e vieses do VLM professor, estreitando a distribuição sem âncora humana [@laurencon2024idefics2].'
+      audit_points:
+        - 'Quantificou $3{,}33 \to 20$ épocas e a perda de diversidade sob corte de $95\%$.'
+        - 'Explicou a transferência de vieses e alucinações no *recaptioning* $100\%$ sintético.'
+      common_pitfall: 'Extrapolar monotonicamente o ganho de $70\%$ no DataComp até perto de $100\%$.'
+      sanity_check: 'Com $99{,}99\%$ de descarte, o corpus colapsa em poucos milhares de pares repetidos.'
+      insight: 'Curadoria ótima equilibra qualidade por amostra, volume único e entropia de domínios.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap08-ex-05
+    number: 5
+    level: interleaved
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap04
+      - cap07
+      - cap08
+    title: 'Variação: entropia, meta de $\rho_{\text{sup}}$ e orçamento de $20\text{ B}$'
+    prompt:
+      - type: paragraph
+        text: 'Investigue no papel três variações de mistura e orçamento:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $C = 4$, confirme $H_{\text{norm}} = 1$ em $(0{,}25, 0{,}25, 0{,}25, 0{,}25)$ e calcule $H_{\text{norm}}$ para $(0{,}79, 0{,}15, 0{,}04, 0{,}02)$.'
+          - title: '(b)'
+            text: 'Pela [Proposição 8.1](#cap08-prop-eficiencia-supervisao), deduza $\alpha_{\text{txt}}$ mínimo para $\rho_{\text{sup}} \ge 0{,}50$ em função de $\gamma \ge 1$, avaliando $\gamma = 4$ e $\gamma = 1{,}5$.'
+          - title: '(c)'
+            text: 'Em $D_{\text{tot}} = 20\text{ B}$ ([Capítulo 07](cap07#cap07-eq-perda-mascarada)), compare $D_{\text{txt}}$ entre só *alt-text* ($\gamma = 6, \alpha_{\text{txt}} = 0$) e mistura balanceada ($\gamma = 1{,}5, \alpha_{\text{txt}} = 0{,}25$); depois calcule $D_{\text{vis}}$ para $\alpha_{\text{txt}} = 0{,}90$ e aponte o risco.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Em (a), $\log_2 4 = 2$; em (b), isole $\alpha_{\text{txt}}$ na inequação linear.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use as [Equações (8.2)](#cap08-eq-entropia-mistura), [(8.3)](#cap08-eq-orcamento-tokens) e [(8.4)](#cap08-eq-prop-supervisao).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Em (c), que fração de $20\text{ B}$ sobra para $D_{\text{vis}}$ quando $\alpha_{\text{txt}} = 0{,}90$?'
+    solution:
+      strategy: 'Avaliar $H_{\text{norm}}$ em (a), isolar $\alpha_{\text{txt}}$ em (b) e confrontar $D_{\text{txt}}$ e $D_{\text{vis}}$ em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Uniforme: $H = 2\text{ bits} \implies H_{\text{norm}} = \mathbf{1{,}000}$. Concentrada: $H \approx 0{,}2688 + 0{,}4105 + 0{,}1858 + 0{,}1129 = 0{,}9778\text{ bits} \implies H_{\text{norm}} \approx \mathbf{0{,}489}$.'
+        - type: paragraph
+          text: '**(b)** De $\alpha_{\text{txt}} + \frac{1 - \alpha_{\text{txt}}}{1 + \gamma} \ge \frac{1}{2}$ segue $\alpha_{\text{txt}} \ge \mathbf{\frac{\gamma - 1}{2\gamma}}$. Para $\gamma = 4$, exige-se $\mathbf{37{,}5\%}$; para $\gamma = 1{,}5$, apenas $\mathbf{16{,}67\%}$.'
+        - type: paragraph
+          text: '**(c)** Em *alt-text* ($\gamma = 6, \alpha_{\text{txt}} = 0$), $\rho_{\text{sup}} = 1/7 \implies D_{\text{txt}} \approx \mathbf{2{,}86\text{ B}}$. Na mistura balanceada ($\gamma = 1{,}5, \alpha_{\text{txt}} = 0{,}25$), $\rho_{\text{sup}} = 55\% \implies D_{\text{txt}} = \mathbf{11{,}00\text{ B}}$ ($3{,}85\times$ maior) e $D_{\text{vis}} = 9{,}00\text{ B}$. Com $\alpha_{\text{txt}} = 0{,}90$, $\rho_{\text{sup}} = 94\%$, mas sobram só $D_{\text{vis}} = \mathbf{1{,}20\text{ B}}$ ($6\%$), subtreinando a percepção visual.'
+      audit_points:
+        - 'Obteve $H_{\text{norm}} \approx 0{,}489$ em (a).'
+        - 'Derivou $(\gamma - 1)/(2\gamma)$ e avaliou $37{,}5\%$ versus $16{,}67\%$ em (b).'
+        - 'Calculou $2{,}86\text{ B}$ vs. $11{,}00\text{ B}$ e $D_{\text{vis}} = 1{,}20\text{ B}$ em (c).'
+      common_pitfall: 'Maximizar $\rho_{\text{sup}}$ empurrando $\alpha_{\text{txt}} \to 1$ e esvaziando o treino visual.'
+      sanity_check: 'Em (b), $\gamma = 1 \implies \alpha_{\text{txt}} \ge 0$ e $\gamma \to \infty \implies \alpha_{\text{txt}} \to 1/2$.'
+      insight: 'Reduzir $\gamma$ via documentos intercalados e *recaptioning* eleva a supervisão sem roubar orçamento visual.'
+      verified_by: 'verification/cap08_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Definimos o que entra no corpus, como filtrá-lo e como fechar o orçamento entre *tokens* visuais e textuais. Resta decidir a coreografia de otimização: em que ordem apresentar essas fontes, quais módulos manter congelados em cada estágio e como ajustar taxas de aprendizado distintas entre ViT, conector e LLM sem causar esquecimento catastrófico — o tema do [Capítulo 09](cap09).'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: gadre2023datacomp
+        context: 'Demonstra empiricamente que filtragem e deduplicação de 70% de um pool web de 1,28B pares eleva acurácia zero-shot.'
+      - cite: laurencon2023obelics
+        context: 'Apresenta o corpus aberto OBELICS de documentos web intercalados imagem-texto para aprendizado multi-imagem.'
+      - cite: alayrac2022flamingo
+        context: 'Estabelece o papel dos documentos intercalados na emergência de in-context learning few-shot em VLMs.'
+      - cite: laurencon2024idefics2
+        context: 'Conduz ablações controladas sobre mistura de dados intercalados, pares, OCR e preservação de capacidades linguísticas.'
+      - cite: lee2022pix2struct
+        context: 'Introduz pré-treinamento por parsing de capturas de tela em resolução variável para interfaces, gráficos e OCR.'
+      - cite: mathew2020docvqa
+        context: 'Fornece o benchmark de referência para compreensão de documentos escaneados, formulários e tabelas densas.'
+      - cite: radford2021clip
+        context: 'Define o espaço contrastivo usado na pontuação por CLIP-score para filtragem de pares imagem-legenda.'
+      - cite: yuksekgonul2022aro
+        context: 'Diagnostica o viés bag-of-words induzido por legendas curtas e alvos contrastivos globais.'
+      - cite: tong2024cambrian
+        context: 'Analisa balanceamento de dados centrado em visão e impacto de misturas diversificadas em VLMs abertos.'
+      - cite: li2024llavaonevision
+        context: 'Combina legendas sintéticas densas (recaptioning), imagem única, múltiplas imagens e OCR em receita unificada.'
+      - cite: wang2024qwen2vl
+        context: 'Integra resolução dinâmica nativa com dados densos de documentos, gráficos e leitura textual em escala.'

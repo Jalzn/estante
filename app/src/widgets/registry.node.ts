@@ -37,6 +37,12 @@ import { cohesionFlowLabWidget } from './escrita-argumentacao/cohesion-flow-lab'
 import { toulminBuilderLabWidget } from './escrita-argumentacao/toulmin-builder-lab';
 import { fallacySteelmanLabWidget } from './escrita-argumentacao/fallacy-steelman-lab';
 import { structureArchitectLabWidget } from './escrita-argumentacao/structure-architect-lab';
+import { patchResolutionLabWidget } from './visao-linguagem-vlms/patch-resolution-lab';
+import { contrastiveClipLabWidget } from './visao-linguagem-vlms/contrastive-clip-lab';
+import { connectorBudgetLabWidget } from './visao-linguagem-vlms/connector-budget-lab';
+import { visualPreferenceLabWidget } from './visao-linguagem-vlms/visual-preference-lab';
+import { videoTokenBudgetLabWidget } from './visao-linguagem-vlms/video-token-budget-lab';
+import { vlmInferencePruningLabWidget } from './visao-linguagem-vlms/vlm-inference-pruning-lab';
 
 export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [linearSystemGeometryWidget.id]: linearSystemGeometryWidget,
@@ -68,6 +74,12 @@ export const widgetRegistry: Record<string, WidgetDefinition<any>> = {
   [toulminBuilderLabWidget.id]: toulminBuilderLabWidget,
   [fallacySteelmanLabWidget.id]: fallacySteelmanLabWidget,
   [structureArchitectLabWidget.id]: structureArchitectLabWidget,
+  [patchResolutionLabWidget.id]: patchResolutionLabWidget,
+  [contrastiveClipLabWidget.id]: contrastiveClipLabWidget,
+  [connectorBudgetLabWidget.id]: connectorBudgetLabWidget,
+  [visualPreferenceLabWidget.id]: visualPreferenceLabWidget,
+  [videoTokenBudgetLabWidget.id]: videoTokenBudgetLabWidget,
+  [vlmInferencePruningLabWidget.id]: vlmInferencePruningLabWidget,
 };
 
 export function getWidget(id: string): WidgetDefinition<any> | undefined {

@@ -1,0 +1,743 @@
+id: cap15
+kind: chapter
+number: "15"
+title: 'Modelos Vídeo-Linguagem: Amostragem Temporal, M-RoPE 3D e Compressão Espaço-Temporal'
+summary: 'Explosão cúbica de tokens em vídeo, amostragem uniforme vs. adaptativa, compressão espaço-temporal com Conv 3D, SlowFast e fusão temporal, derivação e código PyTorch do M-RoPE 3D e orçamento no Prisma-8B.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Um vídeo de $2$ minutos a $30$ quadros por segundo reúne $3\,600$ imagens consecutivas. Sem compressão temporal, alocar $256$ *tokens* visuais por quadro despeja $921\,600$ *tokens* no decodificador e exige $112{,}5\text{ GiB}$ de *KV cache* no *Prisma-8B* para uma única consulta, superando em $28\times$ uma janela de $32\,768$ *tokens*. Como estender VLMs para vídeo preservando ordem cronológica, movimento rápido e janelas longas?'
+
+  - type: chapter_contract
+    context: 'Estende o RoPE-2D ([Capítulo 02](cap02)), o *PatchMerger* ([Capítulo 06](cap06)), a contabilidade de FLOPs ([Capítulo 10](cap10)) e a nitidez densa ([Capítulo 14](cap14)) para o eixo temporal do vídeo.'
+    prerequisites:
+      - 'RoPE-2D e invariância espacial ([Capítulo 02](cap02#cap02-eq-rope2d-relativo) e [código](cap02#cap02-code-rope2d-grid)).'
+      - '*PatchMerger* $2\times 2$ ([Capítulo 06](cap06#cap06-eq-patchmerger)) e constantes do *Prisma-8B* ([Tabela 0.3](cap00#cap00-tab-prisma-specs) e [Equação (10.1)](cap10#cap10-eq-flops-vlm)).'
+      - 'Convoluções tridimensionais e matrizes ortogonais bloco-diagonais em PyTorch.'
+    objectives:
+      - 'Dimensionar a explosão cúbica $N_{\text{vid}}$ e equilibrar taxa temporal e detalhe espacial sob orçamento fixo.'
+      - 'Comparar *Conv 3D* ($P_t = 2$), *pooling* bilinear *SlowFast* e fusão de *tokens* redundantes.'
+      - 'Provar a redução ao RoPE 1D e a invariância 3D do M-RoPE, implementando-o em PyTorch.'
+    key_terms:
+      - term: 'Taxa de amostragem (FPS)'
+        role: 'Quadros extraídos por segundo (*Frames Per Second*) antes da compressão temporal.'
+      - term: 'Passo temporal ($P_t, s_t$)'
+        role: 'Redução ao longo do tempo por convolução 3D ou *pooling*.'
+      - term: 'Esquema *SlowFast*'
+        role: 'Poucos quadros-chave em alta resolução somados a muitos quadros comprimidos.'
+      - term: 'M-RoPE 3D'
+        role: 'Partição $(d_t, d_y, d_x)$ da cabeça sob o espectro global do RoPE 1D.'
+
+  - type: heading
+    id: cap15-explosao-amostragem
+    level: 2
+    text: 'Explosão cúbica e amostragem temporal'
+
+  - type: paragraph
+    text: 'Uma foto escala com a área $H'' \cdot W''$. Um vídeo acrescenta a duração $D$ (em segundos) amostrada a uma taxa **FPS** (*Frames Per Second*, quadros por segundo), produzindo $T_f$ quadros que multiplicam os $N_v''$ *tokens* espaciais por quadro.'
+
+  - type: paragraph
+    text: 'Usaremos três submetas fixas no capítulo: **(1) dimensionar *tokens*, janela e *KV cache***, **(2) particionar a cabeça $(d_t, d_y, d_x)$ com espectro global** e **(3) verificar redução 1D no texto e invariância 3D em vídeo**. A primeira equação formaliza a explosão cúbica.'
+
+  - type: formula
+    id: cap15-eq-tokens-video
+    label: "(15.1)"
+    latex: |
+      T_f = \min\!\bigl(\lfloor D \cdot \text{FPS} \rfloor,\, T_{\max}\bigr),
+      \qquad
+      N_{\text{vid}} = \left\lceil \frac{T_f}{s_t} \right\rceil \cdot N_v'
+      = \left\lceil \frac{T_f}{s_t} \right\rceil \frac{H'}{mP}\cdot\frac{W'}{mP},
+      \qquad
+      M_{\text{KV}} = N_{\text{vid}} \cdot 2 L n_{\text{kv}} d_k b
+    intuition: 'Os *tokens* de vídeo crescem como o volume do cubo espaço-temporal dividido pela compressão temporal $s_t$ e espacial $m^2$.'
+    annotations:
+      - symbol: 'T_f,\; T_{\max}'
+        meaning: 'Quadros amostrados e teto máximo imposto pela janela.'
+      - symbol: 's_t \in \{1, 2, 4, \dots\}'
+        meaning: 'Fator de compressão temporal (para $T_f$ múltiplo de $s_t$, $N_{\text{vid}} = \frac{T_f}{s_t} N_v''$).'
+      - symbol: 'M_{\text{KV}}'
+        meaning: '*KV cache* em bytes ($128\text{ KiB/token}$ no *Prisma-8B* em `BF16`, [Tabela 0.3](cap00#cap00-tab-prisma-specs)).'
+
+  - type: paragraph
+    text: 'Teste extremos na [Equação (15.1)](#cap15-eq-tokens-video): em $T_f = 1$ e $s_t = 1$, volta $N_{\text{vid}} = N_v''$ de uma imagem estática. Em $D = 120\text{ s}$, $30\text{ FPS}$, $s_t = 1$ e $N_v'' = 256$, surgem os $921\,600$ *tokens* e $112{,}5\text{ GiB}$ da abertura.'
+
+  - type: paragraph
+    text: 'Para conter $T_f$ antes do ViT, modelos vídeo-linguagem escolhem entre duas políticas de amostragem temporal [@li2024llavaonevision; @wang2024qwen2vl]:'
+
+  - type: list
+    style: definition
+    items:
+      - title: 'Amostragem uniforme por taxa fixa ($\text{FPS}$ com teto $T_{\max}$)'
+        text: 'Extrai quadros a cada $1/\text{FPS}$ segundos (como $2\text{ FPS}$ no Qwen2-VL [@wang2024qwen2vl]) até atingir $T_{\max}$. Mantém velocidade física constante por passo, mas desperdiça *tokens* em cenas paradas e subamostra eventos breves quando $D \cdot \text{FPS} > T_{\max}$.'
+      - title: 'Amostragem adaptativa guiada por mudança de cena ou movimento'
+        text: 'Mede a discrepância entre quadros vizinhos (queda de $\cos(\mathbf{v}_t, \mathbf{v}_{t-1}) < \gamma$ ou fluxo óptico) e aloca quadros em cortes e ações rápidas. Exige codificar o instante real de cada quadro para preservar noção de duração.'
+
+  - type: paragraph
+    text: 'Sob orçamento fixo $N_{\text{vid}} \le B_{\text{vid}}$, o produto $(T_f / s_t) \cdot N_v'' \le B_{\text{vid}}$ impõe um dilema direto entre **resolução espacial** e **resolução temporal**. No LLaVA-OneVision [@li2024llavaonevision], quadros de vídeo sofrem *pooling* espacial mais forte que fotos para liberar orçamento ao tempo; já aulas com slides e texto miúdo ([Capítulo 14](cap14)) pedem $N_v''$ alto e $\text{FPS}$ baixa.'
+
+  - type: paragraph
+    text: 'Explore essa fronteira no laboratório abaixo. Antes de testar os cenários prontos, estime qual deles estoura a janela de $32\,768$ *tokens* ao alternar `Taxa de amostragem (FPS)` e `Compressão temporal (pooling / Conv 3D)`.'
+
+  - type: interactive_lab
+    id: cap15-lab-video-budget
+    title: 'Laboratório de orçamento espaço-temporal em vídeo'
+    widget: 'video-token-budget-lab'
+    props:
+      durationSec: 60
+      fps: 1.0
+      tokensPerFrame: 256
+      temporalPool: 2
+    predict_prompt: 'Com `Tokens espaciais por quadro (Nᵥ'')` em $256$, preveja *tokens* e *KV cache* entre `Clipe curto 1 min (1 FPS, 2×)`, `Aula 10 min (0,5 FPS, 4×)` e `Ação rápida 2 min (4 FPS, 1×)`.'
+    instructions: 'Ajuste `Duração do vídeo (segundos)`, `Taxa de amostragem (FPS)` e `Tokens espaciais por quadro (Nᵥ'')`; alterne `Compressão temporal (pooling / Conv 3D)` (`Sem compressão (1×)`, `Fusão temporal 2× (Qwen2-VL)`, `Compressão forte 4× (SlowFast)`) e os presets.'
+    fallback_summary: 'Com “Tokens espaciais por quadro (Nᵥ'')” em 256 no Prisma-8B (32 768 tokens; 128 KiB/token), “Clipe curto 1 min (1 FPS, 2×)” gera 7 680 tokens (0,94 GiB), “Aula 10 min (0,5 FPS, 4×)” gera 19 200 (2,34 GiB) e “Ação rápida 2 min (4 FPS, 1×)” chega a 122 880 (15,00 GiB), exigindo “Fusão temporal 2× (Qwen2-VL)” ou “Compressão forte 4× (SlowFast)”.'
+
+  - type: paragraph
+    text: 'O experimento confirma o gargalo: `Ação rápida 2 min (4 FPS, 1×)` gasta $122\,880$ *tokens* ($15{,}00\text{ GiB}$ a $N_v'' = 256$), mais de $3{,}7\times$ a janela de $32\text{ K}$. Já `Aula 10 min (0,5 FPS, 4×)` acomoda $10$ minutos inteiros em menos de $60\%$ da janela.'
+
+  - type: heading
+    id: cap15-compressao-espaco-temporal
+    level: 2
+    text: 'Compressão espaço-temporal: Conv 3D e SlowFast'
+
+  - type: paragraph
+    text: 'Reduzir apenas $\text{FPS}$ causa *aliasing* em gestos rápidos. Para preservar cadência sem saturar o LLM, modelos modernos comprimem redundância espaço-temporal por três mecanismos complementares.'
+
+  - type: paragraph
+    text: 'No Qwen2-VL, Wang et al. [@wang2024qwen2vl] trocam o `Conv2d` de entrada por uma **convolução tridimensional (`Conv3d`)** com *kernel* e passo $(P_t, P, P) = (2, 14, 14)$, fundindo pares consecutivos de quadros antes do ViT. Imagens estáticas ($T_f = 1$) são duplicadas em $(I, I)$ para compartilhar os mesmos pesos; somada ao *PatchMerger* $2\times 2$ ([Equação (6.2)](cap06#cap06-eq-patchmerger)), a `Conv3d` compacta blocos $2 \times 2 \times 2$ em $1$ *token* ($8\times$ menos *tokens* e $64\times$ menos pares quadráticos).'
+
+  - type: paragraph
+    text: 'Após o ViT, entra o ***pooling* bilinear espaço-temporal** [@li2024llavaonevision] e o esquema ***SlowFast***. Nele, $T_{\text{slow}} = \lceil T_f / \alpha \rceil$ quadros-chave mantêm alta resolução $N_{\text{alta}}$ para detalhes e texto, enquanto os $T_f - T_{\text{slow}}$ quadros intermediários sofrem *pooling* forte para $N_{\text{baixa}} \ll N_{\text{alta}}$, preservando trajetórias de movimento.'
+
+  - type: formula
+    id: cap15-eq-compressao-video
+    label: "(15.2)"
+    latex: |
+      N_{\text{vid}}^{\text{Conv3D}} = \left\lceil \frac{T_f}{P_t} \right\rceil \frac{H' W'}{m^2 P^2},
+      \qquad
+      N_{\text{vid}}^{\text{SlowFast}} = T_{\text{slow}}\, N_{\text{alta}} + \bigl(T_f - T_{\text{slow}}\bigr)\, N_{\text{baixa}}
+    intuition: 'A `Conv3d` comprime todos os quadros por fator fixo $P_t$, enquanto o *SlowFast* concentra nitidez em quadros-chave e mantém cadência barata nos intervalos.'
+    annotations:
+      - symbol: 'P_t = 2,\; m = 2'
+        meaning: 'Passo temporal da `Conv3d` e fusão espacial do *PatchMerger* ($P_t m^2 = 8\times$).'
+      - symbol: 'T_{\text{slow}} = \lceil T_f / \alpha \rceil'
+        meaning: 'Quadros-chave espaçados por $\alpha$ mantidos em $N_{\text{alta}}$.'
+      - symbol: 'N_{\text{baixa}} \ll N_{\text{alta}}'
+        meaning: '*Tokens* por quadro intermediário pós-*pooling* bilinear (ex.: $16$–$32$).'
+
+  - type: paragraph
+    text: 'Na [Equação (15.2)](#cap15-eq-compressao-video), $\alpha = 1$ elimina o ramo *Fast*. Para $T_f = 300$ e $\alpha = 4$ ($75$ quadros *Slow* a $256$ *tokens* e $225$ *Fast* a $16$), obtemos $22\,800$ *tokens*, economizando $70{,}31\%$ sobre $76\,800$ sem perder cadência.'
+
+  - type: paragraph
+    text: 'O terceiro mecanismo funde *tokens* redundantes entre quadros vizinhos, estendendo o *ToMe* [@bolya2022tome] ao eixo temporal: onde $\cos(\mathbf{h}_{t,y,x}, \mathbf{h}_{t-1,y,x}) > \gamma$, funde-se o fundo parado por média ponderada, concentrando *tokens* no movimento. A [Tabela 15.1](#cap15-tab-compressao-video) resume os compromissos.'
+
+  - type: table
+    id: cap15-tab-compressao-video
+    variant: comparison
+    row_headers: true
+    caption: 'Estratégias de compressão espaço-temporal em modelos vídeo-linguagem.'
+    columns:
+      - 'Estratégia'
+      - 'Onde atua'
+      - 'Fator típico'
+      - 'Detalhe / OCR'
+      - 'Requisito'
+    align: [left, left, center, left, left]
+    rows:
+      - - '**Conv 3D ($P_t = 2$) + *PatchMerger*** [@wang2024qwen2vl]'
+        - 'Entrada e saída do ViT'
+        - '$8\times$'
+        - 'Alta; grade regular'
+        - 'Duplicar imagem $(I, I)$'
+      - - '***Pooling* bilinear uniforme** [@li2024llavaonevision]'
+        - 'Pós-ViT (por quadro)'
+        - '$4\times$–$16\times$'
+        - 'Média; borra texto fino'
+        - 'Compatível com ViT 2D'
+      - - '***SlowFast* (dois ramos)**'
+        - 'Pós-ViT (assimétrico)'
+        - '$3\times$–$6\times$'
+        - 'Alta nos quadros-chave'
+        - 'Comprimento variável/quadro'
+      - - '**Fusão temporal adaptativa** [@bolya2022tome]'
+        - 'Pós-ViT ou intermediário'
+        - '$2\times$–$10\times$'
+        - 'Alta em regiões móveis'
+        - 'Preservar *timestamps* no M-RoPE'
+
+  - type: paragraph
+    text: 'A unificação entre imagem e vídeo na `Conv3d` e na fusão temporal esconde duas falhas silenciosas que degradam a acurácia sem gerar erro de *shape*.'
+
+  - type: callout
+    variant: pitfall
+    id: cap15-pitfall-padding-temporal
+    title: 'Zero-padding na Conv 3D e perda de âncora temporal na fusão'
+    blocks:
+      - type: paragraph
+        text: 'Se a `Conv3d` ($P_t = 2$) foi treinada duplicando imagens estáticas em $(I, I)$, passar zeros $(I, \mathbf{0})$ na inferência reduz à metade a energia de entrada e desloca as ativações do ViT. Na fusão temporal, reindexar quadros sobreviventes como $t = 0, 1, 2, \dots$ apaga intervalos longos; mantenha sempre o índice cronológico real.'
+
+  - type: paragraph
+    text: 'Verifique na prática o dilema entre taxa temporal e detalhe espacial antes de derivar a geometria posicional 3D.'
+
+  - type: checkpoint
+    id: cap15-chk-espaco-vs-tempo
+    title: 'Orçamento fixo: código em slide vs. ação rápida'
+    prompt: 'Sob teto $N_{\text{vid}} \le 8\,192$ em um vídeo de $64\text{ s}$, compare (A) $0{,}5\text{ FPS}$, $s_t = 1$, $N_v'' = 256$ e (B) $4\text{ FPS}$, $s_t = 2$, $N_v'' = 64$. Ambas cabem? Qual vence na leitura de código-fonte e qual vence na contagem de quiques rápidos de uma bola?'
+    answer:
+      - type: paragraph
+        text: 'Ambas empatam em $8\,192$ *tokens*: (A) $32 \cdot 256 = 8\,192$; (B) $(256/2) \cdot 64 = 8\,192$. Para código-fonte vence **(A)** ($4\times$ mais detalhe espacial); para quiques rápidos vence **(B)** ($250\text{ ms}$ entre quadros contra $2\text{ s}$ em (A)). Critério: acertou se verificou $8\,192$ em ambas e justificou espaço vs. *aliasing* temporal.'
+
+  - type: heading
+    id: cap15-mrope-3d
+    level: 2
+    text: 'M-RoPE 3D: partição, redução e invariância'
+
+  - type: paragraph
+    text: 'Achatar um cubo $(G_t, G_h'', G_w'')$ numa fila 1D com RoPE padrão separa em $G_h'' G_w''$ posições dois *patches* idênticos em quadros vizinhos. Estendendo o RoPE-2D ([Capítulo 02](cap02#cap02-eq-rope2d-relativo)), o **M-RoPE 3D** do Qwen2-VL [@wang2024qwen2vl] divide a cabeça em três subespaços $(d_t, d_y, d_x)$, **preservando exatamente o espectro global $\omega_k = \theta^{-2k/d_k}$ do RoPE 1D pré-treinado**.'
+
+  - type: formula
+    id: cap15-eq-mrope-3d
+    label: "(15.3)"
+    latex: |
+      \begin{aligned}
+        R_{\Theta;\,(t, y, x)}^{(3\text{D})}
+        &= \operatorname{diag}\!\Bigl(R_{\Theta_t, t}^{(d_t)},\; R_{\Theta_y, y}^{(d_y)},\; R_{\Theta_x, x}^{(d_x)}\Bigr),
+        \qquad d_t + d_y + d_x = d_k, \\
+        R_{\Theta_u, u}^{(d_u)}
+        &= \operatorname{diag}_{k \in \mathcal{I}_u}\!\bigl(R_2(u\,\omega_k)\bigr),
+        \qquad \omega_k = \theta^{-2k/d_k},
+        \qquad k \in \bigl\{0, \dots, \tfrac{d_k}{2} - 1\bigr\}
+      \end{aligned}
+    intuition: 'Os três subespaços giram seus planos por $(t, y, x)$ sem alterar a tabela global de frequências $\omega_k$ do LLM.'
+    annotations:
+      - symbol: '(d_t, d_y, d_x)'
+        meaning: 'Partição par da cabeça (no *Prisma-8B* com $d_k = 128$: $32 + 48 + 48$, isto é, $16 + 24 + 24$ pares).'
+      - symbol: '\mathcal{I}_t, \mathcal{I}_y, \mathcal{I}_x'
+        meaning: 'Índices disjuntos cobrindo $\{0, \dots, d_k/2 - 1\}$ (contíguos: $[0, 16)$, $[16, 40)$, $[40, 64)$).'
+      - symbol: '\omega_k = \theta^{-2k/d_k}'
+        meaning: 'Frequência global herdada do RoPE 1D do *backbone*.'
+
+  - type: paragraph
+    text: 'Na origem $(0, 0, 0)$ da [Equação (15.3)](#cap15-eq-mrope-3d), cada bloco vale $I_2$. Numa sequência mista, o texto anterior usa $(m, m, m)$, um clipe $(G_t, G_h'', G_w'')$ iniciado em $m_0$ recebe $(m_0 + \tau, m_0 + r, m_0 + c)$ e o texto seguinte avança apenas para $m_0 + \max(G_t, G_h'', G_w'')$, poupando índices posicionais [@wang2024qwen2vl].'
+
+  - type: paragraph
+    text: 'O teorema seguinte prova as duas garantias estruturais do M-RoPE 3D.'
+
+  - type: callout
+    variant: theorem
+    id: cap15-thm-mrope-3d
+    title: 'Redução exata ao RoPE 1D no texto e invariância espaço-temporal relativa'
+    blocks:
+      - type: paragraph
+        text: 'Sob a [Equação (15.3)](#cap15-eq-mrope-3d) com $d_t, d_y, d_x$ pares somando $d_k$ e partição disjunta $\mathcal{I}_t \sqcup \mathcal{I}_y \sqcup \mathcal{I}_x = \{0, \dots, d_k/2 - 1\}$ sob $\omega_k = \theta^{-2k/d_k}$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Redução ao texto:** atribuir $(t, y, x) = (m, m, m)$ satisfaz $R_{\Theta;\,(m, m, m)}^{(3\text{D})} = R_{\Theta;\,m}^{(1\text{D})}$ identicamente.'
+          - text: '**Ortogonalidade e invariância 3D:** $\|R_{\Theta;\,(t, y, x)}^{(3\text{D})}\mathbf{q}\|_2 = \|\mathbf{q}\|_2$, e o produto interno entre $(t_1, y_1, x_1)$ e $(t_2, y_2, x_2)$ depende estritamente de $(\Delta t, \Delta y, \Delta x) = (t_2 - t_1,\, y_2 - y_1,\, x_2 - x_1)$:'
+      - type: formula
+        id: cap15-eq-mrope-relativo
+        label: "(15.4)"
+        latex: |
+          \bigl(R_{\Theta;\,(t_1, y_1, x_1)}^{(3\text{D})}\mathbf{q}\bigr)^\top
+          \bigl(R_{\Theta;\,(t_2, y_2, x_2)}^{(3\text{D})}\mathbf{k}\bigr)
+          = (\mathbf{q}^{(t)})^\top R_{\Theta_t, \Delta t}^{(d_t)} \mathbf{k}^{(t)}
+          + (\mathbf{q}^{(y)})^\top R_{\Theta_y, \Delta y}^{(d_y)} \mathbf{k}^{(y)}
+          + (\mathbf{q}^{(x)})^\top R_{\Theta_x, \Delta x}^{(d_x)} \mathbf{k}^{(x)}
+        intuition: 'A atenção 3D soma três interações ortogonais guiadas apenas pelas diferenças relativas em tempo, linha e coluna.'
+        annotations:
+          - symbol: '\Delta t, \Delta y, \Delta x'
+            meaning: 'Deslocamentos relativos de quadro, altura e largura.'
+          - symbol: '\mathbf{q}^{(t)}, \mathbf{q}^{(y)}, \mathbf{q}^{(x)}'
+            meaning: 'Subvetores de $\mathbf{q}$ nos subespaços $(d_t, d_y, d_x)$.'
+    proof:
+      idea: 'Com $\omega_k = \theta^{-2k/d_k}$ global, $(m, m, m)$ gira cada plano $k$ por $m\omega_k$, igualando o RoPE 1D; em vídeo, a forma bloco-diagonal separa os três eixos e $R_2(\alpha)^\top R_2(\beta) = R_2(\beta - \alpha)$ cancela as coordenadas absolutas.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1) Redução ao RoPE 1D:** tomando $t = y = x = m$ na [Equação (15.3)](#cap15-eq-mrope-3d), todo plano $k \in \mathcal{I}_t \sqcup \mathcal{I}_y \sqcup \mathcal{I}_x$ gira por $m\omega_k$ com a mesma frequência $\omega_k = \theta^{-2k/d_k}$, donde $R_{\Theta;\,(m,m,m)}^{(3\text{D})} = \operatorname{diag}_k(R_2(m\omega_k)) = R_{\Theta;\,m}^{(1\text{D})}$.'
+        - type: paragraph
+          text: '**(2) Fatoração por subespaços:** escrevendo $\mathbf{q} = [\mathbf{q}^{(t)};\, \mathbf{q}^{(y)};\, \mathbf{q}^{(x)}]$ e $\mathbf{k}$ de forma análoga, a estrutura bloco-diagonal decompõe o produto interno em:'
+        - type: formula
+          numbered: false
+          latex: |
+            \sum_{u \in \{t, y, x\}} \sum_{k \in \mathcal{I}_u} (\mathbf{q}_k)^\top R_2(u_1\omega_k)^\top R_2(u_2\omega_k)\,\mathbf{k}_k.
+        - type: paragraph
+          text: '**(3) Cancelamento e translação:** usando $R_2(\alpha)^\top R_2(\beta) = R_2(\beta - \alpha)$, cada bloco reduz-se a $R_2((u_2 - u_1)\omega_k)$, provando [(15.4)](#cap15-eq-mrope-relativo). Para posições iguais resulta $I_{d_k}$ (norma preservada); somar $(s_t, s_y, s_x)$ conserva $(\Delta t, \Delta y, \Delta x)$. $\square$'
+
+  - type: paragraph
+    text: 'No diagrama abaixo, acompanhe como o cubo $(T_f, H, W)$ mapeia-se nos blocos $(d_t, d_y, d_x)$ da cabeça e compare o caso de vídeo, imagem estática e texto.'
+
+  - type: diagram
+    id: cap15-diag-mrope-3d
+    title: 'Mapeamento do cubo de vídeo nos três subespaços do M-RoPE 3D'
+    engine: svg_asset
+    src: 'assets/diagrams/video-mrope-3d.svg'
+    caption: 'Cubo $T_f \times H \times W$ acoplado aos subespaços $(d_t, d_y, d_x)$ de $d_k$ com colapso ao RoPE 1D no texto.'
+    alt: 'Diagrama mostrando o cubo de vídeo (t, y, x) mapeado em três blocos de canais da cabeça (32, 48 e 48 para d_k = 128), contrastando vídeo (t, y, x livres), imagem estática (t fixo) e texto (t = y = x = m colapsando ao RoPE 1D).'
+
+  - type: paragraph
+    text: 'A animação seguinte traz esse mecanismo em movimento: observe as rotações relativas nos três blocos de vídeo e seu alinhamento exato quando surge um *token* textual.'
+
+  - type: animation
+    id: cap15-anim-mrope-3d
+    title: 'Dinâmica rotacional do M-RoPE 3D: vídeo, imagem e colapso ao RoPE 1D'
+    engine: manim_video
+    src: 'assets/animations/mrope-3d-espaco-tempo.mp4'
+    poster: 'assets/animations/mrope-3d-espaco-tempo-poster.png'
+    caption: 'Atribuição de frequências rotacionais 3D $(t, y, x)$ em vídeo, invariância relativa em $(\Delta t, \Delta y, \Delta x)$ e redução exata ao RoPE 1D no texto.'
+    alt: 'Animação em cinco passos ilustrando o cubo espaço-temporal de vídeo (t, y, x), a partição da cabeça d_k = 128 em três subespaços (t, y, x), as rotações independentes em espaço e tempo, o colapso exato ao RoPE 1D no texto (t = y = x = m) e a sequência multimodal contínua.'
+    steps:
+      - time_s: 0.0
+        label: '1. Cubo de vídeo (t, y, x)'
+        note: 'Quadros empilhados ($t \in \{0, 1, 2\}$) formam uma grade 3D após *Conv 3D* e *PatchMerger*.'
+      - time_s: 4.9
+        label: '2. Partição da cabeça (d_t, d_y, d_x)'
+        note: 'Os $64$ pares globais de $d_k = 128$ dividem-se em tempo (`16`), linha (`24`) e coluna (`24`).'
+      - time_s: 8.5
+        label: '3. Rotações 2D independentes'
+        note: 'Deslocamentos em $x$ ou $t$ giram apenas o plano correspondente, preservando invariância relativa em $(\Delta t, \Delta y, \Delta x)$.'
+      - time_s: 14.7
+        label: '4. Colapso ao RoPE 1D no texto'
+        note: 'Com $t = y = x = m$, os três planos sincronizam e coincidem exatamente com o RoPE 1D.'
+      - time_s: 19.1
+        label: '5. Sequência multimodal contínua'
+        note: 'Vídeo e texto seguem na mesma linha posicional sem pesos extras nem perda de compatibilidade.'
+
+  - type: paragraph
+    text: 'Na divisão contígua `(16, 24, 24)`, o tempo $t$ ocupa as $16$ maiores frequências ($\omega_0 = 1$ até $\omega_{15}$). Concretizemos agora todas as três submetas no *Prisma-8B*.'
+
+  - type: worked_example
+    id: cap15-we-orcamento-mrope
+    kind: worked_example
+    title: 'Exemplo 15.1: Vídeo de 10 minutos no Prisma-8B e redução do M-RoPE 3D em $d_k = 128$'
+    setup: 'Dimensione um vídeo de $D = 10\text{ min}$ ($600\text{ s}$) no *Prisma-8B* (janela $32\,768$, $128\text{ KiB/token}$, $d_k = 128$, $\theta = 10\,000$, $N_v'' = 256$, $T_{\text{txt}} = 256$) comparando Regime A ($0{,}5\text{ FPS}, 4\times$) e Regime B ($2\text{ FPS}, 1\times$). Em seguida, verifique numericamente a redução do M-RoPE 3D (`32 + 48 + 48`) ao RoPE 1D em $m = 5$.'
+    verified_by: 'verification/cap15_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Tokens totais e fração da janela de 32 K'
+        subgoal: '1. Dimensionar tokens, janela e KV cache'
+        text: 'Pela [Equação (15.1)](#cap15-eq-tokens-video) com $D = 600\text{ s}$ e $N_v'' = 256$:'
+        formula: |
+          \begin{aligned}
+            \text{Regime A ($0{,}5\text{ FPS},\, 4\times$):}\quad
+            T_f^{(A)} &= 300,\quad
+            N_{\text{vid}}^{(A)} = 75 \cdot 256 = 19\,200,\quad
+            T_{\text{tot}}^{(A)} = 19\,456 \;\;(59{,}38\% \text{ de } 32\,768), \\
+            \text{Regime B ($2\text{ FPS},\, 1\times$):}\quad
+            T_f^{(B)} &= 1\,200,\quad
+            N_{\text{vid}}^{(B)} = 1\,200 \cdot 256 = 307\,200,\quad
+            T_{\text{tot}}^{(B)} = 307\,456 \;\;(938{,}28\% \text{ de } 32\,768).
+          \end{aligned}
+        blocks:
+          - type: paragraph
+            text: 'O vídeo do Regime A ocupa $58{,}59\%$ da janela de $32\,768$ *tokens*; o Regime B exige $16\times$ mais *tokens* e estoura a janela em $9{,}38\times$.'
+      - label: 'Passo 2 — Memória de KV cache em GiB'
+        subgoal: '1. Dimensionar tokens, janela e KV cache'
+        text: 'Com $128\text{ KiB/token}$ ($8\,192$ *tokens* por GiB):'
+        formula: |
+          M_{\text{KV}}^{(A,\text{vid})} = \frac{19\,200}{8\,192} = 2{,}34375\text{ GiB}\;\;(2{,}375\text{ GiB com texto}),
+          \qquad
+          M_{\text{KV}}^{(B,\text{vid})} = \frac{307\,200}{8\,192} = 37{,}50\text{ GiB}\;\;(37{,}53125\text{ GiB com texto}).
+      - label: 'Passo 3 — Frequências globais e redução 1D em $d_k = 128$'
+        subgoal: '2. Particionar a cabeça (d_t, d_y, d_x) com espectro global'
+        text: 'Em `(32, 48, 48)` ($16 + 24 + 24$ pares) sob $\omega_k = 10\,000^{-2k/128}$, as fronteiras valem $\omega_0 = 1{,}0\text{ rad}$ ($t$), $\omega_{16} = 10\,000^{-32/128} = 0{,}1\text{ rad}$ ($y$) e $\omega_{40} = 10\,000^{-80/128} \approx 0{,}003162\text{ rad}$ ($x$). Em texto $m = 5$ com $(5, 5, 5)$ e par $[1, 0]$ em cada fronteira, os ângulos $5{,}0$, $0{,}5$ e $0{,}01581\text{ rad}$ geram $[0{,}2837, -0{,}9589]$, $[0{,}8776, 0{,}4794]$ e $[0{,}9999, 0{,}0158]$, idênticos ao RoPE 1D nos $64$ planos.'
+      - label: 'Passo 4 — Rotação relativa entre patches de vídeo'
+        subgoal: '3. Verificar redução 1D no texto e invariância 3D em vídeo'
+        faded: true
+        prompt: 'Para dois *patches* em $(2, 3, 7)$ e $(6, 8, 7)$ sob `(32, 48, 48)`, qual é o ângulo relativo no par $k = 16$ e qual subespaço vira identidade?'
+        text: 'Com $(\Delta t, \Delta y, \Delta x) = (4, 5, 0)$ e $k = 16 \in \mathcal{I}_y$, o ângulo relativo vale $\Delta y \cdot \omega_{16} = 5 \cdot 0{,}1 = 0{,}5\text{ rad}$; como $\Delta x = 0$, o subespaço horizontal reduz-se a $R_{\Theta_x, 0}^{(48)} = I_{48}$.'
+    takeaway: 'Combinar $0{,}5\text{ FPS}$ e compressão $4\times$ derruba o *KV cache* de $37{,}5\text{ GiB}$ para $2{,}34\text{ GiB}$, enquanto o espectro global preserva o RoPE 1D exato no texto.'
+
+  - type: heading
+    id: cap15-implementacao-verificacao
+    level: 2
+    text: 'Implementação executável do M-RoPE 3D'
+
+  - type: paragraph
+    text: 'Estendemos o [RoPE-2D](cap02#cap02-code-rope2d-grid) para `apply_mrope_3d` em PyTorch com $d_k = 128$ e partição `(32, 48, 48)`, auditando via `torch.allclose` em $< 10^{-6}$ a identidade com `apply_rope_1d` no texto e a invariância a translações 3D em vídeo.'
+
+  - type: codewalk
+    id: cap15-code-mrope-3d
+    title: 'M-RoPE 3D executável: identidade com RoPE 1D e invariância a translações 3D'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+
+
+      def rotate_pairs(
+          x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+      ) -> torch.Tensor:
+          x_even, x_odd = x[..., 0::2], x[..., 1::2]
+          rot_even = x_even * cos - x_odd * sin
+          rot_odd = x_even * sin + x_odd * cos
+          return torch.stack((rot_even, rot_odd), dim=-1).flatten(-2)
+
+
+      def apply_rope_1d(
+          x: torch.Tensor, pos: torch.Tensor, theta: float = 10000.0
+      ) -> torch.Tensor:
+          d_k = x.shape[-1]
+          inv_freq = 1.0 / (theta ** (torch.arange(0, d_k, 2, dtype=x.dtype) / d_k))
+          angles = torch.outer(pos.to(x.dtype), inv_freq)[None, None, :, :]
+          return rotate_pairs(x, angles.cos(), angles.sin())
+
+
+      def apply_mrope_3d(
+          x: torch.Tensor,
+          pos_3d: torch.Tensor,
+          sections: tuple[int, int, int] = (32, 48, 48),
+          theta: float = 10000.0,
+      ) -> torch.Tensor:
+          d_k = x.shape[-1]
+          assert sum(sections) == d_k and all(s % 2 == 0 for s in sections)
+          pair_secs = tuple(s // 2 for s in sections)
+          inv_freq = 1.0 / (theta ** (torch.arange(0, d_k, 2, dtype=x.dtype) / d_k))
+          freq_t, freq_y, freq_x = inv_freq.split(pair_secs)
+          ang_t = torch.outer(pos_3d[0].to(x.dtype), freq_t)
+          ang_y = torch.outer(pos_3d[1].to(x.dtype), freq_y)
+          ang_x = torch.outer(pos_3d[2].to(x.dtype), freq_x)
+          angles = torch.cat((ang_t, ang_y, ang_x), dim=-1)[None, None, :, :]
+          return rotate_pairs(x, angles.cos(), angles.sin())
+
+
+      if __name__ == "__main__":
+          torch.manual_seed(15)
+          B, h, d_k = 1, 4, 128
+          sections = (32, 48, 48)
+
+          # 1) Texto: t == y == x == m reduz identicamente ao RoPE 1D
+          T_txt = 16
+          x_txt = torch.randn(B, h, T_txt, d_k, dtype=torch.float64)
+          m = torch.arange(T_txt)
+          pos_txt = torch.stack((m, m, m), dim=0)
+          out_1d = apply_rope_1d(x_txt, m)
+          out_3d = apply_mrope_3d(x_txt, pos_txt, sections=sections)
+          assert torch.allclose(out_3d, out_1d, atol=1e-6)
+
+          # 2) Video: produto escalar invariante sob translacao 3D (dt, dy, dx)
+          gt, gh, gw = 3, 4, 4
+          N_vid = gt * gh * gw
+          q = torch.randn(B, h, N_vid, d_k, dtype=torch.float64)
+          k = torch.randn(B, h, N_vid, d_k, dtype=torch.float64)
+          tt, yy, xx = torch.meshgrid(
+              torch.arange(gt), torch.arange(gh), torch.arange(gw), indexing="ij"
+          )
+          pos0 = torch.stack((tt.reshape(-1), yy.reshape(-1), xx.reshape(-1)), dim=0)
+          shift = torch.tensor([[5], [7], [11]])
+          pos1 = pos0 + shift
+
+          q0, k0 = apply_mrope_3d(q, pos0, sections), apply_mrope_3d(k, pos0, sections)
+          q1, k1 = apply_mrope_3d(q, pos1, sections), apply_mrope_3d(k, pos1, sections)
+          s0 = (q0 @ k0.transpose(-2, -1)) / (d_k ** 0.5)
+          s1 = (q1 @ k1.transpose(-2, -1)) / (d_k ** 0.5)
+          assert torch.allclose(s0, s1, atol=1e-6)
+          assert torch.allclose(q0.norm(dim=-1), q.norm(dim=-1), atol=1e-6)
+          err_1d = (out_3d - out_1d).abs().max().item()
+          err_3d = (s0 - s1).abs().max().item()
+          print(f"err_rope1d={err_1d:.2e}, err_shift3d={err_3d:.2e}")
+    annotations:
+      - lines: "5-11"
+        note: 'Rotações $2\times 2$ em $O(d_k)$ sobre pares `(0::2, 1::2)`.'
+        shape: '(B, h, T, 128)'
+        eq_ref: '#cap15-eq-mrope-3d'
+      - lines: "23-38"
+        note: '**2. Particionar `(32, 48, 48)` com espectro global:** fatiar `inv_freq` em `(16, 24, 24)` preserva $\omega_k$.'
+        shape: 'pos_3d: (3, T) -> angles: (1, 1, T, 64)'
+        eq_ref: '#cap15-eq-mrope-3d'
+      - lines: "47-53"
+        note: '**3. Redução 1D no texto:** `stack(m, m, m)` iguala `apply_rope_1d` com erro zero.'
+        shape: 'out_1d, out_3d: (1, 4, 16, 128)'
+        eq_ref: '#cap15-thm-mrope-3d'
+      - lines: "63-72"
+        note: '**3. Invariância 3D em vídeo:** deslocar por `(5, 7, 11)` conserva *scores* e normas.'
+        shape: 's0, s1: (1, 4, 48, 48)'
+        eq_ref: '#cap15-eq-mrope-relativo'
+
+  - type: paragraph
+    text: 'Em `float64`, a redução textual alcança `err_rope1d = 0.00e+00` e a translação `(5, 7, 11)` entrega `err_shift3d` em $\sim 10^{-15}$, confirmando o [Teorema](#cap15-thm-mrope-3d).'
+
+  - type: checkpoint
+    id: cap15-chk-mrope-espectro-global
+    title: 'Por que preservar $\omega_k$ global nos subespaços?'
+    prompt: 'Por que o M-RoPE 3D `(32, 48, 48)` mantém $\omega_k = \theta^{-2k/128}$ global em vez de reiniciar $\theta^{-2j/32}$ em $t$ e $\theta^{-2j/48}$ em $y$ e $x$?'
+    answer:
+      - type: paragraph
+        text: 'Apenas o espectro global garante $R_{(m,m,m)}^{(3\text{D})} = R_m^{(1\text{D})}$ no texto, preservando os pesos linguísticos pré-treinados sem retreino do zero. Reiniciar o expoente por eixo mudaria as frequências em $y$ e $x$ ($k=16$ saltaria de $0{,}1$ para $1{,}0\text{ rad}$). Critério: acertou se ligou o espectro global à compatibilidade exata com o RoPE 1D.'
+
+  - type: paragraph
+    text: 'Amostragem temporal, *Conv 3D*, *SlowFast* e M-RoPE 3D viabilizam minutos de vídeo no *Prisma-8B*, mas vídeos longos ainda sobrecarregam o *prefill* e o *KV cache*. No [Capítulo 16](cap16), estudamos a física da inferência multimodal e a poda dinâmica de *tokens* redundantes (*FastV* e *ToMe*).'
+
+  - type: heading
+    id: cap15-exercicios
+    level: 2
+    text: 'Exercícios'
+
+  - type: exercise
+    id: cap15-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 10
+    source_chapters:
+      - cap15
+      - cap06
+    title: 'Orçamento de vídeo com *Conv 3D* ($P_t = 2$) e *PatchMerger* $2\times 2$'
+    prompt:
+      - type: paragraph
+        text: 'Um clipe de $D = 3\text{ min}$ ($180\text{ s}$) em $448 \times 672\text{ px}$ é amostrado a $2\text{ FPS}$ com $P = 14$, *Conv 3D* ($P_t = 2$) e *PatchMerger* $2\times 2$ ([Equação (6.2)](cap06#cap06-eq-patchmerger)). **(a)** Calcule $T_f$, $N_v''$ e $N_{\text{vid}}$. **(b)** Calcule o *KV cache* (em **GiB**) só do vídeo no *Prisma-8B* ([Tabela 0.3](cap00#cap00-tab-prisma-specs)) e informe no verificador.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe fatias temporais ($T_f / 2$) dos *tokens* por quadro ($N_v / 4$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(15.1)](#cap15-eq-tokens-video), [(15.2)](#cap15-eq-compressao-video) e $8\,192$ *tokens/GiB*.'
+    numeric_check:
+      expected: 8.4375
+      tol_abs: 0.02
+      unit: 'GiB'
+      placeholder: 'Ex.: 4,25'
+      traps:
+        - value: 16.875
+          tol_abs: 0.02
+          feedback: 'Faltou dividir $T_f$ pelo passo temporal $P_t = 2$ da *Conv 3D*.'
+        - value: 33.75
+          tol_abs: 0.02
+          feedback: 'Faltou aplicar a redução $4\times$ do *PatchMerger* $2\times 2$ sobre $N_v = 1\,536$.'
+        - value: 9.0597
+          tol_abs: 0.05
+          feedback: 'Valor em GB decimal ($10^9\text{ B}$); divida por $2^{30}\text{ B}$ para GiB.'
+        - value: 4.21875
+          tol_abs: 0.02
+          feedback: 'Faltou o fator $2$ de chaves ($K$) e valores ($V$) no *KV cache*.'
+    solution:
+      strategy: 'Multiplicar fatias temporais pós-$P_t$ pelos *tokens* espaciais pós-$2\times 2$ e converter via $8\,192$ *tokens/GiB*.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $T_f = 180 \cdot 2 = 360$ quadros $\Rightarrow 180$ fatias ($P_t = 2$). A grade $32 \times 48 = 1\,536$ cai para $N_v'' = 384$ após fusão $2\times 2$, dando $N_{\text{vid}} = 180 \cdot 384 = 69\,120$ *tokens*.'
+        - type: paragraph
+          text: '**(b)** A $128\text{ KiB/token}$ ($8\,192$ *tokens/GiB*), $M_{\text{KV}} = 69\,120 / 8\,192 = 8{,}4375\text{ GiB}$ ($8\,640\text{ MiB}$).'
+      audit_points:
+        - 'Obteve $180$ fatias, $N_v'' = 384$ e $N_{\text{vid}} = 69\,120$.'
+        - 'Converteu em GiB binário chegando a $8{,}4375\text{ GiB}$.'
+      common_pitfall: 'Omitir um fator da redução $8\times$ ou usar GB decimal ($9{,}06\text{ GB}$).'
+      sanity_check: 'Sem compressão ($8\times$), seriam $67{,}5\text{ GiB} = 8 \times 8{,}4375\text{ GiB}$.'
+      insight: 'Mesmo com compressão $8\times$, $3$ min em alta resolução dobram $32\text{ K}$.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap15-ex-02
+    number: 2
+    level: fading
+    archetype: variation_chain
+    difficulty: 2
+    paper_time_min: 14
+    source_chapters:
+      - cap15
+      - cap02
+    title: 'Variação no M-RoPE 3D: texto, imagem estática e vídeo'
+    prompt:
+      - type: paragraph
+        text: 'Em $d_k = 6$, partição $(2, 2, 2)$, $\omega_k = 64^{-2k/6}$ ($1, \frac{1}{4}, \frac{1}{16}$), $\mathbf{q} = [1, 0, 1, 0, 1, 0]^\top$ e $\mathbf{k} = [0, 1, 1, 0, 1, 0]^\top$: **(a)** ache o *score* em $(\Delta t, \Delta y, \Delta x)$; **(b)** avalie em texto $m_1 = 4, m_2 = 6$ vs. RoPE 1D; **(c)** avalie em imagem $(10, 2, 3)$ e $(10, 6, 11)$; **(d)** ponha $\Delta t = 2$ com $(\Delta y, \Delta x) = (4, 8)$ e teste translação por $(+5, +7, +9)$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Avalie $[1, 0] R_2(\phi) [0, 1]^\top$ em $t$ e $[1, 0] R_2(\phi) [1, 0]^\top$ em $y, x$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(15.4)](#cap15-eq-mrope-relativo) (extensão de [(2.5)](cap02#cap02-eq-rope2d-relativo)).'
+    solution:
+      strategy: 'Escrever $S(\Delta t, \Delta y, \Delta x)$ e avaliar em texto, imagem e vídeo.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Pela [(15.4)](#cap15-eq-mrope-relativo), $S(\Delta t, \Delta y, \Delta x) = -\sin(\Delta t) + \cos(\Delta y / 4) + \cos(\Delta x / 16)$.'
+        - type: paragraph
+          text: '**(b)** Texto $(2, 2, 2)$: $-\sin 2 + \cos 0{,}5 + \cos 0{,}125 \approx 0{,}9605$, idêntico ao RoPE 1D.'
+        - type: paragraph
+          text: '**(c)** Imagem $(0, 4, 8)$: $0 + \cos 1 + \cos 0{,}5 \approx 1{,}4179$; bloco temporal $I_2$.'
+        - type: paragraph
+          text: '**(d)** Vídeo $(2, 4, 8)$: $1{,}4179 - \sin 2 \approx 0{,}5086$; somar $(+5, +7, +9)$ mantém $(2, 4, 8)$ e o *score*.'
+      audit_points:
+        - 'Derivou $S = -\sin(\Delta t) + \cos(\Delta y/4) + \cos(\Delta x/16)$.'
+        - 'Confirmou $0{,}9605$ (texto), $1{,}4179$ (imagem com $I_2$ em $t$) e $0{,}5086$ (vídeo invariante).'
+      common_pitfall: 'Inverter o sinal de $-\sin(\Delta t)$ ou não igualar $\Delta t = \Delta y = \Delta x$ no texto.'
+      sanity_check: 'Em $(0, 0, 0)$, $S = 0 + 1 + 1 = 2 = \mathbf{q}^\top\mathbf{k}$.'
+      insight: 'A imparidade de $-\sin(\Delta t)$ distingue passado de futuro no vídeo.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap15-ex-03
+    number: 3
+    level: diagnosis
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap15
+      - cap02
+    title: 'Avaliação de tese: frequências por eixo e avanço pós-vídeo'
+    prompt:
+      - type: paragraph
+        text: 'Prove ou refute com contraexemplo: “Para adaptar um LLM RoPE 1D ($d_k = 128, \theta = 10\,000$) ao M-RoPE 3D `(32, 48, 48)`, basta aplicar três RoPEs 1D independentes com $\tilde{\omega}_j^{(u)} = \theta^{-2j/d_u}$; além disso, um clipe $(10, 16, 16)$ exige avançar o texto seguinte em $2\,560$ posições para evitar colisões.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste $k = 16$ na 1.ª cláusula e as coordenadas máximas do cubo na 2.ª.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare [(15.3)](#cap15-eq-mrope-3d) com $\tilde{\omega}_j^{(u)}$ em $d_y = 48$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Qual índice supera $t \le m_0 + 9$ e $y, x \le m_0 + 15$?'
+    solution:
+      verdict: 'Falsa em ambas: reiniciar $\theta^{-2j/d_u}$ quebra a redução ao RoPE 1D, e o avanço pós-vídeo exige só $\max(10, 16, 16) = 16$, não $2\,560$.'
+      strategy: 'Exibir a discrepância em $k = 16$ e construir a indexação livre de colisão em $m_0 + 16$.'
+      steps:
+        - type: paragraph
+          text: '**1.ª cláusula:** no RoPE 1D ($d_k = 128$), $k = 16$ tem $\omega_{16} = 10\,000^{-32/128} = 0{,}1\text{ rad}$. Reiniciando em $d_y = 48$, $j = 0$ recebe $\tilde{\omega}_0^{(y)} = 1{,}0\text{ rad}$ ($10\times$ maior; em $x$, $k = 40$ salta $316\times$), logo $R_{(1,1,1)}^{(3\text{D})} \ne R_1^{(1\text{D})}$, descalibrando o texto.'
+        - type: paragraph
+          text: '**2.ª cláusula:** o cubo $(10, 16, 16)$ cobre $t \in [m_0, m_0 + 9]$ e $y, x \in [m_0, m_0 + 15]$. O texto seguinte em $(m_0 + 16, m_0 + 16, m_0 + 16)$ evita colisões e poupa $2\,544$ índices.'
+      audit_points:
+        - 'Classificou ambas as cláusulas como falsas.'
+        - 'Contrastou $\omega_{16} = 0{,}1$ com $\tilde{\omega}_0^{(y)} = 1{,}0\text{ rad}$.'
+        - 'Mostrou que $m_0 + 16$ supera os três eixos do cubo.'
+      common_pitfall: 'Confundir total de *tokens* ($2\,560$) com o maior índice posicional necessário ($16$).'
+      sanity_check: 'Para cubo $1 \times 1 \times 1$, $\max(1, 1, 1) = 1$ recupera o avanço unitário textual.'
+      insight: 'Avançar por $\max(G_t, G_h'', G_w'')$ evita estourar cedo a faixa angular do RoPE.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap15-ex-04
+    number: 4
+    level: application
+    archetype: construct
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap15
+      - cap06
+    title: 'Dimensionamento *SlowFast* sob orçamento rígido'
+    prompt:
+      - type: paragraph
+        text: 'Numa gravação de $480\text{ s}$ a $1\text{ FPS}$ ($T_f = 480$) sob *SlowFast* com $\alpha = 6$ ($N_{\text{alta}} = 256$): **(a)** ache $T_{\text{slow}}$ e $T_{\text{fast}}$; **(b)** ache o maior inteiro $N_{\text{baixa}}$ com $N_{\text{vid}} \le 30\,080$ (informe no verificador); **(c)** calcule o corte percentual linear e quadrático frente a $480 \times 256$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Desconte os *tokens* *Slow* de $30\,080$ antes de dividir por $T_{\text{fast}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use [(15.2)](#cap15-eq-compressao-video) com $T_{\text{fast}} = T_f - T_{\text{slow}}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Para fração $r = N_{\text{vid}} / N_{\text{cheio}}$, o corte quadrático é $1 - r^2$.'
+    numeric_check:
+      expected: 24
+      tol_abs: 0.5
+      unit: 'tokens/quadro'
+      placeholder: 'Ex.: 16,0'
+      traps:
+        - value: 20
+          tol_abs: 0.5
+          feedback: 'Você dividiu a sobra ($9\,600$) por $T_f = 480$ em vez de $T_{\text{fast}} = 400$.'
+        - value: 62.67
+          tol_abs: 0.5
+          feedback: 'Média uniforme $30\,080 / 480$, ignorando os $256$ *tokens* dos quadros *Slow*.'
+        - value: 32
+          tol_abs: 0.5
+          feedback: 'Revise o saldo: $30\,080 - 80 \cdot 256 = 9\,600$ divididos por $400$ quadros *Fast*.'
+        - value: 48
+          tol_abs: 0.5
+          feedback: 'Não há fator $P_t = 2$ extra no ramo *Fast* neste problema.'
+    solution:
+      strategy: 'Subtrair o custo fixo do ramo *Slow*, dividir o saldo por $T_{\text{fast}}$ e computar $1 - r$ e $1 - r^2$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $T_f = 480$ e $\alpha = 6$, temos $T_{\text{slow}} = 480/6 = 80$ quadros *Slow* e $T_{\text{fast}} = 480 - 80 = 400$ quadros *Fast*.'
+        - type: paragraph
+          text: '**(b)** O ramo *Slow* consome $80 \times 256 = 20\,480$ *tokens*, restando $30\,080 - 20\,480 = 9\,600$ *tokens* para $400$ quadros *Fast*: $N_{\text{baixa}} = 9\,600 / 400 = 24$ *tokens/quadro*.'
+        - type: paragraph
+          text: '**(c)** Sem *SlowFast*, seriam $480 \times 256 = 122\,880$ *tokens*. A razão $r = 30\,080 / 122\,880 = 47/192$ gera corte de $1 - r = 75{,}52\%$ em *tokens* e $1 - r^2 = 94{,}01\%$ em pares quadráticos.'
+      audit_points:
+        - 'Separou $T_{\text{slow}} = 80$ e $T_{\text{fast}} = 400$.'
+        - 'Obteve saldo de $9\,600$ e $N_{\text{baixa}} = 24$ *tokens/quadro*.'
+        - 'Calculou cortes de $75{,}52\%$ (linear) e $94{,}01\%$ (quadrático).'
+      common_pitfall: 'Dividir o saldo por $480$ em vez de $400$, subestimando $N_{\text{baixa}}$ em $20$.'
+      sanity_check: '$80 \cdot 256 + 400 \cdot 24 = 20\,480 + 9\,600 = 30\,080$.'
+      insight: 'O *SlowFast* cobre $8$ min a $1\text{ FPS}$ com detalhe cirúrgico pleno a cada $6\text{ s}$.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap15-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 18
+    source_chapters:
+      - cap15
+      - cap10
+      - cap06
+    title: 'Cruzamento quadrático no *Prisma-8B* para vídeo: ViT vs. LLM'
+    prompt:
+      - type: paragraph
+        text: 'Um vídeo de $120\text{ s}$ em $448 \times 448\text{ px}$ ($P = 14$, *PatchMerger* $2\times 2 \Rightarrow N_v = 1\,024, N_v'' = 256$) roda no *Prisma-8B* ([Equação (10.1)](cap10#cap10-eq-flops-vlm), [Tabela 10.1](cap10#cap10-tab-prisma8b-constantes)) com $\eta_{\text{mask}} = 1$, $T_{\text{txt}} = 256$ e ViT por fatia *Conv 3D* ($P_t = 2$, desprezando $+0{,}16\%$ da patchificação 3D): **(a)** a $2\text{ FPS}$ ($120$ fatias), compare $T_{\text{tot}}$ com $T^\star = 26\,624$; **(b)** calcule em TFLOPs $C_{\text{ViT}}$, $C_{\text{proj}}$, $C_{\text{LLM}}^{\text{lin}}$ e $C_{\text{LLM}}^{\text{quad}}$; **(c)** explique a migração do gargalo para o LLM e ache $\text{FPS}_{\max}$ para $N_{\text{vid}} \le T^\star$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Trate o ViT como $120$ fatias isoladas de $1\,024$ e o LLM como sequência única $T_{\text{tot}}$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Tabela 10.1](cap10#cap10-tab-prisma8b-constantes) em [(15.1)](#cap15-eq-tokens-video).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Compare $N_v = 1\,024 < N_v^\star$ e resolva $(120\,\text{FPS}/2)\cdot 256 \le 26\,624$.'
+    solution:
+      strategy: 'Somar o ViT linear em fatias e o projetor com os termos linear e quadrático do LLM.'
+      steps:
+        - type: paragraph
+          text: '**(a)** $G_t = 120$ fatias geram $N_{\text{vid}} = 30\,720$ e $T_{\text{tot}} = 30\,976 > T^\star = 26\,624$ ($1{,}16\times$): a atenção do LLM supera as camadas lineares.'
+        - type: paragraph
+          text: '**(b)** ViT por fatia ($1\,024$): $0{,}8433 + 0{,}1305 = 0{,}9737\text{ TFLOPs} \Rightarrow C_{\text{ViT}} = 116{,}85\text{ TFLOPs}$ ($11{,}08\%$); $C_{\text{proj}} = 2{,}19\text{ TFLOPs}$ ($0{,}21\%$); $C_{\text{LLM}}^{\text{lin}} = 432{,}38\text{ TFLOPs}$ ($41{,}00\%$); $C_{\text{LLM}}^{\text{quad}} = 503{,}06\text{ TFLOPs}$ ($47{,}71\%$). Total: $1\,054{,}48\text{ TFLOPs}$.'
+        - type: paragraph
+          text: '**(c)** Com $1\,024 \ll N_v^\star = 6\,608$, o ViT é linear em $G_t$, mas o LLM cresce com $G_t^2$. Para $N_{\text{vid}} \le 26\,624$, cabem $104$ fatias ($208$ quadros), logo $\text{FPS}_{\max} = 208/120 = 26/15 \approx 1{,}73\text{ FPS}$.'
+      audit_points:
+        - 'Obteve $T_{\text{tot}} = 30\,976 > T^\star = 26\,624$.'
+        - 'Calculou $116{,}85$, $2{,}19$, $432{,}38$ e $503{,}06\text{ TFLOPs}$ (total $1\,054{,}48$).'
+        - 'Ligou $N_v \ll N_v^\star$ à linearidade do ViT e achou $\text{FPS}_{\max} \approx 1{,}73$.'
+      common_pitfall: 'Aplicar o termo quadrático do ViT sobre $122\,880$ *patches* concatenados em vez de $120$ fatias isoladas.'
+      sanity_check: '$C_{\text{LLM}}^{\text{quad}} / C_{\text{LLM}}^{\text{lin}} = 503{,}06 / 432{,}38 = 1{,}1635 = 30\,976 / 26\,624$.'
+      insight: 'Motiva a poda de *tokens* dentro do decodificador no [Capítulo 16](cap16): quase metade dos FLOPs já reside na atenção do LLM.'
+      verified_by: 'verification/cap15_verify.py::verify_ex_05'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: wang2024qwen2vl
+        context: 'Introduz *Conv 3D* ($P_t = 2$), duplicação temporal para imagens, *PatchMerger* $2\times 2$ e M-RoPE 3D.'
+      - cite: li2024llavaonevision
+        context: 'Transferência imagem/multi-imagem/vídeo com *pooling* bilinear espacial e controle espaço vs. tempo.'
+      - cite: bolya2022tome
+        context: 'Fusão de *tokens* semelhantes (*Token Merging*), estendida a quadros redundantes.'
+      - cite: dehghani2023navit
+        context: 'Empacotamento sem *padding* para sequências visuais variáveis em vídeo e *SlowFast*.'
+      - cite: dao2022flashattention
+        context: 'Atenção exata com memória linear em sequências longas de vídeo.'

@@ -1,0 +1,733 @@
+id: cap14
+kind: chapter
+number: "14"
+title: '*Grounding* Espacial, Localização, Leitura de Documentos e OCR em Alta Resolução'
+summary: 'Discretização de caixas delimitadoras em tokens invariantes à escala, derivação exata de IoU e GIoU, critério de legibilidade x-height sob resolução dinâmica, métrica ANLS do DocVQA e implementação verificável em PyTorch.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Responder “há um valor total na nota fiscal” não basta para um agente ou auditor automático: precisamos saber *qual número exato* aparece e *em qual retângulo da página* ele está impresso. Como um VLM autorregressivo gera coordenadas espaciais contínuas emitindo apenas *tokens* discretos, e por que a resolução efetiva decide se uma letra de $8\text{ pt}$ vira texto legível ou borrão indistinguível?'
+
+  - type: chapter_contract
+    context: 'Conecta resolução dinâmica ([Capítulo 02](cap02#cap02-tab-estrategias-res)), conectores ([Capítulo 06](cap06#cap06-tab-conectores)) e pós-treinamento visual ([Capítulo 12](cap12) e [Capítulo 13](cap13)) à localização precisa e à leitura de documentos densos.'
+    prerequisites:
+      - 'Patchificação e estratégias *AnyRes* e nativa ([Capítulo 01](cap01#cap01-eq-patchificacao) e [Capítulo 02](cap02#cap02-tab-estrategias-res)).'
+      - 'Orçamento de *tokens* pós-conector ([Capítulo 06](cap06#cap06-tab-conectores)) e fontes de dados OCR ([Capítulo 08](cap08#cap08-tab-fontes-dados)).'
+      - 'Ajuste fino visual e recompensas verificáveis ([Capítulo 12](cap12) e [Capítulo 13](cap13)).'
+    objectives:
+      - 'Formular a quantização de caixas em grade $[0, Q-1]$, provando a cota $W/(2Q)$ e a invariância à escala.'
+      - 'Derivar e calcular exatamente a IoU e a GIoU para caixas sobrepostas e disjuntas.'
+      - 'Dimensionar *x-height* em documentos sob *resize*, *AnyRes* e resolução nativa, avaliando leituras via ANLS.'
+      - 'Implementar e verificar em PyTorch o *pipeline* de quantização espacial, IoU/GIoU e ANLS.'
+    key_terms:
+      - term: '*Grounding* espacial'
+        role: 'Vínculo verificável entre menções textuais e coordenadas geométricas na imagem.'
+      - term: 'Quantização de caixa'
+        role: 'Mapeamento de coordenadas em pixels para inteiros discretos em $[0, Q-1]$.'
+      - term: 'GIoU'
+        role: 'Extensão contínua da IoU em $[-1, 1]$ que penaliza o espaço vazio na envolvente $C$.'
+      - term: '*x-height*'
+        role: 'Altura em pixels das minúsculas sem ascendentes, parâmetro físico da legibilidade em OCR.'
+      - term: 'ANLS'
+        role: 'Métrica de leitura documental por distância de edição normalizada com corte em $\tau = 0{,}5$.'
+
+  - type: heading
+    id: cap14-discretizacao-caixas
+    level: 2
+    text: 'Discretização de caixas delimitadoras em tokens'
+
+  - type: paragraph
+    text: 'Detectores clássicos preveem coordenadas por cabeças lineares dedicadas de regressão contínua. Em um VLM autorregressivo, preservar uma interface textual única exige converter cada caixa delimitadora (*bounding box*) $(x_1, y_1, x_2, y_2)$ em quatro *tokens* discretos sobre uma grade normalizada de $Q$ níveis.'
+
+  - type: paragraph
+    text: 'Duas convenções predominam. O PaliGemma [@beyer2024paligemma] adiciona $Q = 1\,024$ *tokens* dedicados `<loc0000>` a `<loc1023>` na ordem $[y_1, x_1, y_2, x_2]$, usando um *token* por coordenada. O Qwen2-VL [@wang2024qwen2vl] normaliza em $Q = 1\,000$ níveis (`0` a `999`) e serializa texto estruturado `[x1, y1, x2, y2]` com o próprio vocabulário numérico.'
+
+  - type: paragraph
+    text: 'Para manter precisão subpixel independente do tamanho da imagem, dividimos $[0, W]$ e $[0, H]$ em $Q$ células uniformes e reconstruímos cada índice no centro geométrico da célula. Esse esquema limita simetricamente o erro de quantização no interior e nas bordas.'
+
+  - type: formula
+    id: cap14-eq-quantizacao-caixa
+    label: "(14.1)"
+    latex: |
+      q_x(x) = \operatorname{clip}\!\left(\left\lfloor \frac{x}{W}\,Q \right\rfloor,\, 0,\, Q - 1\right),
+      \qquad
+      \hat{x}(q_x) = \frac{q_x + 0{,}5}{Q}\,W
+    intuition: 'Mapeia coordenadas contínuas em $Q$ faixas iguais e dequantiza no ponto médio de cada faixa.'
+    annotations:
+      - symbol: 'Q'
+        meaning: 'Número de níveis discretos da grade (adotamos $Q = 1\,000$ como padrão).'
+      - symbol: 'q_x \in \{0, \dots, Q-1\}'
+        meaning: 'Índice inteiro gerado pelo VLM para $x \in [0, W]$ (análogo para $q_y$ em $[0, H]$).'
+      - symbol: '\hat{x}(q_x)'
+        meaning: 'Coordenada reconstruída em pixels no centro da célula.'
+
+  - type: paragraph
+    text: 'Teste a [Equação (14.1)](#cap14-eq-quantizacao-caixa) em uma largura $W = 1\,000\text{ px}$ com $Q = 1\,000$: para $x = 0$, temos $q_x = 0$ e $\hat{x} = 0{,}5\text{ px}$; para $x = 1\,000$, o recorte dá $q_x = 999$ e $\hat{x} = 999{,}5\text{ px}$. Nos dois extremos, o erro é exatamente $0{,}5\text{ px}$.'
+
+  - type: callout
+    variant: proposition
+    id: cap14-prop-invariancia-erro
+    title: 'Cota de erro espacial e invariância à escala'
+    blocks:
+      - type: paragraph
+        text: 'Sob o quantizador da [Equação (14.1)](#cap14-eq-quantizacao-caixa) em uma imagem $(W, H)$ com $Q \ge 1$:'
+      - type: list
+        style: numbered
+        items:
+          - text: '**Cota máxima:** todo $x \in [0, W]$ e $y \in [0, H]$ satisfaz $|\hat{x} - x| \le \Delta x_{\max} = \frac{W}{2Q}$ e $|\hat{y} - y| \le \Delta y_{\max} = \frac{H}{2Q}$.'
+          - text: '**Invariância à escala:** sob $(W'', H'') = (\alpha_x W, \alpha_y H)$ com $(x'', y'') = (\alpha_x x, \alpha_y y)$ ($\alpha_x, \alpha_y > 0$), os índices $(q_{x_1}, q_{y_1}, q_{x_2}, q_{y_2})$ não mudam.'
+    proof:
+      idea: 'O piso particiona $[0, W]$ em $Q$ células de largura $W/Q$, cujo centro dista no máximo metade dessa largura de qualquer ponto; em $x''/W''$, o fator de escala cancela antes do piso.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**(1)** Para $x \in [0, W)$, seja $q = \lfloor xQ/W \rfloor$. Então $q\frac{W}{Q} \le x < (q+1)\frac{W}{Q}$, donde $|x - (q+0{,}5)\frac{W}{Q}| \le \frac{W}{2Q}$. Em $x = W$, o recorte fixa $q = Q-1$, dando $\hat{x} = (Q-0{,}5)\frac{W}{Q}$ e erro exato $\frac{W}{2Q}$. O caso vertical é análogo.'
+        - type: paragraph
+          text: '**(2)** Como $\alpha_x > 0$, vale $\frac{x''}{W''} = \frac{\alpha_x x}{\alpha_x W} = \frac{x}{W}$, logo $q_x(x''; W'') = q_x(x; W)$, e o mesmo ocorre em $y$.'
+
+  - type: paragraph
+    text: 'A invariância à escala explica o encaixe natural com a resolução dinâmica do [Capítulo 02](cap02#cap02-tab-estrategias-res): reescalar uma página de `2480×3508` para `1036×1428` preserva todos os *tokens*-alvo no ajuste fino visual ([Capítulo 12](cap12)). Apenas garanta coerência geométrica entre pré-processador e rotulador.'
+
+  - type: callout
+    variant: pitfall
+    id: cap14-pitfall-ordem-coordenadas
+    title: 'Armadilha: eixos trocados e *letterbox* não descontado'
+    blocks:
+      - type: paragraph
+        text: 'Misturar a convenção $[y_1, x_1, y_2, x_2]$ (PaliGemma) com $[x_1, y_1, x_2, y_2]$ (Qwen2-VL) transpõe silenciosamente toda caixa prevista pela diagonal. O mesmo desvio sistemático ocorre quando o pré-processador insere faixas (*letterbox*) e a dequantização usa $(W, H)$ originais sem remover as margens.'
+
+  - type: heading
+    id: cap14-iou-giou
+    level: 2
+    text: 'Métricas geométricas exatas: IoU e GIoU'
+
+  - type: paragraph
+    text: 'Na entropia cruzada do [Capítulo 12](cap12), prever o *token* `499` em vez de `500` sofre a mesma penalidade que prever `012`. Para avaliar localização ou definir recompensas verificáveis no **RLVR** (*Reinforcement Learning with Verifiable Rewards*, aprendizado por reforço com recompensas verificáveis) do [Capítulo 13](cap13), precisamos de métricas geométricas de área.'
+
+  - type: paragraph
+    text: 'Dadas duas caixas válidas $A = (x_1^A, y_1^A, x_2^A, y_2^A)$ e $B = (x_1^B, y_1^B, x_2^B, y_2^B)$ com áreas positivas $|A|$ e $|B|$, a interseção usa $x_1^{\cap} = \max(x_1^A, x_1^B)$, $y_1^{\cap} = \max(y_1^A, y_1^B)$, $x_2^{\cap} = \min(x_2^A, x_2^B)$ e $y_2^{\cap} = \min(y_2^A, y_2^B)$, definindo a **IoU** (*Intersection over Union*, interseção sobre união).'
+
+  - type: formula
+    id: cap14-eq-iou
+    label: "(14.2)"
+    latex: |
+      |A \cap B| = \max(0,\, x_2^{\cap} - x_1^{\cap})\,\max(0,\, y_2^{\cap} - y_1^{\cap}),
+      \qquad
+      \operatorname{IoU}(A, B) = \frac{|A \cap B|}{|A| + |B| - |A \cap B|}
+    intuition: 'Mede qual fração da área total coberta pelas duas caixas é compartilhada por ambas.'
+    annotations:
+      - symbol: '|A \cap B|'
+        meaning: 'Área de interseção, nula sempre que $x_2^{\cap} \le x_1^{\cap}$ ou $y_2^{\cap} \le y_1^{\cap}$.'
+      - symbol: '|A \cup B|'
+        meaning: 'Área da união $|A| + |B| - |A \cap B| > 0$, mantendo $\operatorname{IoU}(A, B) \in [0, 1]$.'
+
+  - type: paragraph
+    text: 'Nos limites da [Equação (14.2)](#cap14-eq-iou), $A = B$ dá $\operatorname{IoU} = 1$ e qualquer par disjunto dá $\operatorname{IoU} = 0$. Esse zero cria um platô cego: para um alvo $100 \times 100\text{ px}$ no topo da página, uma previsão fora por $1\text{ px}$ e outra no canto oposto a $1\,000\text{ px}$ empatam em $\operatorname{IoU} = 0$.'
+
+  - type: paragraph
+    text: 'Para restaurar sinal geométrico contínuo, construímos a menor caixa envolvente alinhada aos eixos $C = (\min(x_1^A, x_1^B), \min(y_1^A, y_1^B), \max(x_2^A, x_2^B), \max(y_2^A, y_2^B))$ e descontamos a proporção de área vazia em $C$. Obtemos assim a **GIoU** (*Generalized Intersection over Union*, interseção sobre união generalizada).'
+
+  - type: formula
+    id: cap14-eq-giou
+    label: "(14.3)"
+    latex: |
+      \operatorname{GIoU}(A, B)
+      = \operatorname{IoU}(A, B) - \frac{|C \setminus (A \cup B)|}{|C|}
+      = \operatorname{IoU}(A, B) - \frac{|C| - |A \cup B|}{|C|}
+    intuition: 'Subtrai da IoU a fração de espaço vazio dentro do menor retângulo que abraça as duas caixas.'
+    annotations:
+      - symbol: 'C'
+        meaning: 'Menor retângulo alinhado aos eixos contendo $A \cup B$, com $|C| \ge |A \cup B| > 0$.'
+      - symbol: '\frac{|C| - |A \cup B|}{|C|}'
+        meaning: 'Penalidade de lacuna em $[0, 1)$, crescente conforme caixas disjuntas se afastam.'
+
+  - type: paragraph
+    text: 'Na [Equação (14.3)](#cap14-eq-giou), como $|C| \ge |A \cup B|$, vale sempre $\operatorname{GIoU}(A, B) \le \operatorname{IoU}(A, B) \le 1$. Em pares disjuntos, $\operatorname{GIoU} = -1 + (|A| + |B|)/|C| \in (-1, 0]$ decresce rumo a $-1^+$ quando $|C| \to \infty$, oferecendo recompensa densa em $(-1, 1]$ para RLVR ([Capítulo 13](cap13)).'
+
+  - type: checkpoint
+    id: cap14-chk-giou-disjuntas
+    title: 'GIoU em caixas adjacentes versus separadas'
+    prompt: 'Duas caixas $100 \times 100\text{ px}$ estão na mesma linha horizontal sem sobreposição: no Caso 1, encostam pela borda (lacuna $0\text{ px}$); no Caso 2, há lacuna de $200\text{ px}$. Quais são $\operatorname{IoU}$ e $\operatorname{GIoU}$ exatos nos dois casos?'
+    answer:
+      - type: paragraph
+        text: 'Em ambos os casos $\operatorname{IoU} = 0$ e $|A \cup B| = 20\,000\text{ px}^2$. No Caso 1, $C$ mede $200 \times 100 = 20\,000\text{ px}^2$ (sem lacuna), logo $\operatorname{GIoU} = 0$. No Caso 2, $C$ mede $400 \times 100 = 40\,000\text{ px}^2$, dando $\operatorname{GIoU} = -20\,000/40\,000 = -0{,}5$. Critério: acertou se obteve $\operatorname{GIoU} = 0$ no contato exato e $-0{,}5$ sob lacuna de $200\text{ px}$.'
+
+  - type: heading
+    id: cap14-documentos-ocr
+    level: 2
+    text: 'Leitura de documentos densos e OCR'
+
+  - type: paragraph
+    text: 'Uma grade $Q = 1\,000$ de nada adianta se os caracteres sumirem no redimensionamento da entrada. Documentos escaneados, formulários e tabelas [@lee2022pix2struct; @mathew2020docvqa] concentram semântica em traços finos, como vimos na taxonomia do [Capítulo 08](cap08#cap08-tab-fontes-dados).'
+
+  - type: paragraph
+    text: 'Em digitalização a $D$ **DPI** (*Dots Per Inch*, pontos por polegada), $1\text{ pt} = 1/72\text{ polegada}$. Uma fonte de tamanho $s_{\text{pt}}$ possui altura de minúsculas (*x-height*) $h_x^{\text{orig}} = \rho_x (s_{\text{pt}} D / 72)$ (com $\rho_x \approx 0{,}50$ em fontes latinas). Redimensionar a página de $H_{\text{orig}}$ para $H_{\text{ef}}$ escala linearmente essa altura.'
+
+  - type: formula
+    id: cap14-eq-xheight
+    label: "(14.4)"
+    latex: |
+      h_x^{\text{orig}} = \rho_x \cdot \frac{s_{\text{pt}}\, D}{72},
+      \qquad
+      h_x^{\text{ef}} = h_x^{\text{orig}} \cdot \frac{H_{\text{ef}}}{H_{\text{orig}}}
+    intuition: 'Converte pontos tipográficos na altura real em pixels das letras minúsculas vistas pelo ViT.'
+    annotations:
+      - symbol: 's_{\text{pt}},\, D'
+        meaning: 'Tamanho nominal da fonte em pontos e densidade de digitalização em DPI.'
+      - symbol: '\rho_x \approx 0{,}50'
+        meaning: 'Razão típica entre *x-height* e corpo *em* da fonte.'
+      - symbol: 'h_x^{\text{ef}}'
+        meaning: 'Altura efetiva em pixels após redimensionamento; OCR confiável exige $h_x^{\text{ef}} \ge 8\text{–}10\text{ px}$.'
+
+  - type: paragraph
+    text: 'Pelo critério de Nyquist sobre caracteres como `e` ou `8` (três traços horizontais e dois vãos internos), a leitura exige $h_x^{\text{ef}} \ge 8$–$10\text{ px}$. Numa folha A4 a $300\text{ DPI}$ (`2480×3508 px`), a [Equação (14.4)](#cap14-eq-xheight) mostra que $10\text{ pt}$ começa em $20{,}83\text{ px}$, mas cai para $2{,}00\text{ px}$ em `336×336` ($1{,}33\text{ px}$ em `224×224` e $1{,}40\text{ px}$ para notas de $7\text{ pt}$ em `336×336`), inviabilizando o OCR.'
+
+  - type: paragraph
+    text: 'O gráfico seguinte traça $h_x^{\text{ef}}$ para fontes de $8\text{ pt}$, $10\text{ pt}$ e $12\text{ pt}$ conforme a altura efetiva $H_{\text{ef}}$ da página A4 sobe de `224 px` até a grade nativa `1428 px`; repare em qual resolução cada corpo cruza o limiar de $8\text{ px}$.'
+
+  - type: chart
+    id: cap14-chart-xheight-ocr
+    title: 'Altura efetiva x-height em página A4 (300 DPI) versus resolução de entrada'
+    kind: line
+    y_scale: linear
+    x_label: 'Altura efetiva da página (H_ef em pixels)'
+    y_label: 'x-height efetiva'
+    y_unit: 'px'
+    y_min: 0
+    y_max: 14
+    labels:
+      - '224 px'
+      - '336 px'
+      - '672 px'
+      - '1008 px'
+      - '1428 px'
+    series:
+      - name: 'Fonte 12 pt'
+        values: [1.60, 2.39, 4.79, 7.18, 10.18]
+        style: solid
+      - name: 'Fonte 10 pt'
+        values: [1.33, 2.00, 3.99, 5.99, 8.48]
+        style: dashed
+      - name: 'Fonte 8 pt'
+        values: [1.06, 1.60, 3.19, 4.79, 6.78]
+        style: dotted
+    annotations:
+      - axis: x
+        at: '1008 px'
+        label: 'AnyRes 2×3'
+      - axis: x
+        at: '1428 px'
+        label: 'Nativa: ≥8 px'
+    caption: 'Crescimento linear da altura de minúsculas ($h_x^{\text{ef}}$) em folha A4 (`2480×3508`, $300\text{ DPI}$, $\rho_x = 0{,}50$). O **limiar de legibilidade OCR ($8\text{ px}$)** só é superado de forma estável em $10$–$12\text{ pt}$ na grade nativa (`1428 px`, com $8{,}48\text{ px}$ e $10{,}18\text{ px}$).'
+    alt: 'Gráfico de linhas comparando x-height efetiva em pixels para fontes de 8 pt, 10 pt e 12 pt em alturas de página de 224 a 1428 pixels, com marcações verticais em AnyRes 2×3 (1008 px) e resolução nativa (1428 px, acima do limiar OCR de 8 px em 10 e 12 pt).'
+    source: 'Cálculo pela [Equação (14.4)](#cap14-eq-xheight) verificado em `verification/cap14_verify.py`.'
+
+  - type: paragraph
+    text: 'O gráfico evidencia por que Pix2Struct [@lee2022pix2struct] preservou o aspecto de telas, LLaVA-1.5-HD / LLaVA-OneVision [@liu2023llava15; @li2024llavaonevision] adotaram ladrilhamento *AnyRes*, o InternVL 1.5 [@chen2024internvl15] estendeu o codificador InternVL [@chen2023internvl] com *Dynamic High-Res*, e o Qwen2-VL [@wang2024qwen2vl] combinou resolução nativa com *PatchMerger* $2\times 2$. A tabela compara legibilidade e orçamento de *tokens* no *Prisma-8B* ($P = 14$, fusão $2\times 2$); explore a variação de $N_v''$ no [Laboratório de Resolução e Patches](cap02#cap02-lab-patch-res).'
+
+  - type: table
+    id: cap14-tab-regimes-ocr
+    variant: comparison
+    row_headers: true
+    caption: 'Legibilidade e *tokens* pós-*PatchMerger* ($P = 14$) em página A4 (`2480×3508`, $300\text{ DPI}$).'
+    columns:
+      - 'Regime visual'
+      - 'Resolução'
+      - '$h_x^{\text{ef}}$ ($10\text{ pt}$)'
+      - '$h_x^{\text{ef}}$ ($12\text{ pt}$)'
+      - '$N_v''$'
+      - 'Diagnóstico OCR'
+    align:
+      - left
+      - center
+      - right
+      - right
+      - right
+      - left
+    rows:
+      - - 'Fixo clássico'
+        - '`224×224`'
+        - '$1{,}33\text{ px}$'
+        - '$1{,}60\text{ px}$'
+        - '$64$'
+        - 'Ilegível; *aliasing* severo'
+      - - 'Fixo médio'
+        - '`336×336`'
+        - '$2{,}00\text{ px}$'
+        - '$2{,}39\text{ px}$'
+        - '$144$'
+        - 'Só títulos; corpo de texto perdido'
+      - - '*AnyRes* $2\times 3$ + global'
+        - '`672×1008`'
+        - '$5{,}99\text{ px}$'
+        - '$7{,}18\text{ px}$'
+        - '$1\,008$'
+        - 'Limiar em $12\text{ pt}$; risco em divisas'
+      - - 'Nativa + *PatchMerger*'
+        - '`1036×1428`'
+        - '$8{,}48\text{ px}$'
+        - '$10{,}18\text{ px}$'
+        - '$1\,887$'
+        - 'Leitura densa estável sem costuras'
+    source: 'Cálculo pela [Equação (14.4)](#cap14-eq-xheight) e [Capítulo 02](cap02#cap02-tab-estrategias-res), verificado em `verification/cap14_verify.py`.'
+
+  - type: paragraph
+    text: 'Sair de `336×336` para `1036×1428` eleva $h_x^{\text{ef}}$ em $4{,}25\times$ e cruza $8$–$10\text{ px}$ em $10$–$12\text{ pt}$, subindo o custo no LLM de $144$ para $1\,887$ *tokens*. Sem a compressão $4\times$ do *PatchMerger* ([Capítulo 06](cap06#cap06-tab-conectores)), a página exigiria $7\,548$ *tokens* visuais.'
+
+  - type: paragraph
+    text: 'Para avaliar transcrição documental sem punir igualmente um deslize isolado e uma alucinação, o DocVQA [@mathew2020docvqa] define a **ANLS** (*Average Normalized Levenshtein Similarity*, similaridade média de Levenshtein normalizada) a partir da distância de edição $d_{\text{Lev}}(\hat{y}, y)$ com corte em $\tau = 0{,}5$.'
+
+  - type: formula
+    id: cap14-eq-anls
+    label: "(14.5)"
+    latex: |
+      \operatorname{NL}(\hat{y}, y) = \frac{d_{\text{Lev}}(\hat{y}, y)}{\max(|\hat{y}|,\, |y|)},\qquad
+      s_{\text{ANLS}}(\hat{y}, y) =
+      \begin{cases}
+        1 - \operatorname{NL}(\hat{y}, y), & \text{se } \operatorname{NL}(\hat{y}, y) < \tau,\\
+        0, & \text{se } \operatorname{NL}(\hat{y}, y) \ge \tau.
+      \end{cases}
+    intuition: 'Dá crédito proporcional a pequenos erros de OCR, mas zera respostas que divergem em metade ou mais dos caracteres.'
+    annotations:
+      - symbol: 'd_{\text{Lev}}(\hat{y}, y)'
+        meaning: 'Mínimo de inserções, deleções ou substituições entre $\hat{y}$ e $y$ normalizados.'
+      - symbol: '\tau = 0{,}5'
+        meaning: 'Limiar do DocVQA que elimina coincidências fortuitas.'
+
+  - type: paragraph
+    text: 'Com múltiplas referências válidas $\{y_{i,1}, \dots, y_{i,M_i}\}$, toma-se o máximo por questão e a média sobre $N$ perguntas: $\operatorname{ANLS} = \frac{1}{N}\sum_{i=1}^N \max_m s_{\text{ANLS}}(\hat{y}_i, y_{i,m})$. Na [Equação (14.5)](#cap14-eq-anls), ler `"1246,80"` para `"1245,80"` gera $s_{\text{ANLS}} = 6/7 \approx 0{,}8571$, mas ler `"43"` para `"42"` dá $\operatorname{NL} = 0{,}5$ e zera a nota.'
+
+  - type: callout
+    variant: pitfall
+    id: cap14-pitfall-anls-numeros-curtos
+    title: 'Armadilha: ANLS alta oculta erros financeiros graves'
+    blocks:
+      - type: paragraph
+        text: 'Em `"1245,80"`, trocar o dígito mais significativo para `"9245,80"` ainda rende $s_{\text{ANLS}} = 0{,}857$, apesar de um erro de $8\,000$ reais. Em produção, use ANLS para texto livre e igualdade numérica estrita (com verificação de caixa) em valores monetários e códigos.'
+
+  - type: paragraph
+    text: 'Antes do rastreamento numérico completo, verifique a descontinuidade da ANLS em um código de quatro dígitos.'
+
+  - type: checkpoint
+    id: cap14-chk-anls-corte
+    title: 'Salto descontínuo da ANLS em códigos curtos'
+    prompt: 'Para o código verdadeiro `"2026"`, o VLM prevê `"2025"` em uma página e `"2015"` em outra. Calcule $s_{\text{ANLS}}$ ($\tau = 0{,}5$) em cada caso e explique por que a queda não é linear.'
+    answer:
+      - type: paragraph
+        text: 'Em `"2025"`, $\operatorname{NL} = 1/4 = 0{,}25 < 0{,}5 \implies s_{\text{ANLS}} = 0{,}75$. Em `"2015"`, $\operatorname{NL} = 2/4 = 0{,}50 \ge 0{,}5 \implies s_{\text{ANLS}} = 0$. A queda salta $0{,}75$ de uma vez por causa do corte descontínuo em $\tau = 0{,}5$. Critério: acertou se obteve $0{,}75$ e $0$ e apontou o corte em $\operatorname{NL} = 0{,}5$.'
+
+  - type: heading
+    id: cap14-exemplo-codigo
+    level: 2
+    text: 'Rastreamento completo e implementação em PyTorch'
+
+  - type: paragraph
+    text: 'Reunimos agora as quatro submetas do capítulo (quantização, IoU/GIoU, *x-height* e orçamento de *tokens*) em um exemplo integrado de nota fiscal, seguido do código executável.'
+
+  - type: worked_example
+    id: cap14-we-grounding-ocr
+    kind: worked_example
+    title: 'Exemplo 14.1: Quantização, IoU/GIoU e legibilidade em página A4'
+    setup: 'Parte (a): em página `1000×1400 px` ($Q = 1\,000$), avalie o alvo $B = (620, 1120, 860, 1200)$ e a previsão $A = (650, 1140, 910, 1220)$. Parte (b): numa folha A4 (`2480×3508 px`, $300\text{ DPI}$) com fonte $12\text{ pt}$ ($\rho_x = 0{,}50$) no *Prisma-8B* ($P = 14$, *PatchMerger* $2\times 2$), compare $h_x^{\text{ef}}$ e $N_v''$ em `336×336`, *AnyRes* $2\times 3$ (`672×1008` + global) e `1036×1428`.'
+    verified_by: 'verification/cap14_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Discretizar B e checar cota de erro'
+        subgoal: '1. Quantizar caixa e cotar erro'
+        text: 'Em `1000×1400` com $Q = 1\,000$, temos $\Delta x_{\max} = 0{,}50\text{ px}$ e $\Delta y_{\max} = 0{,}70\text{ px}$. Pela [Equação (14.1)](#cap14-eq-quantizacao-caixa), $B$ gera os *tokens* $(620, 800, 860, 857)$ e dequantiza em $\hat{B} = (620{,}5,\; 1120{,}7,\; 860{,}5,\; 1200{,}5)\text{ px}$.'
+        formula: |
+          q_{y_2}^B = \left\lfloor \frac{1200}{1400}\cdot 1000 \right\rfloor = 857,
+          \qquad
+          |\hat{y}_2^B - y_2^B| = |1200{,}5 - 1200| = 0{,}50 \le 0{,}70\text{ px}
+      - label: 'Passo 2 — Calcular áreas, IoU e GIoU exatos'
+        subgoal: '2. Calcular IoU e GIoU exatos'
+        text: 'Calculamos $|A| = 260 \times 80 = 20\,800$, $|B| = 240 \times 80 = 19\,200$ e interseção $(650, 1140, 860, 1200)$ de área $210 \times 60 = 12\,600$, dando $|A \cup B| = 27\,400$. A envolvente $C = (620, 1120, 910, 1220)$ mede $290 \times 100 = 29\,000$, com $1\,600\text{ px}^2$ vazios.'
+        formula: |
+          \operatorname{IoU}(A, B) = \frac{12\,600}{27\,400} = \frac{63}{137} \approx 0{,}4599,
+          \qquad
+          \operatorname{GIoU}(A, B) = \frac{63}{137} - \frac{1\,600}{29\,000} = \frac{8\,039}{19\,865} \approx 0{,}4047
+      - label: 'Passo 3 — Medir x-height em resize e AnyRes'
+        subgoal: '3. Estimar legibilidade x-height'
+        text: 'A fonte de $12\text{ pt}$ a $300\text{ DPI}$ parte de $h_x^{\text{orig}} = 0{,}50 \cdot (12 \cdot 300 / 72) = 25{,}00\text{ px}$. Em `336×336`, cai para $25 \cdot (336/3508) \approx 2{,}39\text{ px}$; em *AnyRes* $2\times 3$ (`672×1008`), sobe para $25 \cdot (1008/3508) \approx 7{,}18\text{ px}$.'
+      - label: 'Passo 4 — Avaliar resolução nativa e orçamento'
+        subgoal: '4. Confrontar orçamento de tokens'
+        faded: true
+        prompt: 'Calcule $h_x^{\text{ef}}$ em `1036×1428` e compare $N_v''$ pós-*PatchMerger* nos três regimes ($P = 14$).'
+        text: 'Em `1036×1428`, $h_x^{\text{ef}} = 25 \cdot (1428/3508) \approx 10{,}18\text{ px}$ (acima de $10\text{ px}$). Os *tokens* pós-fusão são $144$ em `336×336`, $(6+1)\cdot 576/4 = 1\,008$ em *AnyRes* $2\times 3$ e $(74\cdot 102)/4 = 1\,887$ na grade nativa.'
+    takeaway: 'Grade $Q = 1\,000$ garante erro subpixel na codificação, mas apenas resolução efetiva suficiente preserva os caracteres até a entrada do LLM.'
+
+  - type: paragraph
+    text: 'O módulo PyTorch a seguir implementa `quantize_box`, `dequantize_box`, `compute_iou_giou` (pares sobrepostos e disjuntos) e `anls_score`, verificando as propriedades geométricas do [Exemplo 14.1](#cap14-we-grounding-ocr).'
+
+  - type: codewalk
+    id: cap14-code-grounding-anls
+    title: 'Quantização de caixas, IoU/GIoU e ANLS em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+
+      def quantize_box(
+          boxes: torch.Tensor, width: float, height: float, q: int = 1000
+      ) -> torch.Tensor:
+          scale = torch.tensor([width, height, width, height], dtype=boxes.dtype)
+          return torch.floor((boxes / scale) * q).clamp(0, q - 1).to(torch.long)
+
+      def dequantize_box(
+          tokens: torch.Tensor, width: float, height: float, q: int = 1000
+      ) -> torch.Tensor:
+          scale = torch.tensor([width, height, width, height], dtype=torch.float64)
+          return ((tokens.to(torch.float64) + 0.5) / q) * scale
+
+      def compute_iou_giou(
+          a: torch.Tensor, b: torch.Tensor
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          ix1, iy1 = torch.maximum(a[:, 0], b[:, 0]), torch.maximum(a[:, 1], b[:, 1])
+          ix2, iy2 = torch.minimum(a[:, 2], b[:, 2]), torch.minimum(a[:, 3], b[:, 3])
+          inter = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
+          area_a = (a[:, 2] - a[:, 0]).clamp(min=0.0) * (a[:, 3] - a[:, 1]).clamp(min=0.0)
+          area_b = (b[:, 2] - b[:, 0]).clamp(min=0.0) * (b[:, 3] - b[:, 1]).clamp(min=0.0)
+          union = (area_a + area_b - inter).clamp(min=1e-12)
+          iou = inter / union
+          cx1, cy1 = torch.minimum(a[:, 0], b[:, 0]), torch.minimum(a[:, 1], b[:, 1])
+          cx2, cy2 = torch.maximum(a[:, 2], b[:, 2]), torch.maximum(a[:, 3], b[:, 3])
+          area_c = ((cx2 - cx1).clamp(min=0.0) * (cy2 - cy1).clamp(min=0.0)).clamp(min=1e-12)
+          giou = iou - (area_c - union) / area_c
+          return iou, giou
+
+      def anls_score(pred: str, target: str, threshold: float = 0.5) -> float:
+          p, t = " ".join(pred.lower().split()), " ".join(target.lower().split())
+          n, m = len(p), len(t)
+          if max(n, m) == 0:
+              return 1.0
+          prev = list(range(m + 1))
+          for i, ch_p in enumerate(p, start=1):
+              curr = [i] + [0] * m
+              for j, ch_t in enumerate(t, start=1):
+                  cost = 0 if ch_p == ch_t else 1
+                  curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+              prev = curr
+          nl = prev[m] / max(n, m)
+          return 0.0 if nl >= threshold else 1.0 - nl
+
+      if __name__ == "__main__":
+          W, H, Q = 1000.0, 1400.0, 1000
+          box_a = torch.tensor([[650.0, 1140.0, 910.0, 1220.0],
+                                [200.0, 300.0, 360.0, 400.0]], dtype=torch.float64)
+          box_b = torch.tensor([[620.0, 1120.0, 860.0, 1200.0],
+                                [520.0, 300.0, 680.0, 400.0]], dtype=torch.float64)
+          toks = quantize_box(box_b, W, H, Q)
+          rec = dequantize_box(toks, W, H, Q)
+          err = (rec - box_b).abs()
+          assert (err[:, [0, 2]] <= W / (2 * Q) + 1e-12).all()
+          assert (err[:, [1, 3]] <= H / (2 * Q) + 1e-12).all()
+          assert torch.equal(toks, quantize_box(box_b * 2.5, W * 2.5, H * 2.5, Q))
+          iou, giou = compute_iou_giou(box_a, box_b)
+          assert (giou <= iou + 1e-12).all() and giou[1] < 0.0
+          print(f"IoU={iou.tolist()}  GIoU={giou.tolist()}")
+          print(f"ANLS ok={anls_score('1246,80', '1245,80'):.4f}  corte={anls_score('2015', '2026'):.4f}")
+    annotations:
+      - lines: "4-14"
+        note: '**1. Quantizar caixa:** normaliza por `(W, H)`, aplica piso em `[0, Q-1]` e reconstrói no centro da célula.'
+        shape: '(N, 4) -> (N, 4)'
+        eq_ref: '#cap14-eq-quantizacao-caixa'
+      - lines: "16-25"
+        note: '**2. Calcular IoU:** calcula interseção com `clamp(min=0.0)` para lidar com caixas disjuntas.'
+        shape: '(N, 4), (N, 4) -> (N,)'
+        eq_ref: '#cap14-eq-iou'
+      - lines: "26-30"
+        note: '**2. Estender para GIoU:** constrói a envolvente `C` e subtrai `(area_c - union) / area_c`.'
+        shape: '(N, 4), (N, 4) -> (N,)'
+        eq_ref: '#cap14-eq-giou'
+      - lines: "32-45"
+        note: '**3. Avaliar ANLS:** computa Levenshtein exato em $O(nm)$ e zera quando `nl >= threshold`.'
+        shape: 'str, str -> float'
+        eq_ref: '#cap14-eq-anls'
+
+  - type: paragraph
+    text: 'A execução confirma os três invariantes: erro de quantização abaixo de $W/(2Q)$ e $H/(2Q)$, invariância exata sob escala $2{,}5\times$ e sinal negativo estrito $\operatorname{GIoU} = -1/3$ no par disjunto.'
+
+  - type: heading
+    id: cap14-fronteira-exercicios
+    level: 2
+    text: 'Fronteiras operacionais e prática'
+
+  - type: paragraph
+    text: 'Dois limites delimitam essa formulação. Caixas alinhadas aos eixos inflam área e invadem linhas vizinhas em documentos fotografados com inclinação (*skew*) ou texto curvo, pedindo retificação ou polígonos. Além disso, gerar dezenas de coordenadas em sequência acumula erro autorregressivo, motivando recompensas verificáveis ([Capítulo 13](cap13)).'
+
+  - type: exercise
+    id: cap14-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 10
+    source_chapters:
+      - cap14
+    title: 'Quantização em tela 4K e GIoU de caixas disjuntas'
+    prompt:
+      - type: paragraph
+        text: 'Em uma tela $4\text{K}$ (`3840×2160 px`) com $Q = 1\,000$: **(a)** calcule $\Delta x_{\max}$ e $\Delta y_{\max}$; **(b)** para $A = (200, 300, 360, 400)$ e $B = (520, 300, 680, 400)$, ache $\operatorname{IoU}(A, B)$ e $\operatorname{GIoU}(A, B)$ exatos e confira $\operatorname{GIoU}(A, B)$ abaixo.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Esboce $A$ e $B$ na faixa $y \in [300, 400]$ para enxergar a lacuna.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (14.1)](#cap14-eq-quantizacao-caixa) em (a) e a [Equação (14.3)](#cap14-eq-giou) em (b).'
+    numeric_check:
+      expected: -0.3333
+      tol_abs: 0.002
+      placeholder: 'Ex.: -0,50'
+      traps:
+        - value: 0.3333
+          tol_abs: 0.002
+          feedback: 'Faltou o sinal negativo: em pares disjuntos, GIoU subtrai a razão vazia de IoU = 0.'
+        - value: -0.6667
+          tol_abs: 0.002
+          feedback: 'Você calculou $-|A \cup B|/|C|$ em vez da razão de espaço vazio $(|C| - |A \cup B|)/|C|$.'
+        - value: 0.0
+          tol_abs: 0.002
+          feedback: 'Zero é a IoU; a GIoU ainda penaliza a lacuna de $160\text{ px}$ dentro de $C$.'
+    solution:
+      strategy: 'Avaliar $W/(2Q)$ e $H/(2Q)$ nos eixos e calcular $|A \cup B|$ e $|C|$ na faixa compartilhada.'
+      steps:
+        - type: paragraph
+          text: '**(a) 1. Quantizar caixa e cotar erro:** Com $Q = 1\,000$, dividimos largura e altura por $2Q = 2\,000$, obtendo $\Delta x_{\max} = 3840 / 2000 = 1{,}92\text{ px}$ e $\Delta y_{\max} = 2160 / 2000 = 1{,}08\text{ px}$.'
+        - type: paragraph
+          text: '**(b) 2. Calcular IoU e GIoU exatos:** Como $x_2^A = 360 < 520 = x_1^B$, a interseção é nula ($\operatorname{IoU} = 0$). As áreas medem $|A| = |B| = 160 \times 100 = 16\,000\text{ px}^2$, somando $|A \cup B| = 32\,000\text{ px}^2$. A envolvente mínima é $C = (200, 300, 680, 400)$, de área $|C| = 480 \times 100 = 48\,000\text{ px}^2$, deixando $16\,000\text{ px}^2$ vazios.'
+        - type: formula
+          numbered: false
+          latex: |
+            \operatorname{GIoU}(A, B) = 0 - \frac{48\,000 - 32\,000}{48\,000} = -\frac{1}{3} \approx -0{,}3333.
+      audit_points:
+        - 'Obteve $\Delta x_{\max} = 1{,}92\text{ px}$ e $\Delta y_{\max} = 1{,}08\text{ px}$.'
+        - 'Confirmou $\operatorname{IoU} = 0$, $|A \cup B| = 32\,000$ e $|C| = 48\,000$.'
+        - 'Chegou a $\operatorname{GIoU} = -1/3$ com sinal negativo.'
+      common_pitfall: 'Dividir por $Q$ em vez de $2Q$ ou trocar a fração vazia por $|A \cup B|/|C|$.'
+      sanity_check: 'A lacuna ($160\text{ px}$) ocupa exatamente $1/3$ da largura de $C$ ($480\text{ px}$), confirmando $-1/3$.'
+      insight: 'Mesmo em $4\text{K}$, $Q = 1\,000$ mantém o erro horizontal abaixo de $2\text{ px}$.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap14-ex-02
+    number: 2
+    level: application
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap14
+    title: 'Cadeia de variação em ANLS: comprimento, corte e múltiplas referências'
+    prompt:
+      - type: paragraph
+        text: 'Avalie a ANLS ($\tau = 0{,}5$) do DocVQA [@mathew2020docvqa] em quatro casos:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '`"NF-2026-089"` lido como `"NF-2026-088"`: calcule $d_{\text{Lev}}$, $\operatorname{NL}$ e $s_{\text{ANLS}}$.'
+          - title: '(b)'
+            text: '`"98"` lido como `"93"`: calcule $s_{\text{ANLS}}$ e explique o contraste com **(a)**.'
+          - title: '(c)'
+            text: 'Referências `{"1.450,00", "1450,00"}` com previsão `"1450,0"`: calcule o escore final.'
+          - title: '(d)'
+            text: 'Qual o comprimento mínimo $L_{\min}$ para $2$ substituições ainda renderem $s_{\text{ANLS}} > 0$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (14.5)](#cap14-eq-anls) tomando o máximo entre referências.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (d), lembre que o corte em $\tau = 0{,}5$ exige desigualdade estrita.'
+    solution:
+      strategy: 'Avaliar $d_{\text{Lev}}$ e o comprimento máximo em cada caso e impor $2/L < 0{,}5$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $1$ substituição em $11$ caracteres, temos $d_{\text{Lev}} = 1$, $\operatorname{NL} = 1/11 \approx 0{,}0909 < 0{,}5$ e $s_{\text{ANLS}} = 10/11 \approx 0{,}9091$.'
+        - type: paragraph
+          text: '**(b)** Com $1$ erro em $2$ caracteres, $\operatorname{NL} = 0{,}50 \ge \tau$ dispara o corte e zera o escore ($s_{\text{ANLS}} = 0$).'
+        - type: paragraph
+          text: '**(c)** Contra `"1.450,00"` ($8$ chars), $d_{\text{Lev}} = 2 \implies s_1 = 0{,}75$; contra `"1450,00"` ($7$ chars), $d_{\text{Lev}} = 1 \implies s_2 = 6/7 \approx 0{,}8571$. O escore final é o máximo: $6/7$.'
+        - type: paragraph
+          text: '**(d)** Exigir $2/L < 0{,}5$ equivale a $L > 4$, logo $L_{\min} = 5$ caracteres ($\operatorname{NL} = 0{,}40 \implies s_{\text{ANLS}} = 0{,}60$).'
+      audit_points:
+        - 'Obteve $10/11$ em (a) e $0$ em (b).'
+        - 'Tomou o máximo $6/7$ em (c) e concluiu $L_{\min} = 5$ em (d).'
+      common_pitfall: 'Devolver $0{,}5$ quando $\operatorname{NL} = 0{,}5$ ou fazer média entre referências.'
+      sanity_check: 'Para $L = 4$ com $2$ erros, $s_{\text{ANLS}} = 0$; para $L = 5$, sobe a $0{,}6$.'
+      insight: 'Campos curtos sofrem mais na ANLS que respostas longas.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap14-ex-03
+    number: 3
+    level: proof
+    archetype: claim_eval
+    difficulty: 4
+    paper_time_min: 14
+    source_chapters:
+      - cap14
+    title: 'Avaliação de teses: igualdade GIoU = IoU e escala anisotrópica'
+    prompt:
+      - type: paragraph
+        text: 'Demonstre ou refute com contraexemplo explícito:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Para duas caixas válidas $A$ e $B$, vale $\operatorname{GIoU}(A, B) = \operatorname{IoU}(A, B)$ se, e somente se, $A = B$.”'
+          - title: '(b)'
+            text: '“Sob escala anisotrópica $(W'', H'') = (2W, 3H)$ com $(x'', y'') = (2x, 3y)$, tanto os *tokens* da [Equação (14.1)](#cap14-eq-quantizacao-caixa) quanto $\operatorname{IoU}(A'', B'')$ e $\operatorname{GIoU}(A'', B'')$ permanecem inalterados.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Traduza $\operatorname{GIoU} = \operatorname{IoU}$ em uma condição sobre $|C|$ e $|A \cup B|$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Analise a [Equação (14.3)](#cap14-eq-giou) em (a) e o fator de área em retângulos alinhados aos eixos em (b).'
+    solution:
+      verdict: '(a) é falsa; (b) é verdadeira.'
+      strategy: 'Caracterizar $A \cup B = C$ para refutar (a) e fatorar o jacobiano $\alpha_x \alpha_y = 6$ nas cinco áreas em (b).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Pela [Equação (14.3)](#cap14-eq-giou), $\operatorname{GIoU} = \operatorname{IoU} \iff |C| = |A \cup B| \iff A \cup B = C$. Isso vale com $A \ne B$ sempre que uma caixa está contida na outra: para $A = (10, 10, 30, 30)$ e $B = (0, 0, 40, 40)$, temos $C = B = A \cup B$ e $\operatorname{GIoU} = \operatorname{IoU} = 0{,}25$. Também vale para caixas disjuntas coladas por uma aresta completa de mesma dimensão.'
+        - type: paragraph
+          text: '**(b) Verdadeira.** Pela [Proposição 14.1](#cap14-prop-invariancia-erro) com $\alpha_x = 2, \alpha_y = 3$, as razões $x''/W''$ e $y''/H''$ preservam todos os *tokens*. Como multiplicar por escalares positivos preserva `min` e `max`, cada largura dobra e cada altura triplica: $|A''|, |B''|, |A'' \cap B''|, |A'' \cup B''|$ e $|C''|$ multiplicam-se igualmente por $2 \times 3 = 6$, que cancela nos quocientes de IoU e GIoU.'
+      audit_points:
+        - 'Estabeleceu $\operatorname{GIoU} = \operatorname{IoU} \iff A \cup B = C$ e deu contraexemplo verificado em (a).'
+        - 'Provou preservação de `min`/`max` e cancelamento de $\alpha_x\alpha_y = 6$ em (b).'
+      common_pitfall: 'Supor que esticamento anisotrópico altera a IoU; ele altera distâncias euclidianas, não razões de área.'
+      sanity_check: 'Esticando o par do [Exemplo 14.1](#cap14-we-grounding-ocr) por $(2\times, 3\times)$, todas as áreas multiplicam por $6$, recuperando $63/137$ e $8\,039/19\,865$.'
+      insight: 'O empate $\operatorname{GIoU} = \operatorname{IoU}$ em caixas aninhadas motiva extensões com distância entre centros quando se exige centralização fina.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap14-ex-04
+    number: 4
+    level: interleaved
+    archetype: apply
+    difficulty: 3
+    paper_time_min: 14
+    source_chapters:
+      - cap02
+      - cap06
+      - cap14
+    title: 'Resolução nativa e gargalo de conector em tabela de 9 pt'
+    prompt:
+      - type: paragraph
+        text: 'Cruzando resolução dinâmica ([Capítulo 02](cap02#cap02-tab-estrategias-res)) e conectores ([Capítulo 06](cap06#cap06-tab-conectores)): uma página A4 (`2480×3508 px`, $300\text{ DPI}$) tem tabela em $9\text{ pt}$ ($\rho_x = 0{,}50$). No *Prisma-8B* ($P = 14$, grade nativa em múltiplos de $28$ com *PatchMerger* $2\times 2$), exigimos $h_x^{\text{ef}} \ge 9{,}0\text{ px}$. **(a)** Determine $h_x^{\text{orig}}$, $H_{\min}$ e $H_{\text{ef}}$ (múltiplo de $28$ acima). **(b)** Com $W_{\text{ef}}$ no múltiplo de $28$ mais próximo da proporção A4, calcule $N_v$ e $N_v''$. **(c)** Calcule a taxa de compressão $N_v / 64$ de um *Perceiver* de $64$ consultas (informe abaixo) e explique o risco na tabela.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Isole $H_{\min}$ na [Equação (14.4)](#cap14-eq-xheight) e arredonde para cima em múltiplos de $28$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Compare *PatchMerger* e *Perceiver* no [Capítulo 06](cap06#cap06-tab-conectores).'
+    numeric_check:
+      expected: 163.94
+      tol_abs: 0.1
+      unit: 'x'
+      placeholder: 'Ex.: 120,5'
+      traps:
+        - value: 40.98
+          tol_abs: 0.1
+          feedback: 'Você dividiu $N_v'' = 2\,623$ por $64$; use os $N_v$ *patches* brutos.'
+        - value: 157.5
+          tol_abs: 0.1
+          feedback: 'Você arredondou $H_{\text{ef}}$ para baixo ($1\,680\text{ px}$), violando $h_x^{\text{ef}} \ge 9{,}0\text{ px}$.'
+        - value: 4.0
+          tol_abs: 0.1
+          feedback: '$4{,}0\times$ é o fator do *PatchMerger*, não a compressão $N_v / 64$.'
+    solution:
+      strategy: 'Inverter a x-height para fixar $H_{\text{ef}}$, contar $N_v$ e $N_v''$ e comparar compressões.'
+      steps:
+        - type: paragraph
+          text: '**(a) 3. Estimar legibilidade x-height:** $h_x^{\text{orig}} = 0{,}50 \cdot (9 \cdot 300 / 72) = 18{,}75\text{ px}$ e $H_{\min} = 3508 \cdot (9{,}0 / 18{,}75) = 1\,683{,}84\text{ px}$. Arredondando para cima ao múltiplo de $28$, obtemos $H_{\text{ef}} = 61 \times 28 = 1\,708\text{ px}$ ($h_x^{\text{ef}} \approx 9{,}13\text{ px}$).'
+        - type: paragraph
+          text: '**(b) 4. Confrontar orçamento de tokens:** $W_{\text{ideal}} = 1708 \cdot (2480/3508) \approx 1\,207{,}48 \to 43 \times 28 = 1\,204\text{ px}$. Logo $N_v = 86 \times 122 = 10\,492$ *patches* e $N_v'' = 2\,623$ *tokens*.'
+        - type: paragraph
+          text: '**(c)** O *Perceiver* de $64$ consultas comprime $10\,492 / 64 = 163{,}94\times$ (vs. $4\times$ do *PatchMerger*), colapsando a grade 2D e misturando células adjacentes.'
+      audit_points:
+        - 'Obteve $h_x^{\text{orig}} = 18{,}75\text{ px}$, $H_{\min} = 1\,683{,}84\text{ px}$ e $H_{\text{ef}} = 1\,708\text{ px}$.'
+        - 'Calculou $W_{\text{ef}} = 1\,204\text{ px}$, $N_v = 10\,492$, $N_v'' = 2\,623$ e compressão $163{,}94\times$.'
+      common_pitfall: 'Usar $H_{\text{ef}} = 1\,680\text{ px}$ ($8{,}98\text{ px} < 9{,}0$) ou dividir $N_v''$ por $64$.'
+      sanity_check: 'Em $1\,680\text{ px}$, $h_x^{\text{ef}} = 8{,}98\text{ px}$; em $1\,708\text{ px}$, sobe para $9{,}13\text{ px}$.'
+      insight: 'Fusão local $2\times 2$ preserva a topologia tabular que conectores fixos destroem.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap14-ex-05
+    number: 5
+    level: engineering
+    archetype: construct
+    difficulty: 4
+    paper_time_min: 15
+    source_chapters:
+      - cap12
+      - cap13
+      - cap14
+    title: 'Recompensa verificável para auditoria de notas fiscais'
+    prompt:
+      - type: paragraph
+        text: 'Para um agente sobre o *Prisma-8B* que extrai `(caixa_total, valor_total)` de notas fiscais: **(a)** defina formato de saída e resolução visual que preservam invariância espacial e *x-height*; **(b)** projete uma recompensa composta $r \in [0, 1]$ unindo GIoU e valor monetário, justificando por que IoU ou ANLS isoladas falham no RLVR ([Capítulo 13](cap13)); **(c)** diagnostique o efeito de uma fotografia inclinada em $15^\circ$.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe formato estruturado, sinal geométrico e validação monetária.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Reescale a [Equação (14.3)](#cap14-eq-giou) para $[0, 1]$ e contraste a [Equação (14.5)](#cap14-eq-anls) com igualdade exata.'
+    solution:
+      strategy: 'Unir saída estruturada em $Q = 1\,000$, resolução nativa e recompensa condicionada a $\operatorname{IoU} \ge 0{,}5$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Usa-se saída JSON `{"box": [x1, y1, x2, y2], "total": "1245,80"}` em $Q = 1\,000$ (invariante pela [Proposição 14.1](#cap14-prop-invariancia-erro)) com resolução nativa alinhada a $28\text{ px}$ para $h_x^{\text{ef}} \ge 8$–$10\text{ px}$, estabilizada antes via SFT ([Capítulo 12](cap12)).'
+        - type: paragraph
+          text: '**(b)** Define-se $r = 0{,}4\cdot\frac{\operatorname{GIoU} + 1}{2} + 0{,}6\,r_{\text{val}}\cdot\mathbb{I}[\operatorname{IoU} \ge 0{,}5]$, com $r_{\text{val}} \in \{0, 1\}$ por igualdade monetária exata. IoU sozinha zera fora do alvo; ANLS premia dígito principal errado; o portão $\operatorname{IoU} \ge 0{,}5$ bloqueia acerto sem localização.'
+        - type: paragraph
+          text: '**(c)** Em $15^\circ$ de rotação, caixas alinhadas aos eixos inflam área, derrubam IoU e invadem linhas vizinhas; mitiga-se com *deskew* prévio ou polígonos.'
+      audit_points:
+        - 'Uniu saída em $Q = 1\,000$ e resolução nativa garantindo $h_x^{\text{ef}} \ge 8$–$10\text{ px}$.'
+        - 'Reescalou GIoU, justificou falhas de IoU/ANLS, bloqueou valor sem caixa e tratou a rotação.'
+      common_pitfall: 'Usar ANLS em valores financeiros ou premiar $r_{\text{val}}$ sem sobreposição mínima.'
+      sanity_check: 'Para $\operatorname{GIoU} = -1/3$ com valor certo, $r = 0{,}1333$; para caixa e valor exatos, $r = 1{,}0$.'
+      insight: 'Geometria contínua (GIoU) mais verificação simbólica gera extratores auditáveis.'
+      verified_by: 'verification/cap14_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Até aqui, todo o orçamento visual coube no plano 2D de uma página estática. Quando a entrada vira vídeo com dezenas ou centenas de quadros, os *tokens* explodem na terceira dimensão temporal: no [Capítulo 15](cap15), estendemos a geometria espacial para M-RoPE 3D e compressão espaço-temporal.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: wang2024qwen2vl
+        context: 'Combina resolução nativa, *PatchMerger* $2\times 2$ e coordenadas normalizadas em grade $Q = 1\,000$.'
+      - cite: beyer2024paligemma
+        context: 'Codifica localização espacial com *tokens* dedicados `<loc0000>`–`<loc1023>` no vocabulário.'
+      - cite: lee2022pix2struct
+        context: 'Demonstra pré-treinamento em razão de aspecto variável para telas, tabelas e OCR.'
+      - cite: mathew2020docvqa
+        context: 'Define o *benchmark* DocVQA de documentos escaneados e a métrica ANLS.'
+      - cite: liu2023llava15
+        context: 'Introduz receitas de alta resolução que fundamentam a família *AnyRes*.'
+      - cite: li2024llavaonevision
+        context: 'Consolida ladrilhamento *AnyRes* com miniatura global para documentos.'
+      - cite: chen2023internvl
+        context: 'Introduz o codificador visual InternViT de grande escala que fundamenta a família InternVL.'
+      - cite: chen2024internvl15
+        context: 'Propõe *Dynamic High-Res* com ladrilhamento dinâmico e *pixel unshuffle* no InternVL 1.5 para OCR e documentos.'

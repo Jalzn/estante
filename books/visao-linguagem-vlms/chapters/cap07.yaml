@@ -1,0 +1,738 @@
+id: cap07
+kind: chapter
+number: "07"
+title: 'O VLM Autorregressivo Completo: Atenção Híbrida, *Early Fusion* e o *Prisma-Nano*'
+summary: 'Injeção multimodal no fluxo residual com perda mascarada, máscara causal estrita versus híbrida (Prefix-LM visual), contraste modular versus early fusion e montagem executável completa do Prisma-Nano em PyTorch.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Todos os tijolos das Partes I e II estão prontos: codificador ViT, posição 2D, conector *PatchMerger* e *backbone* autorregressivo. Quando os $N_v''$ vetores contínuos de uma imagem entram no fluxo residual ao lado do texto, o que ocorre dentro da matriz de atenção $T_{\text{tot}} \times T_{\text{tot}}$? Sob máscara causal padrão, o *patch* superior esquerdo de um recibo não enxerga nenhum outro *patch* dentro do modelo de linguagem, e a entropia cruzada sequer tem classe discreta para supervisionar vetores visuais contínuos.'
+
+  - type: chapter_contract
+    context: 'Unimos aqui o ViT ([Capítulo 01](cap01#cap01-code-prisma-vit)), a geometria 2D ([Capítulo 02](cap02#cap02-code-rope2d-grid)) e o *PatchMerger* ([Capítulo 06](cap06)) ao *backbone* de [Prisma-VLM](cap00#cap00-tab-prisma-specs).'
+    prerequisites:
+      - 'ViT, *PatchEmbed* e posição 2D ([Capítulo 01](cap01) e [Capítulo 02](cap02)).'
+      - 'Alinhamento contrastivo ([Capítulo 04](cap04)) e conectores multimodais ([Capítulo 06](cap06)).'
+      - 'Blocos *decoder-only* com GQA, normalização RMS e *feed-forward* com portão.'
+    objectives:
+      - 'Formalizar a injeção visual no fluxo residual e a entropia cruzada restrita à resposta textual.'
+      - 'Derivar a máscara causal estrita versus híbrida (*Prefix-LM* visual) e quantificar os pares adicionais permitidos.'
+      - 'Contrastar VLMs modulares com *early fusion* sob dados, estabilidade (*QK-Norm*) e custo.'
+      - 'Auditar os parâmetros do *Prisma-Nano* e executar `PrismaNanoVLM` completo em PyTorch.'
+    key_terms:
+      - term: 'Injeção no fluxo residual'
+        role: 'Troca de `<image>` pelos $N_v''$ vetores contínuos $\mathbf{Z}_{\text{vis}} \in \mathbb{R}^{N_v'' \times d}$.'
+      - term: 'Máscara híbrida (*Prefix-LM*)'
+        role: 'Atenção bidirecional no bloco visual combinada à causalidade na geração de texto.'
+      - term: '*Early fusion* (*encoder-free*)'
+        role: 'Fusão multimodal desde a camada $1$ do Transformer, sem ViT pré-treinado externo.'
+      - term: '*QK-Norm*'
+        role: 'Normalização de consultas e chaves contendo a divergência de normas entre modalidades.'
+
+  - type: heading
+    id: cap07-injecao-fluxo-residual
+    level: 2
+    text: 'Injeção multimodal no fluxo residual'
+
+  - type: paragraph
+    text: 'Em VLMs modulares como LLaVA [@liu2023llava; @liu2023llava15], InternVL [@chen2023internvl] e Qwen2-VL [@wang2024qwen2vl], a fusão ocorre antes da primeira camada do LLM. O tokenizador insere um marcador `<image>` no ponto da conversa onde entra a imagem, enquanto os *tokens* textuais passam por $\mathbf{W}_E \in \mathbb{R}^{|V| \times d}$ gerando $\mathbf{E}_{\text{sys}}$, $\mathbf{E}_{\text{prompt}}$ e $\mathbf{E}_{\text{resp}}$.'
+
+  - type: paragraph
+    text: 'Seguimos quatro submetas fixas no capítulo: **(1) codificar e comprimir a imagem**, **(2) fundir no fluxo residual e mascarar a perda**, **(3) construir a máscara de atenção** e **(4) auditar parâmetros, pares ativos e saída**. Substituir `<image>` pela saída contínua $\mathbf{Z}_{\text{vis}} \in \mathbb{R}^{N_v'' \times d}$ do conector define o estado inicial $\mathbf{H}^{(0)}$.'
+
+  - type: formula
+    id: cap07-eq-sequencia-fundida
+    label: "(7.1)"
+    latex: |
+      \mathbf{H}^{(0)}
+      = \bigl[\,\mathbf{E}_{\text{sys}};\; \mathbf{Z}_{\text{vis}};\; \mathbf{E}_{\text{prompt}};\; \mathbf{E}_{\text{resp}}\,\bigr]
+      \in \mathbb{R}^{T_{\text{tot}} \times d},
+      \qquad
+      T_{\text{tot}} = T_{\text{sys}} + N_v' + T_{\text{prompt}} + T_{\text{resp}}
+    intuition: 'A imagem ocupa $N_v''$ posições contínuas no mesmo espaço $\mathbb{R}^d$ das palavras, compartilhando integralmente as projeções do LLM.'
+    annotations:
+      - symbol: '\mathbf{Z}_{\text{vis}} \in \mathbb{R}^{N_v'' \times d}'
+        meaning: 'Sequência visual projetada pelo conector multimodal.'
+      - symbol: 'T_{\text{tot}} = N_v'' + T_{\text{txt}}'
+        meaning: 'Comprimento total com $T_{\text{txt}} = T_{\text{sys}} + T_{\text{prompt}} + T_{\text{resp}}$.'
+      - symbol: '\mathcal{V} = \{s, \dots, s + N_v'' - 1\}'
+        meaning: 'Intervalo de índices visuais, iniciando em $s = T_{\text{sys}}$.'
+
+  - type: paragraph
+    text: 'Testemos os extremos na [Equação (7.1)](#cap07-eq-sequencia-fundida). Sem imagem ($N_v'' = 0$), recuperamos uma sequência textual pura. Já com $N_v'' = 576$ e $T_{\text{txt}} = 128$, temos $T_{\text{tot}} = 704$: $81{,}82\%$ do fluxo residual é ocupado pela imagem.'
+
+  - type: paragraph
+    text: 'Como $\mathbf{Z}_{\text{vis}}$ vive em $\mathbb{R}^d$ sem índice discreto em $V$, **nunca** aplicamos entropia cruzada sobre posições visuais. Também mascaramos sistema e pergunta com `ignore_index = -100`, restringindo a perda aos índices da resposta $\mathcal{R}$.'
+
+  - type: formula
+    id: cap07-eq-perda-mascarada
+    label: "(7.2)"
+    latex: |
+      \mathcal{L}_{\text{VLM}}(\theta)
+      = -\frac{1}{|\mathcal{R}|} \sum_{t \in \mathcal{R}}
+        \log p_\theta\!\bigl(y_t \mid \mathbf{H}^{(0)}_{1:t-1}\bigr),
+      \qquad y_t \in \{0, \dots, |V| - 1\}
+    intuition: 'Apenas *tokens* de resposta entram no denominador da perda, mas seus gradientes fluem pela atenção de volta ao conector e ao ViT.'
+    annotations:
+      - symbol: '\mathcal{R}'
+        meaning: 'Índices dos *tokens* de resposta supervisionados.'
+      - symbol: 'p_\theta(y_t \mid \mathbf{H}^{(0)}_{1:t-1})'
+        meaning: 'Probabilidade prevista pelo *logit* da posição $t - 1$ para o alvo $y_t$.'
+
+  - type: paragraph
+    text: 'No deslocamento autorregressivo da [Equação (7.2)](#cap07-eq-perda-mascarada), o primeiro *token* da resposta é previsto pela última posição da pergunta (ou pelo último *token* visual se $T_{\text{prompt}} = 0$). Se $|\mathcal{R}| = 0$, a média retorna `NaN`. Dois descuidos de indexação quebram silenciosamente esse treino.'
+
+  - type: callout
+    variant: pitfall
+    id: cap07-pitfall-shift-perda
+    title: 'Armadilha: desalinhamento de rótulos após expandir `<image>`'
+    blocks:
+      - type: paragraph
+        text: 'Trocar um marcador `<image>` por $N_v''$ vetores desloca todo o texto posterior em $N_v'' - 1$ posições. Não expandir `labels` com `-100` na mesma proporção desalinha cada alvo da resposta sem levantar exceção de *shape*.'
+      - type: paragraph
+        text: 'Preencher o bloco visual de `labels` com `0` ou com o ID de `<image>` em vez de `-100` obriga `lm_head` a prever um símbolo artificial $N_v''$ vezes por imagem.'
+
+  - type: heading
+    id: cap07-mascara-causal-hibrida
+    level: 2
+    text: 'Máscara causal estrita versus híbrida'
+
+  - type: paragraph
+    text: 'Cada camada do LLM calcula escores $\mathbf{S} = \mathbf{Q}\mathbf{K}^\top / \sqrt{d_k} + \mathbf{M}$ sob uma matriz aditiva $\mathbf{M} \in \{0, -\infty\}^{T_{\text{tot}} \times T_{\text{tot}}}$ [@vaswani2017attention]. Dois regimes de mascaramento estruturam os VLMs contemporâneos.'
+
+  - type: paragraph
+    text: 'Na **máscara causal estrita** (LLaVA [@liu2023llava], Qwen2-VL [@wang2024qwen2vl]), $M^{\text{causal}}_{i,j} = 0$ sse $j \le i$. Dentro do LLM, o *patch* superior esquerdo não enxerga o inferior direito, delegando a mistura espacial ao ViT prévio. O ganho é operacional: compatibilidade direta com *kernels* causais do *FlashAttention* [@dao2022flashattention], suporte trivial a múltiplas imagens e *prefix caching* simples.'
+
+  - type: paragraph
+    text: 'Na **máscara híbrida** no estilo **Prefix-LM** (*Prefix Language Model*, modelo de linguagem por prefixo), consagrada pelo PaliGemma [@beyer2024paligemma], abrimos atenção bidirecional no bloco visual $\mathcal{V}$ (no PaliGemma, estendida também à pergunta) e preservamos a causalidade na resposta textual.'
+
+  - type: formula
+    id: cap07-eq-mascara-hibrida
+    label: "(7.3)"
+    latex: |
+      M^{\text{hib}}_{i,j} =
+      \begin{cases}
+        0, & \text{se } j \le i \;\text{ ou }\; (i \in \mathcal{V} \text{ e } j \in \mathcal{V}), \\
+        -\infty, & \text{caso contrário.}
+      \end{cases}
+    intuition: 'Os *tokens* visuais trocam contexto livremente em todas as camadas do LLM, mantendo o prefixo anterior blindado e a resposta estritamente causal.'
+    annotations:
+      - symbol: 'j \le i'
+        meaning: 'Triângulo inferior causal válido para toda a sequência.'
+      - symbol: 'i, j \in \mathcal{V}'
+        meaning: 'Sub-bloco quadrado $N_v'' \times N_v''$ totalmente bidirecional.'
+
+  - type: paragraph
+    text: 'Quantos pares adicionais de atenção a [Equação (7.3)](#cap07-eq-mascara-hibrida) libera em relação à máscara causal estrita? A proposição abaixo fecha essa contagem.'
+
+  - type: callout
+    variant: proposition
+    id: cap07-prop-pares-ativos
+    title: 'Pares ativos na máscara causal estrita versus híbrida visual'
+    blocks:
+      - type: paragraph
+        text: 'Em uma sequência de comprimento $T_{\text{tot}} = N_v'' + T_{\text{txt}}$ com bloco visual contíguo $\mathcal{V}$ de tamanho $N_v''$ em qualquer posição inicial $s$, as entradas ativas ($M_{i,j} = 0$) e o ganho relativo $\Delta_{\text{rel}}$ valem:'
+      - type: formula
+        id: cap07-eq-pares-ativos
+        label: "(7.4)"
+        latex: |
+          A_{\text{causal}} = \frac{T_{\text{tot}}(T_{\text{tot}} + 1)}{2},
+          \qquad
+          A_{\text{hib}} = A_{\text{causal}} + \frac{N_v'(N_v' - 1)}{2},
+          \qquad
+          \Delta_{\text{rel}} = \frac{A_{\text{hib}} - A_{\text{causal}}}{A_{\text{causal}}}
+          = \frac{N_v'(N_v' - 1)}{T_{\text{tot}}(T_{\text{tot}} + 1)}.
+        intuition: 'A máscara híbrida destrava exatamente o triângulo superior estrito do sub-bloco visual, somando $\binom{N_v''}{2}$ pares independentemente da posição $s$.'
+    proof:
+      idea: 'Somamos os $T_{\text{tot}}(T_{\text{tot}}+1)/2$ pares do triângulo inferior causal aos pares estritamente acima da diagonal dentro do sub-bloco $\mathcal{V} \times \mathcal{V}$ abertos pela [Equação (7.3)](#cap07-eq-mascara-hibrida).'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Causal estrita.** Cada linha $i \in \{0, \dots, T_{\text{tot}} - 1\}$ admite $i + 1$ chaves ($j \le i$), logo $A_{\text{causal}} = \sum_{i=0}^{T_{\text{tot}}-1}(i + 1) = T_{\text{tot}}(T_{\text{tot}} + 1)/2$.'
+        - type: paragraph
+          text: '**Passo 2 — Triângulo visual superior.** Pela [Equação (7.3)](#cap07-eq-mascara-hibrida), um par passa de $-\infty$ a $0$ sse $j > i$ e $i, j \in \mathcal{V}$. Há exatamente $\binom{N_v''}{2} = N_v''(N_v'' - 1)/2$ pares assim, número invariante ao deslocamento $s$.'
+        - type: paragraph
+          text: '**Passo 3 — Razão relativa.** Dividindo $N_v''(N_v'' - 1)/2$ por $A_{\text{causal}}$, o fator $1/2$ cancela e obtemos $\Delta_{\text{rel}}$.'
+
+  - type: paragraph
+    text: 'Casos extremos na [Equação (7.4)](#cap07-eq-pares-ativos): com $N_v'' = 1$, temos $0$ pares extras; sem texto ($T_{\text{tot}} = N_v''$), $A_{\text{hib}} = (N_v'')^2$ e $\Delta_{\text{rel}} = (N_v'' - 1)/(N_v'' + 1) \to 100\%$; para $N_v'' \ll T_{\text{txt}}$, o acréscimo decai como $(N_v''/T_{\text{tot}})^2$.'
+
+  - type: paragraph
+    text: 'Inspecione o diagrama abaixo em quatro estágios da esquerda para a direita: o ViT extrai $(N_v, d_v)$, o *PatchMerger* $2 \times 2$ comprime para $(N_v'', d)$, a injeção substitui `<image>` em $\mathbf{H}^{(0)}$ e o bloco GQA aplica a máscara híbrida em blocos.'
+
+  - type: diagram
+    id: cap07-diag-prisma-vlm
+    title: 'Arquitetura completa do *Prisma-VLM* com fusão residual e máscara híbrida'
+    engine: svg_asset
+    src: 'assets/diagrams/arquitetura-prisma-vlm.svg'
+    caption: 'Fluxo completo do *Prisma-VLM*: ViT, *PatchMerger* $2 \times 2$, fluxo residual único da [Equação (7.1)](#cap07-eq-sequencia-fundida) e blocos GQA sob a máscara híbrida da [Equação (7.3)](#cap07-eq-mascara-hibrida).'
+    alt: 'Diagrama em quatro etapas do Prisma-VLM: (1) Codificador ViT convertendo a imagem RGB em N_v tokens de dimensão d_v e embeddings textuais de dimensão d; (2) Conector PatchMerger 2x2 comprimindo 4 patches em 1 token e projetando 4*d_v para d; (3) Fluxo Residual Único substituindo o marcador <image> pelos N_v linha vetores visuais contínuos com posição M-RoPE/RoPE; (4) Bloco GQA exibindo a matriz de máscara híbrida com bloco quadrado bidirecional na visão e triângulo inferior causal no texto.'
+
+  - type: paragraph
+    text: 'O diagrama evidencia a divisão de papéis: apenas o conector traduz $d_v \to d$ e reduz $N_v \to N_v''$. Depois da concatenação em $\mathbf{H}^{(0)}$, as camadas do LLM aplicam pesos idênticos a visão e texto, distinguindo-os somente pela máscara $\mathbf{M}$ e pela perda restrita a $\mathcal{R}$.'
+
+  - type: checkpoint
+    id: cap07-chk-mascara-hibrida
+    title: 'Causalidade do sistema e pares adicionais'
+    prompt: 'Em uma sequência com $T_{\text{sys}} = 4$, $N_v'' = 16$ e $T_{\text{prompt}} = 12$ ($T_{\text{tot}} = 32$) sob a [Equação (7.3)](#cap07-eq-mascara-hibrida): (a) os *tokens* de sistema atendem à imagem? (b) quantos pares extras são liberados frente à máscara causal estrita?'
+    answer:
+      - type: paragraph
+        text: '**(a)** Não: para $i \in [0, 3]$ e $j \in [4, 19]$, vale $j > i$ e $i \notin \mathcal{V}$, logo $M^{\text{hib}}_{i,j} = -\infty$. **(b)** Pela [Equação (7.4)](#cap07-eq-pares-ativos), liberam-se $16 \times 15 / 2 = \mathbf{120}$ pares extras ($528 \to 648$). Critério: acertou se manteve o sistema blindado e chegou a $120$.'
+
+  - type: heading
+    id: cap07-early-fusion-vs-modular
+    level: 2
+    text: 'Arquiteturas *early fusion* versus modulares'
+
+  - type: paragraph
+    text: 'Por que manter um ViT externo de centenas de milhões de parâmetros se o próprio LLM é um Transformer? Arquiteturas ***early fusion*** (*encoder-free*) eliminam o ViT e fundem modalidades desde a camada $1$ por duas vias: **projeção linear direta de *patches*** em $\mathbb{R}^d$ [@laurencon2024idefics2; @tong2024cambrian] ou **tokenização discreta unificada** via VQ-VAE [@vandenoord2017vqvae], consolidada no Chameleon [@chameleon2024mixed] e estendida com difusão no Transfusion [@zhou2024transfusion].'
+
+  - type: paragraph
+    text: 'Retirar o ViT altera três eixos centrais de engenharia: eficiência de dados, estabilidade das normas entre modalidades e custo computacional por *token*.'
+
+  - type: list
+    style: bullet
+    items:
+      - title: 'Eficiência de dados'
+        text: 'Um ViT como SigLIP-SO400M [@zhai2023siglip] já traz bilhões de pares destilados. Sem ele, o LLM aprende visão de baixo nível do zero, exigindo ordens de grandeza a mais de *tokens* multimodais [@laurencon2024idefics2; @chameleon2024mixed].'
+      - title: 'Desequilíbrio de normas e *QK-Norm*'
+        text: 'Compartilhar pesos desde a camada $1$ gera divergência de normas entre estados visuais e textuais, saturando a *softmax* em escala. O Chameleon [@chameleon2024mixed] estabiliza o treino aplicando **QK-Norm** (*Query–Key Normalization*, normalização de consultas e chaves) antes de $\mathbf{q}^\top \mathbf{k} / \sqrt{d_k}$, limitando os *logits* independentemente da norma residual.'
+      - title: 'Custo e geração nativa'
+        text: '*Early fusion* simplifica o *serving* e habilita geração nativa de imagens ([Capítulo 19](cap19)), mas transfere cada *patch* sem compressão para as $L$ camadas largas ($d = 4\,096$) do LLM, multiplicando FLOPs e *KV cache*.'
+
+  - type: paragraph
+    text: 'A tabela seguinte sintetiza o contraste entre o paradigma modular e as duas vertentes *early fusion*.'
+
+  - type: table
+    id: cap07-tab-modular-vs-early
+    variant: comparison
+    row_headers: true
+    caption: 'Contraste entre VLMs modulares (ViT + conector + LLM) e arquiteturas *early fusion* contínuas e discretas.'
+    columns:
+      - 'Dimensão'
+      - 'Modular (ViT + Conector)'
+      - '*Early Fusion* Contínuo'
+      - '*Early Fusion* Discreto (VQ-VAE)'
+    align:
+      - left
+      - left
+      - left
+      - left
+    rows:
+      - - 'Interface visual'
+        - 'ViT + MLP / *PatchMerger* ($N_v \to N_v''$)'
+        - 'Projeção linear direta $P^2 C \to d$'
+        - '*Codebook* discreto unificado com $V$'
+      - - 'Perda visual'
+        - 'Nenhuma (só texto)'
+        - 'Nenhuma (só texto)'
+        - 'Entropia cruzada em texto e imagem'
+      - - 'Eficiência de dados'
+        - 'Alta (reaproveita ViT)'
+        - 'Baixa a moderada'
+        - 'Baixa (trilhões de *tokens*)'
+      - - 'Estabilidade'
+        - 'Estável via conector'
+        - 'Sensível à norma dos *patches*'
+        - 'Exige *QK-Norm* [@chameleon2024mixed]'
+      - - 'Geração de imagem'
+        - 'Não'
+        - 'Exige cabeça de difusão'
+        - 'Sim, autorregressiva nativa'
+    source: 'Baseado em LLaVA [@liu2023llava], Qwen2-VL [@wang2024qwen2vl], Idefics2 [@laurencon2024idefics2] e Chameleon [@chameleon2024mixed].'
+
+  - type: paragraph
+    text: 'Essa assimetria explica por que o desenho modular domina assistentes de compreensão visual, enquanto *early fusion* concentra os sistemas nativos de geração multimodal.'
+
+  - type: checkpoint
+    id: cap07-chk-qknorm-early
+    title: 'Efeito de *QK-Norm* sob deriva de norma'
+    prompt: 'Sem *QK-Norm*, a norma $\ell_2$ dos estados visuais cresce $5\times$ sobre os textuais. Por qual fator escalam os escores imagem-imagem frente a texto-texto, e como *QK-Norm* corrige isso?'
+    answer:
+      - type: paragraph
+        text: 'Como $\mathbf{q}$ e $\mathbf{k}$ escalam juntos, produtos imagem-imagem crescem **$25\times$** (e imagem-texto $5\times$), saturando a *softmax*. *QK-Norm* normaliza $\mathbf{q}$ e $\mathbf{k}$ antes do produto interno, tornando os escores invariantes ao fator $5$. Critério: acertou se apontou $25\times$ e a invariância de escala.'
+
+  - type: heading
+    id: cap07-prisma-nano-completo
+    level: 2
+    text: 'Contabilidade e montagem do *Prisma-Nano*'
+
+  - type: paragraph
+    text: 'Montamos agora o *Prisma-Nano* de ponta a ponta: ViT do [Capítulo 01](cap01#cap01-code-prisma-vit), *PatchMerger* $2 \times 2$ com MLP $4 d_v \to d \to d$ e *backbone* LLM com **RMSNorm** (*Root Mean Square Layer Normalization*, normalização pela raiz da média quadrática), GQA e **SwiGLU** (*Swish-Gated Linear Unit*, unidade linear com portão *Swish*), sem viés nas projeções do LLM e com *weight tying* entre `tok_embed` e `lm_head`.'
+
+  - type: formula
+    id: cap07-eq-params-prisma
+    label: "(7.5)"
+    latex: |
+      \begin{aligned}
+      \Theta_{\text{conn}} &= (4 d_v d + d) + (d^2 + d), \\
+      \Theta_{\text{bloco}}^{\text{LLM}} &= 2 d^2 + 2 d (n_{\text{kv}} d_k) + 3 d d_{\text{ff}} + 2 d, \\
+      \Theta_{\text{VLM}} &= \Theta_{\text{ViT}} + \Theta_{\text{conn}} + |V| d + L\,\Theta_{\text{bloco}}^{\text{LLM}} + d.
+      \end{aligned}
+    intuition: 'Os parâmetros separam-se em três compartimentos aditivos: codificador visual, conector *PatchMerger* e *backbone* GQA com pesos amarrados.'
+    annotations:
+      - symbol: '\Theta_{\text{conn}}'
+        meaning: 'Duas camadas lineares com viés do *PatchMerger* $2 \times 2$ ($4 d_v \to d \to d$).'
+      - symbol: '2 d^2 + 2 d n_{\text{kv}} d_k'
+        meaning: 'Projeções sem viés $\mathbf{W}_Q, \mathbf{W}_O$ e $\mathbf{W}_K, \mathbf{W}_V$ da atenção GQA.'
+      - symbol: '3 d d_{\text{ff}} + 2 d'
+        meaning: 'Três matrizes do SwiGLU mais duas camadas `RMSNorm` por bloco.'
+
+  - type: paragraph
+    text: 'Casos limites na [Equação (7.5)](#cap07-eq-params-prisma): sem *weight tying*, `lm_head` soma mais $|V| d$ parâmetros; se $n_{\text{kv}} = h$, a parcela GQA volta ao padrão $4 d^2$. Além disso, o `PatchMerger2x2` integrado em `PrismaNanoVLM` dispensa a `LayerNorm` interna do [Capítulo 06](cap06) ($65\,984 \to 65\,792$ parâmetros, $-192$), pois `self.vit_ln` já normaliza a saída do ViT. Apliquemos as quatro submetas na auditoria completa abaixo.'
+
+  - type: worked_example
+    id: cap07-we-prisma-completo
+    kind: worked_example
+    title: 'Exemplo 7.1: Parâmetros do *Prisma-Nano* e pares ativos na máscara'
+    setup: 'Audite o *Prisma-Nano* ($H = W = 64$, $P = 16$, $L_v = 2$, $d_v = 96$, $d_{\text{ff},v} = 384$; *PatchMerger* $2 \times 2$ $384 \to 128 \to 128$; LLM $L = 4$, $d = 128$, $h = 4$, $n_{\text{kv}} = 2$, $d_k = 32$, $d_{\text{ff}} = 384$, $|V| = 512$, *weight tying*) e compare $A_{\text{causal}}$ versus $A_{\text{hib}}$ no Nano ($N_v'' = 4, T_{\text{txt}} = 8$) e no *Prisma-8B* ($N_v'' = 576, T_{\text{txt}} = 128$).'
+    verified_by: 'verification/cap07_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — ViT e *PatchMerger* $2 \times 2$'
+        subgoal: '1. Codificar e comprimir a imagem'
+        text: 'Do [Capítulo 01](cap01), $\Theta_{\text{ViT}} = 299\,232$. O *PatchMerger* reduz $N_v = 16 \to N_v'' = 4$ ($4 d_v = 384$) com $(384 \times 128 + 128) + (128 \times 128 + 128) = 49\,280 + 16\,512 = 65\,792$ parâmetros.'
+      - label: 'Passo 2 — *Backbone* LLM GQA e total'
+        subgoal: '2. Fundir no fluxo residual e mascarar a perda'
+        text: 'Cada bloco GQA soma $49\,152$ (atenção) $+ 147\,456$ (SwiGLU) $+ 256$ (`RMSNorm`) $= 196\,864$. Somando `tok_embed` ($65\,536$, amarrado a `lm_head`), quatro blocos ($787\,456$) e `norm_f` ($128$), o LLM fecha em $853\,120$.'
+        formula: |
+          \Theta_{\text{VLM}} = \underbrace{299\,232}_{\text{ViT } (24{,}56\%)} + \underbrace{65\,792}_{\text{Conector } (5{,}40\%)} + \underbrace{853\,120}_{\text{LLM } (70{,}03\%)} = 1\,218\,144
+      - label: 'Passo 3 — Pares ativos no *Prisma-Nano*'
+        subgoal: '3. Construir a máscara de atenção'
+        text: 'Com $T_{\text{tot}} = 4 + 8 = 12$, a [Equação (7.4)](#cap07-eq-pares-ativos) dá $A_{\text{causal}} = 78$, $6$ pares extras no bloco visual e $A_{\text{hib}} = 84$ ($\Delta_{\text{rel}} = 6/78 \approx 7{,}69\%$).'
+      - label: 'Passo 4 — Auditar pares ativos no *Prisma-8B*'
+        subgoal: '4. Auditar parâmetros, pares ativos e saída'
+        faded: true
+        prompt: 'Calcule $T_{\text{tot}}$, $A_{\text{causal}}$, pares adicionais, $A_{\text{hib}}$ e $\Delta_{\text{rel}}$ para $N_v'' = 576$ e $T_{\text{txt}} = 128$.'
+        text: 'Temos $T_{\text{tot}} = 704$, $A_{\text{causal}} = 704 \times 705 / 2 = 248\,160$ ($50{,}07\%$ da matriz), $576 \times 575 / 2 = 165\,600$ pares extras e $A_{\text{hib}} = 413\,760$ ($83{,}48\%$), um ganho de $\Delta_{\text{rel}} = 165\,600 / 248\,160 \approx \mathbf{66{,}73\%}$.'
+    takeaway: 'O conector usa apenas $5{,}40\%$ dos pesos do *Prisma-Nano*, mas define o $N_v''$ que faz a máscara híbrida no *Prisma-8B* liberar $+66{,}73\%$ de pares adicionais.'
+
+  - type: paragraph
+    text: 'Implementamos agora `PrismaNanoVLM` completo em $85$ linhas executáveis de PyTorch, verificando em CPU os *shapes*, a perda restrita aos $4$ *tokens* de resposta e exatos `1_218_144` parâmetros.'
+
+  - type: codewalk
+    id: cap07-code-prisma-nano-vlm
+    title: 'Montagem executável completa do `PrismaNanoVLM` em PyTorch'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import torch
+      import torch.nn as nn
+      import torch.nn.functional as F
+
+      class ViTBlock(nn.Module):
+          def __init__(self, d_v: int, h_v: int, d_ff: int) -> None:
+              super().__init__()
+              self.ln1, self.ln2 = nn.LayerNorm(d_v), nn.LayerNorm(d_v)
+              self.attn = nn.MultiheadAttention(d_v, h_v, batch_first=True)
+              self.mlp = nn.Sequential(nn.Linear(d_v, d_ff), nn.GELU(), nn.Linear(d_ff, d_v))
+          def forward(self, z: torch.Tensor) -> torch.Tensor:
+              h = self.ln1(z)
+              z = z + self.attn(h, h, h, need_weights=False)[0]
+              return z + self.mlp(self.ln2(z))
+
+      class PatchMerger2x2(nn.Module):
+          def __init__(self, d_v: int = 96, d_llm: int = 128) -> None:
+              super().__init__()
+              self.mlp = nn.Sequential(nn.Linear(4 * d_v, d_llm), nn.GELU(), nn.Linear(d_llm, d_llm))
+          def forward(self, z: torch.Tensor, g: int = 4) -> torch.Tensor:
+              b, _, dv = z.shape
+              x = z.view(b, g // 2, 2, g // 2, 2, dv).permute(0, 1, 3, 2, 4, 5)
+              return self.mlp(x.reshape(b, (g // 2) ** 2, 4 * dv))
+
+      def build_hybrid_mask(t_tot: int, v0: int, nv: int, hybrid: bool = True) -> torch.Tensor:
+          m = torch.triu(torch.full((t_tot, t_tot), float("-inf")), diagonal=1)
+          if hybrid:
+              m[v0 : v0 + nv, v0 : v0 + nv] = 0.0
+          return m
+
+      class GQABlock(nn.Module):
+          def __init__(self, d: int = 128, h: int = 4, n_kv: int = 2, d_ff: int = 384) -> None:
+              super().__init__()
+              self.h, self.n_kv, self.dk = h, n_kv, d // h
+              self.n1, self.n2 = nn.RMSNorm(d), nn.RMSNorm(d)
+              self.wq, self.wo = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+              self.wk, self.wv = nn.Linear(d, n_kv * self.dk, bias=False), nn.Linear(d, n_kv * self.dk, bias=False)
+              self.wg, self.wu = nn.Linear(d, d_ff, bias=False), nn.Linear(d, d_ff, bias=False)
+              self.wd = nn.Linear(d_ff, d, bias=False)
+          def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+              b, t, d = x.shape
+              u = self.n1(x)
+              q = self.wq(u).view(b, t, self.h, self.dk).transpose(1, 2)
+              k = self.wk(u).view(b, t, self.n_kv, self.dk).transpose(1, 2)
+              v = self.wv(u).view(b, t, self.n_kv, self.dk).transpose(1, 2)
+              rep = self.h // self.n_kv
+              k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
+              out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+              x = x + self.wo(out.transpose(1, 2).reshape(b, t, d))
+              r = self.n2(x)
+              return x + self.wd(F.silu(self.wg(r)) * self.wu(r))
+
+      class PrismaNanoVLM(nn.Module):
+          def __init__(self, vocab: int = 512, d_v: int = 96, d: int = 128) -> None:
+              super().__init__()
+              self.patch_embed = nn.Conv2d(3, d_v, kernel_size=16, stride=16)
+              self.pos_embed = nn.Parameter(torch.zeros(1, 16, d_v))
+              self.vit = nn.Sequential(*[ViTBlock(d_v, 4, 384) for _ in range(2)])
+              self.vit_ln, self.merger = nn.LayerNorm(d_v), PatchMerger2x2(d_v, d)
+              self.tok_embed = nn.Embedding(vocab, d)
+              nn.init.normal_(self.tok_embed.weight, std=0.02)
+              self.llm = nn.ModuleList([GQABlock(d, 4, 2, 384) for _ in range(4)])
+              self.norm_f, self.lm_head = nn.RMSNorm(d), nn.Linear(d, vocab, bias=False)
+              self.lm_head.weight = self.tok_embed.weight
+          def forward(self, imgs: torch.Tensor, txt: torch.Tensor, sys_len: int = 2, hybrid: bool = True) -> torch.Tensor:
+              z = self.patch_embed(imgs).flatten(2).transpose(1, 2) + self.pos_embed
+              z_vis = self.merger(self.vit_ln(self.vit(z)))
+              e_txt = self.tok_embed(txt)
+              h = torch.cat([e_txt[:, :sys_len], z_vis, e_txt[:, sys_len:]], dim=1)
+              mask = build_hybrid_mask(h.size(1), sys_len, z_vis.size(1), hybrid).to(h.device)
+              for blk in self.llm:
+                  h = blk(h, mask)
+              return self.lm_head(self.norm_f(h))
+
+      torch.manual_seed(7)
+      model = PrismaNanoVLM()
+      imgs, txt = torch.randn(2, 3, 64, 64), torch.randint(0, 512, (2, 8))
+      logits = model(imgs, txt, sys_len=2, hybrid=True)
+      labels = torch.full((2, 12), -100, dtype=torch.long)
+      labels[:, -4:] = txt[:, -4:]
+      loss = F.cross_entropy(logits[:, :-1].reshape(-1, 512), labels[:, 1:].reshape(-1), ignore_index=-100)
+      n_params = sum(p.numel() for p in model.parameters())
+      assert logits.shape == (2, 12, 512) and n_params == 1_218_144
+      print(f"Logits={tuple(logits.shape)} | Loss={loss.item():.4f} | Params={n_params:,}")
+    annotations:
+      - lines: "17-24"
+        note: '**1. *PatchMerger* $2 \times 2$:** agrupa *patches* $2 \times 2$ em $\mathbb{R}^{384}$ e projeta para $d = 128$.'
+        shape: '(B, 16, 96) -> (B, 4, 128)'
+        eq_ref: '#cap07-eq-params-prisma'
+      - lines: "26-30"
+        note: '**3. Máscara híbrida:** abre $0{,}0$ no sub-bloco visual `[v0:v0+nv, v0:v0+nv]` sobre o triângulo causal.'
+        shape: '(12, 12)'
+        eq_ref: '#cap07-eq-mascara-hibrida'
+      - lines: "41-52"
+        note: '**Bloco GQA + SwiGLU:** expande $n_{\text{kv}} = 2 \to h = 4$ cabeças e aplica `attn_mask=mask`.'
+        shape: '(B, 12, 128) -> (B, 12, 128)'
+        eq_ref: '#cap07-eq-params-prisma'
+      - lines: "66-74"
+        note: '**2. Injeção residual:** concatena sistema, `z_vis` e texto antes das $4$ camadas GQA.'
+        shape: '(2, 3, 64, 64) + (2, 8) -> (2, 12, 512)'
+        eq_ref: '#cap07-eq-sequencia-fundida'
+      - lines: "76-85"
+        note: '**4. Auditoria:** perda restrita a $4$ *tokens* finais ($\approx \ln 512$) e exatos `1_218_144` parâmetros.'
+        shape: 'logits (2, 12, 512)'
+        eq_ref: '#cap07-eq-perda-mascarada'
+
+  - type: paragraph
+    text: 'A saída `Logits=(2, 12, 512) | Loss=6.2196 | Params=1,218,144` valida o [Exemplo 7.1](#cap07-we-prisma-completo) e a perda inicial esperada ($\ln 512 \approx 6{,}2383$). Essa montagem omite propositalmente M-RoPE 3D e empacotamento de lotes heterogêneos, necessários quando passamos ao treino em escala.'
+
+  - type: divider
+    label: 'Exercícios'
+
+  - type: heading
+    id: cap07-exercicios
+    level: 2
+    text: 'Exercícios no papel'
+
+  - type: exercise
+    id: cap07-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 7
+    title: 'Pares adicionais na máscara híbrida (*Prefix-LM*)'
+    prompt:
+      - type: paragraph
+        text: 'Considere $T_{\text{sys}} = 16$, $N_v'' = 256$ e $T_{\text{prompt}} + T_{\text{resp}} = 128$ ($T_{\text{tot}} = 400$). Calcule: (a) $A_{\text{causal}}$; (b) pares extras da máscara híbrida visual; (c) o acréscimo percentual $\Delta_{\text{rel}}$ em `%` (duas casas decimais).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Separe o triângulo inferior total ($T_{\text{tot}} = 400$) do triângulo superior do sub-bloco visual ($N_v'' = 256$).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique a [Equação (7.4)](#cap07-eq-pares-ativos) da [Proposição 7.1](#cap07-prop-pares-ativos).'
+    numeric_check:
+      expected: 40.70
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 28,50'
+      traps:
+        - value: 20.40
+          tol_abs: 0.05
+          feedback: 'Dividiu por $T_{\text{tot}}^2 = 160\,000$ em vez de $A_{\text{causal}} = 80\,200$.'
+        - value: 81.40
+          tol_abs: 0.05
+          feedback: 'Esqueceu o fator $1/2$ em $N_v''(N_v'' - 1)/2$.'
+        - value: 40.96
+          tol_abs: 0.05
+          feedback: 'Usou $(N_v''/T_{\text{tot}})^2$ omitindo os termos finitos $-N_v''$ e $+T_{\text{tot}}$.'
+        - value: 28.93
+          tol_abs: 0.05
+          feedback: 'Dividiu por $A_{\text{hib}} = 112\,840$ em vez de $A_{\text{causal}}$.'
+    solution:
+      strategy: 'Avaliar $A_{\text{causal}}$ e $\binom{N_v''}{2}$ pela [Equação (7.4)](#cap07-eq-pares-ativos) e tomar a razão percentual.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Para a sequência de comprimento total $T_{\text{tot}} = 400$, a máscara causal estrita ativa exatamente $A_{\text{causal}} = 400 \times 401 / 2 = \mathbf{80\,200}$ entradas.'
+        - type: paragraph
+          text: '**(b)** Dentro do sub-bloco visual $256 \times 256$, a máscara híbrida desbloqueia o triângulo superior estrito com $256 \times 255 / 2 = \mathbf{32\,640}$ pares adicionais, elevando o total para $A_{\text{hib}} = 112\,840$.'
+        - type: paragraph
+          text: '**(c)** Dividindo os pares adicionais pela base causal, obtemos o acréscimo percentual relativo de $\Delta_{\text{rel}} = 32\,640 / 80\,200 \times 100\% = \mathbf{40{,}70\%}$.'
+      audit_points:
+        - 'Obteve $A_{\text{causal}} = 80\,200$ e $32\,640$ pares extras.'
+        - 'Dividiu pela base causal, chegando a $40{,}70\%$.'
+      common_pitfall: 'Dividir por $T_{\text{tot}}^2$ ou usar a aproximação $(256/400)^2 = 40{,}96\%$.'
+      sanity_check: 'Com $N_v''/T_{\text{tot}} = 0{,}64$, o exato $40{,}70\%$ fica logo abaixo de $0{,}64^2 = 40{,}96\%$.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap07-ex-02
+    number: 2
+    level: interleaved
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 11
+    source_chapters:
+      - cap01
+      - cap06
+      - cap07
+    title: 'Parâmetros: MLP $1 \times 1$ e *early fusion* no *Prisma-Nano*'
+    prompt:
+      - type: paragraph
+        text: 'A partir do *Prisma-Nano* do [Exemplo 7.1](#cap07-we-prisma-completo) ($1\,218\,144$ parâmetros com *weight tying*), calcule o total em dois cenários independentes: (a) trocar o *PatchMerger* $2 \times 2$ por MLP $1 \times 1$ `Linear(96, 128) -> GELU -> Linear(128, 128)` ([Capítulo 06](cap06)); (b) converter em *early fusion* contínuo, removendo ViT e conector e inserindo `Conv2d(3, 128, 16, 16)` (com viés, [Capítulo 01](cap01)) mais `pos_embed` `(1, 16, 128)`. Informe a redução percentual de (b) frente ao original (em `%`, duas casas).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Os $853\,120$ parâmetros do LLM não mudam; recalcule apenas o ramo visual.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Use $\Theta_{\text{patch}} = d(P^2 C + 1)$ ([Capítulo 01](cap01)) somado aos $16 \times 128$ pesos de `pos_embed`.'
+    numeric_check:
+      expected: 21.72
+      tol_abs: 0.05
+      unit: '%'
+      placeholder: 'Ex.: 15,40'
+      traps:
+        - value: 29.97
+          tol_abs: 0.05
+          feedback: 'Removeu ViT + conector sem somar `Conv2d` e `pos_embed`.'
+        - value: 21.89
+          tol_abs: 0.05
+          feedback: 'Esqueceu os $2\,048$ parâmetros de `pos_embed`.'
+        - value: 27.74
+          tol_abs: 0.05
+          feedback: 'Dividiu a economia pelo novo total ($953\,600$) em vez do original.'
+        - value: 20.61
+          tol_abs: 0.05
+          feedback: 'Usou o denominador sem *weight tying* ($1\,283\,680$).'
+    solution:
+      strategy: 'Recalcular o ramo visual em cada cenário mantendo o LLM em $853\,120$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** O projetor MLP $1 \times 1$ soma $(96 \times 128 + 128) + (128 \times 128 + 128) = 28\,928$ parâmetros nas duas camadas lineares; somado ao ViT e ao LLM, o modelo totaliza $299\,232 + 28\,928 + 853\,120 = \mathbf{1\,181\,280}$ parâmetros.'
+        - type: paragraph
+          text: '**(b)** No cenário *early fusion*, a convolução `Conv2d` soma $128 \times 769 = 98\,432$ parâmetros e a tabela posicional `pos_embed` acrescenta $2\,048$, resultando em $100\,480 + 853\,120 = \mathbf{953\,600}$ parâmetros totais. A economia absoluta de $264\,544$ parâmetros equivale a uma redução percentual de $264\,544 / 1\,218\,144 = \mathbf{21{,}72\%}$.'
+      audit_points:
+        - 'Obteve $28\,928$ no MLP $1 \times 1$ e $1\,181\,280$ em (a).'
+        - 'Incluiu viés de `Conv2d` e `pos_embed` ($100\,480$), chegando a $953\,600$ e $21{,}72\%$.'
+      common_pitfall: 'Omitir `pos_embed` ou dividir pela contagem reduzida.'
+      sanity_check: 'Remover $29{,}97\%$ (ViT + conector) e repor $8{,}25\%$ (`Conv2d` + `pos_embed`) resulta em $21{,}72\%$.'
+      insight: 'A economia de $21{,}72\%$ em pesos custa $4\times$ mais *tokens* visuais ($N_v''$: $4 \to 16$) dentro do LLM.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap07-ex-03
+    number: 3
+    level: diagnosis
+    archetype: critique
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap07
+    title: 'Auditoria de fusão multi-imagem e perda com dois bugs'
+    prompt:
+      - type: paragraph
+        text: 'O código treina um VLM com duas imagens em `[2, 6)` e `[9, 13)` ($T_{\text{tot}} = 16$, texto em `[6, 9)` e resposta em `[13, 16)`). Ele roda sem erro de *shape*, mas tem **dois bugs silenciosos**. Identifique-os, explique o sintoma e corrija-os.'
+      - type: codewalk
+        id: cap07-code-bug-multi-img
+        title: 'Trecho sob auditoria (duas imagens e rótulos)'
+        language: python
+        executable: false
+        code: |
+          mask = torch.triu(torch.full((16, 16), float("-inf")), diagonal=1)
+          mask[2:13, 2:13] = 0.0
+
+          labels = torch.full((B, 16), -100, dtype=torch.long)
+          labels[:, 2:6] = 0
+          labels[:, 9:13] = 0
+          labels[:, 13:16] = resp_ids
+          loss = F.cross_entropy(logits[:, :-1].reshape(-1, V), labels[:, 1:].reshape(-1), ignore_index=-100)
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Verifique quem atende a quem nas linhas `6..8` de `mask` e quantos itens de `labels[:, 1:]` diferem de `-100`.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Confronte o trecho com as [Equações (7.2)](#cap07-eq-perda-mascarada) e [(7.3)](#cap07-eq-mascara-hibrida).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'O valor `0` é ignorado por `ignore_index=-100`? E o que `mask[2:13, 2:13] = 0.0` libera para o texto em `[6, 9)`?'
+    solution:
+      strategy: 'Auditar causalidade interimagens em `mask` e o conjunto supervisionado $\mathcal{R}$ em `labels`.'
+      steps:
+        - type: paragraph
+          text: '**Bug 1 (`mask[2:13, 2:13] = 0.0`):** vaza futuro da imagem 2 (`[9, 13)`) para a imagem 1 e o texto intermediário (`[6, 9)`). **Correção:** dois blocos disjuntos `mask[2:6, 2:6] = 0.0` e `mask[9:13, 9:13] = 0.0` ($148$ pares ativos).'
+        - type: paragraph
+          text: '**Bug 2 (`labels[:, 2:6] = 0` e `labels[:, 9:13] = 0`):** `0` é uma classe real do vocabulário, não máscara; $8$ alvos falsos contaminam $73\%$ da perda. **Correção:** remover ambas as linhas, preservando `-100` fora de `[13, 16)`.'
+      audit_points:
+        - 'Apontou o vazamento de `[9, 13)` para `[6, 9)` e corrigiu com dois blocos isolados.'
+        - 'Mostrou que `0` entra na perda sob `ignore_index=-100`, preservando só `[13, 16)`.'
+      common_pitfall: 'Tratar `0` como máscara neutra em `F.cross_entropy`.'
+      sanity_check: 'Após corrigir, `mask[6:9, 9:13]` é todo $-\infty$ e há exatamente `3 * B` alvos ativos.'
+      insight: 'Em documentos multi-imagem ([Capítulo 08](cap08)), cada imagem forma uma ilha bidirecional disjunta.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap07-ex-04
+    number: 4
+    level: interleaved
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 12
+    source_chapters:
+      - cap02
+      - cap06
+      - cap07
+    title: 'Avaliação: bidirecionalidade no ViT e *prefix caching* híbrido'
+    prompt:
+      - type: paragraph
+        text: 'Avalie: “Como o ViT já aplica atenção bidirecional antes do conector ([Capítulo 02](cap02) e [Capítulo 06](cap06)), a máscara híbrida no LLM não muda as representações visuais; ademais, o *Prefix-LM* bidirecional em **imagem + pergunta** preserva o *KV cache* da imagem entre perguntas distintas.” Julgue cada metade.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Compare os estados visuais na camada $\ell = 2$ do LLM sob cada máscara e teste se $\mathbf{K}_{\mathcal{V}}$ depende da pergunta.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Separe o caso bidirecional apenas em $\mathcal{V}$ ([Equação (7.3)](#cap07-eq-mascara-hibrida)) do caso em $\mathcal{V} \cup \mathcal{P}$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Se $\mathcal{V}$ atende a $\mathcal{P}$ na camada $1$, o estado visual continua igual ao trocar a pergunta $\mathcal{P}_1$ por $\mathcal{P}_2$?'
+    solution:
+      verdict: 'Falsa nas duas metades: a máscara híbrida altera estados visuais no LLM, e bidirecionalidade em imagem + pergunta invalida o *prefix caching* visual.'
+      strategy: 'Examinar a dependência funcional dos estados $\mathbf{h}_i^{(\ell)}$ em cada máscara.'
+      steps:
+        - type: paragraph
+          text: '**Primeira metade (falsa):** após o conector, o LLM possui $L$ camadas com pesos semânticos próprios. Sob máscara causal, o primeiro *token* visual não vê o restante da imagem na camada $1$; sob máscara híbrida, todos os $N_v''$ *tokens* visuais interagem já na primeira camada, alterando toda a trajetória $\mathbf{h}_i^{(\ell)}$.'
+        - type: paragraph
+          text: '**Segunda metade (falsa):** se a máscara for bidirecional em $\mathcal{V} \cup \mathcal{P}$ [@beyer2024paligemma], *tokens* visuais atendem à pergunta na camada $1$, tornando $\mathbf{K}_{\mathcal{V}}^{(\ell)}, \mathbf{V}_{\mathcal{V}}^{(\ell)}$ ($\ell \ge 2$) dependentes de $\mathcal{P}$ e quebrando o cache. Só a máscara causal ou a híbrida **restrita a $\mathcal{V}$** preserva o reaproveitamento do cache visual.'
+      audit_points:
+        - 'Explicou por que o ViT não iguala os estados internos do LLM sob causal versus híbrida.'
+        - 'Mostrou o acoplamento de $\mathbf{K}_{\mathcal{V}}, \mathbf{V}_{\mathcal{V}}$ à pergunta em $\mathcal{V} \cup \mathcal{P}$ versus $\mathcal{V}$.'
+      common_pitfall: 'Confundir máscara híbrida só-visual com *Prefix-LM* sobre imagem + pergunta.'
+      sanity_check: 'Em `GQABlock`, estados visuais coincidem ($10^{-6}$) entre perguntas sob $\mathcal{V}$, mas divergem sob $\mathcal{V} \cup \mathcal{P}$.'
+      insight: 'Bloquear atenção da imagem para a pergunta permite compartilhar o *KV cache* visual em produção.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap07-ex-05
+    number: 5
+    level: interleaved
+    archetype: variation_chain
+    difficulty: 4
+    paper_time_min: 16
+    source_chapters:
+      - cap01
+      - cap02
+      - cap07
+    title: 'Variação: multi-imagem, cota de *QK-Norm* e FLOPs de *early fusion*'
+    prompt:
+      - type: paragraph
+        text: 'Investigue no papel três variações estruturais do VLM:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Para $K$ imagens disjuntas de $N_v''$ *tokens* em sequência $T_{\text{tot}}$, deduza $A_{\text{hib}}^{(K)}$ e compare $\Delta_{\text{rel}}$ entre $K = 4, N_v'' = 144$ e $K = 1, N_v'' = 576$ (ambos $T_{\text{tot}} = 704$).'
+          - title: '(b)'
+            text: 'Com `RMSNorm` em consultas e chaves ($\tilde{\mathbf{q}} = \mathbf{g}_q \odot \mathbf{q}/\operatorname{RMS}(\mathbf{q})$ e análogo para $\tilde{\mathbf{k}}$), prove que $|\tilde{\mathbf{q}}^\top \tilde{\mathbf{k}}| / \sqrt{d_k} \le \sqrt{d_k}\,\|\mathbf{g}_q\|_\infty \|\mathbf{g}_k\|_\infty$, invariante a qualquer escala $\gamma > 0$.'
+          - title: '(c)'
+            text: 'No *Prisma-8B*, compare FLOPs lineares de $N_v = 576$ *patches* no modo modular (ViT $L_v = 27, d_v = 1\,152, d_{\text{ff},v} = 4\,304$ + *PatchMerger* $2 \times 2 \to N_v'' = 144$ no LLM $L = 32, d = 4\,096, n_{\text{kv}} d_k = 1\,024, d_{\text{ff}} = 14\,336$) versus *early fusion* sem compressão ($576$ *tokens* direto no LLM).'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Some $K$ blocos em (a) e use Cauchy–Schwarz em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (c), combine os FLOPs do ViT ([Capítulo 01](cap01)) com a [Equação (7.5)](#cap07-eq-params-prisma).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Quanto vale $\|\mathbf{q}/\operatorname{RMS}(\mathbf{q})\|_2$ em $\mathbb{R}^{d_k}$?'
+    solution:
+      strategy: 'Somar sub-blocos em (a), aplicar homogeneidade com Cauchy–Schwarz em (b) e contabilizar FLOPs lineares por *token* em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Somando $K$ sub-blocos visuais disjuntos à máscara causal, obtemos $A_{\text{hib}}^{(K)} = \frac{T_{\text{tot}}(T_{\text{tot}}+1)}{2} + K\frac{N_v''(N_v''-1)}{2}$. Com $T_{\text{tot}} = 704$ ($A_{\text{causal}} = 248\,160$), dividir em $K = 4$ imagens de $144$ *tokens* adiciona $41\,184$ pares ($\mathbf{16{,}60\%}$), contra $165\,600$ pares ($\mathbf{66{,}73\%}$, fator $4{,}02\times$ maior) em uma imagem única de $576$ *tokens*.'
+        - type: paragraph
+          text: '**(b)** Pela homogeneidade positiva $\operatorname{RMS}(\gamma \mathbf{q}) = \gamma \operatorname{RMS}(\mathbf{q})$, qualquer fator escalar $\gamma > 0$ cancela exatamente em $\tilde{\mathbf{q}}$ e $\tilde{\mathbf{k}}$. Como o vetor normalizado tem norma euclidiana $\|\mathbf{q}/\operatorname{RMS}(\mathbf{q})\|_2 = \sqrt{d_k}$, segue $\|\tilde{\mathbf{q}}\|_2 \le \|\mathbf{g}_q\|_\infty\sqrt{d_k}$ e analogamente para $\tilde{\mathbf{k}}$; aplicando a desigualdade de Cauchy–Schwarz, obtemos a cota uniforme $|\tilde{\mathbf{q}}^\top \tilde{\mathbf{k}}|/\sqrt{d_k} \le \sqrt{d_k}\,\|\mathbf{g}_q\|_\infty\|\mathbf{g}_k\|_\infty$.'
+        - type: paragraph
+          text: '**(c)** No ViT de $27$ camadas, $576$ *patches* consomem $576 \times 0{,}822 = 473{,}55\text{ GFLOPs}$, enquanto cada *token* nas $32$ camadas do LLM 8B exige $13{,}96\text{ GFLOPs}$. No desenho modular com *PatchMerger* ($144$ *tokens* no LLM), o custo soma $473{,}55 + 144 \times 13{,}96 = \mathbf{2\,483{,}6\text{ GFLOPs}}$ ($2{,}48\text{ TFLOPs}$), ao passo que o *early fusion* sem compressão ($576$ *tokens* direto no LLM) consome $576 \times 13{,}96 = \mathbf{8\,040{,}2\text{ GFLOPs}}$ ($8{,}04\text{ TFLOPs}$), isto é, **$3{,}24\times$ mais FLOPs lineares**.'
+      audit_points:
+        - 'Obteve $41\,184$ ($16{,}60\%$) versus $165\,600$ ($66{,}73\%$) em (a).'
+        - 'Cancelou $\gamma$ e aplicou $\|\mathbf{v}/\operatorname{RMS}(\mathbf{v})\|_2 = \sqrt{d_k}$ com Cauchy–Schwarz em (b).'
+        - 'Calculou $13{,}96\text{ GFLOPs/token}$ no LLM e a razão $3{,}24\times$ em (c).'
+      common_pitfall: 'Esquecer o fator $2$ (MAC $\to$ FLOPs) ou supor norma unitária em vez de $\sqrt{d_k}$ após `RMSNorm`.'
+      sanity_check: 'Para $\mathbf{g}_q = \mathbf{g}_k = \mathbf{q} = \mathbf{k} = \mathbf{1}$, o escore iguala $\sqrt{d_k}$, atingindo a cota de (b).'
+      insight: 'Gastar $0{,}82\text{ GFLOPs/patch}$ no ViT para comprimir $4\times$ antes do LLM ($13{,}96\text{ GFLOPs/token}$) explica a eficiência econômica dos VLMs modulares.'
+      verified_by: 'verification/cap07_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'Com o *Prisma-Nano* operacional de ponta a ponta, concluímos a arquitetura da Parte II. Na Parte III ([Capítulo 08](cap08)), passamos aos dados multimodais em escala — curadoria de pares, documentos intercalados e OCR — que determinam o que essa arquitetura de fato aprende.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: vaswani2017attention
+        context: 'Estabelece a autoatenção escalada com máscara aditiva base das máscaras causal e híbrida.'
+      - cite: dosovitskiy2020vit
+        context: 'Define o codificador ViT integrado como ramo visual do Prisma-Nano.'
+      - cite: zhai2023siglip
+        context: 'Fornece o codificador SigLIP-SO400M adotado como referência de escala no Prisma-8B.'
+      - cite: liu2023llava
+        context: 'Consolida a injeção visual no fluxo residual com máscara causal estrita e perda na resposta.'
+      - cite: liu2023llava15
+        context: 'Aprimora o conector MLP de duas camadas e valida a receita modular em alta resolução.'
+      - cite: chen2023internvl
+        context: 'Aplica compressão espacial por reorganização de patches acoplada a projeção MLP em escala.'
+      - cite: wang2024qwen2vl
+        context: 'Combina PatchMerger 2x2 e atenção causal no backbone de linguagem para resolução dinâmica.'
+      - cite: beyer2024paligemma
+        context: 'Demonstra atenção híbrida Prefix-LM (prefixo bidirecional + resposta causal) em VLMs modernos.'
+      - cite: laurencon2024idefics2
+        context: 'Apresenta ablações controladas comparando conectores modulares, remoção de ViT e dados.'
+      - cite: tong2024cambrian
+        context: 'Analisa arquiteturas centradas em visão e compromissos entre codificadores e conectores.'
+      - cite: vandenoord2017vqvae
+        context: 'Introduz a quantização vetorial discreta usada na tokenização visual de modelos early fusion.'
+      - cite: chameleon2024mixed
+        context: 'Propõe modelo early fusion discreto e demonstra QK-Norm contra divergência de normas.'
+      - cite: zhou2024transfusion
+        context: 'Combina previsão autorregressiva de texto e difusão contínua em um único Transformer.'
+      - cite: dao2022flashattention
+        context: 'Viabiliza atenção exata com suporte otimizado a máscaras causais em sequências longas.'

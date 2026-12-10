@@ -1,0 +1,732 @@
+id: cap04
+kind: chapter
+number: "04"
+title: 'Aprendizado Contrastivo Multimodal: CLIP, InfoNCE e Limites Composicionais'
+summary: 'Dual-encoder na hiperesfera unitária, perda simétrica InfoNCE, gradientes com temperatura, classificação zero-shot, modality gap e limites bag-of-words do CLIP.'
+status: revisado
+reading_time_min: 13
+profile_override: null
+epistemic_mode_override: null
+blocks:
+  - type: paragraph
+    lead: true
+    text: 'Sem um único rótulo manual do ImageNet, um modelo treinado apenas pareando fotos da web com legendas empata com redes supervisionadas em mil categorias inéditas [@radford2021clip]. Ainda assim, o mesmo sistema frequentemente prefere a legenda “uma mesa em cima do gato” à cena real “um gato em cima da mesa” [@thrush2022winoground; @yuksekgonul2022aro]. Como o mesmo objetivo gera tamanha generalização semântica e tanta cegueira relacional?'
+
+  - type: chapter_contract
+    context: 'Partindo do ViT ([Capítulo 01](cap01)) e do pré-treino visual ([Capítulo 03](cap03)), abrimos a Parte II alinhando visão e linguagem em um espaço compartilhado, preparando o SigLIP ([Capítulo 05](cap05)) e os conectores ([Capítulo 06](cap06)).'
+    prerequisites:
+      - 'Blocos ViT, `[CLS]` e comparação entre paradigmas visuais ([Capítulo 01](cap01#cap01-eq-vit-bloco) e [Capítulo 03](cap03#cap03-tab-comparacao-paradigmas)).'
+      - 'Normalização $\ell_2$, entropia cruzada, *softmax* e `autograd` em PyTorch.'
+    objectives:
+      - 'Formular o *dual-encoder* do CLIP na hiperesfera $\mathbb{S}^{d_e - 1}$ e a matriz de *logits* escalada por $\tau$.'
+      - 'Derivar a perda simétrica InfoNCE, seu gradiente de atração/repulsão e o limite $\tau \ge 0{,}01$.'
+      - 'Explicar classificação *zero-shot*, a invariância do *modality gap* e as falhas *bag-of-words* em Winoground e ARO.'
+      - 'Implementar `clip_infonce_loss` em PyTorch verificando simetria e invariância sob deslocamento ortogonal.'
+    key_terms:
+      - term: 'InfoNCE simétrica'
+        role: 'Entropia cruzada contrastiva aplicada às linhas e colunas da matriz $B \times B$.'
+      - term: 'Temperatura ($\tau$)'
+        role: 'Escalar positivo que regula a nitidez da *softmax* sobre negativos difíceis.'
+      - term: '*Modality gap*'
+        role: 'Separação persistente entre os cones de imagem e texto na hiperesfera.'
+      - term: '*Bag-of-words* visual'
+        role: 'Atalho que detecta conceitos isolados ignorando ordem e relações.'
+
+  - type: heading
+    id: cap04-dual-encoder-hiperesfera
+    level: 2
+    text: 'Dual-encoder e hiperesfera unitária'
+
+  - type: paragraph
+    text: 'Classificadores supervisionados exigem anotação manual para cada nova categoria. Para escalar sobre centenas de milhões de pares ruidosos da web, Radford et al. [@radford2021clip] trocaram a previsão de rótulos fixos pelo pareamento contrastivo: em um minilote de $B$ pares, o CLIP prevê qual legenda pertence a qual imagem.'
+
+  - type: paragraph
+    text: 'A arquitetura separa visão e texto em torres independentes ([Capítulo 00](cap00#cap00-tab-tres-familias)). Um codificador visual $f_\theta$ (como um ViT [@dosovitskiy2020vit] com `[CLS]` do [Capítulo 01](cap01#cap01-eq-vit-bloco)) projeta $I_i$ em $\mathbb{R}^{d_e}$, enquanto um codificador textual $g_\phi$ projeta $T_j$ na mesma dimensão $d_e$.'
+
+  - type: paragraph
+    text: 'Ambos os vetores sofrem normalização $\ell_2$ para habitar a hiperesfera unitária $\mathbb{S}^{d_e - 1}$. Sem normalizar, o otimizador inflaria normas $\|\mathbf{v}_i\|_2$ em vez de alinhar ângulos. Seguimos quatro submetas fixas: **(1) normalizar e escalar *logits***, **(2) calcular probabilidades *softmax***, **(3) avaliar perda e gradientes** e **(4) diagnosticar temperatura e geometria**.'
+
+  - type: formula
+    id: cap04-eq-logits-clip
+    label: "(4.1)"
+    latex: |
+      \mathbf{v}_i = \frac{f_\theta(I_i)}{\|f_\theta(I_i)\|_2} \in \mathbb{S}^{d_e - 1},
+      \qquad
+      \mathbf{t}_j = \frac{g_\phi(T_j)}{\|g_\phi(T_j)\|_2} \in \mathbb{S}^{d_e - 1},
+      \qquad
+      S_{ij} = \frac{\mathbf{v}_i^\top \mathbf{t}_j}{\tau} = \exp(\alpha)\,\mathbf{v}_i^\top \mathbf{t}_j
+    intuition: 'Na hiperesfera unitária, o produto escalar mede apenas o cosseno do ângulo entre imagem e texto, amplificado por $\exp(\alpha) = 1/\tau$.'
+    annotations:
+      - symbol: '\mathbf{v}_i, \mathbf{t}_j \in \mathbb{S}^{d_e - 1}'
+        meaning: 'Vetores unitários de imagem e texto no espaço multimodal de dimensão $d_e$.'
+      - symbol: 'S_{ij}'
+        meaning: 'Entrada $(i, j)$ da matriz de *logits* $\mathbf{S} \in \mathbb{R}^{B \times B}$.'
+      - symbol: '\tau = \exp(-\alpha) > 0'
+        meaning: 'Temperatura aprendível parametrizada via $\alpha = \log(1/\tau)$.'
+
+  - type: paragraph
+    text: 'Testemos extremos na [Equação (4.1)](#cap04-eq-logits-clip). Vetores coincidentes ($\mathbf{v}_i = \mathbf{t}_i$) alcançam o teto $S_{ii} = 1/\tau$; vetores ortogonais dão $S_{ij} = 0$; vetores opostos atingem $-1/\tau$. Como o cosseno fica restrito a $[-1, 1]$, a temperatura $\tau$ fixa a faixa dinâmica $2/\tau$ da *softmax*.'
+
+  - type: paragraph
+    text: 'No diagrama abaixo, acompanhe como as duas torres montam $\mathbf{S} \in \mathbb{R}^{B \times B}$ e observe o contraste entre a *softmax* global do CLIP e a sigmoide pareada do SigLIP [@zhai2023siglip].'
+
+  - type: diagram
+    id: cap04-diag-clip-siglip
+    title: 'Dual-encoder e matriz de similaridade $B \times B$ no CLIP e no SigLIP'
+    engine: svg_asset
+    src: 'assets/diagrams/espaco-contrastivo-clip.svg'
+    caption: 'Fluxo *dual-encoder* da [Equação (4.1)](#cap04-eq-logits-clip): projeção em $\mathbb{S}^{d_e - 1}$, matriz $\mathbf{S} = (\mathbf{V}\mathbf{T}^\top)/\tau$ com positivos na diagonal e contraste entre *softmax* global (CLIP) e sigmoide pareada (SigLIP).'
+    alt: 'Diagrama vetorial mostrando o dual-encoder de imagem e texto projetados na hiperesfera unitária, formando uma matriz B por B com positivos na diagonal principal e contrastando a softmax global do CLIP com a perda sigmoide pareada do SigLIP.'
+
+  - type: paragraph
+    text: 'A diagonal de $\mathbf{S}$ reúne os $B$ pares reais, enquanto as $B^2 - B$ entradas fora da diagonal fornecem negativos dentro do próprio minilote.'
+
+  - type: heading
+    id: cap04-infonce-gradientes-temperatura
+    level: 2
+    text: 'Perda InfoNCE, gradientes e temperatura'
+
+  - type: paragraph
+    text: 'Para alinhar cada imagem à sua legenda e cada legenda à sua imagem, o CLIP minimiza a média simétrica de duas perdas *Information Noise-Contrastive Estimation* (InfoNCE) [@radford2021clip].'
+
+  - type: formula
+    id: cap04-eq-infonce-clip
+    label: "(4.2)"
+    latex: |
+      \begin{aligned}
+      \mathcal{L}_{I \to T}
+      &= -\frac{1}{B}\sum_{i=1}^{B} \log \frac{\exp(S_{ii})}{\sum_{j=1}^{B} \exp(S_{ij})},
+      \qquad
+      \mathcal{L}_{T \to I}
+      = -\frac{1}{B}\sum_{j=1}^{B} \log \frac{\exp(S_{jj})}{\sum_{i=1}^{B} \exp(S_{ij})}, \\
+      \mathcal{L}_{\text{CLIP}}
+      &= \frac{1}{2}\bigl(\mathcal{L}_{I \to T} + \mathcal{L}_{T \to I}\bigr)
+      \end{aligned}
+    intuition: 'Cada linha classifica uma imagem entre $B$ legendas, e cada coluna resolve a busca espelhada da legenda entre $B$ imagens.'
+    annotations:
+      - symbol: '\mathcal{L}_{I \to T}'
+        meaning: 'Entropia cruzada média nas $B$ linhas de $\mathbf{S}$ com alvo $j = i$.'
+      - symbol: '\mathcal{L}_{T \to I}'
+        meaning: 'Entropia cruzada média nas $B$ colunas de $\mathbf{S}$ (linhas de $\mathbf{S}^\top$).'
+      - symbol: 'B'
+        meaning: 'Tamanho do minilote; fornece $B - 1$ negativos por par positivo.'
+
+  - type: paragraph
+    text: 'Nos extremos da [Equação (4.2)](#cap04-eq-infonce-clip), se $S_{ij} = 0$ para todo par, então $P_{ii} = 1/B$ e $\mathcal{L}_{\text{CLIP}} = \ln B$ (em $B = 32\,768$, $\ln B \approx 10{,}40$ nats). Quando as margens $S_{ii} - S_{ij} \to +\infty$ para $j \ne i$, temos $P_{ii} \to 1$ e $\mathcal{L}_{\text{CLIP}} \to 0$.'
+
+  - type: paragraph
+    text: 'Diferenciar $\mathcal{L}_{I \to T}$ em relação a $\mathbf{v}_i$ explicita como a InfoNCE age geometricamente na hiperesfera.'
+
+  - type: callout
+    variant: proposition
+    id: cap04-prop-gradiente-infonce
+    title: 'Proposição 4.1: Atração e repulsão no gradiente da InfoNCE'
+    blocks:
+      - type: paragraph
+        text: 'Sejam $P_{ij} = \frac{\exp(S_{ij})}{\sum_{k=1}^{B} \exp(S_{ik})}$ e $Q_{ij} = \frac{\exp(S_{ij})}{\sum_{k=1}^{B} \exp(S_{kj})}$ as probabilidades por linha e por coluna de $S_{ij} = (\mathbf{v}_i^\top \mathbf{t}_j)/\tau$. Então:'
+      - type: formula
+        id: cap04-eq-grad-infonce
+        label: "(4.3)"
+        latex: |
+          \frac{\partial \mathcal{L}_{I \to T}}{\partial \mathbf{v}_i}
+          = \frac{1}{B\tau}\sum_{j=1}^{B} (P_{ij} - \delta_{ij})\,\mathbf{t}_j
+          = -\frac{1}{B\tau}\!\left[(1 - P_{ii})\,\mathbf{t}_i - \sum_{j \ne i} P_{ij}\,\mathbf{t}_j\right]
+        intuition: 'Na descida do gradiente ($-\nabla_{\mathbf{v}_i}$), $\mathbf{v}_i$ é atraído para $\mathbf{t}_i$ com peso $1 - P_{ii}$ e repelido de cada negativo $\mathbf{t}_j$ com peso $P_{ij}$.'
+        annotations:
+          - symbol: 'P_{ij}'
+            meaning: 'Peso *softmax* do candidato $j$ na linha $i$; cresce exponencialmente em negativos difíceis.'
+          - symbol: '\delta_{ij}'
+            meaning: 'Delta de Kronecker ($1$ se $i = j$, $0$ caso contrário).'
+      - type: paragraph
+        text: 'Somando a direção simétrica $\mathcal{L}_{T \to I}$, o gradiente total vale $\frac{\partial \mathcal{L}_{\text{CLIP}}}{\partial \mathbf{v}_i} = \frac{1}{2B\tau}\sum_{j=1}^{B} \bigl((P_{ij} + Q_{ij}) - 2\delta_{ij}\bigr)\,\mathbf{t}_j$, projetado no plano tangente a $\mathbf{v}_i$ ao passar pela normalização $\ell_2$.'
+    proof:
+      idea: 'Derivamos a parcela da linha $i$ em relação a $S_{ij}$ para obter $(P_{ij} - \delta_{ij})/B$ e aplicamos a regra da cadeia com $\partial S_{ij}/\partial \mathbf{v}_i = \mathbf{t}_j / \tau$.'
+      collapsible: true
+      blocks:
+        - type: paragraph
+          text: '**Passo 1 — Derivada em $S_{ij}$.** Como $\ell_i = \frac{1}{B}\bigl(-S_{ii} + \log \sum_k \exp(S_{ik})\bigr)$ é o único termo de $\mathcal{L}_{I \to T}$ dependente de $\mathbf{v}_i$, temos $\frac{\partial \mathcal{L}_{I \to T}}{\partial S_{ij}} = \frac{1}{B}(P_{ij} - \delta_{ij})$.'
+        - type: paragraph
+          text: '**Passo 2 — Regra da cadeia.** Como $\partial S_{ij}/\partial \mathbf{v}_i = \mathbf{t}_j / \tau$, somar em $j$ produz $\frac{1}{B\tau}\sum_j (P_{ij} - \delta_{ij})\mathbf{t}_j$. Isolando $j = i$ obtemos a [Equação (4.3)](#cap04-eq-grad-infonce).'
+        - type: paragraph
+          text: '**Passo 3 — Direção simétrica.** Na coluna $j$, $\frac{\partial \mathcal{L}_{T \to I}}{\partial S_{ij}} = \frac{1}{B}(Q_{ij} - \delta_{ij})$, somando a mesma estrutura com $Q_{ij}$ e dividindo por $2$.'
+
+  - type: paragraph
+    text: 'A [Proposição 4.1](#cap04-prop-gradiente-infonce) mostra o papel de $\tau$. Para um negativo difícil $j$ e um fácil $k$ com diferença $\Delta c = \mathbf{v}_i^\top(\mathbf{t}_j - \mathbf{t}_k) > 0$, a razão de repulsão vale $P_{ij}/P_{ik} = \exp(\Delta c/\tau)$. Reduzir $\tau$ concentra o gradiente nos negativos difíceis; porém, $\tau \to 0^+$ amplifica ruído e satura exponenciais. Por isso o CLIP inicializa $\tau = 0{,}07$ e trunca $\alpha \le \ln(100)$ ($\tau \ge 0{,}01$) [@radford2021clip].'
+
+  - type: paragraph
+    text: 'Acompanhe na animação abaixo como atração e repulsão reorganizam vetores em $\mathbb{S}^{d_e - 1}$ e como reduzir $\tau$ aguça a diagonal de probabilidades.'
+
+  - type: animation
+    id: cap04-anim-clip
+    title: 'Alinhamento na hiperesfera e nitidez da temperatura $\tau$'
+    engine: manim_video
+    src: 'assets/animations/clip-alinhamento-hiperesfera.mp4'
+    poster: 'assets/animations/clip-alinhamento-hiperesfera-poster.png'
+    caption: 'Dinâmica da InfoNCE em $\mathbb{S}^{d_e - 1}$: projeção unitária, forças de atração/repulsão e aguçamento da matriz ao reduzir $\tau$.'
+    alt: 'Animação em cinco etapas mostrando vetores unitários desalinhados na hiperesfera, aproximação da diagonal positiva, repulsão dos negativos com destaque para negativo difícil e contraste da softmax entre temperatura alta e temperatura baixa do CLIP.'
+    steps:
+      - time_s: 0.0
+        label: '1. Hiperesfera inicial desalinhada'
+        note: 'Normalização $\ell_2$ fixa $\|\mathbf{v}_i\|_2 = \|\mathbf{t}_j\|_2 = 1$; a matriz de cossenos começa difusa.'
+      - time_s: 3.5
+        label: '2. Atração da diagonal positiva'
+        note: 'Os pares correspondentes ($i = j$) aproximam-se na esfera unitária elevando a diagonal.'
+      - time_s: 7.5
+        label: '3. Repulsão e negativo difícil'
+        note: 'Pares fora da diagonal ($i \neq j$) afastam-se, destacando o negativo difícil $(\mathbf{v}_1, \mathbf{t}_2)$ com cosseno $0{,}60$.'
+      - time_s: 11.7
+        label: '4. Temperatura alta (τ = 0,40)'
+        note: 'A *softmax* permanece suave ($p_{11} = 0{,}55$, negativo difícil em $0{,}29$), espalhando gradiente.'
+      - time_s: 15.7
+        label: '5. Temperatura CLIP (τ = 0,07)'
+        note: 'A diagonal aguça para $0{,}97$, negativos fáceis zeram e o gradiente foca no negativo difícil ($0{,}03$).'
+
+  - type: paragraph
+    text: 'Para fixar os números exatos e ver por que $\mathbf{S}$ assimétrica exige a média de linhas e colunas, calculemos uma matriz $3 \times 3$ explícita.'
+
+  - type: worked_example
+    id: cap04-we-infonce-3x3
+    kind: worked_example
+    title: 'Exemplo 4.1: InfoNCE $3 \times 3$ em $\tau = 0{,}07$ versus $\tau = 0{,}50$'
+    setup: 'Dado um lote $B = 3$ de vetores unitários com matriz de cossenos $\mathbf{M} = \mathbf{V}\mathbf{T}^\top$ abaixo ($M_{01} = 0{,}60$ é um negativo difícil assimétrico), calcule $P_{0,:}$, $\mathcal{L}_{I \to T}$, $\mathcal{L}_{T \to I}$ e $\mathcal{L}_{\text{CLIP}}$ em $\tau = 0{,}07$ e compare com $\tau = 0{,}50$.'
+    verified_by: 'verification/cap04_verify.py::verify_worked_example'
+    steps:
+      - label: 'Passo 1 — Escalar cossenos por 1/τ'
+        subgoal: '1. Normalizar e escalar logits'
+        text: 'Dividimos a matriz realizável $\mathbf{M}$ (validada por Cholesky em $\mathbb{S}^5$) por $\tau = 0{,}07$:'
+        formula: |
+          \mathbf{M} =
+          \begin{bmatrix}
+          0{,}80 & 0{,}60 & 0{,}10 \\
+          0{,}20 & 0{,}75 & 0{,}15 \\
+          0{,}05 & 0{,}25 & 0{,}85
+          \end{bmatrix}
+          \;\;\xrightarrow{\;\div 0{,}07\;}\;\;
+          \mathbf{S} \approx
+          \begin{bmatrix}
+          11{,}4286 & 8{,}5714 & 1{,}4286 \\
+          2{,}8571 & 10{,}7143 & 2{,}1429 \\
+          0{,}7143 & 3{,}5714 & 12{,}1429
+          \end{bmatrix}
+      - label: 'Passo 2 — Probabilidades softmax na linha 0 (τ = 0,07)'
+        subgoal: '2. Calcular probabilidades softmax'
+        text: 'Subtraindo $11{,}4286$ da linha $0$, obtemos $(0,\; -2{,}8571,\; -10{,}0000)$ e $P_{00} \approx 0{,}9456$, $P_{01} \approx 0{,}0543$, $P_{02} \approx 0{,}000043$. O negativo difícil recebe $P_{01}/P_{02} = \exp(0{,}50/0{,}07) \approx 1\,265{,}04\times$ o peso do fácil.'
+      - label: 'Passo 3 — Perda simétrica em τ = 0,07'
+        subgoal: '3. Avaliar perda e gradientes'
+        text: 'As perdas das linhas somam média $\mathcal{L}_{I \to T} \approx 0{,}0189$. Nas colunas, $M_{01} = 0{,}60$ aproxima-se mais de $M_{11} = 0{,}75$ ($Q_{01} \approx 0{,}1049$), elevando $\mathcal{L}_{T \to I} \approx 0{,}0373$ (quase o dobro):'
+        formula: |
+          \mathcal{L}_{\text{CLIP}}(\tau = 0{,}07)
+          = \frac{1}{2}(0{,}018888 + 0{,}037306)
+          \approx 0{,}0281\text{ nats}
+      - label: 'Passo 4 — Recalcular em τ = 0,50'
+        subgoal: '4. Diagnosticar temperatura e geometria'
+        faded: true
+        prompt: 'Recalcule a linha $0$ de $\mathbf{S}$, $P_{0,:}$, a razão $P_{01}/P_{02}$ e $\mathcal{L}_{\text{CLIP}}$ em $\tau = 0{,}50$.'
+        text: 'Em $\tau = 0{,}50$, $S_{0,:} = [1{,}60,\; 1{,}20,\; 0{,}20]$ dá $P_{00} \approx 0{,}5217$, $P_{01} \approx 0{,}3497$ e $P_{02} \approx 0{,}1286$. A razão $P_{01}/P_{02}$ cai para $e^1 \approx 2{,}72$ ($465\times$ menor), e $\mathcal{L}_{\text{CLIP}}$ sobe para $\frac{1}{2}(0{,}5164 + 0{,}5176) \approx 0{,}5170$ nats ($18{,}4\times$ maior, perto da metade de $\ln 3 \approx 1{,}0986$).'
+    takeaway: 'A assimetria de $\mathbf{M}$ produz $\mathcal{L}_{I \to T} \ne \mathcal{L}_{T \to I}$, e $\tau$ baixa concentra exponencialmente a repulsão nos negativos difíceis.'
+
+  - type: paragraph
+    text: 'Explore essa dinâmica no laboratório abaixo: alterne entre `CLIP padrão (τ = 0,07)` e `Temperatura alta (suave)`, ajuste `Temperatura (τ)` e `Similaridade dos negativos difíceis`, e compare com `SigLIP (b = −10, negativos difíceis)` em `Função de perda contrastiva`.'
+
+  - type: interactive_lab
+    id: cap04-lab-clip
+    title: 'Laboratório contrastivo: temperatura, negativos difíceis e CLIP vs. SigLIP'
+    widget: contrastive-clip-lab
+    props:
+      lossType: 'infonce'
+      temperature: 0.07
+      siglipBias: -10
+      hardNegativeSim: 0.45
+    predict_prompt: 'Com `Similaridade dos negativos difíceis` em $0{,}45$, dobrar `Temperatura (τ)` de $0{,}07$ para $0{,}14$ aumenta ou reduz a fração da repulsão no negativo difícil?'
+    instructions: 'Inicie em `CLIP padrão (τ = 0,07)`, suba `Similaridade dos negativos difíceis` até $0{,}65$, compare com `Temperatura alta (suave)` e, em `Função de perda contrastiva`, troque `InfoNCE simétrica (CLIP)` por `Sigmoide pareada (SigLIP)` via `SigLIP (b = −10, negativos difíceis)` ajustando `Viés sigmoide (b)`.'
+    fallback_summary: 'Simulador da matriz B × B comparando InfoNCE simétrica (CLIP) e Sigmoide pareada (SigLIP) em função de Temperatura (τ), Viés sigmoide (b) e Similaridade dos negativos difíceis.'
+
+  - type: paragraph
+    text: 'O simulador ilustra o compromisso de $\tau$ e antecipa como a sigmoide com viés $b$ desacopla cada célula da *softmax* global, assunto do [Capítulo 05](cap05).'
+
+  - type: checkpoint
+    id: cap04-chk-temperatura-gradiente
+    title: 'Escala da razão de repulsão ao cortar $\tau$ pela metade'
+    prompt: 'Se um negativo difícil supera um fácil em $\Delta c = 0{,}42$, reduzir $\tau$ de $0{,}14$ para $0{,}07$ dobra ou eleva ao quadrado a razão $P_{\text{difícil}} / P_{\text{fácil}}$? Calcule os dois valores.'
+    answer:
+      - type: paragraph
+        text: '**Eleva ao quadrado.** Como $P_{\text{difícil}} / P_{\text{fácil}} = \exp(\Delta c / \tau)$, o valor salta de $e^3 \approx 20{,}09$ em $\tau = 0{,}14$ para $e^6 = (e^3)^2 \approx 403{,}43$ em $\tau = 0{,}07$. Critério: acertou se aplicou $\exp(\Delta c/\tau)$ e obteve $e^3 \to e^6$.'
+
+  - type: heading
+    id: cap04-zeroshot-gap-composicao
+    level: 2
+    text: 'Zero-shot, modality gap e composição'
+
+  - type: paragraph
+    text: 'Após o treino, classificar qualquer conjunto de $K$ classes sem ajuste fino reduz-se a uma busca angular. Inserimos cada categoria em *prompt templates* como “a photo of a \{classe\}.” (ou fazemos a média normalizada de $80$ *templates*), formando $K$ vetores unitários $\mathbf{t}_k$ [@radford2021clip]. A predição para a imagem $I$ é $\hat{y} = \arg\max_k \mathbf{v}^\top \mathbf{t}_k$, independente de $\tau > 0$.'
+
+  - type: paragraph
+    text: 'Apesar da acurácia *zero-shot*, Liang et al. [@liang2022modalitygap] mostraram que *embeddings* de imagem e texto no CLIP não se misturam: eles ocupam dois cones disjuntos em $\mathbb{S}^{d_e - 1}$, separados pelo ***modality gap***, deixando o cosseno de pares positivos típicos em apenas $0{,}20$–$0{,}35$.'
+
+  - type: paragraph
+    text: 'Duas causas explicam essa fenda [@liang2022modalitygap]: o efeito de cone já na inicialização das torres e a insensibilidade da InfoNCE a deslocamentos aditivos uniformes nos *logits*, que permite separar as modalidades sem penalizar a perda.'
+
+  - type: formula
+    id: cap04-eq-gap-invariancia
+    label: "(4.4)"
+    latex: |
+      \tilde{\mathbf{v}}_i = \bigl(\sqrt{1 - \delta^2}\,\mathbf{v}_i,\; +\delta\bigr),
+      \quad
+      \tilde{\mathbf{t}}_j = \bigl(\sqrt{1 - \delta^2}\,\mathbf{t}_j,\; -\delta\bigr)
+      \;\Longrightarrow\;
+      \tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_j = (1 - \delta^2)\,\mathbf{v}_i^\top \mathbf{t}_j - \delta^2
+    intuition: 'Deslocar imagens e textos para hemisférios opostos de uma coordenada ortogonal subtrai $-\delta^2$ de todos os cossenos, constante que cancela na *softmax*.'
+    annotations:
+      - symbol: '\delta \in [0, 1)'
+        meaning: 'Semideslocamento ortogonal; separa os centroides das modalidades por ao menos $2\delta$.'
+      - symbol: '\tilde{\mathbf{v}}_i, \tilde{\mathbf{t}}_j \in \mathbb{S}^{d_e}'
+        meaning: 'Vetores estendidos com norma unitária exata em $\mathbb{S}^{d_e}$.'
+
+  - type: paragraph
+    text: 'Na [Equação (4.4)](#cap04-eq-gap-invariancia), tome $\delta = 0{,}60$ sobre um par alinhado $\mathbf{v}_i^\top \mathbf{t}_i = 0{,}90$: o cosseno cai para $0{,}64 \cdot 0{,}90 - 0{,}36 = 0{,}216$, faixa típica do CLIP real. Ajustando $\tau'' = (1 - \delta^2)\tau = 0{,}0448$, o termo constante $-\delta^2 / \tau''$ cancela em toda *softmax*, preservando exatamente $\mathcal{L}_{\text{CLIP}}$.'
+
+  - type: paragraph
+    text: 'A segunda fronteira do CLIP é semântica. Nos benchmarks Winoground [@thrush2022winoground] e *Attribution, Relation, and Order* (ARO) [@yuksekgonul2022aro], modelos contrastivos operam como ***bag-of-words* visual**, pontuando de forma quase idêntica “um gato em cima da mesa” e “uma mesa em cima do gato”, ou trocando cores entre objetos.'
+
+  - type: paragraph
+    text: 'Com $B - 1$ negativos aleatórios da web, detectar o conjunto não ordenado de substantivos (`{gato, mesa}` contra `{barco, praia}`) já zera quase toda a InfoNCE [@yuksekgonul2022aro]. Sem negativos difíceis composicionais, o codificador descarta sintaxe e relações espaciais, reforçando a lacuna apontada na tabela do [Capítulo 03](cap03#cap03-tab-comparacao-paradigmas).'
+
+  - type: callout
+    variant: pitfall
+    id: cap04-pitfall-normalizacao-atalhos
+    title: 'Armadilhas na implementação e leitura do CLIP'
+    blocks:
+      - type: paragraph
+        text: '**Esquecer normalização $\ell_2$ ou *clipping* de $\alpha$:** `v @ t.T` sem normalização permite inflar normas em vez de alinhar ângulos; `logit_scale` acima de $\ln(100)$ ($\tau < 0{,}01$) gera explosão de gradientes em dados ruidosos.'
+      - type: paragraph
+        text: '**Tratar cosseno bruto como probabilidade calibrada ou prova composicional:** sob o *modality gap*, cosseno $0{,}28$ já indica par forte, enquanto alta acurácia em lotes aleatórios não implica compreensão de ordem ou relações.'
+
+  - type: paragraph
+    text: 'Verifique no *checkpoint* seguinte a relação exata entre deslocamento $\delta$, queda de cosseno e compensação da temperatura.'
+
+  - type: checkpoint
+    id: cap04-chk-modality-gap-invariancia
+    title: 'Deslocamento $\delta = 0{,}50$ sobre cosseno e temperatura'
+    prompt: 'Para $\mathbf{v}_i^\top \mathbf{t}_i = 0{,}80$ e $\tau = 0{,}08$, aplique a [Equação (4.4)](#cap04-eq-gap-invariancia) com $\delta = 0{,}50$: qual é o novo cosseno $\tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_i$ e qual $\tau''$ mantém $\mathcal{L}_{\text{CLIP}}$ invariante?'
+    answer:
+      - type: paragraph
+        text: 'Com $1 - \delta^2 = 0{,}75$ e $\delta^2 = 0{,}25$, o cosseno cai para $0{,}75 \cdot 0{,}80 - 0{,}25 = \mathbf{0{,}35}$, e $\tau'' = 0{,}75 \cdot 0{,}08 = \mathbf{0{,}06}$ preserva $\mathcal{L}_{\text{CLIP}}$ pelo cancelamento de $-0{,}25/\tau''$ na *softmax*. Critério: acertou se achou $0{,}35$, $0{,}06$ e o cancelamento aditivo.'
+
+  - type: heading
+    id: cap04-implementacao-clip
+    level: 2
+    text: 'Implementação em PyTorch e invariância'
+
+  - type: paragraph
+    text: 'Reunimos agora as [Equações (4.1)](#cap04-eq-logits-clip), [(4.2)](#cap04-eq-infonce-clip) e [(4.4)](#cap04-eq-gap-invariancia) em PyTorch, verificando a simetria de `clip_infonce_loss` e a invariância exata da perda sob *modality gap* ortogonal.'
+
+  - type: codewalk
+    id: cap04-code-clip-infonce
+    title: 'Perda simétrica InfoNCE do CLIP e invariância sob *modality gap*'
+    language: python
+    executable: true
+    code: |
+      from __future__ import annotations
+      import math
+      import torch
+      import torch.nn.functional as F
+
+      MAX_LOGIT_SCALE = math.log(100.0)
+
+
+      def clip_infonce_loss(
+          img_emb: torch.Tensor,
+          txt_emb: torch.Tensor,
+          logit_scale: torch.Tensor,
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          v = F.normalize(img_emb, p=2, dim=-1)                # (B, d_e) em S^{d_e - 1}
+          t = F.normalize(txt_emb, p=2, dim=-1)                # (B, d_e) em S^{d_e - 1}
+          scale = logit_scale.clamp(max=MAX_LOGIT_SCALE).exp() # 1 / tau <= 100
+          logits = scale * (v @ t.T)                           # S: (B, B)
+          labels = torch.arange(logits.size(0), device=logits.device)
+          loss_i2t = F.cross_entropy(logits, labels)
+          loss_t2i = F.cross_entropy(logits.T, labels)
+          return 0.5 * (loss_i2t + loss_t2i), logits
+
+
+      def apply_orthogonal_gap(
+          img_emb: torch.Tensor,
+          txt_emb: torch.Tensor,
+          delta: float,
+      ) -> tuple[torch.Tensor, torch.Tensor]:
+          v = F.normalize(img_emb, p=2, dim=-1)
+          t = F.normalize(txt_emb, p=2, dim=-1)
+          c = math.sqrt(1.0 - delta * delta)
+          pad_v = torch.full((v.size(0), 1), delta, dtype=v.dtype)
+          pad_t = torch.full((t.size(0), 1), -delta, dtype=t.dtype)
+          return torch.cat([c * v, pad_v], dim=-1), torch.cat([c * t, pad_t], dim=-1)
+
+
+      torch.manual_seed(42)
+      B, d_e, tau, delta = 8, 32, 0.07, 0.60
+      base = F.normalize(torch.randn(B, d_e, dtype=torch.float64), p=2, dim=-1)
+      img_raw = base + 0.06 * torch.randn(B, d_e, dtype=torch.float64)
+      txt_raw = base + 0.06 * torch.randn(B, d_e, dtype=torch.float64)
+      alpha = torch.tensor(math.log(1.0 / tau), dtype=torch.float64)
+
+      loss_vt, logits_vt = clip_infonce_loss(img_raw, txt_raw, alpha)
+      loss_tv, _ = clip_infonce_loss(txt_raw, img_raw, alpha)
+      assert torch.allclose(loss_vt, loss_tv, atol=1e-12)
+
+      v_gap, t_gap = apply_orthogonal_gap(img_raw, txt_raw, delta=delta)
+      tau_prime = (1.0 - delta * delta) * tau
+      alpha_prime = torch.tensor(math.log(1.0 / tau_prime), dtype=torch.float64)
+      loss_gap, _ = clip_infonce_loss(v_gap, t_gap, alpha_prime)
+      assert torch.allclose(loss_gap, loss_vt, atol=1e-12)
+
+      cos_orig = (F.normalize(img_raw, dim=-1) * F.normalize(txt_raw, dim=-1)).sum(-1).mean()
+      cos_gap = (v_gap * t_gap).sum(-1).mean()
+      centroid_gap = (v_gap.mean(0) - t_gap.mean(0)).norm()
+      print(f"L_CLIP={loss_vt:.6f} | L_gap={loss_gap:.6f}")
+      print(f"cos medio: {cos_orig:.3f} -> {cos_gap:.3f} | distancia entre cones: {centroid_gap:.3f}")
+    annotations:
+      - lines: "14-17"
+        note: '**1. Normalizar e escalar *logits*:** projeta em $\mathbb{S}^{d_e - 1}$, trunca $\alpha \le \ln(100)$ e monta $\mathbf{S}$.'
+        shape: '(B, d_e) x (d_e, B) -> (B, B)'
+        eq_ref: '#cap04-eq-logits-clip'
+      - lines: "18-21"
+        note: '**2–3. Perda InfoNCE:** entropia cruzada em `logits` e `logits.T` com alvo `0..B-1`.'
+        shape: '(B, B) -> escalar'
+        eq_ref: '#cap04-eq-infonce-clip'
+      - lines: "29-34"
+        note: '**4. Deslocamento *modality gap*:** anexa $\pm\delta$ preservando norma unitária em $\mathbb{S}^{d_e}$.'
+        shape: '(B, d_e) -> (B, d_e + 1)'
+        eq_ref: '#cap04-eq-gap-invariancia'
+      - lines: "44-46"
+        note: 'Confirma simetria exata ao trocar imagens por textos até $10^{-12}$.'
+      - lines: "48-52"
+        note: 'Confirma `loss_gap == loss_vt` sob $\tau'' = (1 - \delta^2)\tau$ com cones separados por $\ge 1{,}20$.'
+
+  - type: paragraph
+    text: 'A verificação analítica dos gradientes da [Proposição 4.1](#cap04-prop-gradiente-infonce) contra `autograd` e o teste do truncamento em $\alpha = \ln(100)$ estão em `verification/cap04_verify.py`.'
+
+  - type: heading
+    id: cap04-fronteira-exercicios
+    level: 2
+    text: 'Fronteira do paradigma e exercícios'
+
+  - type: paragraph
+    text: 'O CLIP depende de lotes gigantes ($B = 32\,768$) com normalização *softmax* global, resume toda a imagem em um vetor único e sofre com atalhos *bag-of-words*. Resolva os exercícios abaixo no papel, com lápis e borracha.'
+
+  - type: exercise
+    id: cap04-ex-01
+    number: 1
+    level: warmup
+    archetype: apply
+    difficulty: 1
+    paper_time_min: 8
+    title: 'Piso aleatório da InfoNCE e crescimento com o lote $B$'
+    prompt:
+      - type: paragraph
+        text: 'Em um lote CLIP inicial com $\mathbf{v}_i^\top \mathbf{t}_j = 0$ para todo $(i, j)$:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule $\mathcal{L}_{\text{CLIP}}$ em nats (4 casas decimais) para $B = 64$.'
+          - title: '(b)'
+            text: 'Por qual fator esse piso cresce ao passar de $B = 64$ para $B = 4\,096$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Use $S_{ij} = 0$ na *softmax* de linhas e colunas.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Aplique $\ln$ na [Equação (4.2)](#cap04-eq-infonce-clip) com $B$ termos.'
+    numeric_check:
+      expected: 4.1589
+      tol_abs: 0.005
+      unit: 'nats'
+      placeholder: 'Ex.: 3,5000'
+      traps:
+        - value: 6.0
+          tol_abs: 0.01
+          feedback: 'Usou $\log_2(64)$ (bits); a InfoNCE usa $\ln$ (nats).'
+        - value: 1.8062
+          tol_abs: 0.01
+          feedback: 'Usou $\log_{10}(64)$; utilize logaritmo natural $\ln B$.'
+        - value: 2.0794
+          tol_abs: 0.01
+          feedback: 'Dividiu $\ln(64)$ por $2$ sem somar as duas direções.'
+        - value: 8.3178
+          tol_abs: 0.01
+          feedback: 'Somou as duas direções ($2\ln 64$) esquecendo o fator $1/2$.'
+        - value: 4.1431
+          tol_abs: 0.005
+          feedback: 'Usou $\ln(B - 1)$; inclua o par positivo no denominador.'
+    solution:
+      strategy: 'Aplicar $P_{ii} = Q_{jj} = 1/B$ na [Equação (4.2)](#cap04-eq-infonce-clip) e $\ln(B^2) = 2\ln B$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $S_{ij} = 0$, $P_{ii} = Q_{jj} = 1/B$. Ambas as direções valem $-\ln(1/B) = \ln B$, logo $\mathcal{L}_{\text{CLIP}} = \ln B$. Para $B = 64$, $\ln(64) = 6\ln 2 \approx 4{,}1589$ nats.'
+        - type: paragraph
+          text: '**(b)** Como $4\,096 = 64^2$, $\ln(4\,096) = 2\ln(64) \approx 8{,}3178$ nats: o piso exatamente **dobra** ($2\times$).'
+      audit_points:
+        - 'Obteve $\mathcal{L}_{\text{CLIP}} = \ln B$ com $B$ termos.'
+        - 'Calculou $\ln(64) \approx 4{,}1589$ nats.'
+        - 'Mostrou o fator $2\times$ via $4\,096 = 64^2$.'
+      common_pitfall: 'Comparar perdas brutas entre lotes $B$ distintos sem descontar o piso $\ln B$.'
+      sanity_check: 'Em $B = 1$, $\ln(1) = 0$ nats (sem negativos).'
+      insight: 'O piso $\ln B$ exige comparar perdas contrastivas apenas sob o mesmo tamanho de lote.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_01'
+
+  - type: exercise
+    id: cap04-ex-02
+    number: 2
+    archetype: apply
+    difficulty: 2
+    paper_time_min: 12
+    title: 'Amplificação exponencial da repulsão em negativos difíceis'
+    prompt:
+      - type: paragraph
+        text: 'Com $B = 3$ e $\tau = 0{,}10$, a linha $0$ tem cossenos $c_{00} = 0{,}70$ (positivo), $c_{01} = 0{,}50$ (negativo difícil) e $c_{02} = 0{,}10$ (negativo fácil).'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Calcule as probabilidades $P_{00}$, $P_{01}$ e $P_{02}$.'
+          - title: '(b)'
+            text: 'Calcule a razão de repulsão $P_{01} / P_{02}$ (conferida no oráculo, 4 casas decimais).'
+          - title: '(c)'
+            text: 'Qual o novo valor de $P_{01} / P_{02}$ ao dobrar $\tau$ para $0{,}20$?'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $S_{0j} = c_{0j}/\tau$ e subtraia o máximo.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'O denominador da *softmax* cancela em $P_{01}/P_{02}$ ([Proposição 4.1](#cap04-prop-gradiente-infonce)).'
+    numeric_check:
+      expected: 54.5982
+      tol_abs: 0.05
+      unit: 'x'
+      placeholder: 'Ex.: 12,5000'
+      traps:
+        - value: 5.0
+          tol_abs: 0.05
+          feedback: 'Razão linear $0{,}50/0{,}10$; a *softmax* é exponencial em $(c_{01}-c_{02})/\tau$.'
+        - value: 1.4918
+          tol_abs: 0.05
+          feedback: 'Calculou $\exp(0{,}40)$ sem dividir por $\tau = 0{,}10$.'
+        - value: 1.0408
+          tol_abs: 0.05
+          feedback: 'Multiplicou por $\tau$ em vez de dividir por $\tau$.'
+        - value: 7.3891
+          tol_abs: 0.05
+          feedback: 'Valor $e^2$ refere-se a $P_{00}/P_{01}$ ou a $\tau = 0{,}20$.'
+        - value: 403.4288
+          tol_abs: 0.5
+          feedback: 'Valor $e^6$ corresponde a $P_{00}/P_{02}$, não a $P_{01}/P_{02}$.'
+    solution:
+      strategy: 'Escalar por $1/\tau$, cancelar a partição em $P_{01}/P_{02}$ e repetir para $\tau = 0{,}20$.'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $\tau = 0{,}10$, $S_0 = [7, 5, 1]$. Subtraindo $7$, os pesos são $[1,\; e^{-2},\; e^{-6}] \approx [1,\; 0{,}1353,\; 0{,}0025]$ (soma $1{,}1378$), dando $P_{00} \approx 0{,}8789$, $P_{01} \approx 0{,}1189$, $P_{02} \approx 0{,}0022$.'
+        - type: formula
+          latex: |
+            \frac{P_{01}}{P_{02}}
+            = \exp\!\left(\frac{0{,}50 - 0{,}10}{0{,}10}\right)
+            = e^4 \approx 54{,}5982.
+        - type: paragraph
+          text: '**(c)** Em $\tau = 0{,}20$, cai para $e^2 \approx 7{,}3891$ (raiz quadrada, queda de $7{,}39\times$).'
+      audit_points:
+        - 'Obteve $S_0 = [7, 5, 1]$ e $P_0 \approx [0{,}8789,\; 0{,}1189,\; 0{,}0022]$.'
+        - 'Calculou $P_{01}/P_{02} = e^4 \approx 54{,}5982$.'
+        - 'Mostrou queda para $e^2 \approx 7{,}39$ em $\tau = 0{,}20$.'
+      common_pitfall: 'Tratar $\tau$ só no fator $1/\tau$ da [Equação (4.3)](#cap04-eq-grad-infonce), ignorando o expoente em $P_{ij}$.'
+      sanity_check: '$0{,}118943 / 0{,}002179 \approx 54{,}59 = e^4$.'
+      insight: 'A temperatura minera negativos difíceis automaticamente, mas amplifica ruído quando muito baixa.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_02'
+
+  - type: exercise
+    id: cap04-ex-03
+    number: 3
+    archetype: variation_chain
+    difficulty: 3
+    paper_time_min: 18
+    title: 'Cadeia de variação: invariância da InfoNCE e quebra na MSE'
+    prompt:
+      - type: paragraph
+        text: 'Compare no papel como a InfoNCE e a MSE reagem à separação entre cones:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Prove que $S_{ij} \mapsto S_{ij} + c$ preserva $P_{ij}$, $Q_{ij}$ e $\mathcal{L}_{\text{CLIP}}$.'
+          - title: '(b)'
+            text: 'Mostre que o embutimento da [Equação (4.4)](#cap04-eq-gap-invariancia) permanece em $\mathbb{S}^{d_e}$ e ache $\tau''$ que mantém $\mathcal{L}_{\text{CLIP}}$ exata.'
+          - title: '(c)'
+            text: 'Na perda $\mathcal{L}_{\text{MSE}} = \frac{1}{B}\sum_i \|\mathbf{v}_i - \mathbf{t}_i\|_2^2$, a invariância persiste? Calcule $\mathcal{L}_{\text{MSE}}(\tilde{\mathbf{V}}, \tilde{\mathbf{T}})$ quando $\mathbf{v}_i = \mathbf{t}_i$ e $\delta = 0{,}60$.'
+          - title: '(d)'
+            text: 'Conecte **(b)** e **(c)** para explicar o *modality gap* persistente [@liang2022modalitygap].'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Fatore $\exp(c)$ na *softmax* em (a) e calcule $\|\tilde{\mathbf{v}}_i\|_2^2$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (c), subtraia diretamente as coordenadas de $\tilde{\mathbf{v}}_i$ e $\tilde{\mathbf{t}}_i$.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'A InfoNCE enxerga diferenças de *logits* na linha/coluna; a MSE penaliza a distância absoluta.'
+    solution:
+      strategy: 'Aplicar o cancelamento de translação na *softmax* em (a)–(b) e contrastar com a norma quadrática direta em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a)** Com $S''_{ij} = S_{ij} + c$, $\exp(c)$ fatora-se e cancela no numerador e denominador de $P_{ij}$ e $Q_{ij}$, preservando $\mathcal{L}_{\text{CLIP}}$.'
+        - type: paragraph
+          text: '**(b)** Temos $\|\tilde{\mathbf{v}}_i\|_2^2 = (1 - \delta^2)\|\mathbf{v}_i\|_2^2 + \delta^2 = 1$ (idem para $\tilde{\mathbf{t}}_j$) e $\tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_j = (1 - \delta^2)\mathbf{v}_i^\top \mathbf{t}_j - \delta^2$. Com $\tau'' = (1 - \delta^2)\tau$, resulta $\tilde{S}_{ij} = S_{ij} - \delta^2/\tau''$; por **(a)**, $\mathcal{L}_{\text{CLIP}}$ fica idêntica.'
+        - type: paragraph
+          text: '**(c)** Quebra: para $\mathbf{v}_i = \mathbf{t}_i$, $\mathcal{L}_{\text{MSE}} = 0$, mas $\tilde{\mathbf{v}}_i - \tilde{\mathbf{t}}_i = (\mathbf{0},\; 2\delta)$ eleva $\mathcal{L}_{\text{MSE}}$ para $4\delta^2$ ($1{,}44$ em $\delta = 0{,}60$).'
+        - type: paragraph
+          text: '**(d)** Como a InfoNCE depende só de margens relativas e $\tau$ absorve $(1 - \delta^2)$, cones disjuntos atingem o mesmo mínimo sem força restauradora para fechá-los [@liang2022modalitygap].'
+      audit_points:
+        - 'Provou o cancelamento de $\exp(c)$ nas linhas e colunas.'
+        - 'Verificou norma unitária e obteve $\tau'' = (1 - \delta^2)\tau$.'
+        - 'Calculou $4\delta^2 = 1{,}44$ para $\delta = 0{,}60$ na MSE.'
+        - 'Distinguiram-se perdas relativas (InfoNCE) e absolutas (MSE).'
+      common_pitfall: 'Supor que o *modality gap* decorre de subtreino; ele é compatível com o mínimo exato da InfoNCE.'
+      sanity_check: 'Via $2 - 2\tilde{\mathbf{v}}_i^\top \tilde{\mathbf{t}}_i = 2 - 2(1 - 2\delta^2) = 4\delta^2$, confirmando **(c)**.'
+      insight: 'Remover ou calibrar o *modality gap* muda limiares de similaridade sem alterar o ranqueamento *zero-shot*.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_03'
+
+  - type: exercise
+    id: cap04-ex-04
+    number: 4
+    archetype: claim_eval
+    difficulty: 3
+    paper_time_min: 15
+    title: 'Auditoria de afirmações sobre temperatura, simetria e composição'
+    prompt:
+      - type: paragraph
+        text: 'Avalie cada afirmação abaixo com prova concisa ou contraexemplo mínimo:'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: '“Na inferência *zero-shot*, reduzir $\tau$ de $0{,}07$ para $0{,}01$ melhora a acurácia Top-1.”'
+          - title: '(b)'
+            text: '“Como $\mathbf{S}$ é quadrada ($B \times B$), $\mathcal{L}_{I \to T}$ sempre iguala $\mathcal{L}_{T \to I}$ e gera os mesmos gradientes que $\mathcal{L}_{\text{CLIP}}$.”'
+          - title: '(c)'
+            text: '“Atingir $99\%$ de acurácia em lotes aleatórios da web garante distinguir ‘gato sobre mesa’ de ‘mesa sobre gato’.”'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Teste monotonicidade em (a) e matrizes $2 \times 2$ em (b).'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Em (c), considere uma soma normalizada de vetores de palavras.'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Separe invariância de ordem, simetria $\mathbf{S} = \mathbf{S}^\top$ e comutatividade.'
+    solution:
+      verdict: 'Todas são **falsas**: (a) $\arg\max$ independe de $\tau > 0$; (b) $\mathbf{S} \ne \mathbf{S}^\top$ gera perdas e gradientes distintos; (c) negativos aleatórios admitem soluções *bag-of-words*.'
+      strategy: 'Monotonicidade em (a), matriz $2 \times 2$ assimétrica em (b) e soma comutativa em (c).'
+      steps:
+        - type: paragraph
+          text: '**(a) Falsa.** Dividir por $\tau > 0$ é estritamente crescente, preservando $\arg\max_k (\mathbf{v}^\top \mathbf{t}_k / \tau)$ e a acurácia Top-1; altera-se apenas a calibração da *softmax*.'
+        - type: paragraph
+          text: '**(b) Falsa.** Em $\mathbf{S} = \begin{bmatrix} 3 & 2 \\ 0 & 1 \end{bmatrix}$, $\mathcal{L}_{I \to T} = \ln(1 + e^{-1}) \approx 0{,}3133$, mas $\mathcal{L}_{T \to I} = \frac{1}{2}(\ln(1 + e^{-3}) + \ln(1 + e^{1})) \approx 0{,}6809$, com gradientes distintos nas duas direções.'
+        - type: paragraph
+          text: '**(c) Falsa.** O codificador aditivo $g \propto \mathbf{e}_{\text{gato}} + \mathbf{e}_{\text{sobre}} + \mathbf{e}_{\text{mesa}}$ acerta lotes aleatórios de substantivos disjuntos, mas atribui cosseno $1{,}0$ às duas frases invertidas [@thrush2022winoground; @yuksekgonul2022aro].'
+      audit_points:
+        - 'Provou invariância do $\arg\max$ em (a).'
+        - 'Exibiu matriz $2 \times 2$ com $\mathcal{L}_{I \to T} \ne \mathcal{L}_{T \to I}$ em (b).'
+        - 'Mostrou a comutatividade *bag-of-words* em (c).'
+      common_pitfall: 'Usar em (b) matriz $2 \times 2$ com diagonal igual ($S_{00} = S_{11}$), onde os escalares coincidem.'
+      sanity_check: 'Na coluna $1$ de $\begin{bmatrix} 3 & 2 \\ 0 & 1 \end{bmatrix}$, o negativo $2$ vence o positivo $1$, dando perda $> \ln 2$.'
+      insight: 'Superar o viés *bag-of-words* exige negativos composicionais ou fusão espacial com o LLM.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_04'
+
+  - type: exercise
+    id: cap04-ex-05
+    number: 5
+    level: interleaved
+    archetype: synthesis
+    difficulty: 4
+    paper_time_min: 20
+    source_chapters:
+      - cap01
+      - cap03
+      - cap04
+    title: 'Síntese: `[CLS]` do CLIP versus grade espacial densa em VLMs'
+    prompt:
+      - type: paragraph
+        text: 'Um VLM usa ViT-L/14 CLIP em $336 \times 336$ ($d_v = 1\,024$, projeção $d_e = 768$), mas envia ao conector apenas o vetor `[CLS]` em $\mathbb{S}^{767}$.'
+      - type: list
+        style: bullet
+        items:
+          - title: '(a)'
+            text: 'Pelo [Capítulo 01](cap01#cap01-eq-vit-bloco), calcule $N_v$ na penúltima camada e os fatores de compressão em *tokens* e em escalares ao reduzir `(N_v, 1024)` para `(1, 768)`.'
+          - title: '(b)'
+            text: 'Cruzando a InfoNCE com o [Capítulo 03](cap03#cap03-tab-comparacao-paradigmas), identifique duas famílias de perguntas em que essa arquitetura falha.'
+          - title: '(c)'
+            text: 'Proponha a extração corrigida combinando CLIP e DINOv2 ViT-L/14 ($d_v = 1\,024$, $4$ *register tokens*) e dê o *shape* entregue ao conector.'
+    hints:
+      - role: orientation
+        blocks:
+          - type: paragraph
+            text: 'Calcule $(336/14)^2$ e compare $N_v \cdot 1\,024$ com $768$.'
+      - role: tool
+        blocks:
+          - type: paragraph
+            text: 'Cruze *bag-of-words*, perda espacial em `[CLS]` e *register tokens* ([Capítulo 03](cap03#cap03-tab-comparacao-paradigmas)).'
+      - role: key_idea
+        blocks:
+          - type: paragraph
+            text: 'Concatenar *patches* alinhados nos canais mantém $N_v$ constante.'
+    solution:
+      strategy: 'Contabilizar a grade $24 \times 24$, diagnosticar o gargalo `[CLS]` + InfoNCE e concatenar *patches* pré-projeção por canal.'
+      steps:
+        - type: paragraph
+          text: '**(a)** A grade $24 \times 24$ possui $N_v = 576$ *patches* e $576 \times 1\,024 = 589\,824$ escalares. Reduzir a `(1, 768)` comprime **$576\times$ em *tokens*** e **$768\times$ em escalares**.'
+        - type: paragraph
+          text: '**(b)** Falham (1) **relações espaciais e atribuição** (InfoNCE *bag-of-words* + ausência de grade 2D) e (2) **OCR denso, contagem fina e localização**, pois $768$ escalares não preservam posições locais.'
+        - type: paragraph
+          text: '**(c)** Extraímos os $576$ *patches* da penúltima camada do CLIP `(B, 576, 1024)` e do DINOv2 [@oquab2023dinov2] `(B, 576, 1024)` (descartando `[CLS]` e os $4$ *register tokens*), concatenando nos canais para entregar **`(B, 576, 2048)`** ao conector [@tong2024cambrian].'
+      audit_points:
+        - 'Obteve $N_v = 576$ e compressões $576\times$ (*tokens*) e $768\times$ (escalares).'
+        - 'Ligou cada falha ao mecanismo (InfoNCE *bag-of-words* e colapso `[CLS]`).'
+        - 'Descartou `[CLS]` e *register tokens*, resultando em `(B, 576, 2048)`.'
+      common_pitfall: 'Concatenar na dimensão de *tokens* (`(B, 1152, 1024)`), quadruplicando a atenção do LLM sem necessidade.'
+      sanity_check: '$576 \times (1\,024 / 768) = 576 \times (4/3) = 768$, conferindo o fator escalar.'
+      insight: 'VLMs modernos usam a grade espacial pré-projeção do CLIP, e não `[CLS]`, para unir semântica verbal e geometria local.'
+      verified_by: 'verification/cap04_verify.py::verify_ex_05'
+
+  - type: paragraph
+    text: 'A perda InfoNCE alinha visão e linguagem sem rótulos manuais, mas seu denominador *softmax* acopla todo o minilote e exige comunicação global cara em $B = 32\,768$. No [Capítulo 05](cap05), eliminamos esse gargalo trocando a *softmax* global pela perda sigmoide pareada do SigLIP.'
+
+  - type: references
+    title: 'Leituras e referências'
+    items:
+      - cite: radford2021clip
+        context: 'CLIP, perda simétrica InfoNCE com $\tau \ge 0{,}01$ e classificação *zero-shot*.'
+      - cite: liang2022modalitygap
+        context: 'Origem empírica e análise geométrica do *modality gap*.'
+      - cite: thrush2022winoground
+        context: 'Benchmark Winoground expondo falhas composicionais visão-linguagem.'
+      - cite: yuksekgonul2022aro
+        context: 'Diagnóstico *bag-of-words* no benchmark ARO e negativos difíceis.'
+      - cite: zhai2023siglip
+        context: 'Perda sigmoide pareada do SigLIP antecipada no laboratório e derivada no Capítulo 05.'
+      - cite: dosovitskiy2020vit
+        context: 'Codificador ViT usado como torre visual nos modelos CLIP.'
+      - cite: oquab2023dinov2
+        context: 'Representações visuais densas contrastadas e combinadas com o CLIP.'
+      - cite: tong2024cambrian
+        context: 'Complementaridade entre codificadores contrastivos e autossupervisionados em VLMs.'
