@@ -14,7 +14,7 @@
 | 03 | `china-moderna` — A China Moderna | História & Economia Política | `introdutorio` | `interpretativo` | 16 cap. · 3 ap. | `1.0` | `publicado` | — | [SPEC](books/china-moderna/SPEC.md) · [book.yaml](books/china-moderna/book.yaml) |
 | 04 | `macroeconomia-moeda` — Macroeconomia, Moeda e Crises | Economia & Finanças | `introdutorio` | `empirico` | 16 cap. · 3 ap. | `1.0` | `publicado` | `china-moderna` | [SPEC](books/macroeconomia-moeda/SPEC.md) · [book.yaml](books/macroeconomia-moeda/book.yaml) |
 | 05 | `matematica-discreta` — Matemática Discreta e Lógica | Matemática | `academico` | `formal` | 20 cap. · 3 ap. | `1.0` | `publicado` | `algebra-linear` | [SPEC](books/matematica-discreta/SPEC.md) · [book.yaml](books/matematica-discreta/book.yaml) |
-| 06 | `escrita-argumentacao` — A Arte de Expor Ideias | Cultura & Argumentação | `pratico` | `argumentativo` | 4 cap. · 0 ap. | `0.1` | `em_producao` | `matematica-discreta`, `transformers-llms` | [SPEC](books/escrita-argumentacao/SPEC.md) · [book.yaml](books/escrita-argumentacao/book.yaml) |
+| 06 | `escrita-argumentacao` — A Arte de Expor Ideias | Cultura & Argumentação | `pratico` | `argumentativo` | 16 cap. · 3 ap. | `1.0` | `publicado` | `matematica-discreta`, `transformers-llms` | [SPEC](books/escrita-argumentacao/SPEC.md) · [book.yaml](books/escrita-argumentacao/book.yaml) |
 
 > **Notas sobre as colunas:**
 > - **Perfil:** `introdutorio`, `pratico` ou `academico` (eixo de profundidade e *scaffolding*).

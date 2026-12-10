@@ -319,4 +319,11 @@ describe('structure-architect-lab — curvas de clareza e aderência ao gênero 
       urbanaScqa.finalReflectiveClarity,
     );
   });
+
+  it('explicita que piramide-scqa ilustra a variante Resposta-primeiro de Minto complementar a S → C → Q → A', () => {
+    const scqaMeta = getBlueprintMeta('piramide-scqa');
+    expect(scqaMeta.order).toEqual(['C', 'A', 'B', 'D', 'E', 'F']);
+    expect(scqaMeta.tagline).toContain('Resposta-primeiro');
+    expect(scqaMeta.tagline).toContain('S → C → Q → A');
+  });
 });

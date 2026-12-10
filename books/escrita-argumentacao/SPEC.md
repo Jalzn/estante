@@ -11,7 +11,7 @@
 - **Modo Epistêmico (`epistemic_mode`):** `argumentativo`
   - **Justificativa do modo:** O critério central de rigor neste volume é a solidez inferencial e comunicativa do texto: teses delimitadas, evidências pertinentes, garantias implícitas auditáveis, antecipação honesta das objeções mais fortes (*steelmanning*) e clareza sintática verificável em análises comparativas antes/depois (`argument_analysis` e `source_analysis`).
 - **Overrides por capítulo *(livros híbridos)*:** `Nenhum` (todo o volume mantém consistência `pratico` / `argumentativo`).
-- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `em_producao` / `"0.1"` / `2026-12-09` *(aprovado pelo usuário)*
+- **Idioma / Status / Versão / Aprovação:** `pt-BR` / `publicado` / `"1.0"` / `2026-12-09` *(aprovado pelo usuário e pela Banca Tripla)*
 
 ---
 

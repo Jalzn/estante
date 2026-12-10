@@ -172,7 +172,8 @@ export const STRUCTURE_BLUEPRINTS: readonly BlueprintMeta[] = [
     id: 'piramide-scqa',
     label: 'Pirâmide SCQA (conclusão primeiro)',
     shortLabel: 'Pirâmide SCQA',
-    tagline: 'Coloca a resposta no topo e desce para contexto, pilares MECE e limites',
+    tagline:
+      'Variante Resposta-primeiro de Minto ([C] → [A] → [B] → [D] → [E] → [F]), complementar à abertura S → C → Q → A',
     order: ['C', 'A', 'B', 'D', 'E', 'F'],
     positionNotes: {
       C: {
@@ -751,10 +752,10 @@ function ClarityCurveSvg({
   onSelectBlock,
 }: ClarityCurveSvgProps): JSX.Element {
   const width = 540;
-  const height = 262;
+  const height = 282;
   const padLeft = 48;
   const padRight = 36;
-  const padTop = 46;
+  const padTop = 66;
   const padBottom = 50;
 
   const plotW = width - padLeft - padRight;
@@ -826,7 +827,7 @@ function ClarityCurveSvg({
         />
         <text
           x={(firstMinuteLeftX + firstMinuteRightX) / 2}
-          y={padTop - 8}
+          y={42}
           textAnchor="middle"
           fill={SVG_TOKENS.accent}
           fontSize={10}
@@ -955,18 +956,13 @@ function ClarityCurveSvg({
         const hitW =
           idx === 0 ? colW / 2 : idx === 5 ? colW / 2 + 12 : colW;
 
-        const closeGap = Math.abs(execPt.y - reflPt.y) < 15;
         const execHigher = execPt.y <= reflPt.y;
-        const execLabelY = closeGap
-          ? execHigher
-            ? execPt.y - 10
-            : execPt.y + 16
-          : execPt.y - 9;
-        const reflLabelY = closeGap
-          ? execHigher
-            ? reflPt.y + 16
-            : reflPt.y - 10
-          : reflPt.y - 9;
+        const execLabelY = execHigher
+          ? execPt.y - 11
+          : Math.min(baselineY - 3, execPt.y + 17);
+        const reflLabelY = execHigher
+          ? Math.min(baselineY - 3, reflPt.y + 17)
+          : reflPt.y - 11;
 
         const showValues = isSelected || idx === 1 || idx === 5 || block.isThesis;
 
@@ -1028,7 +1024,7 @@ function ClarityCurveSvg({
               <g aria-hidden="true">
                 <text
                   x={execPt.x}
-                  y={Math.max(padTop + 10, Math.min(baselineY - 4, execLabelY))}
+                  y={execLabelY}
                   textAnchor="middle"
                   fill={CHART_COLORS[0]}
                   fontSize={10}
@@ -1039,7 +1035,7 @@ function ClarityCurveSvg({
                 </text>
                 <text
                   x={reflPt.x}
-                  y={Math.max(padTop + 10, Math.min(baselineY - 4, reflLabelY))}
+                  y={reflLabelY}
                   textAnchor="middle"
                   fill={CHART_COLORS[1]}
                   fontSize={10}
@@ -1218,11 +1214,8 @@ export function StructureArchitectLab(
         {assessment.regimeSummary}
       </RegimeBanner>
 
-      {/* KpiStrip com estritamente 3 itens (columns={3}) */}
-      <KpiStrip
-        ariaLabel="Indicadores de desempenho da macroestrutura selecionada"
-        columns={3}
-      >
+      {/* KpiStrip responsivo com 3 itens */}
+      <KpiStrip ariaLabel="Indicadores de desempenho da macroestrutura selecionada">
         <KpiCard
           label="Posição da tese"
           value={evaluation.thesisPositionLabel}
@@ -1594,6 +1587,36 @@ export function StructureArchitectLab(
             <strong style={{ color: 'var(--ink)' }}>Veredito editorial: </strong>
             <span>{assessment.editorialVerdict}</span>
           </div>
+
+          {state.blueprint === 'piramide-scqa' && (
+            <div
+              style={{
+                padding: '8px 12px',
+                borderLeft: '2px solid var(--info)',
+                backgroundColor: 'var(--info-soft)',
+                borderRadius: 'var(--radius-xs)',
+                fontSize: '0.8rem',
+                lineHeight: 1.5,
+                color: 'var(--ink)',
+              }}
+            >
+              <strong style={{ color: 'var(--info)' }}>
+                Nota sobre a Pirâmide de Minto:{' '}
+              </strong>
+              <span>
+                este modo ilustra a variante <em>Resposta-primeiro</em> (
+                <code style={{ fontFamily: 'var(--font-mono)', fontSize: '0.76rem' }}>
+                  [C] → [A] → [B] → [D] → [E] → [F]
+                </code>
+                ), que antecipa a recomendação no §1 antes do contexto — complementar à
+                abertura canônica{' '}
+                <code style={{ fontFamily: 'var(--font-mono)', fontSize: '0.76rem' }}>
+                  S → C → Q → A
+                </code>{' '}
+                apresentada no Capítulo 09.
+              </span>
+            </div>
+          )}
         </div>
       </VizPanel>
     </LabShell>

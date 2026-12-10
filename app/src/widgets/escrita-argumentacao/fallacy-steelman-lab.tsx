@@ -238,7 +238,7 @@ export const FALLACY_PRESETS: readonly FallacyPresetDefinition[] = [
         mode: 'fraca',
         moveBadge: 'Rótulo em latim sem resposta operacional',
         replyText:
-          '“Isso é a falácia do tertium non datur — um falso dilema clássico. Como a sua disjunção lógica é inválida, essa proposta de retorno presencial não merece sequer ser debatida.”',
+          '“Isso é a falácia do falsum dilemma — um falso dilema clássico. Como a sua disjunção lógica é inválida, essa proposta de retorno presencial não merece sequer ser debatida.”',
         skepticEffect:
           'Um leitor cético (como uma liderança preocupada com integração de juniores) interpreta o latim como fuga da realidade operacional. Em vez de considerar o modelo híbrido, sente que o risco de perda de coesão foi ignorado e endurece a defesa do presencial integral.',
         burdenQuestion:
@@ -248,7 +248,7 @@ export const FALLACY_PRESETS: readonly FallacyPresetDefinition[] = [
         strawmanRisk: 78,
         regimeTag: 'Rótulo defensivo · Baixa persuasão',
         regimeText:
-          'Atacar o erro com latim (tertium non datur) desconsidera a dor real de coordenação e polariza o memorando.',
+          'Atacar o erro com latim (falsum dilemma) desconsidera a dor real de coordenação e polariza o memorando.',
       },
       tecnica: {
         mode: 'tecnica',
@@ -599,10 +599,10 @@ function ModeComparisonSvg({
   onSelectMode,
 }: ModeComparisonSvgProps): JSX.Element {
   const width = 520;
-  const height = 210;
+  const height = 224;
   const padLeft = 38;
   const padRight = 14;
-  const padTop = 36;
+  const padTop = 50;
   const padBottom = 36;
 
   const plotW = width - padLeft - padRight;
@@ -767,9 +767,9 @@ function ModeComparisonSvg({
           >
             <rect
               x={gx + 5}
-              y={padTop - 4}
+              y={padTop - 22}
               width={groupWidth - 10}
-              height={plotH + 34}
+              height={plotH + 52}
               rx={6}
               fill={isActive ? SVG_TOKENS.accentSoft : 'transparent'}
               stroke={isActive ? SVG_TOKENS.accent : 'transparent'}
@@ -966,7 +966,7 @@ export function FallacySteelmanLab(props: FallacySteelmanLabProps): JSX.Element 
       </RegimeBanner>
 
       {/* KpiStrip estritamente com 3 itens */}
-      <KpiStrip ariaLabel="Indicadores dialógicos da resposta selecionada" columns={3}>
+      <KpiStrip ariaLabel="Indicadores dialógicos da resposta selecionada">
         <KpiCard
           label="Força dialógica"
           value={`${formatIntPt(response.dialogicStrength)} / 100`}

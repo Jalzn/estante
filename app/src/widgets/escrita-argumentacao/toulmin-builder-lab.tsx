@@ -1466,7 +1466,7 @@ export function ToulminBuilderLab(props: ToulminBuilderLabProps): JSX.Element {
       </div>
 
       {/* Faixa de KPIs com exatamente 3 itens */}
-      <KpiStrip columns={3} ariaLabel="Indicadores de solidez do argumento">
+      <KpiStrip ariaLabel="Indicadores de solidez do argumento">
         <KpiCard
           label="Solidez inferencial"
           value={evaluation.kpis.solidity.value}

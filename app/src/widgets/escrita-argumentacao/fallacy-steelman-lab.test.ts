@@ -221,4 +221,21 @@ describe('fallacy-steelman-lab — integridade dos 4 presets × 3 modos e invari
     expect(getStrawmanRiskLevel(20)).toBe('risco moderado');
     expect(getStrawmanRiskLevel(8)).toBe('risco mínimo');
   });
+
+  it('não confunde a lei válida do terceiro excluído (tertium non datur) com a falácia do falso dilema', () => {
+    for (const preset of FALLACY_PRESETS) {
+      for (const modeId of RESPONSE_MODE_IDS) {
+        const variant = preset.responses[modeId];
+        const combined = `${variant.replyText} ${variant.regimeText} ${variant.skepticEffect}`.toLowerCase();
+        expect(combined).not.toContain('tertium non datur');
+      }
+    }
+
+    const falsoDilemaFraca = analyzeFallacyState({
+      preset: 'falso-dilema',
+      responseMode: 'fraca',
+    }).response;
+    expect(falsoDilemaFraca.replyText).toContain('falsum dilemma');
+    expect(falsoDilemaFraca.regimeText).toContain('falsum dilemma');
+  });
 });
